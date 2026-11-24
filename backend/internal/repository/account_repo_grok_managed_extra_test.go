@@ -143,8 +143,8 @@ func TestLockAndMergeAccountProbeExtraKeepsLatestGrokManagedKeys(t *testing.T) {
 					"ollama_session", "ollama_auto", "ollama_snapshot",
 					"opencode_group_unchanged", "opencode_auto", "opencode_snapshot",
 					"restore_epoch", "shared_generation",
-					"grok_observed_models", "upstream_model_metadata", "grok_subscription_snapshot",
-				}).AddRow(true, false, true, nil, nil, nil, nil, nil, nil, false, nil, nil, nil, nil, tt.databaseModels, tt.databaseMetadata, nil))
+					"grok_observed_models", "upstream_model_metadata", "grok_subscription_snapshot", "group_sync_enabled",
+				}).AddRow(true, false, true, nil, nil, nil, nil, nil, nil, false, nil, nil, nil, nil, tt.databaseModels, tt.databaseMetadata, nil, nil))
 
 			account := &service.Account{
 				ID:          41,
@@ -153,7 +153,7 @@ func TestLockAndMergeAccountProbeExtraKeepsLatestGrokManagedKeys(t *testing.T) {
 				Credentials: tt.credentials,
 				Extra:       tt.inputExtra,
 			}
-			got, err := lockAndMergeAccountProbeExtra(context.Background(), client, account, nil, nil)
+			got, err := lockAndMergeAccountProbeExtra(context.Background(), client, account, service.AccountBillingSettingsUpdate{})
 			require.NoError(t, err)
 			require.Equal(t, "from-form", got["note"])
 			if tt.wantModels == nil {
