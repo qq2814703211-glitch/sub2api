@@ -104,7 +104,6 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		nil, // openAIAutoReset
 		nil, // promptAudit
 		nil, // pluginManager
-		nil, // sharedRuntime
 		nil, // keyUsage
 		nil, // settingService
 		nil, // ticketService

@@ -142,9 +142,8 @@ func TestLockAndMergeAccountProbeExtraKeepsLatestGrokManagedKeys(t *testing.T) {
 					"probe_enabled", "rate_sync_enabled", "probe_snapshot",
 					"ollama_session", "ollama_auto", "ollama_snapshot",
 					"opencode_group_unchanged", "opencode_auto", "opencode_snapshot",
-					"restore_epoch", "shared_generation",
 					"grok_observed_models", "upstream_model_metadata", "grok_subscription_snapshot", "group_sync_enabled",
-				}).AddRow(true, false, true, nil, nil, nil, nil, nil, nil, false, nil, nil, nil, nil, tt.databaseModels, tt.databaseMetadata, nil, nil))
+				}).AddRow(true, false, true, nil, nil, nil, nil, nil, nil, false, nil, nil, tt.databaseModels, tt.databaseMetadata, nil, nil))
 
 			account := &service.Account{
 				ID:          41,

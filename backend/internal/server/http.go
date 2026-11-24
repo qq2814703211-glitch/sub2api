@@ -3,7 +3,6 @@ package server
 
 import (
 	"context"
-	"database/sql"
 	"log"
 	"log/slog"
 	"net/http"
@@ -25,7 +24,6 @@ import (
 // ProviderSet 提供服务器层的依赖
 var ProviderSet = wire.NewSet(
 	ProvideRouter,
-	ProvidePoisonSharedRuntime,
 	ProvideHTTPServer,
 )
 
@@ -45,10 +43,6 @@ func ProvideRouter(
 	settingService *service.SettingService,
 	compositeResolver *service.CompositeRouteResolver,
 	redisClient *redis.Client,
-	db *sql.DB,
-	accountService *service.AccountService,
-	proxyService *service.ProxyService,
-	sharedRuntime *PoisonSharedRuntime,
 	usageInflight service.UsageInflightStore,
 ) *gin.Engine {
 	if cfg.Server.Mode == "release" {
@@ -58,10 +52,6 @@ func ProvideRouter(
 	r := gin.New()
 	r.Use(middleware2.Recovery())
 	configureTrustedProxies(r, cfg.Server)
-
-	// 投毒检测命中后的处置：拉黑出口 IP、轮换代理、必要时停用账号。
-	// 未启用检测时这些回调不会被触发；删除本功能时同时删掉这一行。
-	handler.SetupPoisonGuard(db, proxyService, accountService)
 
 	// Wire up websearch Manager builder so it initializes on startup and rebuilds on config save.
 	settingService.SetWebSearchManagerBuilder(context.Background(), func(cfg *service.WebSearchEmulationConfig, proxyURLs map[int64]string) {
@@ -99,11 +89,7 @@ func ProvideRouter(
 		service.SetWebSearchManager(websearch.NewManager(configs, redisClient))
 	})
 
-	router := SetupRouter(r, handlers, jwtAuth, optionalJWTAuth, adminAuth, apiKeyAuth, auditLog, stepUpAuth, apiKeyService, subscriptionService, opsService, settingService, compositeResolver, cfg, redisClient, usageInflight)
-	if sharedRuntime != nil && handlers != nil && handlers.Admin != nil {
-		sharedRuntime.Bind(settingService, handlers.Admin.Setting)
-	}
-	return router
+	return SetupRouter(r, handlers, jwtAuth, optionalJWTAuth, adminAuth, apiKeyAuth, auditLog, stepUpAuth, apiKeyService, subscriptionService, opsService, settingService, compositeResolver, cfg, redisClient, usageInflight)
 }
 
 func configureTrustedProxies(r *gin.Engine, cfg config.ServerConfig) {

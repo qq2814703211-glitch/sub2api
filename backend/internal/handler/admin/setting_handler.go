@@ -53,7 +53,6 @@ func firstNonEmpty(values ...string) string {
 // SettingHandler 系统设置处理器
 type SettingHandler struct {
 	keyUsage                 *keyusage.Runtime
-	poisonShared             *PoisonSharedAdmin
 	settingService           *service.SettingService
 	emailService             *service.EmailService
 	turnstileService         *service.TurnstileService

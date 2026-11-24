@@ -18,7 +18,6 @@ import (
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
-	"github.com/Wei-Shaw/sub2api/internal/poison"
 )
 
 // Account management implementations
@@ -908,13 +907,6 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 	}
 
-	// 管理端把账号改回 active 属于恢复动作，写库时要打上 poison 恢复标记，
-	// 否则网关的毒丸保护会立刻把这次人工恢复覆盖回原状态。
-	writeCtx := ctx
-	if input.Status == StatusActive {
-		writeCtx = poison.WithAdminRestore(ctx)
-	}
-
 	billingSettingsAppliedAtomically := false
 	updater := s.accountBillingRepo
 	if updater == nil {
@@ -925,7 +917,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	}
 	if updater != nil {
 		if err := updater.UpdateWithAccountBillingSettings(
-			writeCtx, account, AccountBillingSettingsUpdate{
+			ctx, account, AccountBillingSettingsUpdate{
 				ProbeEnabled: requestedProbeEnabledUpdate, RateSyncEnabled: requestedRateSyncEnabledUpdate,
 				GroupSyncEnabled: groupSyncUpdate, RateMultiplier: input.RateMultiplier,
 				SetName: input.Name != "", SetNotes: input.Notes != nil,
@@ -936,7 +928,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		billingSettingsAppliedAtomically = true
 	}
 	if !billingSettingsAppliedAtomically {
-		if err := s.accountRepo.Update(writeCtx, account); err != nil {
+		if err := s.accountRepo.Update(ctx, account); err != nil {
 			return nil, err
 		}
 		if (requestedProbeEnabledUpdate != nil || requestedRateSyncEnabledUpdate != nil || groupSyncUpdate != nil) &&
@@ -1236,12 +1228,8 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		repoUpdates.Schedulable = input.Schedulable
 	}
 
-	writeCtx := ctx
-	if input.Status == StatusActive || input.Schedulable != nil && *input.Schedulable {
-		writeCtx = poison.WithAdminRestore(ctx)
-	}
 	// Run bulk update for column/jsonb fields first.
-	if _, err := s.accountRepo.BulkUpdate(writeCtx, input.AccountIDs, repoUpdates); err != nil {
+	if _, err := s.accountRepo.BulkUpdate(ctx, input.AccountIDs, repoUpdates); err != nil {
 		return nil, err
 	}
 
@@ -1383,7 +1371,7 @@ func (s *adminServiceImpl) RefreshAccountCredentials(ctx context.Context, id int
 }
 
 func (s *adminServiceImpl) ClearAccountError(ctx context.Context, id int64) (*Account, error) {
-	if err := s.accountRepo.ClearError(poison.WithAdminRestore(ctx), id); err != nil {
+	if err := s.accountRepo.ClearError(ctx, id); err != nil {
 		return nil, err
 	}
 	if err := s.accountRepo.ClearRateLimit(ctx, id); err != nil {
@@ -1415,11 +1403,7 @@ func (s *adminServiceImpl) SetAccountError(ctx context.Context, id int64, errorM
 }
 
 func (s *adminServiceImpl) SetAccountSchedulable(ctx context.Context, id int64, schedulable bool) (*Account, error) {
-	writeCtx := ctx
-	if schedulable {
-		writeCtx = poison.WithAdminRestore(ctx)
-	}
-	if err := s.accountRepo.SetSchedulable(writeCtx, id, schedulable); err != nil {
+	if err := s.accountRepo.SetSchedulable(ctx, id, schedulable); err != nil {
 		return nil, err
 	}
 	updated, err := s.accountRepo.GetByID(ctx, id)

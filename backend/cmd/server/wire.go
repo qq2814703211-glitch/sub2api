@@ -136,7 +136,6 @@ func provideCleanup(
 	openAIAutoReset *service.OpenAIQuotaAutoResetService,
 	promptAudit *securityaudit.PromptService,
 	pluginManager *service.PluginManager,
-	sharedRuntime *server.PoisonSharedRuntime,
 	keyUsage *keyusage.Runtime,
 	settingService *service.SettingService,
 	ticketService *service.TicketService,
@@ -161,12 +160,6 @@ func provideCleanup(
 			{"TicketService", func() error {
 				if ticketService != nil {
 					ticketService.Stop()
-				}
-				return nil
-			}},
-			{"PoisonSharedRuntime", func() error {
-				if sharedRuntime != nil {
-					sharedRuntime.Stop()
 				}
 				return nil
 			}},

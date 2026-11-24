@@ -28,7 +28,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
-	"github.com/Wei-Shaw/sub2api/internal/poison"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
 
@@ -151,7 +150,7 @@ func createAccountRecord(ctx context.Context, client *dbent.Client, account *ser
 		SetPlatform(account.Platform).
 		SetType(account.Type).
 		SetCredentials(normalizeJSONMap(account.Credentials)).
-		SetExtra(normalizeJSONMap(poison.StripRestoreEpoch(account.Extra))).
+		SetExtra(normalizeJSONMap(account.Extra)).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
 		SetStatus(account.Status).
@@ -678,8 +677,6 @@ func lockAndMergeAccountProbeExtra(
 			),
 			extra -> 'opencode_go_usage_auto_refresh',
 			extra -> 'opencode_go_usage_snapshot',
-			extra -> 'poison_guard_restore_epoch',
-			extra -> 'poison_guard_shared_generation',
 			extra -> 'grok_observed_models',
 			extra -> 'upstream_model_metadata',
 			extra -> 'grok_subscription_snapshot',
@@ -713,8 +710,6 @@ func lockAndMergeAccountProbeExtra(
 		currentOllamaSnapshot          []byte
 		currentOpenCodeAutoRefresh     []byte
 		currentOpenCodeSnapshot        []byte
-		currentRestoreEpoch            []byte
-		currentSharedGeneration        []byte
 		currentGrokObservedModels      []byte
 		currentUpstreamModelMetadata   []byte
 		currentGrokSubscription        []byte
@@ -732,8 +727,6 @@ func lockAndMergeAccountProbeExtra(
 		&opencodeGroupIdentityUnchanged,
 		&currentOpenCodeAutoRefresh,
 		&currentOpenCodeSnapshot,
-		&currentRestoreEpoch,
-		&currentSharedGeneration,
 		&currentGrokObservedModels,
 		&currentUpstreamModelMetadata,
 		&currentGrokSubscription,
@@ -745,7 +738,7 @@ func lockAndMergeAccountProbeExtra(
 		return nil, err
 	}
 
-	extra := copyJSONMap(normalizeJSONMap(poison.StripRestoreEpoch(account.Extra)))
+	extra := copyJSONMap(normalizeJSONMap(account.Extra))
 	for _, key := range []string{
 		service.UpstreamBillingProbeEnabledExtraKey,
 		service.UpstreamBillingRateSyncEnabledExtraKey,
@@ -760,8 +753,7 @@ func lockAndMergeAccountProbeExtra(
 		delete(extra, key)
 	}
 
-	// 受管 grok_subscription_snapshot 与 poison 保护代要按锁定行回填，
-	// 否则客户端整对象回写会覆盖并发写入的观测结果或退掉 restore epoch。
+	// 从锁定行回填 grok_subscription_snapshot，避免整对象回写覆盖并发写入的观测结果。
 	delete(extra, "grok_subscription_snapshot")
 	if len(currentGrokSubscription) > 0 {
 		var value any
@@ -778,28 +770,6 @@ func lockAndMergeAccountProbeExtra(
 				extra["subscription_tier"] = snapshot["tier"]
 			}
 		}
-	}
-	if len(currentRestoreEpoch) > 0 {
-		var value any
-		if err := json.Unmarshal(currentRestoreEpoch, &value); err != nil {
-			return nil, err
-		}
-		extra[poison.RestoreEpochKey] = value
-	}
-	// Preserve the locked generation across stale whole-object updates.
-	if len(currentSharedGeneration) > 0 {
-		var value any
-		if err := json.Unmarshal(currentSharedGeneration, &value); err != nil {
-			return nil, err
-		}
-		extra[poison.SharedGenerationKey] = value
-	}
-	if poison.IsAdminRestore(ctx) {
-		epoch := poison.RestoreEpoch(extra)
-		if epoch < 0 || epoch >= poison.MaxRestoreEpoch {
-			return nil, errors.New("invalid poison restore epoch")
-		}
-		extra[poison.RestoreEpochKey] = epoch + 1
 	}
 	probeAccount := service.IsUpstreamBillingProbeIdentity(account.Platform, account.Type)
 	probeEnabled := false
@@ -2041,9 +2011,6 @@ func (r *accountRepository) syncSchedulerAccountSnapshots(ctx context.Context, a
 }
 
 func (r *accountRepository) ClearError(ctx context.Context, id int64) error {
-	if poison.IsAdminRestore(ctx) {
-		return r.clearErrorWithRestoreEpoch(ctx, id)
-	}
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.ClearError(ctx, id)
 	}
@@ -2938,16 +2905,6 @@ func (r *accountRepository) UpdateSessionWindowEnd(ctx context.Context, id int64
 }
 
 func (r *accountRepository) SetSchedulable(ctx context.Context, id int64, schedulable bool) error {
-	if schedulable && poison.IsAdminRestore(ctx) {
-		rows, err := r.BulkUpdate(ctx, []int64{id}, service.AccountBulkUpdate{Schedulable: &schedulable})
-		if err != nil {
-			return err
-		}
-		if rows != 1 {
-			return service.ErrAccountNotFound
-		}
-		return nil
-	}
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.SetSchedulable(ctx, id, schedulable)
 	}
@@ -3012,7 +2969,7 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.UpdateExtra(ctx, id, updates)
 	}
-	updates = stripGrokSubscriptionExtra(poison.StripRestoreEpoch(stripCodexFingerprintSeedFromExtraUpdate(updates)))
+	updates = stripGrokSubscriptionExtra(stripCodexFingerprintSeedFromExtraUpdate(updates))
 	if len(updates) == 0 {
 		return nil
 	}
@@ -3296,7 +3253,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	updates.Extra = stripGrokSubscriptionExtra(poison.StripRestoreEpoch(stripCodexFingerprintSeedFromExtraUpdate(updates.Extra)))
+	updates.Extra = stripGrokSubscriptionExtra(stripCodexFingerprintSeedFromExtraUpdate(updates.Extra))
 
 	setClauses := make([]string, 0, 8)
 	args := make([]any, 0, 8)
@@ -3416,7 +3373,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 				" AND COALESCE(btrim("+credentialPlaceholder+"::jsonb ->> 'account_mode') <> 'zen', true) IS NOT TRUE")
 	}
 
-	if len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || len(opencodeGroupIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || updates.EnsureCodexFingerprintSeed || poison.IsAdminRestore(ctx) {
+	if len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || len(opencodeGroupIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || updates.EnsureCodexFingerprintSeed {
 		extraExpression := "COALESCE(extra, '{}'::jsonb)"
 		if len(updates.Extra) > 0 {
 			payload, err := json.Marshal(updates.Extra)
@@ -3499,9 +3456,6 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		if updates.EnsureCodexFingerprintSeed {
 			extraExpression = ensureCodexFingerprintSeedSQL(extraExpression)
 		}
-		if poison.IsAdminRestore(ctx) {
-			extraExpression = incrementPoisonRestoreEpochSQL(extraExpression)
-		}
 		setClauses = append(setClauses, "extra = "+extraExpression)
 	}
 
@@ -3573,7 +3527,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 	}
 	if rows > 0 && contextTx == nil {
-		shouldSync := poison.IsAdminRestore(ctx)
+		shouldSync := false
 		if updates.Status != nil && (*updates.Status == service.StatusError || *updates.Status == service.StatusDisabled) {
 			shouldSync = true
 		}

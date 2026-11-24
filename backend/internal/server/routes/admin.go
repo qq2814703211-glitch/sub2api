@@ -622,18 +622,11 @@ func registerPromoCodeRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 }
 
 func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
-	shared := admin.Group("/poison/shared")
-	shared.GET("", h.Admin.Setting.GetPoisonShared)
-	shared.PUT("", h.Admin.Setting.UpdatePoisonShared)
-	shared.POST("/reconcile", h.Admin.Setting.ReconcilePoisonShared)
-	shared.POST("/backfill", h.Admin.Setting.BackfillPoisonShared)
 	adminSettings := admin.Group("/settings")
 	registerScopedAdminKeyRoutes(adminSettings, h, stepUpAuth)
 	{
 		adminSettings.GET("", h.Admin.Setting.GetSettings)
 		adminSettings.PUT("", h.Admin.Setting.UpdateSettings)
-		adminSettings.GET("/poison-evidence", h.Admin.Setting.GetPoisonEvidenceSettings)
-		adminSettings.PUT("/poison-evidence", h.Admin.Setting.UpdatePoisonEvidenceSettings)
 		adminSettings.POST("/test-smtp", h.Admin.Setting.TestSMTPConnection)
 		adminSettings.POST("/send-test-email", h.Admin.Setting.SendTestEmail)
 		adminSettings.GET("/email-templates", h.Admin.Setting.ListEmailTemplates)

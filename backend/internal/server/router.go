@@ -8,7 +8,6 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
-	"github.com/Wei-Shaw/sub2api/internal/poison"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/server/routes"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -72,25 +71,6 @@ func SetupRouter(
 	}))
 	r.Use(middleware2.ServerTiming(cfg.Server.EnableServerTiming))
 
-	// 投毒检测：读取配置、支持热更新，并在请求收尾时统一处置。
-	// 该中间件负责释放保留尾部与改写命中后的响应；是否真正检测由账号准入决定。
-	poisonStore := poison.NewStore(func() (map[string]string, error) {
-		return settingService.GetRawSettings(context.Background(), poison.AllSettings())
-	})
-	if err := poisonStore.Reload(); err != nil {
-		log.Printf("Warning: failed to load poison guard settings: %v", err)
-	}
-	poison.SetStore(poisonStore)
-	// 启动时明确记录一次生效配置。守卫的命中日志只在真的拦到投毒时才出现，
-	// 没有这一行就无法区分「开着但没命中」和「根本没开」，排查时只能靠猜。
-	if snap := poison.CurrentSnapshot(); snap != nil {
-		veto, strong, weak, threshold := snap.Detector.Summary()
-		log.Printf("[poison] config loaded enabled=%v upstream_prefixes=%d veto=%d strong=%d weak=%d threshold=%d head_buffer=%d rotate_max=%d",
-			snap.Enabled, snap.Scope.Count(), veto, strong, weak, threshold, snap.Detector.HeadRunes(), snap.RotateMax)
-		log.Printf("[poison-evidence] config loaded enabled=%v directory=%q", snap.EvidenceEnabled, snap.EvidenceDir)
-	}
-	r.Use(poison.Middleware())
-
 	// Serve embedded frontend with settings injection if available
 	if web.HasEmbeddedFrontend() {
 		frontendServer, err := web.NewFrontendServer(settingService) //nolint:staticcheck // SA4023: the !embed stub always errors; embed builds can return nil
@@ -109,15 +89,6 @@ func SetupRouter(
 	} else {
 		settingService.SetOnUpdateCallback(refreshFrameOrigins)
 	}
-
-	// 投毒检测配置热更新：追加监听，不覆盖前端缓存失效等既有回调。
-	settingService.AddOnUpdateCallback(func() {
-		if err := poisonStore.Reload(); err != nil {
-			log.Printf("Warning: failed to reload poison guard settings: %v", err)
-		} else if snap := poisonStore.Current(); snap != nil {
-			log.Printf("[poison-evidence] config reloaded enabled=%v directory=%q", snap.EvidenceEnabled, snap.EvidenceDir)
-		}
-	})
 
 	// 注册路由
 	registerRoutes(r, handlers, jwtAuth, optionalJWTAuth, adminAuth, apiKeyAuth, auditLog, stepUpAuth, apiKeyService, subscriptionService, opsService, settingService, compositeResolver, cfg, redisClient, usageInflight)

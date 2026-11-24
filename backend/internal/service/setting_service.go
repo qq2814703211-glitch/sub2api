@@ -403,23 +403,6 @@ func (s *SettingService) SetOnUpdateCallback(callback func()) {
 	s.onUpdate = callback
 }
 
-// AddOnUpdateCallback 在已有回调之后追加一个监听者，不覆盖先前注册的回调。
-// 供需要响应设置变更的独立功能使用，避免与前端缓存失效等既有回调互相覆盖。
-func (s *SettingService) AddOnUpdateCallback(callback func()) {
-	if callback == nil {
-		return
-	}
-	prev := s.onUpdate
-	if prev == nil {
-		s.onUpdate = callback
-		return
-	}
-	s.onUpdate = func() {
-		prev()
-		callback()
-	}
-}
-
 // SubscribeChannelMonitorRuntime registers a listener that is invoked after
 // settings are successfully persisted (and process caches refreshed).
 // Used by ChannelMonitorRunner / ChannelMonitorV2Aggregator for immediate

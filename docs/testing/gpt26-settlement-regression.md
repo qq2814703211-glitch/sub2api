@@ -35,7 +35,7 @@ Evidence directory: `/Users/dearglory/Global-session/xiao-media-build-20261105/g
 - `full-service.jsonl`: 8,867 top-level passes, 19 skips, 3 failing top-level tests. One was a real interaction with the dedicated Images atomic fallback; fixed and retested in `green-atomic-images.jsonl` (15 top-level / 180 leaf passes). The other failures are the known offline endpoint-DNS assertions and a global heap threshold (8,647,736 against 8,388,608). `baseline-environment.jsonl` and `candidate-environment.jsonl` both fail only the same two DNS assertions; the heap test passes isolated on both. This lane does not claim a completely green full-service suite.
 - Final concurrent rebuild attempts were killed by the compiler (`signal: killed`), recorded in `final-regression.jsonl` / `final-race.jsonl`. They are build-resource failures, not behavioral RED evidence. The final serial run (`final-serial.jsonl`) passes: 521 top-level / 1222 leaf cases, no failures or skips. Parent integration should run the final combined suite.
 
-All test runs use Go 1.27.3, `--network none`, `GOTOOLCHAIN=local`, `GOPROXY=off`, `GOSUMDB=off`, `-mod=readonly -tags unit -count=1`. Race uses the pre-existing `xiao-poison-evidence-race:go1.27.3` image. Tests use real forwarding/parser/billing code with local test upstreams and billing repository stubs; this lane did not run PostgreSQL persistence tests.
+All test runs use Go 1.27.3, `--network none`, `GOTOOLCHAIN=local`, `GOPROXY=off`, `GOSUMDB=off`, `-mod=readonly -tags unit -count=1`. Tests use real forwarding/parser/billing code with local test upstreams and billing repository stubs; this lane did not run PostgreSQL persistence tests.
 
 ## RelayKit and resource rules
 
