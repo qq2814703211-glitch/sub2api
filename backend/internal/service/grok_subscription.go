@@ -163,7 +163,7 @@ func (s *GrokQuotaService) refreshGrokSubscription(ctx context.Context, account 
 		return errors.New("invalid_request")
 	}
 	xai.ApplyCLIBillingHeaders(req, token)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, maxInt(account.Concurrency, 2))
 	if err != nil {
 		return errors.New("transport")
