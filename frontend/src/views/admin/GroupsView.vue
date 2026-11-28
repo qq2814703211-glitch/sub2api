@@ -1481,6 +1481,8 @@
           </div>
         </div>
 
+        <DeepseekToolPricing v-if="createForm.platform === 'deepseek'" v-model="createToolPricing" />
+
         <!-- Grok Voice 显式定价（仅 grok 平台） -->
         <div
           v-if="createForm.platform === 'grok'"
@@ -3091,6 +3093,8 @@
           </div>
         </div>
 
+        <DeepseekToolPricing v-if="editForm.platform === 'deepseek'" v-model="editToolPricing" />
+
         <!-- Grok Voice 显式定价（仅 grok 平台） -->
         <div
           v-if="editForm.platform === 'grok'"
@@ -4346,6 +4350,8 @@ import GroupRPMOverridesModal from "@/components/admin/group/GroupRPMOverridesMo
 import GroupCapacityBadge from "@/components/common/GroupCapacityBadge.vue";
 import ReasoningEffortPolicyFields from "@/components/admin/group/ReasoningEffortPolicyFields.vue";
 import CodexManifestAccountsField from "@/components/admin/group/CodexManifestAccountsField.vue";
+import DeepseekToolPricing from "@/components/admin/group/DeepseekToolPricing.vue";
+import { deepseekPricingForm, serializeDeepseekPricing } from "@/utils/deepseekTools";
 import PricingEntryCard from "@/components/admin/channel/PricingEntryCard.vue";
 import type { PricingFormEntry } from "@/components/admin/channel/types";
 import {
@@ -4999,6 +5005,9 @@ const submitEditAllowlistCustomEntry = () => {
     editAllowlistCustomErrorKey.value = `admin.groups.modelAllowlist.errors.${error}`;
   }
 };
+
+const createToolPricing = ref(deepseekPricingForm());
+const editToolPricing = ref(deepseekPricingForm());
 
 const createForm = reactive({
   name: "",
@@ -5913,6 +5922,7 @@ const closeCreateModal = () => {
   createForm.free_openai_fast = false;
   createForm.model_pricing = [];
   createForm.web_search_price_per_call = null;
+  createToolPricing.value = deepseekPricingForm();
   createForm.search_price_per_1k = null;
   createForm.audio_realtime_price_per_min = null;
   createForm.audio_tts_price_per_million_chars = null;
@@ -6171,6 +6181,9 @@ const handleCreateGroup = async () => {
     requestData.web_search_price_per_call = emptyToNull(
       requestData.web_search_price_per_call,
     );
+    if (createForm.platform === "deepseek") {
+      Object.assign(requestData, serializeDeepseekPricing(createToolPricing.value, false));
+    }
     requestData.peak_rate_enabled = createForm.peak_rate_enabled;
     requestData.peak_start = createForm.peak_start;
     requestData.peak_end = createForm.peak_end;
@@ -6250,6 +6263,7 @@ const handleEdit = async (group: AdminGroup) => {
     group.video_model_prices,
   );
   editForm.web_search_price_per_call = group.web_search_price_per_call ?? null;
+  editToolPricing.value = deepseekPricingForm(group);
   editForm.search_price_per_1k = group.search_price_per_1k ?? null;
   editForm.audio_realtime_price_per_min = group.audio_realtime_price_per_min ?? null;
   editForm.audio_tts_price_per_million_chars = group.audio_tts_price_per_million_chars ?? null;
@@ -6540,6 +6554,9 @@ const handleUpdateGroup = async () => {
     payload.web_search_price_per_call = emptyPriceToClear(
       payload.web_search_price_per_call,
     );
+    if (editForm.platform === "deepseek") {
+      Object.assign(payload, serializeDeepseekPricing(editToolPricing.value, true));
+    }
     payload.peak_rate_enabled = editForm.peak_rate_enabled;
     payload.peak_start = editForm.peak_start;
     payload.peak_end = editForm.peak_end;

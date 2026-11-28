@@ -288,6 +288,11 @@ func applyAccountStatsCost(
 ) error {
 	cs = cs.forRequestPricing(ctx)
 	bs = bs.forRequest(ctx)
+	if _, native := deepSeekMeter(requestedModel, nil); native && usageLog != nil && usageLog.BillingUnits != nil {
+		var err error
+		usageLog.AccountStatsCost, err = deepSeekAccountStatsCost(ctx, cs, bs, accountID, groupID, requestedModel, *usageLog.BillingUnits, totalCost)
+		return err
+	}
 	model := upstreamModel
 	if model == "" {
 		model = requestedModel

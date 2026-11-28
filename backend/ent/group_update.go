@@ -700,6 +700,41 @@ func (_u *GroupUpdate) ClearWebSearchPricePerCall() *GroupUpdate {
 	return _u
 }
 
+// SetToolRateIndependent sets the "tool_rate_independent" field.
+func (_u *GroupUpdate) SetToolRateIndependent(v bool) *GroupUpdate {
+	_u.mutation.SetToolRateIndependent(v)
+	return _u
+}
+
+// SetNillableToolRateIndependent sets the "tool_rate_independent" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableToolRateIndependent(v *bool) *GroupUpdate {
+	if v != nil {
+		_u.SetToolRateIndependent(*v)
+	}
+	return _u
+}
+
+// SetToolRateMultiplier sets the "tool_rate_multiplier" field.
+func (_u *GroupUpdate) SetToolRateMultiplier(v float64) *GroupUpdate {
+	_u.mutation.ResetToolRateMultiplier()
+	_u.mutation.SetToolRateMultiplier(v)
+	return _u
+}
+
+// SetNillableToolRateMultiplier sets the "tool_rate_multiplier" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableToolRateMultiplier(v *float64) *GroupUpdate {
+	if v != nil {
+		_u.SetToolRateMultiplier(*v)
+	}
+	return _u
+}
+
+// AddToolRateMultiplier adds value to the "tool_rate_multiplier" field.
+func (_u *GroupUpdate) AddToolRateMultiplier(v float64) *GroupUpdate {
+	_u.mutation.AddToolRateMultiplier(v)
+	return _u
+}
+
 // SetSearchPricePer1k sets the "search_price_per_1k" field.
 func (_u *GroupUpdate) SetSearchPricePer1k(v float64) *GroupUpdate {
 	_u.mutation.ResetSearchPricePer1k()
@@ -724,6 +759,60 @@ func (_u *GroupUpdate) AddSearchPricePer1k(v float64) *GroupUpdate {
 // ClearSearchPricePer1k clears the value of the "search_price_per_1k" field.
 func (_u *GroupUpdate) ClearSearchPricePer1k() *GroupUpdate {
 	_u.mutation.ClearSearchPricePer1k()
+	return _u
+}
+
+// SetFetchPricePer1k sets the "fetch_price_per_1k" field.
+func (_u *GroupUpdate) SetFetchPricePer1k(v float64) *GroupUpdate {
+	_u.mutation.ResetFetchPricePer1k()
+	_u.mutation.SetFetchPricePer1k(v)
+	return _u
+}
+
+// SetNillableFetchPricePer1k sets the "fetch_price_per_1k" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableFetchPricePer1k(v *float64) *GroupUpdate {
+	if v != nil {
+		_u.SetFetchPricePer1k(*v)
+	}
+	return _u
+}
+
+// AddFetchPricePer1k adds value to the "fetch_price_per_1k" field.
+func (_u *GroupUpdate) AddFetchPricePer1k(v float64) *GroupUpdate {
+	_u.mutation.AddFetchPricePer1k(v)
+	return _u
+}
+
+// ClearFetchPricePer1k clears the value of the "fetch_price_per_1k" field.
+func (_u *GroupUpdate) ClearFetchPricePer1k() *GroupUpdate {
+	_u.mutation.ClearFetchPricePer1k()
+	return _u
+}
+
+// SetOcrPricePer1kPages sets the "ocr_price_per_1k_pages" field.
+func (_u *GroupUpdate) SetOcrPricePer1kPages(v float64) *GroupUpdate {
+	_u.mutation.ResetOcrPricePer1kPages()
+	_u.mutation.SetOcrPricePer1kPages(v)
+	return _u
+}
+
+// SetNillableOcrPricePer1kPages sets the "ocr_price_per_1k_pages" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableOcrPricePer1kPages(v *float64) *GroupUpdate {
+	if v != nil {
+		_u.SetOcrPricePer1kPages(*v)
+	}
+	return _u
+}
+
+// AddOcrPricePer1kPages adds value to the "ocr_price_per_1k_pages" field.
+func (_u *GroupUpdate) AddOcrPricePer1kPages(v float64) *GroupUpdate {
+	_u.mutation.AddOcrPricePer1kPages(v)
+	return _u
+}
+
+// ClearOcrPricePer1kPages clears the value of the "ocr_price_per_1k_pages" field.
+func (_u *GroupUpdate) ClearOcrPricePer1kPages() *GroupUpdate {
+	_u.mutation.ClearOcrPricePer1kPages()
 	return _u
 }
 
@@ -1566,6 +1655,16 @@ func (_u *GroupUpdate) check() error {
 			return &ValidationError{Name: "search_price_per_1k", err: fmt.Errorf(`ent: validator failed for field "Group.search_price_per_1k": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.FetchPricePer1k(); ok {
+		if err := group.FetchPricePer1kValidator(v); err != nil {
+			return &ValidationError{Name: "fetch_price_per_1k", err: fmt.Errorf(`ent: validator failed for field "Group.fetch_price_per_1k": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.OcrPricePer1kPages(); ok {
+		if err := group.OcrPricePer1kPagesValidator(v); err != nil {
+			return &ValidationError{Name: "ocr_price_per_1k_pages", err: fmt.Errorf(`ent: validator failed for field "Group.ocr_price_per_1k_pages": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.AudioRealtimePricePerMin(); ok {
 		if err := group.AudioRealtimePricePerMinValidator(v); err != nil {
 			return &ValidationError{Name: "audio_realtime_price_per_min", err: fmt.Errorf(`ent: validator failed for field "Group.audio_realtime_price_per_min": %w`, err)}
@@ -1809,6 +1908,15 @@ func (_u *GroupUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if _u.mutation.WebSearchPricePerCallCleared() {
 		_spec.ClearField(group.FieldWebSearchPricePerCall, field.TypeFloat64)
 	}
+	if value, ok := _u.mutation.ToolRateIndependent(); ok {
+		_spec.SetField(group.FieldToolRateIndependent, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.ToolRateMultiplier(); ok {
+		_spec.SetField(group.FieldToolRateMultiplier, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedToolRateMultiplier(); ok {
+		_spec.AddField(group.FieldToolRateMultiplier, field.TypeFloat64, value)
+	}
 	if value, ok := _u.mutation.SearchPricePer1k(); ok {
 		_spec.SetField(group.FieldSearchPricePer1k, field.TypeFloat64, value)
 	}
@@ -1817,6 +1925,24 @@ func (_u *GroupUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.SearchPricePer1kCleared() {
 		_spec.ClearField(group.FieldSearchPricePer1k, field.TypeFloat64)
+	}
+	if value, ok := _u.mutation.FetchPricePer1k(); ok {
+		_spec.SetField(group.FieldFetchPricePer1k, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedFetchPricePer1k(); ok {
+		_spec.AddField(group.FieldFetchPricePer1k, field.TypeFloat64, value)
+	}
+	if _u.mutation.FetchPricePer1kCleared() {
+		_spec.ClearField(group.FieldFetchPricePer1k, field.TypeFloat64)
+	}
+	if value, ok := _u.mutation.OcrPricePer1kPages(); ok {
+		_spec.SetField(group.FieldOcrPricePer1kPages, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedOcrPricePer1kPages(); ok {
+		_spec.AddField(group.FieldOcrPricePer1kPages, field.TypeFloat64, value)
+	}
+	if _u.mutation.OcrPricePer1kPagesCleared() {
+		_spec.ClearField(group.FieldOcrPricePer1kPages, field.TypeFloat64)
 	}
 	if value, ok := _u.mutation.AudioRealtimePricePerMin(); ok {
 		_spec.SetField(group.FieldAudioRealtimePricePerMin, field.TypeFloat64, value)
@@ -2954,6 +3080,41 @@ func (_u *GroupUpdateOne) ClearWebSearchPricePerCall() *GroupUpdateOne {
 	return _u
 }
 
+// SetToolRateIndependent sets the "tool_rate_independent" field.
+func (_u *GroupUpdateOne) SetToolRateIndependent(v bool) *GroupUpdateOne {
+	_u.mutation.SetToolRateIndependent(v)
+	return _u
+}
+
+// SetNillableToolRateIndependent sets the "tool_rate_independent" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableToolRateIndependent(v *bool) *GroupUpdateOne {
+	if v != nil {
+		_u.SetToolRateIndependent(*v)
+	}
+	return _u
+}
+
+// SetToolRateMultiplier sets the "tool_rate_multiplier" field.
+func (_u *GroupUpdateOne) SetToolRateMultiplier(v float64) *GroupUpdateOne {
+	_u.mutation.ResetToolRateMultiplier()
+	_u.mutation.SetToolRateMultiplier(v)
+	return _u
+}
+
+// SetNillableToolRateMultiplier sets the "tool_rate_multiplier" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableToolRateMultiplier(v *float64) *GroupUpdateOne {
+	if v != nil {
+		_u.SetToolRateMultiplier(*v)
+	}
+	return _u
+}
+
+// AddToolRateMultiplier adds value to the "tool_rate_multiplier" field.
+func (_u *GroupUpdateOne) AddToolRateMultiplier(v float64) *GroupUpdateOne {
+	_u.mutation.AddToolRateMultiplier(v)
+	return _u
+}
+
 // SetSearchPricePer1k sets the "search_price_per_1k" field.
 func (_u *GroupUpdateOne) SetSearchPricePer1k(v float64) *GroupUpdateOne {
 	_u.mutation.ResetSearchPricePer1k()
@@ -2978,6 +3139,60 @@ func (_u *GroupUpdateOne) AddSearchPricePer1k(v float64) *GroupUpdateOne {
 // ClearSearchPricePer1k clears the value of the "search_price_per_1k" field.
 func (_u *GroupUpdateOne) ClearSearchPricePer1k() *GroupUpdateOne {
 	_u.mutation.ClearSearchPricePer1k()
+	return _u
+}
+
+// SetFetchPricePer1k sets the "fetch_price_per_1k" field.
+func (_u *GroupUpdateOne) SetFetchPricePer1k(v float64) *GroupUpdateOne {
+	_u.mutation.ResetFetchPricePer1k()
+	_u.mutation.SetFetchPricePer1k(v)
+	return _u
+}
+
+// SetNillableFetchPricePer1k sets the "fetch_price_per_1k" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableFetchPricePer1k(v *float64) *GroupUpdateOne {
+	if v != nil {
+		_u.SetFetchPricePer1k(*v)
+	}
+	return _u
+}
+
+// AddFetchPricePer1k adds value to the "fetch_price_per_1k" field.
+func (_u *GroupUpdateOne) AddFetchPricePer1k(v float64) *GroupUpdateOne {
+	_u.mutation.AddFetchPricePer1k(v)
+	return _u
+}
+
+// ClearFetchPricePer1k clears the value of the "fetch_price_per_1k" field.
+func (_u *GroupUpdateOne) ClearFetchPricePer1k() *GroupUpdateOne {
+	_u.mutation.ClearFetchPricePer1k()
+	return _u
+}
+
+// SetOcrPricePer1kPages sets the "ocr_price_per_1k_pages" field.
+func (_u *GroupUpdateOne) SetOcrPricePer1kPages(v float64) *GroupUpdateOne {
+	_u.mutation.ResetOcrPricePer1kPages()
+	_u.mutation.SetOcrPricePer1kPages(v)
+	return _u
+}
+
+// SetNillableOcrPricePer1kPages sets the "ocr_price_per_1k_pages" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableOcrPricePer1kPages(v *float64) *GroupUpdateOne {
+	if v != nil {
+		_u.SetOcrPricePer1kPages(*v)
+	}
+	return _u
+}
+
+// AddOcrPricePer1kPages adds value to the "ocr_price_per_1k_pages" field.
+func (_u *GroupUpdateOne) AddOcrPricePer1kPages(v float64) *GroupUpdateOne {
+	_u.mutation.AddOcrPricePer1kPages(v)
+	return _u
+}
+
+// ClearOcrPricePer1kPages clears the value of the "ocr_price_per_1k_pages" field.
+func (_u *GroupUpdateOne) ClearOcrPricePer1kPages() *GroupUpdateOne {
+	_u.mutation.ClearOcrPricePer1kPages()
 	return _u
 }
 
@@ -3833,6 +4048,16 @@ func (_u *GroupUpdateOne) check() error {
 			return &ValidationError{Name: "search_price_per_1k", err: fmt.Errorf(`ent: validator failed for field "Group.search_price_per_1k": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.FetchPricePer1k(); ok {
+		if err := group.FetchPricePer1kValidator(v); err != nil {
+			return &ValidationError{Name: "fetch_price_per_1k", err: fmt.Errorf(`ent: validator failed for field "Group.fetch_price_per_1k": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.OcrPricePer1kPages(); ok {
+		if err := group.OcrPricePer1kPagesValidator(v); err != nil {
+			return &ValidationError{Name: "ocr_price_per_1k_pages", err: fmt.Errorf(`ent: validator failed for field "Group.ocr_price_per_1k_pages": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.AudioRealtimePricePerMin(); ok {
 		if err := group.AudioRealtimePricePerMinValidator(v); err != nil {
 			return &ValidationError{Name: "audio_realtime_price_per_min", err: fmt.Errorf(`ent: validator failed for field "Group.audio_realtime_price_per_min": %w`, err)}
@@ -4093,6 +4318,15 @@ func (_u *GroupUpdateOne) sqlSave(ctx context.Context) (_node *Group, err error)
 	if _u.mutation.WebSearchPricePerCallCleared() {
 		_spec.ClearField(group.FieldWebSearchPricePerCall, field.TypeFloat64)
 	}
+	if value, ok := _u.mutation.ToolRateIndependent(); ok {
+		_spec.SetField(group.FieldToolRateIndependent, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.ToolRateMultiplier(); ok {
+		_spec.SetField(group.FieldToolRateMultiplier, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedToolRateMultiplier(); ok {
+		_spec.AddField(group.FieldToolRateMultiplier, field.TypeFloat64, value)
+	}
 	if value, ok := _u.mutation.SearchPricePer1k(); ok {
 		_spec.SetField(group.FieldSearchPricePer1k, field.TypeFloat64, value)
 	}
@@ -4101,6 +4335,24 @@ func (_u *GroupUpdateOne) sqlSave(ctx context.Context) (_node *Group, err error)
 	}
 	if _u.mutation.SearchPricePer1kCleared() {
 		_spec.ClearField(group.FieldSearchPricePer1k, field.TypeFloat64)
+	}
+	if value, ok := _u.mutation.FetchPricePer1k(); ok {
+		_spec.SetField(group.FieldFetchPricePer1k, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedFetchPricePer1k(); ok {
+		_spec.AddField(group.FieldFetchPricePer1k, field.TypeFloat64, value)
+	}
+	if _u.mutation.FetchPricePer1kCleared() {
+		_spec.ClearField(group.FieldFetchPricePer1k, field.TypeFloat64)
+	}
+	if value, ok := _u.mutation.OcrPricePer1kPages(); ok {
+		_spec.SetField(group.FieldOcrPricePer1kPages, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedOcrPricePer1kPages(); ok {
+		_spec.AddField(group.FieldOcrPricePer1kPages, field.TypeFloat64, value)
+	}
+	if _u.mutation.OcrPricePer1kPagesCleared() {
+		_spec.ClearField(group.FieldOcrPricePer1kPages, field.TypeFloat64)
 	}
 	if value, ok := _u.mutation.AudioRealtimePricePerMin(); ok {
 		_spec.SetField(group.FieldAudioRealtimePricePerMin, field.TypeFloat64, value)

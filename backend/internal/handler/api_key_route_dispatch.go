@@ -45,7 +45,8 @@ func (h *GatewayHandler) PrepareAPIKeyRoutes(resolver *service.CompositeRouteRes
 		ctx := service.ContextWithAPIKeyRouteResolver(c.Request.Context(), resolver, endpoint)
 		c.Request = c.Request.WithContext(ctx)
 		// WS chooses from the first frame; resource GET/DELETE keep server ownership.
-		if c.Request.Method == http.MethodGet || c.Request.Method == http.MethodDelete {
+		// Native tools choose only DeepSeek routes after validating the optional model.
+		if strings.HasPrefix(c.FullPath(), "/v1/tools/") || c.Request.Method == http.MethodGet || c.Request.Method == http.MethodDelete {
 			c.Next()
 			return
 		}

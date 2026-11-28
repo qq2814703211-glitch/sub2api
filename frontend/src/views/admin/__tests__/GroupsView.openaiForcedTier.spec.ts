@@ -246,6 +246,59 @@ describe("GroupsView OpenAI forced service tier", () => {
     updateGroup.mockResolvedValue({});
   });
 
+  it("creates a DeepSeek group with a free price, an unset price and distinct tool rates", async () => {
+    listGroups.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, pages: 0 });
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('[data-tour="groups-create-btn"]').trigger("click");
+    await wrapper.get('[data-tour="group-form-name"]').setValue("DeepSeek");
+    wrapper.getComponent('[data-tour="group-form-platform"]').vm.$emit("update:modelValue", "deepseek");
+    await flushPromises();
+    const form = wrapper.get("#create-group-form");
+    await form.get('[name="search_price_per_1k"]').setValue("0");
+    await form.get('[name="ocr_price_per_1k_pages"]').setValue("9.75");
+    await form.get('[name="audio_stt_price_per_hour"]').setValue("1.75");
+    await form.get('[name="audio_tts_price_per_million_chars"]').setValue("24");
+    await form.get('[name="tool_rate_independent"]').setValue(true);
+    await form.get('[name="tool_rate_multiplier"]').setValue("0");
+    await form.trigger("submit");
+    await flushPromises();
+    expect(createGroup).toHaveBeenCalledWith(expect.objectContaining({ platform: "deepseek",
+      search_price_per_1k: 0, fetch_price_per_1k: null, ocr_price_per_1k_pages: 9.75,
+      audio_tts_price_per_million_chars: 24, audio_stt_price_per_hour: 1.75,
+      tool_rate_independent: true, tool_rate_multiplier: 0 }));
+    wrapper.unmount();
+  });
+
+  it("keeps Grok pricing separate from DeepSeek-specific fields", async () => {
+    const wrapper = await openEditDialog({ ...sourceGroup, platform: "grok", search_price_per_1k: 7 });
+    expect(wrapper.find('[name="fetch_price_per_1k"]').exists()).toBe(false);
+    expect(wrapper.get<HTMLInputElement>('[data-testid="edit-search-price"]').element.value).toBe("7");
+    const payload = await submit(wrapper);
+    expect(payload.search_price_per_1k).toBe(7);
+    for (const key of ['fetch_price_per_1k', 'ocr_price_per_1k_pages', 'tool_rate_multiplier', 'tool_rate_independent']) {
+      expect(payload).not.toHaveProperty(key);
+    }
+    wrapper.unmount();
+  });
+
+  it("reopens DeepSeek pricing and preserves zero, cleared and independent rates on save", async () => {
+    const wrapper = await openEditDialog({ ...sourceGroup, platform: "deepseek",
+      search_price_per_1k: 13, fetch_price_per_1k: 2.75, ocr_price_per_1k_pages: 0,
+      audio_tts_price_per_million_chars: 29, audio_stt_price_per_hour: 3.5,
+      tool_rate_independent: true, tool_rate_multiplier: 0.4,
+    });
+    const input = (key: string) => wrapper.get<HTMLInputElement>(`[name="${key}"]`);
+    expect(input("ocr_price_per_1k_pages").element.value).toBe("0");
+    expect(input("tool_rate_multiplier").element.value).toBe("0.4");
+    expect(input("fetch_price_per_1k").element.value).toBe("2.75");
+    await input("fetch_price_per_1k").setValue("");
+    expect(await submit(wrapper)).toMatchObject({ search_price_per_1k: 13, fetch_price_per_1k: -1,
+      ocr_price_per_1k_pages: 0, audio_tts_price_per_million_chars: 29,
+      audio_stt_price_per_hour: 3.5, tool_rate_independent: true, tool_rate_multiplier: 0.4 });
+    wrapper.unmount();
+  });
+
   it("shows both switches off for a group that follows the client", async () => {
     const wrapper = await openEditDialog(sourceGroup);
 

@@ -960,6 +960,16 @@ describe('UseKeyModal', () => {
       .toContain('%userprofile%\\.codex\\codex-models.json')
   })
 
+  it('shows all five local tool endpoints for DeepSeek keys only', async () => {
+    const wrapper = mount(UseKeyModal, { props: { show: true, platform: 'deepseek', apiKey: 'test', baseUrl: '/v1' },
+      global: { stubs: { BaseDialog: { template: '<div><slot /></div>' }, Icon: true } } })
+    const guide = wrapper.get('[data-testid="deepseek-tool-guide"]')
+    for (const tool of ['search', 'fetch', 'ocr', 'asr', 'tts']) expect(guide.text()).toContain(`POST /v1/tools/${tool}`)
+    expect(guide.find('a[href^="http"]').exists()).toBe(false)
+    await wrapper.setProps({ platform: 'grok' })
+    expect(wrapper.find('[data-testid="deepseek-tool-guide"]').exists()).toBe(false)
+  })
+
   it.each(['anthropic', 'gemini', 'antigravity', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go'] as const)(
     'offers Codex catalog configuration for the %s routed group',
     async (platform) => {

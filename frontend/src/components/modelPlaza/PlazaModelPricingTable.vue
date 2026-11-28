@@ -388,6 +388,7 @@
 </template>
 
 <script setup lang="ts">
+import { deepseekTool } from '@/utils/deepseekTools'
 import { computed } from 'vue'
 import MediaPricingRules from '@/components/channels/MediaPricingRules.vue'
 import PlazaPriceWindow from './PlazaPriceWindow.vue'
@@ -430,6 +431,8 @@ const props = defineProps<{
   /** 视频独立倍率开启时，覆盖分组/用户专属倍率，与后端视频计费保持一致。 */
   videoRateIndependent?: boolean
   videoRateMultiplier?: number | null
+  toolRateIndependent?: boolean
+  toolRateMultiplier?: number | null
   /**
    * 高峰窗口描述(含倍率与服务器时区标注),空串/缺省 = 分组未启用高峰。
    * 表格所有价格均为不含高峰因子的口径,该窗口仅用于分时时段行的 tooltip 披露:
@@ -480,6 +483,7 @@ function billingMode(m: PlazaModel): BillingMode | 'per_second' | 'per_image' {
 }
 
 function billingModeLabel(m: PlazaModel): string {
+  if (deepseekTool(m.name)) return t('deepseekTools.billingMode')
   const mode = billingMode(m)
   if (mode === 'per_second' || mode === BILLING_MODE_VIDEO) return t('modelPlaza.table.perSecond')
   return mode === 'per_image' || mode === BILLING_MODE_IMAGE
@@ -527,12 +531,14 @@ function paidPerMillion(value: number | null | undefined, period: PlazaTimePrici
 
 /** 图片和视频分别使用对应的独立倍率开关。 */
 function usesIndependentMediaRate(m: PlazaModel): boolean {
+  if (deepseekTool(m.name)) return props.toolRateIndependent === true
   return (billingMode(m) === BILLING_MODE_IMAGE && props.imageRateIndependent === true) ||
     (billingMode(m) === BILLING_MODE_VIDEO && props.videoRateIndependent === true)
 }
 
 /** 非 token 行的生效倍率，图片和视频可分别覆盖通用倍率。 */
 function requestRate(m: PlazaModel): number {
+  if (deepseekTool(m.name)) return props.toolRateIndependent ? (props.toolRateMultiplier ?? 1) : effectiveRate.value
   if (billingMode(m) === BILLING_MODE_VIDEO && props.videoRateIndependent === true) {
     return Math.max(0, props.videoRateMultiplier ?? 1)
   }
@@ -548,6 +554,7 @@ function paidRequestPrice(m: PlazaModel, value: number | null | undefined): stri
 }
 
 function mediaRateOptions(m: PlazaModel, period: PlazaTimePricingPeriod | null) {
+  if (deepseekTool(m.name)) return [{ label: '', multiplier: requestRate(m) }]
   // Older servers have no options. Never assume per_request means a generic endpoint.
   const generic = effectiveRate.value
   const image = props.imageRateIndependent ? (props.imageRateMultiplier ?? 1) : generic
@@ -572,6 +579,8 @@ function official(value: number | null | undefined): string {
 
 /** 非 token 计费的单位后缀:按图片 → “/ 张”,按次 → “/ 次”。 */
 function perUnitSuffix(m: PlazaModel, mode = billingMode(m)): string {
+  const tool = deepseekTool(m.name)
+  if (tool) return t(`modelPlaza.table.${tool.unit}`)
   if (mode === 'per_second' || mode === BILLING_MODE_VIDEO) return t('modelPlaza.table.perUnitSecond')
   return mode === 'per_image' || mode === BILLING_MODE_IMAGE
     ? t('modelPlaza.table.perUnitImage')

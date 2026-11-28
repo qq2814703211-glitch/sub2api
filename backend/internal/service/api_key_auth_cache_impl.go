@@ -328,6 +328,10 @@ func (s *APIKeyService) applyAuthCacheEntry(key string, entry *APIKeyAuthCacheEn
 	if entry.Snapshot.Version != apiKeyAuthSnapshotVersion {
 		return nil, false, nil
 	}
+	// A legacy DeepSeek snapshot has no price columns; reload rather than billing at a fallback rate.
+	if group := entry.Snapshot.Group; group != nil && group.Platform == PlatformDeepseek && !group.ToolPricingConfigLoaded {
+		return nil, false, nil
+	}
 	return s.snapshotToAPIKey(key, entry.Snapshot), true, nil
 }
 
@@ -407,7 +411,12 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			VideoPrice1080P:                 apiKey.Group.VideoPrice1080P,
 			VideoModelPrices:                NormalizeVideoModelPrices(apiKey.Group.VideoModelPrices),
 			WebSearchPricePerCall:           apiKey.Group.WebSearchPricePerCall,
-			SearchPricePer1k:                apiKey.Group.SearchPricePer1k,
+			ToolRateIndependent:             apiKey.Group.ToolRateIndependent,
+			ToolRateMultiplier:              apiKey.Group.ToolRateMultiplier,
+			SearchPricePer1k:                cloneGroupValuePointer(apiKey.Group.SearchPricePer1k),
+			FetchPricePer1k:                 cloneGroupValuePointer(apiKey.Group.FetchPricePer1k),
+			OCRPricePer1kPages:              cloneGroupValuePointer(apiKey.Group.OCRPricePer1kPages),
+			ToolPricingConfigLoaded:         true,
 			AudioRealtimePricePerMin:        apiKey.Group.AudioRealtimePricePerMin,
 			AudioTTSPricePerMillionChars:    apiKey.Group.AudioTTSPricePerMillionChars,
 			AudioSTTPricePerHour:            apiKey.Group.AudioSTTPricePerHour,
@@ -515,7 +524,11 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			VideoPrice1080P:                 snapshot.Group.VideoPrice1080P,
 			VideoModelPrices:                NormalizeVideoModelPrices(snapshot.Group.VideoModelPrices),
 			WebSearchPricePerCall:           snapshot.Group.WebSearchPricePerCall,
-			SearchPricePer1k:                snapshot.Group.SearchPricePer1k,
+			ToolRateIndependent:             snapshot.Group.ToolRateIndependent,
+			ToolRateMultiplier:              snapshot.Group.ToolRateMultiplier,
+			SearchPricePer1k:                cloneGroupValuePointer(snapshot.Group.SearchPricePer1k),
+			FetchPricePer1k:                 cloneGroupValuePointer(snapshot.Group.FetchPricePer1k),
+			OCRPricePer1kPages:              cloneGroupValuePointer(snapshot.Group.OCRPricePer1kPages),
 			AudioRealtimePricePerMin:        snapshot.Group.AudioRealtimePricePerMin,
 			AudioTTSPricePerMillionChars:    snapshot.Group.AudioTTSPricePerMillionChars,
 			AudioSTTPricePerHour:            snapshot.Group.AudioSTTPricePerHour,

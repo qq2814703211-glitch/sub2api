@@ -145,6 +145,16 @@ const baseImageRow = {
 }
 
 describe('admin UsageTable tooltip', () => {
+  it('renders recorded DeepSeek tool units and leaves missing quantities unknown', () => {
+    const rows = [7, null].map((billing_units, i) => ({ ...baseImageRow, model: 'deepseek-tools-ocr',
+      request_id: `ocr-${i}`, billing_mode: 'per_request', image_count: 0, billing_units }))
+    const wrapper = mount(UsageTable, { props: { data: rows, loading: false, columns: [] },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } } })
+    const cells = wrapper.findAll('[data-testid="deepseek-tool-units"]')
+    expect(cells).toHaveLength(2)
+    expect(cells[0].text()).toContain('7')
+    expect(cells[1].text()).toContain('—')
+  })
   it('shows the two OpenAI cache-write buckets without Anthropic lifetime labels', async () => {
     const row = { ...baseImageRow, image_count: 0, billing_mode: 'token', cache_creation_tokens: 2399, cache_creation_30m_tokens: 9, cache_creation_12h_tokens: 2390 }
     const wrapper = mount(UsageTable, {
