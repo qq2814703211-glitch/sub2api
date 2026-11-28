@@ -8,6 +8,7 @@ import components from "unplugin-vue-components/vite";
 import { ElementPlusResolver } from "unplugin-vue-components/resolvers";
 import pxtorem from "postcss-pxtorem";
 import { transformSource } from "./upstream/packages/i18n/src/transform.ts";
+import { documentExtensionAssets } from "./plugins/documentExtensionAssets";
 
 const rootDir = dirname(fileURLToPath(import.meta.url));
 const upstreamDir = resolve(rootDir, "upstream");
@@ -396,7 +397,7 @@ export default defineConfig({
   },
   resolve: {
     alias: [
-      // Browser-native ESM node & extension loaders (zero eval, strict CSP compliant)
+      // Browser-native ESM node loader. Document panels and settings share the upstream extension loader.
       {
         find: /^@\/pages\/workspace\/panels\/canvas\/loadNodeComponent(?:\.ts)?$/,
         replacement: resolve(rootDir, "runtime/loadNodeComponent.ts"),
@@ -405,10 +406,7 @@ export default defineConfig({
         find: /^\.\/loadNodeComponent(?:\.ts)?$/,
         replacement: resolve(rootDir, "runtime/loadNodeComponent.ts"),
       },
-      {
-        find: /^@\/pages\/workspace\/panels\/document\/extensions(?:\.ts)?$/,
-        replacement: resolve(rootDir, "runtime/extensions.ts"),
-      },
+
       {
         find: "@toonflow/tools-scaffold/client",
         replacement: resolve(rootDir, "runtime/loadToolComponent.ts"),
@@ -590,6 +588,7 @@ export default defineConfig({
     chunkSizeWarningLimit: 15000,
   },
   plugins: [
+    documentExtensionAssets(pkgsDir, () => [toonflowI18nTransformPlugin(), vue(), tablerIconsDirectImportPlugin()]),
     toonflowJsonImportAttrPlugin(),
     toonflowPluginI18nPlugin(),
     toonflowI18nTransformPlugin(),
