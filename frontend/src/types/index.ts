@@ -628,6 +628,10 @@ export interface Group {
   // Codex 网页搜索单次价格（USD/次）；null 表示使用默认价 0.01
   web_search_price_per_call: number | null
   // Grok Voice 显式定价（分组级）
+  fetch_price_per_1k?: number | null
+  ocr_price_per_1k_pages?: number | null
+  tool_rate_independent?: boolean
+  tool_rate_multiplier?: number
   search_price_per_1k: number | null
   audio_realtime_price_per_min: number | null
   audio_tts_price_per_million_chars: number | null
@@ -875,6 +879,10 @@ export interface CreateGroupRequest {
   video_price_1080p?: number | null
   video_model_prices?: VideoModelPrices
   web_search_price_per_call?: number | null
+  fetch_price_per_1k?: number | null
+  ocr_price_per_1k_pages?: number | null
+  tool_rate_independent?: boolean
+  tool_rate_multiplier?: number
   search_price_per_1k?: number | null
   audio_realtime_price_per_min?: number | null
   audio_tts_price_per_million_chars?: number | null
@@ -944,6 +952,10 @@ export interface UpdateGroupRequest {
   video_price_1080p?: number | null
   video_model_prices?: VideoModelPrices
   web_search_price_per_call?: number | null
+  fetch_price_per_1k?: number | null
+  ocr_price_per_1k_pages?: number | null
+  tool_rate_independent?: boolean
+  tool_rate_multiplier?: number
   search_price_per_1k?: number | null
   audio_realtime_price_per_min?: number | null
   audio_tts_price_per_million_chars?: number | null

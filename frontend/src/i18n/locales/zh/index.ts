@@ -15,7 +15,10 @@ import misc from './misc'
 import tickets from './tickets'
 import mediaPricing from './mediaPricing'
 
+import deepseekTools from './deepseekTools'
+
 export default {
+  deepseekTools,
   mediaPricing,
   adminAccessKeys,
   mcp,

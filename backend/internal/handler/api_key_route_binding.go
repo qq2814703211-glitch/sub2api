@@ -94,10 +94,11 @@ func (s *keyRouteBindingState) bind(c *gin.Context, gateway keyRouteBillingProvi
 		resolved.Mapped = true
 		resolved.MappedModel = selected.RouteDecision.UpstreamModel
 	}
-	estimate := tokenInflightEstimate(model, body)
-	if saved, ok := ctx.Value(keyRouteEstimateContextKey{}).(service.InflightEstimateRequest); ok {
-		estimate = saved
+	estimate, saved := ctx.Value(keyRouteEstimateContextKey{}).(service.InflightEstimateRequest)
+	if saved {
 		estimate.Model = model
+	} else {
+		estimate = tokenInflightEstimate(model, body)
 	}
 	if resolved.Mapped {
 		estimate.Model = resolved.MappedModel

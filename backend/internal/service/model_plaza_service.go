@@ -82,6 +82,8 @@ type PlazaGroup struct {
 	// 视频独立倍率与图片独立倍率分别配置，开启时覆盖分组/用户专属倍率。
 	VideoRateIndependent bool
 	VideoRateMultiplier  float64
+	ToolRateIndependent  bool
+	ToolRateMultiplier   float64
 	// LongContextPricingEnabled 分组是否按上下文长度应用阶梯价；关闭时模型展示的是最低档。
 	LongContextPricingEnabled bool
 	Models                    []PlazaModel
@@ -165,6 +167,8 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 			ImageRateMultiplier:       g.ImageRateMultiplier,
 			VideoRateIndependent:      g.VideoRateIndependent,
 			VideoRateMultiplier:       g.VideoRateMultiplier,
+			ToolRateIndependent:       g.ToolRateIndependent,
+			ToolRateMultiplier:        g.ToolRateMultiplier,
 			LongContextPricingEnabled: g.LongContextPricingEnabled,
 		}
 		groupEnt[g.ID] = g
@@ -266,6 +270,11 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 				pg.Models = fromChannels
 			}
 		}
+		// Native tool endpoints route through the group's allowed chat models;
+		// the tool SKUs need not appear on those models' price cards or allowlist.
+		if g.Platform == PlatformDeepseek {
+			appendPlazaDeepSeekTools(pg)
+		}
 		if len(pg.Models) == 0 {
 			continue
 		}
@@ -276,6 +285,11 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 			return pg.Models[i].Platform < pg.Models[j].Platform
 		})
 		for j := range pg.Models {
+			m := &pg.Models[j]
+			if meter, ok := deepSeekMeter(m.Name, g); ok && g.Platform == PlatformDeepseek {
+				s.fillPlazaToolPricing(ctx, m, g, meter)
+				continue
+			}
 			s.fillDisplayPricing(ctx, &pg.Models[j], g)
 			pg.Models[j].OfficialPricing = s.lookupOfficialPricing(ctx, firstNonEmpty(pg.Models[j].catalogModel, pg.Models[j].Name), officialMemo)
 		}
@@ -289,6 +303,34 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 		return out[i].Name < out[j].Name
 	})
 	return out, nil
+}
+
+func appendPlazaDeepSeekTools(pg *PlazaGroup) {
+	seen := make(map[string]bool, len(pg.Models))
+	for _, m := range pg.Models {
+		seen[m.Name] = true
+	}
+	for _, name := range []string{"deepseek-tools-search", "deepseek-tools-fetch", "deepseek-tools-ocr", "deepseek-tools-asr", "deepseek-tools-tts"} {
+		if !seen[name] {
+			pg.Models = append(pg.Models, PlazaModel{Name: name, Platform: PlatformDeepseek})
+		}
+	}
+}
+
+func (s *ModelPlazaService) fillPlazaToolPricing(ctx context.Context, m *PlazaModel, g *Group, meter deepSeekToolMeter) {
+	// Price one display unit through the read-only settlement calculator. TotalCost
+	// excludes the user/group/tool multiplier, which is applied by the UI once.
+	quote := OpenAIGatewayService{billingService: s.billingService, resolver: s.resolver}
+	cost, err := quote.deepSeekToolCost(ctx, &APIKey{Group: g, GroupID: &g.ID}, m.Name, int(meter.cardDivisor), 1)
+	m.Pricing = nil
+	if err == nil {
+		m.Pricing = &ChannelModelPricing{BillingMode: BillingModePerRequest, PerRequestPrice: &cost.TotalCost}
+	}
+	// A reference is the exact SKU's catalog rate, in its own unit. Do not
+	// substitute a similarly named chat model's token rate for an absent quote.
+	if ref, _ := deepSeekCatalogUnit(s.billingService, m.Name); ref != nil {
+		m.OfficialPricing = &PlazaOfficialPricing{BillingMode: ref.Mode, UnitPrice: mediaCopyPtr(ref.catalogUnitPrice)}
+	}
 }
 
 // countGroupCardModels 返回分组价卡声明的模型名总数（去重后）。

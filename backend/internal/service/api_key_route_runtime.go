@@ -145,6 +145,9 @@ func (r keyRouteResolver) candidates(ctx context.Context, key *APIKey, model, pl
 			lastErr = err
 			continue
 		}
+		if deepSeekToolRouting(ctx) && (group == nil || group.Platform != PlatformDeepseek) {
+			continue
+		}
 		if group == nil || !group.IsActive() || !groupAllowsRequestedModel(group, model) {
 			continue
 		}

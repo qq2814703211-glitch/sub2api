@@ -373,10 +373,12 @@ const (
 
 // InflightEstimateRequest 单请求估算输入。
 type InflightEstimateRequest struct {
-	Model     string
-	BodyBytes int
-	MaxTokens int
-	Kind      InflightEstimateKind
+	// NativeToolSKU is a billing identity, independent of the scheduling model.
+	NativeToolSKU string
+	Model         string
+	BodyBytes     int
+	MaxTokens     int
+	Kind          InflightEstimateKind
 	// Units 按次/按张数量（<=0 视为 1）。
 	Units int
 	// SearchCalls 叠加的搜索次数（按分组 search_price_per_1k 计）。
@@ -777,6 +779,18 @@ func (s *OpenAIGatewayService) inflightEstimateDeps() inflightEstimateDeps {
 func (s *OpenAIGatewayService) EstimateInflightReservation(ctx context.Context, apiKey *APIKey, req InflightEstimateRequest) (float64, bool) {
 	if s == nil {
 		return 0, false
+	}
+	if req.NativeToolSKU != "" {
+		apiKey = RequestCatalogFromContext(ctx).groupFor(apiKey)
+		if apiKey == nil || apiKey.GroupID == nil || apiKey.Group == nil || apiKey.User == nil || req.Units <= 0 {
+			return 0, false
+		}
+		base := s.ResolveUserGroupRateMultiplier(ctx, apiKey.User.ID, *apiKey.GroupID, apiKey.Group.RateMultiplier)
+		cost, err := s.deepSeekToolCost(ctx, apiKey, req.NativeToolSKU, req.Units, base)
+		if err != nil || cost == nil {
+			return 0, false
+		}
+		return cost.ActualCost, true
 	}
 	return s.inflightEstimateDeps().estimate(ctx, apiKey, req)
 }

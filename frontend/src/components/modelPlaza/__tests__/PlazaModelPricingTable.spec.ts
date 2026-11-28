@@ -66,6 +66,15 @@ function mountTable(
 }
 
 describe('PlazaModelPricingTable', () => {
+  it.each([['search', 'perUnitRequest'], ['fetch', 'perUnitRequest'], ['ocr', 'perUnitPage'], ['asr', 'perUnitHour'], ['tts', 'perUnitMillionChars']])('uses the tool multiplier and unit for %s', (tool, unit) => {
+    const model = tokenModel({ name: `deepseek-tools-${tool}`, platform: 'deepseek', official_pricing: null })
+    Object.assign(model.pricing!, { billing_mode: 'per_request', per_request_price: 2.5 })
+    const wrapper = mount(PlazaModelPricingTable, { props: { models: [model], rateMultiplier: 3,
+      userRateMultiplier: 2, toolRateIndependent: true, toolRateMultiplier: 0.2 } })
+    expect(wrapper.text()).toContain('0.50')
+    expect(wrapper.text()).toContain(`modelPlaza.table.${unit}`)
+    expect(wrapper.text()).toContain('0.2x')
+  })
   it('shows catalog seconds with separate reference and endpoint selling rates', () => {
     const model = tokenModel()
     Object.assign(model.pricing!, { billing_mode: 'per_second', unit_price: 0.375 })

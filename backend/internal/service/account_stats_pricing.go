@@ -288,6 +288,7 @@ func applyAccountStatsCost(
 ) error {
 	cs = cs.forRequestPricing(ctx)
 	bs = bs.forRequest(ctx)
+
 	model := upstreamModel
 	if model == "" {
 		model = requestedModel

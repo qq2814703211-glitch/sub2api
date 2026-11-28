@@ -18,15 +18,19 @@ import { nextTick } from 'vue'
 
 import en from '@/i18n/locales/en/admin/resources'
 import zh from '@/i18n/locales/zh/admin/resources'
+import toolEn from '@/i18n/locales/en/deepseekTools'
+import toolZh from '@/i18n/locales/zh/deepseekTools'
 import UsageTable from '../UsageTable.vue'
 
 let locale: 'en' | 'zh' = 'en'
 const localizedMessages: Record<'en' | 'zh', Record<string, string>> = {
   en: {
+    ...Object.fromEntries(Object.entries(toolEn.quantity).map(([k, v]) => [`deepseekTools.quantity.${k}`, v])),
     'admin.usage.longContext': en.usage.longContext,
     'admin.usage.longContextPricingTooltip': en.usage.longContextPricingTooltip,
   },
   zh: {
+    ...Object.fromEntries(Object.entries(toolZh.quantity).map(([k, v]) => [`deepseekTools.quantity.${k}`, v])),
     'admin.usage.longContext': zh.usage.longContext,
     'admin.usage.longContextPricingTooltip': zh.usage.longContextPricingTooltip,
   },
@@ -145,6 +149,28 @@ const baseImageRow = {
 }
 
 describe('admin UsageTable tooltip', () => {
+  it.each([
+    ['en', '90 audio seconds', '1500 billable characters'],
+    ['zh', '90 秒音频', '1500 计费字符'],
+  ] as const)('renders native audio quantities in %s', (lang, asr, tts) => {
+    locale = lang
+    const rows = ['asr', 'tts'].map((name, i) => ({ ...baseImageRow, model: `deepseek-tools-${name}`,
+      request_id: name, billing_mode: 'per_request', image_count: 0, billing_units: i ? 1500 : 90 }))
+    const wrapper = mount(UsageTable, { props: { data: rows, loading: false, columns: [] },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } } })
+    expect(wrapper.findAll('[data-testid="deepseek-tool-units"]').map(el => el.text())).toEqual([asr, tts])
+    wrapper.unmount()
+  })
+  it('renders recorded DeepSeek tool units and leaves missing quantities unknown', () => {
+    const rows = [7, null].map((billing_units, i) => ({ ...baseImageRow, model: 'deepseek-tools-ocr',
+      request_id: `ocr-${i}`, billing_mode: 'per_request', image_count: 0, billing_units }))
+    const wrapper = mount(UsageTable, { props: { data: rows, loading: false, columns: [] },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } } })
+    const cells = wrapper.findAll('[data-testid="deepseek-tool-units"]')
+    expect(cells).toHaveLength(2)
+    expect(cells[0].text()).toContain('7')
+    expect(cells[1].text()).toContain('—')
+  })
   it('shows the two OpenAI cache-write buckets without Anthropic lifetime labels', async () => {
     const row = { ...baseImageRow, image_count: 0, billing_mode: 'token', cache_creation_tokens: 2399, cache_creation_30m_tokens: 9, cache_creation_12h_tokens: 2390 }
     const wrapper = mount(UsageTable, {

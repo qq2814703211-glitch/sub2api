@@ -21,6 +21,19 @@ function render(groupID: number, locale = 'zh', response = data) {
 }
 
 describe('Model Plaza HTTP tariff response', () => {
+  it('renders native tool sale and reference prices in their respective units', () => {
+    const { data: tools } = JSON.parse(readFileSync(resolve('src/components/modelPlaza/__tests__/fixtures/plaza-tools-http.json'), 'utf8')) as { data: ModelPlazaResponse }
+    const wrapper = render(1, 'zh', tools)
+    const rows = wrapper.findAll('tbody tr')
+    const cells = (sku: string) => rows.find(r => r.get('td').text().includes(`deepseek-tools-${sku}`))!.findAll('td')
+    expect(cells('asr')[1].text()).toMatch(/1\.80\s*\/ 小时音频/)
+    expect(cells('asr')[2].text()).toMatch(/0\.002\s*\/ 秒/)
+    expect(cells('tts')[1].text()).toMatch(/12\.00\s*\/ 百万计费字符/)
+    expect(cells('tts')[2].text()).toMatch(/99\.00\s*\/ 百万计费字符/)
+    expect(cells('fetch')[1].text()).toMatch(/0\.002\s*\/ 次/)
+    expect(cells('ocr')[1].text()).toMatch(/0\.00\s*\/ 页/)
+  })
+
   it('shows time, weekday and holiday conditions with distinct absolute component prices', () => {
     const wrapper = render(51)
     const paid = wrapper.get('[data-window-price="paid"]')

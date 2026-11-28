@@ -35,12 +35,25 @@ func RegisterGatewayRoutes(
 	// 分组链上的中间件（白名单、字段歧义检查、合成路由）会在 handler 之前读完
 	// 请求体，路由级的上限来不及生效；纯文本入口的上限必须在分组层按路由选择。
 	textBodyRoutes := map[string]bool{
+		"/v1/tools/search":                true,
+		"/v1/tools/fetch":                 true,
 		"/v1/systemone":                   true,
 		"/v1/alpha/search":                true,
 		"/v1/embeddings":                  true,
 		"/backend-api/codex/alpha/search": true,
 	}
+	toolBodyLimits := map[string]gin.HandlerFunc{}
+	for path, maxBytes := range map[string]int64{"/v1/tools/asr": 9 << 20, "/v1/tools/tts": 64 << 10, "/v1/tools/ocr": 101 << 20} {
+		if cfg.Gateway.MaxBodySize > 0 {
+			maxBytes = min(maxBytes, cfg.Gateway.MaxBodySize)
+		}
+		toolBodyLimits[path] = middleware.RequestBodyLimit(maxBytes, bodyMemoryBudget)
+	}
 	groupBodyLimit := func(c *gin.Context) {
+		if limit := toolBodyLimits[c.FullPath()]; limit != nil {
+			limit(c)
+			return
+		}
 		if textBodyRoutes[c.FullPath()] {
 			textBodyLimit(c)
 			return
@@ -217,6 +230,11 @@ func RegisterGatewayRoutes(
 	gateway.Use(requireGroupAnthropic)
 	gateway.Use(usageInflightMW)
 	{
+		gateway.POST("/tools/search", h.OpenAIGateway.DeepSeekToolsSearch)
+		gateway.POST("/tools/fetch", h.OpenAIGateway.DeepSeekToolsFetch)
+		gateway.POST("/tools/tts", h.OpenAIGateway.DeepSeekToolsTTS)
+		gateway.POST("/tools/asr", h.OpenAIGateway.DeepSeekToolsASR)
+		gateway.POST("/tools/ocr", h.OpenAIGateway.DeepSeekToolsOCR)
 		// /v1/messages: auto-route based on group platform
 		gateway.POST("/messages", func(c *gin.Context) {
 			if isOpenAIResponsesCompatibleGatewayPlatform(c) {

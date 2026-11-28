@@ -243,6 +243,7 @@ type OpenAIUsage struct {
 type OpenAIForwardResult struct {
 	FrozenVideoQuote        *CatalogVideoQuote `json:"-"` // populated only from the owner-bound task snapshot
 	ProviderBillableSeconds *float64           // authoritative completed output(s), independent of requested duration
+	DeepSeekToolUnits       int                // Successful native tool calls, OCR pages, ASR seconds, or weighted TTS characters.
 	UnitRequestFailed       bool
 	actualImageCount        *int // legacy image-count routes may substitute the requested count
 	RequestID               string

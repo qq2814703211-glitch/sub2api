@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -393,11 +394,22 @@ func normalizeUpdateGroupInputForSimpleMode(input *UpdateGroupInput) {
 }
 
 func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupInput) (*Group, error) {
+	if err := validateOCRPrice(input.OCRPricePer1kPages); err != nil {
+		return nil, err
+	}
+	if err := validateToolPricingInputs(input.SearchPricePer1k, input.FetchPricePer1k, input.ToolRateMultiplier); err != nil {
+		return nil, err
+	}
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && NormalizeGroupPlatform(input.Platform) == PlatformComposite {
 		return nil, infraerrors.BadRequest("SIMPLE_MODE_GROUP_NOT_BINDABLE", "composite groups are not supported in simple mode")
 	}
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
 		normalizeCreateGroupInputForSimpleMode(input)
+	}
+	if NormalizeGroupPlatform(input.Platform) == PlatformDeepseek {
+		if err := validateDeepSeekAudioPrices(input.AudioTTSPricePerMillionChars, input.AudioSTTPricePerHour); err != nil {
+			return nil, err
+		}
 	}
 	if input.RateMultiplier <= 0 {
 		return nil, errors.New("rate_multiplier must be > 0")
@@ -449,6 +461,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	videoPrice1080P := normalizePrice(input.VideoPrice1080P)
 	webSearchPricePerCall := normalizePrice(input.WebSearchPricePerCall)
 	searchPricePer1k := normalizePrice(input.SearchPricePer1k)
+	fetchPricePer1k := normalizePrice(input.FetchPricePer1k)
 	audioRealtimePricePerMin := normalizePrice(input.AudioRealtimePricePerMin)
 	audioTTSPricePerMillionChars := normalizePrice(input.AudioTTSPricePerMillionChars)
 	audioSTTPricePerHour := normalizePrice(input.AudioSTTPricePerHour)
@@ -484,6 +497,10 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 			return nil, errors.New("video_rate_multiplier must be >= 0")
 		}
 		videoRateMultiplier = *input.VideoRateMultiplier
+	}
+	toolRateMultiplier := 1.0
+	if input.ToolRateMultiplier != nil {
+		toolRateMultiplier = *input.ToolRateMultiplier
 	}
 
 	peakRateMultiplier := 1.0
@@ -615,7 +632,11 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		VideoPrice1080P:                 videoPrice1080P,
 		VideoModelPrices:                NormalizeVideoModelPrices(input.VideoModelPrices),
 		WebSearchPricePerCall:           webSearchPricePerCall,
+		ToolRateIndependent:             input.ToolRateIndependent,
+		ToolRateMultiplier:              toolRateMultiplier,
 		SearchPricePer1k:                searchPricePer1k,
+		FetchPricePer1k:                 fetchPricePer1k,
+		OCRPricePer1kPages:              normalizePrice(input.OCRPricePer1kPages),
 		AudioRealtimePricePerMin:        audioRealtimePricePerMin,
 		AudioTTSPricePerMillionChars:    audioTTSPricePerMillionChars,
 		AudioSTTPricePerHour:            audioSTTPricePerHour,
@@ -645,6 +666,11 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	}
 	sanitizeGroupMessagesDispatchFields(group)
 	sanitizeGroupOpenAIFast(group)
+	if group.Platform != PlatformDeepseek {
+		group.ToolRateIndependent = false
+		group.ToolRateMultiplier = 1.0
+		group.FetchPricePer1k = nil
+	}
 	if group.Platform != PlatformOpenAI && group.Platform != PlatformComposite {
 		group.AllowLive = false
 	}
@@ -770,7 +796,45 @@ func (s *adminServiceImpl) validateFallbackGroupOnInvalidRequest(ctx context.Con
 	return nil
 }
 
+func validateOCRPrice(price *float64) error {
+	// A negative value is the existing "clear this price" signal of the admin
+	// form (normalizePrice turns it into NULL), so only non-finite input fails.
+	if price != nil && (math.IsNaN(*price) || math.IsInf(*price, 0)) {
+		return infraerrors.BadRequest("INVALID_OCR_PRICE", "ocr_price_per_1k_pages must be a finite number")
+	}
+	return nil
+}
+
+func validateDeepSeekAudioPrices(tts, asr *float64) error {
+	for _, price := range []*float64{tts, asr} {
+		// Negative keeps meaning "clear" (see normalizePrice), as for every other group price.
+		if price != nil && (math.IsNaN(*price) || math.IsInf(*price, 0)) {
+			return infraerrors.BadRequest("INVALID_DEEPSEEK_AUDIO_PRICE", "DeepSeek audio prices must be finite numbers")
+		}
+	}
+	return nil
+}
+
+func validateToolPricingInputs(searchPrice, fetchPrice, toolRateMultiplier *float64) error {
+	if searchPrice != nil && (math.IsNaN(*searchPrice) || math.IsInf(*searchPrice, 0)) {
+		return infraerrors.BadRequest("INVALID_SEARCH_PRICE", "search_price_per_1k must be a finite number")
+	}
+	if fetchPrice != nil && (math.IsNaN(*fetchPrice) || math.IsInf(*fetchPrice, 0)) {
+		return infraerrors.BadRequest("INVALID_FETCH_PRICE", "fetch_price_per_1k must be a finite number")
+	}
+	if toolRateMultiplier != nil && (math.IsNaN(*toolRateMultiplier) || math.IsInf(*toolRateMultiplier, 0) || *toolRateMultiplier < 0) {
+		return infraerrors.BadRequest("INVALID_TOOL_RATE_MULTIPLIER", "tool_rate_multiplier must be a finite number >= 0")
+	}
+	return nil
+}
+
 func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *UpdateGroupInput) (*Group, error) {
+	if err := validateOCRPrice(input.OCRPricePer1kPages); err != nil {
+		return nil, err
+	}
+	if err := validateToolPricingInputs(input.SearchPricePer1k, input.FetchPricePer1k, input.ToolRateMultiplier); err != nil {
+		return nil, err
+	}
 	group, err := s.groupRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
@@ -788,6 +852,11 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	// 渠道缓存里存了 groupID → platform 的映射，改了平台要让它失效（见函数末尾）
 	previousPlatform := group.Platform
 
+	if group.Platform == PlatformDeepseek || NormalizeGroupPlatform(input.Platform) == PlatformDeepseek {
+		if err := validateDeepSeekAudioPrices(input.AudioTTSPricePerMillionChars, input.AudioSTTPricePerHour); err != nil {
+			return nil, err
+		}
+	}
 	if input.Name != "" {
 		group.Name = input.Name
 	}
@@ -955,16 +1024,41 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.WebSearchPricePerCall != nil {
 		group.WebSearchPricePerCall = normalizePrice(input.WebSearchPricePerCall)
 	}
-	if input.SearchPricePer1k != nil {
+	if input.OCRPricePer1kPagesSet || input.OCRPricePer1kPages != nil {
+		// Explicit null and a negative value both restore the default price.
+		group.OCRPricePer1kPages = normalizePrice(input.OCRPricePer1kPages)
+	}
+	if group.Platform == PlatformDeepseek {
+		if input.ToolRateIndependent != nil {
+			group.ToolRateIndependent = *input.ToolRateIndependent
+		}
+		if input.ToolRateMultiplier != nil {
+			group.ToolRateMultiplier = *input.ToolRateMultiplier
+		}
+		if input.FetchPricePer1kSet || input.FetchPricePer1k != nil {
+			group.FetchPricePer1k = normalizePrice(input.FetchPricePer1k)
+		}
+	} else {
+		group.ToolRateIndependent = false
+		group.ToolRateMultiplier = 1.0
+		group.FetchPricePer1k = nil
+	}
+	if group.Platform == PlatformDeepseek && input.SearchPricePer1kSet {
+		group.SearchPricePer1k = normalizePrice(input.SearchPricePer1k)
+	} else if input.SearchPricePer1k != nil {
 		group.SearchPricePer1k = normalizePrice(input.SearchPricePer1k)
 	}
 	if input.AudioRealtimePricePerMin != nil {
 		group.AudioRealtimePricePerMin = normalizePrice(input.AudioRealtimePricePerMin)
 	}
-	if input.AudioTTSPricePerMillionChars != nil {
+	if group.Platform == PlatformDeepseek && input.AudioTTSPricePerMillionCharsSet {
+		group.AudioTTSPricePerMillionChars = normalizePrice(input.AudioTTSPricePerMillionChars)
+	} else if input.AudioTTSPricePerMillionChars != nil {
 		group.AudioTTSPricePerMillionChars = normalizePrice(input.AudioTTSPricePerMillionChars)
 	}
-	if input.AudioSTTPricePerHour != nil {
+	if group.Platform == PlatformDeepseek && input.AudioSTTPricePerHourSet {
+		group.AudioSTTPricePerHour = normalizePrice(input.AudioSTTPricePerHour)
+	} else if input.AudioSTTPricePerHour != nil {
 		group.AudioSTTPricePerHour = normalizePrice(input.AudioSTTPricePerHour)
 	}
 
@@ -1079,6 +1173,11 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	}
 	sanitizeGroupMessagesDispatchFields(group)
 	sanitizeGroupOpenAIFast(group)
+	if group.Platform != PlatformDeepseek {
+		group.ToolRateIndependent = false
+		group.ToolRateMultiplier = 1.0
+		group.FetchPricePer1k = nil
+	}
 	if group.Platform != PlatformOpenAI && group.Platform != PlatformComposite {
 		group.AllowLive = false
 	}

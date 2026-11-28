@@ -28,6 +28,17 @@
           {{ platformDescription }}
         </p>
 
+        <details v-if="platform === 'deepseek'" data-testid="deepseek-tool-guide" class="rounded-lg border border-gray-200 p-3 text-sm dark:border-dark-600">
+          <summary class="cursor-pointer font-medium">{{ t('deepseekTools.guideTitle') }}</summary>
+          <p class="mt-2 text-gray-600 dark:text-gray-400">{{ t('deepseekTools.access') }}</p>
+          <dl class="mt-2 space-y-2">
+            <div v-for="tool in deepseekTools" :key="tool.id">
+              <dt><code>POST /v1/tools/{{ tool.id }}</code></dt>
+              <dd class="text-gray-600 dark:text-gray-400">{{ t(`deepseekTools.guide.${tool.id}`) }}</dd>
+            </div>
+          </dl>
+        </details>
+
         <!-- Client Tabs -->
         <div v-if="clientTabs.length" class="overflow-x-auto border-b border-gray-200 dark:border-dark-700">
           <nav class="-mb-px flex min-w-max gap-4 sm:gap-6" aria-label="Client">
@@ -267,6 +278,7 @@
 </template>
 
 <script setup lang="ts">
+import { deepseekTools } from '@/utils/deepseekTools'
 import { ref, computed, h, watch, type Component } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { saveAs } from 'file-saver'

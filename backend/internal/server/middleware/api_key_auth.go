@@ -166,6 +166,12 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			return
 		}
 		if apiKey.HasMultipleRoutes() {
+			// Admission may replace an unavailable primary with a backup. Native
+			// tools must not inherit DeepSeek access through that substitution.
+			if service.IsDeepSeekToolRequest(c.Request.Method, c.FullPath()) && (apiKey.Group == nil || apiKey.Group.Platform != service.PlatformDeepseek) {
+				AbortWithError(c, http.StatusNotFound, "NOT_FOUND", "DeepSeek tools require a DeepSeek group")
+				return
+			}
 			refreshed, err := apiKeyService.ResolveAPIKeyRouteAdmission(c.Request.Context(), apiKey)
 			if err != nil {
 				AbortWithError(c, 403, "GROUP_NOT_ALLOWED", "No authorized API Key route")

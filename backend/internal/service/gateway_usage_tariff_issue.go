@@ -19,6 +19,7 @@ type tariffUsageEvidence struct {
 	ChannelID              int64              `json:"channel_id,omitempty"`
 	RateMultiplier         float64            `json:"rate_multiplier"`
 	SearchCount            int                `json:"search_count,omitempty"`
+	DeepSeekToolUnits      int                `json:"deepseek_tool_units,omitempty"`
 	CacheStorageTokenHours float64            `json:"cache_storage_token_hours,omitempty"`
 	UpstreamPriceFactor    float64            `json:"upstream_price_factor,omitempty"`
 	RequestedModel         string             `json:"requested_model,omitempty"`
