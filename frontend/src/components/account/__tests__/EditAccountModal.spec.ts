@@ -666,6 +666,36 @@ describe('EditAccountModal', () => {
       return account
     }
 
+    it('shows the matching Qwen key and regional endpoint hints for a fixed protocol', () => {
+      const account = buildAccount()
+      account.platform = 'qwen'
+      account.credentials = { account_mode: 'coding_sg', api_protocol: 'anthropic' }
+      const wrapper = mountModal(account)
+      expect.soft(wrapper.get('input[type="password"]').attributes('placeholder')).toBe('sk-...')
+      expect.soft(wrapper.find('input[placeholder="https://coding-intl.dashscope.aliyuncs.com/apps/anthropic"]').exists()).toBe(true)
+      expect(wrapper.text()).not.toContain('admin.accounts.baseUrlHint')
+    })
+
+    it('preserves a Qwen account mode and custom endpoints on save', async () => {
+      const account = buildAccount()
+      account.platform = 'qwen'
+      account.credentials = {
+        api_key: 'sk-test',
+        account_mode: 'token_sg',
+        api_protocol: 'adaptive',
+        base_url: 'https://relay.example.com/v1',
+        api_base_urls: { chat_completions: 'https://relay.example.com/v1', anthropic: 'https://relay.example.com/anthropic' }
+      }
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      const wrapper = mountModal(account)
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      expect(updateAccountMock.mock.calls[0]?.[1]?.credentials).toMatchObject({
+        account_mode: 'token_sg',
+        api_protocol: 'adaptive',
+        api_base_urls: { chat_completions: 'https://relay.example.com/v1', anthropic: 'https://relay.example.com/anthropic' }
+      })
+    })
+
     it('preserves stored endpoints and rules on submit', async () => {
       const wrapper = mountModal(commandCodeAccount())
       await wrapper.get('form#edit-account-form').trigger('submit.prevent')

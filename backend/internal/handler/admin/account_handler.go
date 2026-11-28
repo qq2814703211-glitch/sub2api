@@ -2823,6 +2823,24 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 }
 
 func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service.Account) {
+	if account.Platform == service.PlatformQwen {
+		if h.accountTestService == nil {
+			response.InternalError(c, "Account test service is not configured")
+			return
+		}
+		ids, err := h.accountTestService.FetchUpstreamSupportedModels(c.Request.Context(), account)
+		if err != nil {
+			respondModelDiscoveryError(c, err, "available_models_failed", slog.Int64("account_id", account.ID))
+			return
+		}
+		models := make([]openai.Model, 0, len(ids))
+		for _, id := range ids {
+			models = append(models, openai.Model{ID: id, Object: "model", Type: "model", DisplayName: id})
+		}
+		response.Success(c, models)
+		return
+	}
+
 	// Handle OpenAI accounts
 	if account.IsOpenAI() {
 		// Prefer the shared, account-keyed upstream catalog. If discovery fails,
@@ -3058,6 +3076,24 @@ func antigravityAccountTestModels(rawMapping any) []antigravity.ClaudeModel {
 	return models
 }
 
+func respondModelDiscoveryError(c *gin.Context, err error, event string, scope slog.Attr) {
+	var syncErr *service.UpstreamModelSyncError
+	if errors.As(err, &syncErr) {
+		switch syncErr.Kind {
+		case service.UpstreamModelSyncErrorConfiguration, service.UpstreamModelSyncErrorUnsupported:
+			response.BadRequest(c, syncErr.SafeMessage())
+		case service.UpstreamModelSyncErrorInternal:
+			response.InternalError(c, syncErr.SafeMessage())
+		default:
+			slog.Warn(event, scope, "kind", syncErr.Kind)
+			response.Error(c, http.StatusBadGateway, syncErr.SafeMessage())
+		}
+		return
+	}
+	slog.Warn(event, scope)
+	response.Error(c, http.StatusBadGateway, "Failed to sync upstream models from upstream")
+}
+
 // SyncUpstreamModels handles syncing live supported models from an account's upstream.
 // POST /api/v1/admin/accounts/:id/models/sync-upstream
 func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {
@@ -3080,22 +3116,7 @@ func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {
 
 	catalog, err := h.accountTestService.SyncUpstreamModelCatalog(c.Request.Context(), account)
 	if err != nil {
-		var syncErr *service.UpstreamModelSyncError
-		if errors.As(err, &syncErr) {
-			switch syncErr.Kind {
-			case service.UpstreamModelSyncErrorConfiguration, service.UpstreamModelSyncErrorUnsupported:
-				response.BadRequest(c, syncErr.SafeMessage())
-			case service.UpstreamModelSyncErrorInternal:
-				response.InternalError(c, syncErr.SafeMessage())
-			default:
-				slog.Warn("sync_upstream_models_failed", "account_id", accountID, "kind", syncErr.Kind)
-				response.Error(c, http.StatusBadGateway, syncErr.SafeMessage())
-			}
-			return
-		}
-
-		slog.Warn("sync_upstream_models_failed", "account_id", accountID)
-		response.Error(c, http.StatusBadGateway, "Failed to sync upstream models from upstream")
+		respondModelDiscoveryError(c, err, "sync_upstream_models_failed", slog.Int64("account_id", accountID))
 		return
 	}
 	if catalog != nil && account != nil && account.IsGrok() && account.ID > 0 && h.accountTestService != nil {
@@ -3143,22 +3164,7 @@ func (h *AccountHandler) SyncUpstreamModelsPreview(c *gin.Context) {
 
 	catalog, err := h.accountTestService.SyncUpstreamModelCatalog(c.Request.Context(), tempAccount)
 	if err != nil {
-		var syncErr *service.UpstreamModelSyncError
-		if errors.As(err, &syncErr) {
-			switch syncErr.Kind {
-			case service.UpstreamModelSyncErrorConfiguration, service.UpstreamModelSyncErrorUnsupported:
-				response.BadRequest(c, syncErr.SafeMessage())
-			case service.UpstreamModelSyncErrorInternal:
-				response.InternalError(c, syncErr.SafeMessage())
-			default:
-				slog.Warn("sync_upstream_models_preview_failed", "platform", req.Platform, "kind", syncErr.Kind)
-				response.Error(c, http.StatusBadGateway, syncErr.SafeMessage())
-			}
-			return
-		}
-
-		slog.Warn("sync_upstream_models_preview_failed", "platform", req.Platform)
-		response.Error(c, http.StatusBadGateway, "Failed to sync upstream models from upstream")
+		respondModelDiscoveryError(c, err, "sync_upstream_models_preview_failed", slog.String("platform", req.Platform))
 		return
 	}
 

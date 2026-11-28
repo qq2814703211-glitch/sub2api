@@ -32,6 +32,21 @@ func stubMemoryLimit(t *testing.T, limit uint64) {
 	t.Cleanup(func() { detectMemoryLimitBytes = original })
 }
 
+// A frozen upstream_hosts list replaces the defaults; test the shipped list on its own.
+func TestQwenHostsInDeploymentExample(t *testing.T) {
+	v := viper.New()
+	v.SetConfigFile(filepath.Join("..", "..", "..", "deploy", "config.example.yaml"))
+	require.NoError(t, v.ReadInConfig())
+	hosts := v.GetStringSlice("security.url_allowlist.upstream_hosts")
+	for _, host := range []string{
+		"token-plan.cn-beijing.maas.aliyuncs.com", "token-plan.ap-southeast-1.maas.aliyuncs.com",
+		"coding.dashscope.aliyuncs.com", "coding-intl.dashscope.aliyuncs.com",
+		"dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com",
+	} {
+		require.Contains(t, hosts, host)
+	}
+}
+
 func TestAutoRequestBodyMemoryBudget(t *testing.T) {
 	require.Equal(t, int64(1<<30), autoRequestBodyMemoryBudget(0))
 	require.Equal(t, int64(1<<30), autoRequestBodyMemoryBudget(2<<30))
@@ -967,6 +982,12 @@ func TestLoadDefaultSecurityToggles(t *testing.T) {
 	}
 
 	wantHosts := []string{
+		"token-plan.cn-beijing.maas.aliyuncs.com",
+		"token-plan.ap-southeast-1.maas.aliyuncs.com",
+		"coding.dashscope.aliyuncs.com",
+		"coding-intl.dashscope.aliyuncs.com",
+		"dashscope.aliyuncs.com",
+		"dashscope-intl.aliyuncs.com",
 		"api.kimi.com",
 		"api.kimi.ai",
 		"api.moonshot.ai",
