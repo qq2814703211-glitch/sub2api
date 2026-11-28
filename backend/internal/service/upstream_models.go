@@ -378,7 +378,8 @@ func upstreamModelListEndpointUnsupported(err error) bool {
 }
 
 func configuredUpstreamModelsForCapabilitySync(account *Account) []string {
-	if account == nil {
+	// Qwen model IDs come only from the live list; mappings are not evidence of availability.
+	if account == nil || account.Platform == PlatformQwen {
 		return nil
 	}
 	models := make([]string, 0)
@@ -677,7 +678,7 @@ func upstreamModelRegistryBaseURL(account *Account) string {
 	}
 	switch {
 	case account.IsOpenAI() || account.IsMultiProtocolAPIKey():
-		return account.GetOpenAIFormatBaseURL()
+		return openAIModelDiscoveryBaseURL(account)
 	case account.IsGrok():
 		return account.GetGrokBaseURL()
 	case account.IsGemini():
@@ -1215,6 +1216,23 @@ func (s *AccountTestService) buildOpenAIUpstreamModelsRequest(ctx context.Contex
 
 // buildOpenAIAPIKeyModelsRequest is shared by admin discovery and public model
 // listing. Codex content negotiation is intentionally absent from this request.
+func openAIModelDiscoveryBaseURL(account *Account) string {
+	if account.Platform != PlatformQwen {
+		return account.GetOpenAIFormatBaseURL()
+	}
+	// Both saved accounts and previews may supply an Anthropic preset. Translate
+	// only exact official presets, never send a custom relay's key to an official host.
+	base := strings.TrimRight(account.GetOpenAIBaseURL(), "/")
+	if profile := account.providerProfile(); profile != nil {
+		for _, mode := range profile.Modes {
+			if base == mode.BaseURLs[APIProtocolAnthropic] {
+				return mode.BaseURLs[APIProtocolChatCompletions]
+			}
+		}
+	}
+	return base
+}
+
 func buildOpenAIAPIKeyModelsRequest(ctx context.Context, account *Account, validateBaseURL func(string) (string, error)) (*http.Request, error) {
 	if account.Type != AccountTypeAPIKey {
 		return nil, newUpstreamModelSyncUnsupportedError(
@@ -1228,7 +1246,7 @@ func buildOpenAIAPIKeyModelsRequest(ctx context.Context, account *Account, valid
 
 	// 协议感知：Anthropic 协议账号的凭证 base_url 指向 /anthropic 端点，模型
 	// 列表同步需使用 OpenAI 格式 base（供应商 × 模式默认）。
-	baseURL := account.GetOpenAIFormatBaseURL()
+	baseURL := openAIModelDiscoveryBaseURL(account)
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = "https://api.openai.com"
 	}
@@ -1237,7 +1255,12 @@ func buildOpenAIAPIKeyModelsRequest(ctx context.Context, account *Account, valid
 		return nil, newUpstreamModelSyncConfigError("Invalid OpenAI base URL", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildOpenAIModelsURL(normalizedBaseURL), nil)
+	endpoint := "/v1/models"
+	if account.Platform == PlatformQwen {
+		// Bailian base URLs already include the API prefix, including custom workspace paths.
+		endpoint = "/models"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildOpenAIEndpointURL(normalizedBaseURL, endpoint), nil)
 	if err != nil {
 		return nil, newUpstreamModelSyncConfigError("Invalid OpenAI model list URL", err)
 	}

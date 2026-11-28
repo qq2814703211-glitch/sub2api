@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -39,12 +40,16 @@ func setupAvailableModelsRouter(adminSvc service.AdminService) *gin.Engine {
 }
 
 type syncUpstreamHTTPUpstream struct {
+	do        func(*http.Request) (*http.Response, error)
 	resp      *http.Response
 	responses []*http.Response
 	err       error
 }
 
 func (u *syncUpstreamHTTPUpstream) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
+	if u.do != nil {
+		return u.do(req)
+	}
 	if u.err != nil {
 		return nil, u.err
 	}
@@ -74,9 +79,110 @@ func setupSyncUpstreamModelsRouter(adminSvc service.AdminService, upstream servi
 		nil,
 	)
 	handler := NewAccountHandler(adminSvc, nil, nil, nil, nil, nil, nil, nil, accountTestSvc, nil, nil, nil, nil, nil)
+	router.GET("/api/v1/admin/accounts/:id/models", handler.GetAvailableModels)
 	router.POST("/api/v1/admin/accounts/:id/models/sync-upstream", handler.SyncUpstreamModels)
 	router.POST("/api/v1/admin/accounts/models/sync-upstream-preview", handler.SyncUpstreamModelsPreview)
 	return router
+}
+
+func TestQwenAccountModelDiscovery(t *testing.T) {
+	const prefix = "/api/v1/admin/accounts/"
+	for _, route := range []string{"44/models", "44/models/sync-upstream", "models/sync-upstream-preview"} {
+		for _, status := range []int{http.StatusOK, http.StatusNotFound} {
+			t.Run(fmt.Sprintf("%s/%d", route, status), func(t *testing.T) {
+				basePath := "/compatible-mode/v1"
+				if route == "models/sync-upstream-preview" {
+					basePath = "/workspace/custom"
+				}
+				server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodGet || r.URL.Path != basePath+"/models" || r.Header.Get("Authorization") != "Bearer fixture" {
+						t.Errorf("invalid model probe: %s %s", r.Method, r.URL.Path)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					w.WriteHeader(status)
+					if status == http.StatusOK {
+						fmt.Fprint(w, `{"data":[{"id":"live-only"}]}`)
+					} else {
+						fmt.Fprint(w, "private-upstream-detail")
+					}
+				}))
+				defer server.Close()
+				calls := 0
+				upstream := &syncUpstreamHTTPUpstream{do: func(r *http.Request) (*http.Response, error) {
+					if r.URL.String() == "https://models.dev/api.json" {
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"fixture":{"api":"` + server.URL + basePath + `","models":{"registry-only":{"id":"registry-only"}}}}`))}, nil
+					}
+					if "https://"+r.URL.Host != server.URL {
+						return nil, fmt.Errorf("unexpected upstream %q", r.URL.Host)
+					}
+					calls++
+					return server.Client().Do(r)
+				}}
+				base := server.URL + basePath
+				credentials := map[string]any{"api_key": "fixture", "base_url": base, "model_mapping": map[string]any{"old-alias": "stale-target"}}
+				if route == "44/models" {
+					credentials["api_protocol"] = service.APIProtocolAnthropic
+				}
+				svc := &availableModelsAdminService{stubAdminService: newStubAdminService(), account: service.Account{ID: 44, Platform: service.PlatformQwen, Type: service.AccountTypeAPIKey, Credentials: credentials}}
+				router := setupSyncUpstreamModelsRouter(svc, upstream)
+				method := http.MethodPost
+				var body io.Reader
+				switch route {
+				case "44/models":
+					method = http.MethodGet
+				case "models/sync-upstream-preview":
+					body = strings.NewReader(fmt.Sprintf(`{"platform":"qwen","type":"apikey","base_url":%q,"api_key":"fixture","model_mapping":{"old-alias":"stale-target"}}`, base))
+				}
+				req := httptest.NewRequest(method, prefix+route, body)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if status != http.StatusOK {
+					require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+					require.NotContains(t, rec.Body.String(), "private-upstream-detail")
+				} else {
+					require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+					if method == http.MethodGet {
+						var resp struct {
+							Data []struct {
+								ID          string `json:"id"`
+								DisplayName string `json:"display_name"`
+							} `json:"data"`
+						}
+						require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+						require.Len(t, resp.Data, 1)
+						require.Equal(t, "live-only", resp.Data[0].ID)
+						require.Equal(t, "live-only", resp.Data[0].DisplayName)
+					} else {
+						var resp struct {
+							Data service.UpstreamModelCatalog `json:"data"`
+						}
+						require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+						require.Equal(t, []string{"live-only"}, resp.Data.Models)
+					}
+				}
+				require.Equal(t, 1, calls)
+			})
+		}
+	}
+}
+
+// Preview supplies just base_url, not account_mode or api_protocol. An official
+// Anthropic preset must resolve to the matching plan's OpenAI discovery endpoint.
+func TestQwenPreviewAnthropicPresetUsesMatchingModelEndpoint(t *testing.T) {
+	var got string
+	upstream := &syncUpstreamHTTPUpstream{do: func(r *http.Request) (*http.Response, error) {
+		got = r.URL.String()
+		return &http.Response{StatusCode: http.StatusUnauthorized, Body: io.NopCloser(strings.NewReader(""))}, nil
+	}}
+	router := setupSyncUpstreamModelsRouter(newStubAdminService(), upstream)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/models/sync-upstream-preview", strings.NewReader(`{"platform":"qwen","type":"apikey","base_url":"https://coding-intl.dashscope.aliyuncs.com/apps/anthropic","api_key":"fixture"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.Equal(t, "https://coding-intl.dashscope.aliyuncs.com/v1/models", got)
+	require.Equal(t, http.StatusBadGateway, rec.Code)
 }
 
 func TestAccountHandlerGetAvailableModels_GrokUsesXAIModels(t *testing.T) {

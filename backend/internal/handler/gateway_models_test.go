@@ -607,6 +607,48 @@ func codexReasoningEffortsForTest(levels []codexReasoningLevelForTest) []string 
 	return efforts
 }
 
+// Public listings use group configuration, not account credentials or a live admin probe.
+func TestGatewayModels_QwenOnlyAdvertisesConfiguredIDs(t *testing.T) {
+	const groupID int64 = 42
+	for _, mapped := range []bool{false, true} {
+		acc := service.Account{ID: 1, Platform: service.PlatformQwen, Type: service.AccountTypeAPIKey}
+		var want []string
+		if mapped {
+			acc.Credentials = map[string]any{"model_mapping": map[string]any{"public-name": "live-only"}}
+			want = []string{"public-name"}
+		}
+		h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{groupID: {acc}}})
+		for _, codex := range []bool{false, true} {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			path := "/v1/models"
+			if codex {
+				path += "?client_version=1"
+			}
+			c.Request = httptest.NewRequest(http.MethodGet, path, nil)
+			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: &service.Group{ID: groupID, Platform: service.PlatformQwen}})
+			var ids []string
+			if codex {
+				h.CodexModels(c)
+				var got codexModelsResponseForTest
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+				for _, model := range got.Models {
+					ids = append(ids, model.Slug)
+				}
+			} else {
+				h.Models(c)
+				var got gatewayModelsResponseForTest
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+				for _, model := range got.Data {
+					ids = append(ids, model.ID)
+				}
+			}
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, want, ids, "path=%s mapping=%v", path, mapped)
+		}
+	}
+}
+
 func TestGatewayModels_GeminiGroupFallsBackToGeminiModels(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

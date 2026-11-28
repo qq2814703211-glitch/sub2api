@@ -57,7 +57,9 @@
                     ? 'https://cloudcode-pa.googleapis.com'
                     : account.platform === 'grok'
                       ? 'https://api.x.ai/v1'
-                      : 'https://api.anthropic.com'
+                      : account.platform === 'qwen'
+                        ? defaultCNBaseUrl(account.platform, editAccountMode, editApiProtocol)
+                        : 'https://api.anthropic.com'
             "
           />
           <p v-if="baseUrlHint" class="input-hint">{{ baseUrlHint }}</p>
@@ -162,6 +164,7 @@
             </button>
           </div>
         </div>
+        <p v-if="account.platform === 'qwen'" class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.qwenModes.hint') }}</p>
         <!-- Account Mode Selection (CN providers) -->
         <div v-if="isCNApiKeyAccount && isCNProviderPlatform(account.platform)">
           <label class="input-label">{{ t('admin.accounts.cnProviders.accountMode.title') }}</label>
@@ -254,7 +257,7 @@
                 ? 'sk-proj-...'
                 : account.platform === 'gemini'
                   ? 'AQ.Ab...'
-                  : account.platform === 'antigravity'
+                  : account.platform === 'antigravity' || account.platform === 'qwen'
                     ? 'sk-...'
                     : account.platform === 'grok'
                       ? 'xai-...'
@@ -3652,7 +3655,7 @@ const baseUrlHint = computed(() => {
   if (!props.account) return t('admin.accounts.baseUrlHint')
   if (props.account.platform === 'openai') return t('admin.accounts.openai.baseUrlHint')
   if (props.account.platform === 'gemini') return t('admin.accounts.gemini.baseUrlHint')
-  if (props.account.platform === 'grok') return ''
+  if (props.account.platform === 'grok' || props.account.platform === 'qwen') return ''
   return t('admin.accounts.baseUrlHint')
 })
 
