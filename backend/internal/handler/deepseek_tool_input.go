@@ -128,8 +128,8 @@ func deepSeekUpload(tool, boundary string, body []byte) (in deepSeekInput, err e
 				return in, errors.New("Unexpected purpose field")
 			}
 			value, e := io.ReadAll(io.LimitReader(part, 32))
-			if e != nil || string(value) != "text_recognition" {
-				return in, errors.New("purpose must be text_recognition")
+			if e != nil || (string(value) != "text_recognition" && string(value) != "rich_layout_recognition") {
+				return in, errors.New("purpose must be text_recognition or rich_layout_recognition")
 			}
 		case "file":
 			if part.FileName() == "" {
@@ -186,6 +186,10 @@ func deepSeekUploadUnits(tool, name string, h []byte, size int64) int {
 		return 0
 	}
 	mt := http.DetectContentType(h)
+	// net/http does not sniff classic TIFF in either byte order.
+	if len(h) >= 8 && (bytes.HasPrefix(h, []byte("II\x2a\x00")) || bytes.HasPrefix(h, []byte("MM\x00\x2a"))) {
+		return 1
+	}
 	switch mt {
 	case "image/jpeg", "image/png", "image/gif", "image/bmp", "image/webp":
 		return 1

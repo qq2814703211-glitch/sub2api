@@ -1,6 +1,23 @@
 package service
 
-import "context"
+import (
+	"context"
+	"strings"
+)
+
+// Only the native adapter sets these endpoints. A public chat alias may have
+// the same name as a tool SKU, but it does not carry its native usage meter.
+func (r *OpenAIForwardResult) deepSeekToolSKU() string {
+	if r != nil {
+		if tool, ok := strings.CutPrefix(r.UpstreamEndpoint, "/v1/tools/"); ok {
+			sku := "deepseek-tools-" + tool
+			if _, known := deepSeekMeter(sku, nil); known {
+				return sku
+			}
+		}
+	}
+	return ""
+}
 
 // Tool cards use calls, pages, millions of billable characters, or hours. The
 // durable usage meter always keeps the native quantity, including on free calls.
@@ -37,6 +54,23 @@ func deepSeekToolRate(group *Group, base float64) float64 {
 	return base
 }
 
+// A wildcard cannot specify whether its price is per call, page, hour or million characters.
+func exactDeepSeekToolCard(card *ChannelModelPricing, sku string) bool {
+	if card == nil || card.BillingMode != BillingModePerRequest || !validDeepSeekToolPrice(card.PerRequestPrice) {
+		return false
+	}
+	for _, name := range card.Models {
+		if normalizeChannelPricingModelName(name) == sku {
+			return true
+		}
+	}
+	return false
+}
+
+func validDeepSeekToolPrice(price *float64) bool {
+	return price != nil && *price >= 0 && mediaFinite(*price)
+}
+
 func (s *OpenAIGatewayService) deepSeekToolCost(ctx context.Context, key *APIKey, model string, raw int, baseRate float64) (*CostBreakdown, error) {
 	var group *Group
 	if key != nil {
@@ -50,8 +84,8 @@ func (s *OpenAIGatewayService) deepSeekToolCost(ctx context.Context, key *APIKey
 	if raw < 0 || !mediaFinite(rate) || rate < 0 {
 		return nil, &TariffPriceIssue{model, "invalid tool usage or multiplier"}
 	}
-	// An existing selling card wins over a scalar, which in turn wins over the
-	// pinned exact catalog. A missing price is not the same as an explicit zero.
+	// Resolve each SKU at group card, group column, then channel scope. Fetch
+	// inherits the search overrides only after exhausting its own overrides.
 	billing := s.billingService.forRequest(ctx)
 	models := []string{model}
 	if model == "deepseek-tools-fetch" {
@@ -69,22 +103,27 @@ func (s *OpenAIGatewayService) deepSeekToolCost(ctx context.Context, key *APIKey
 	}
 	for _, sku := range models {
 		m, _ := deepSeekMeter(sku, group)
-		scope := PricingSourceGroup
-		card := matchGroupModelPricing(group, sku)
-		if card == nil && key != nil && key.GroupID != nil && s.resolver != nil {
-			scope = PricingSourceChannel
-			channels := s.resolver.channelService.forRequestPricing(ctx)
-			if channels != nil {
-				card = channels.GetChannelModelPricing(ctx, *key.GroupID, sku)
-			}
-		}
-		if card != nil && card.BillingMode == BillingModePerRequest && card.PerRequestPrice != nil {
+		cardCost := func(card *ChannelModelPricing, scope string) (*CostBreakdown, error) {
 			var basis priceBasis
 			basis.set(sku, scope, card)
 			return resolvedCost(sku, card.PerRequestPrice, m.cardDivisor, BillingModePerRequest, basis)
 		}
-		if m.groupPrice != nil {
+		if group != nil {
+			for i := range group.ModelPricing {
+				if card := &group.ModelPricing[i]; exactDeepSeekToolCard(card, sku) {
+					return cardCost(card, PricingSourceGroup)
+				}
+			}
+		}
+		if validDeepSeekToolPrice(m.groupPrice) {
 			return resolvedCost(sku, m.groupPrice, m.groupDivisor, BillingModePerRequest, priceBasis{Model: sku, Scope: PricingSourceGroup})
+		}
+		if key != nil && key.GroupID != nil && s.resolver != nil {
+			if channels := s.resolver.channelService.forRequestPricing(ctx); channels != nil {
+				if card := channels.GetChannelModelPricing(ctx, *key.GroupID, sku); exactDeepSeekToolCard(card, sku) {
+					return cardCost(card, PricingSourceChannel)
+				}
+			}
 		}
 	}
 	for _, sku := range models {
@@ -129,11 +168,11 @@ func deepSeekAccountStatsCost(ctx context.Context, cs *ChannelService, bs *Billi
 		if !matchAccountStatsRule(&rule, accountID, groupID) {
 			continue
 		}
-		p := findPricingForModel(rule.Pricing, platform, sku)
-		if p == nil {
-			continue
-		}
-		if p.BillingMode == BillingModePerRequest && p.PerRequestPrice != nil {
+		for i := range rule.Pricing {
+			p := &rule.Pricing[i]
+			if !isPlatformMatch(platform, p.Platform) || !exactDeepSeekToolCard(p, sku) {
+				continue
+			}
 			r := ResolvedPricing{Mode: p.BillingMode, catalogUnitPrice: p.PerRequestPrice}
 			c, err := r.catalogUnitCost(raw/meter.cardDivisor, 1)
 			if err != nil {

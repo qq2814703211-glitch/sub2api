@@ -1,9 +1,11 @@
 package service
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -47,7 +50,8 @@ func TestForwardDeepSeekToolNoCharge(t *testing.T) {
 		{"fractional pages", "ocr", 200, "application/json", `{"page_count":1.5}`, 200},
 		{"past int range", "ocr", 200, "application/json", `{"page_count":9223372036854775808}`, 200},
 		{"missing duration", "asr", 200, "application/json", `{"text":"recognized"}`, 200},
-		{"no transcription", "asr", 200, "application/json", `{"text":"  ","duration_ms":1000}`, 200},
+		{"missing text", "asr", 200, "application/json", `{"duration_ms":1000}`, 200},
+		{"null text", "asr", 200, "application/json", `{"text":null,"duration_ms":1000}`, 200},
 		{"negative duration", "asr", 200, "application/json", `{"text":"hi","duration_ms":-1}`, 200},
 		{"invalid duration", "asr", 200, "application/json", `{"text":"hi","duration_ms":"800"}`, 200},
 		{"no audio", "tts", 200, "audio/mpeg", "", 200},
@@ -182,8 +186,7 @@ func TestForwardDeepSeekToolOCRDeadlineAndAccountTransport(t *testing.T) {
 		maxTimeout := 180 * time.Second
 		if short {
 			var cancel context.CancelFunc
-			maxTimeout = time.Second
-			ctx, cancel = context.WithTimeout(ctx, maxTimeout)
+			ctx, cancel = context.WithTimeout(ctx, time.Second)
 			defer cancel()
 		}
 		svc := &OpenAIGatewayService{httpUpstream: deepSeekToolHTTP{roundTrip: func(r *http.Request, p string, id int64, concurrency int) (*http.Response, error) {
@@ -220,52 +223,173 @@ func TestForwardDeepSeekToolInterruptedAudio(t *testing.T) {
 	require.Nil(t, got)
 }
 
-func TestForwardDeepSeekToolCanceledStreamIsNotSettled(t *testing.T) {
-	for _, tool := range []string{"ocr", "tts"} {
-		t.Run(tool, func(t *testing.T) {
-			started := make(chan struct{})
-			closed := make(chan struct{})
-			svc, a := deepSeekToolService(t, func(w http.ResponseWriter, r *http.Request) {
-				_, _ = io.Copy(io.Discard, r.Body)
-				if tool == "ocr" {
-					w.Header().Set("Content-Type", "application/json")
-					_, _ = io.WriteString(w, "\n")
-				} else {
-					w.Header().Set("Content-Type", "audio/pcm")
-					_, _ = io.WriteString(w, "audio")
-				}
-				w.(http.Flusher).Flush()
-				close(started)
-				<-r.Context().Done()
-				close(closed)
+type deepSeekToolFailWriter struct {
+	gin.ResponseWriter
+	writes int
+}
+
+func (w *deepSeekToolFailWriter) Write([]byte) (int, error) {
+	w.writes++
+	return 0, io.ErrClosedPipe
+}
+
+func TestForwardDeepSeekToolDownstreamWriteFailure(t *testing.T) {
+	for _, tc := range []struct {
+		tool, media, reply string
+		units              int
+	}{
+		{"ocr", "application/json", "\n" + `{"page_count":3}`, 3},
+		{"ocr", "application/json", `{"page_count":4}`, 4},
+		{"asr", "application/json", `{"text":"","duration_ms":1001}`, 2},
+		{"tts", "audio/mpeg", "partial", 5},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			svc, a := deepSeekToolService(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.media)
+				_, _ = io.WriteString(w, tc.reply)
 			})
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			done := make(chan *OpenAIForwardResult, 1)
-			go func() {
-				c, _ := deepSeekToolContext()
-				res, _ := svc.ForwardDeepSeekTool(ctx, c, a, tool, []byte(`{"text":"paid"}`))
-				done <- res
-			}()
-			select {
-			case <-started:
-			case <-time.After(3 * time.Second):
-				t.Fatal("upstream never started")
+			c, _ := deepSeekToolContext()
+			w := &deepSeekToolFailWriter{ResponseWriter: c.Writer}
+			c.Writer = w
+			res, err := svc.ForwardDeepSeekTool(t.Context(), c, a, tc.tool, []byte(`{"text":"好abc"}`))
+			require.NoError(t, err)
+			require.NotNil(t, res)
+			require.True(t, res.ClientDisconnect)
+			require.Equal(t, tc.units, res.DeepSeekToolUnits)
+			require.Equal(t, 1, w.writes)
+		})
+	}
+}
+
+func TestForwardDeepSeekToolClientClosesConnection(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, first, final string
+		units                    int
+	}{
+		{"ocr confirmed", "ocr", "\n", `{"page_count":3}`, 3},
+		{"ocr incomplete", "ocr", "\n", `{"page_count":3`, 0},
+		{"asr confirmed", "asr", "", `{"duration_ms":1001,"text":""}`, 2},
+		{"asr incomplete", "asr", "", `{"duration_ms":1001,"text":""`, 0},
+		{"tts started", "tts", "audio", "", 5},
+		{"tts not started", "tts", "", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ready, clientGone, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			await := func(ch <-chan struct{}) {
+				t.Helper()
+				select {
+				case <-ch:
+				case <-time.After(3 * time.Second):
+					t.Fatal("timed out waiting for connection state")
+				}
 			}
-			cancel()
-			select {
-			case res := <-done:
-				require.Nil(t, res)
-			case <-time.After(3 * time.Second):
-				t.Fatal("forwarding did not stop")
+			svc, a := deepSeekToolService(t, func(w http.ResponseWriter, r *http.Request) {
+				defer close(stopped)
+				_, _ = io.Copy(io.Discard, r.Body)
+				if tc.tool == "tts" {
+					w.Header().Set("Content-Type", "audio/pcm")
+				}
+				if tc.first != "" {
+					_, _ = io.WriteString(w, tc.first)
+					w.(http.Flusher).Flush()
+				}
+				close(ready)
+				if tc.tool == "tts" {
+					select {
+					case <-r.Context().Done():
+					case <-time.After(3 * time.Second):
+						t.Error("provider did not observe TTS cancellation")
+					}
+					return
+				}
+				select {
+				case <-clientGone:
+				case <-time.After(3 * time.Second):
+					t.Error("gateway did not observe client disconnect")
+					return
+				}
+				_, _ = io.WriteString(w, tc.final)
+			})
+			type outcome struct {
+				result *OpenAIForwardResult
+				err    error
 			}
+			done := make(chan outcome, 1)
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				stop := context.AfterFunc(r.Context(), func() { close(clientGone) })
+				defer stop()
+				c, _ := gin.CreateTestContext(w)
+				c.Request = r
+				res, err := svc.ForwardDeepSeekTool(r.Context(), c, a, tc.tool, []byte(`{"text":"好abc"}`))
+				done <- outcome{res, err}
+			}))
+			defer gateway.Close()
+			conn, err := net.DialTimeout("tcp", gateway.Listener.Addr().String(), 3*time.Second)
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+			_, err = io.WriteString(conn, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+			require.NoError(t, err)
+			await(ready)
+			if tc.first != "" {
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				require.NoError(t, err)
+				first := make([]byte, len(tc.first))
+				_, err = io.ReadFull(resp.Body, first)
+				require.NoError(t, err)
+				require.Equal(t, tc.first, string(first))
+			}
+			require.NoError(t, conn.Close())
+			await(stopped)
 			select {
-			case <-closed:
+			case out := <-done:
+				if tc.units == 0 {
+					require.Nil(t, out.result)
+					return
+				}
+				require.NoError(t, out.err)
+				require.NotNil(t, out.result)
+				require.True(t, out.result.ClientDisconnect)
+				require.Equal(t, tc.units, out.result.DeepSeekToolUnits)
 			case <-time.After(3 * time.Second):
-				t.Fatal("upstream was not canceled")
+				t.Fatal("forward did not finish")
 			}
 		})
 	}
+}
+
+// Observe the server's actual per-operation deadline wrapper below Gin, where
+// deadlines must apply to both writes and flushes, including OCR keepalives.
+type deepSeekDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+	bounded  []bool
+}
+
+func (w *deepSeekDeadlineRecorder) SetWriteDeadline(d time.Time) error { w.deadline = d; return nil }
+func (w *deepSeekDeadlineRecorder) Write(p []byte) (int, error) {
+	w.bounded = append(w.bounded, time.Until(w.deadline) > 0)
+	return w.ResponseRecorder.Write(p)
+}
+func (w *deepSeekDeadlineRecorder) Flush() {
+	w.bounded = append(w.bounded, time.Until(w.deadline) > 0)
+	w.ResponseRecorder.Flush()
+}
+
+func TestForwardDeepSeekToolWriteAndFlushDeadlines(t *testing.T) {
+	svc, a := deepSeekToolService(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "\n"+`{"page_count":1}`)
+	})
+	rec := &deepSeekDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	pkghttputil.WithWriteTimeout(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, _ := gin.CreateTestContext(w)
+		c.Request = r
+		res, err := svc.ForwardDeepSeekTool(r.Context(), c, a, "ocr", nil)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+	}), time.Second).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
+	require.Equal(t, []bool{true, true, true}, rec.bounded)
+	require.True(t, rec.deadline.IsZero())
 }
 
 func TestForwardDeepSeekToolBoundedJSON(t *testing.T) {

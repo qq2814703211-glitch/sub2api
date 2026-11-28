@@ -7,7 +7,7 @@ export default {
   guideTitle: 'DeepSeek 工具接口',
   access: '使用入口分组为 DeepSeek 的本站密钥，在请求头中传入 Authorization: Bearer API_KEY。不需要 model 或 messages。价格见模型广场，实际扣费见使用记录。',
   price: { search: 'Search 每千次调用', fetch: 'Fetch 每千次调用', ocr: 'OCR 每千页', asr: 'ASR 每小时音频', tts: 'TTS 每百万计费字符' },
-  quantity: { search: '次', fetch: '次', ocr: '页', asr: '小时音频', tts: '百万计费字符' },
+  quantity: { search: '次', fetch: '次', ocr: '页', asr: '秒音频', tts: '计费字符' },
   guide: {
     search: '发送含 query 的 JSON。成功返回且 results 非空，计一次调用。',
     fetch: '发送含 url 的 JSON。成功返回且 content 非空，计一次调用。',

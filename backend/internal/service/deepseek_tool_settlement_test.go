@@ -3,10 +3,12 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"github.com/stretchr/testify/require"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestDeepSeekToolSettlementNativeUnits(t *testing.T) {
@@ -32,7 +34,7 @@ func TestDeepSeekToolSettlementNativeUnits(t *testing.T) {
 			g := tc.group
 			g.ID, g.Platform, g.RateMultiplier = 17, PlatformDeepseek, 2
 			model := "deepseek-tools-" + tc.tool
-			err := svc.RecordUsage(t.Context(), &OpenAIRecordUsageInput{Result: &OpenAIForwardResult{RequestID: "meter-test", Model: model, DeepSeekToolUnits: tc.raw}, APIKey: &APIKey{ID: 7, GroupID: &g.ID, Group: &g}, User: &User{ID: 1}, Account: &Account{ID: 3, Platform: PlatformDeepseek, Type: AccountTypeAPIKey}})
+			err := svc.RecordUsage(t.Context(), &OpenAIRecordUsageInput{Result: &OpenAIForwardResult{RequestID: "meter-test", Model: model, UpstreamEndpoint: "/v1/tools/" + tc.tool, DeepSeekToolUnits: tc.raw}, APIKey: &APIKey{ID: 7, GroupID: &g.ID, Group: &g}, User: &User{ID: 1}, Account: &Account{ID: 3, Platform: PlatformDeepseek, Type: AccountTypeAPIKey}})
 			require.NoError(t, err)
 			require.NotNil(t, logs.lastLog)
 			u := logs.lastLog
@@ -59,9 +61,52 @@ func TestDeepSeekToolEmptyOrFailedResultNeverDebits(t *testing.T) {
 		s := newOpenAIRecordUsageServiceWithBillingRepoForTest(logs, ledger, nil, nil, nil)
 		g := &Group{ID: 22, Platform: PlatformDeepseek, SearchPricePer1k: float64Ptr(90), RateMultiplier: 2}
 		k := &APIKey{ID: 7, Group: g, GroupID: &g.ID}
-		require.NoError(t, s.RecordUsage(t.Context(), &OpenAIRecordUsageInput{Result: &OpenAIForwardResult{RequestID: "empty", Model: "deepseek-tools-search", DeepSeekToolUnits: tc.units, UnitRequestFailed: tc.failed}, APIKey: k, User: &User{ID: 1}, Account: &Account{ID: 3, Platform: PlatformDeepseek, Type: AccountTypeAPIKey}}))
+		require.NoError(t, s.RecordUsage(t.Context(), &OpenAIRecordUsageInput{Result: &OpenAIForwardResult{RequestID: "empty", Model: "deepseek-tools-search", UpstreamEndpoint: "/v1/tools/search", DeepSeekToolUnits: tc.units, UnitRequestFailed: tc.failed}, APIKey: k, User: &User{ID: 1}, Account: &Account{ID: 3, Platform: PlatformDeepseek, Type: AccountTypeAPIKey}}))
 		require.Zero(t, ledger.calls)
 	}
+}
+
+func TestDeepSeekToolNameAsChatAlias(t *testing.T) {
+	const alias = "deepseek-tools-asr"
+	logs, ledger := &openAIRecordUsageLogRepoStub{inserted: true}, &openAIRecordUsageBillingRepoStub{}
+	s := newOpenAIRecordUsageServiceWithBillingRepoForTest(logs, ledger, nil, nil, nil)
+	g := &Group{ID: 22, Platform: PlatformOpenAI, RateMultiplier: 1}
+	cards := []ChannelModelPricing{{Platform: PlatformOpenAI, Models: []string{alias}, BillingMode: BillingModeToken, InputPrice: float64Ptr(.47e-6)}}
+	cs := &ChannelService{fixedPricingCache: populateChannelCache([]Channel{{ID: 9, Status: StatusActive, GroupIDs: []int64{g.ID}, ModelPricing: cards}}, map[int64]string{g.ID: g.Platform})}
+	s.resolver = NewModelPricingResolver(cs, s.billingService)
+	err := s.RecordUsage(t.Context(), &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{RequestID: "chat-alias", Model: alias, UpstreamEndpoint: "/v1/chat/completions", Usage: OpenAIUsage{InputTokens: 1_000_000}},
+		APIKey: &APIKey{ID: 7, GroupID: &g.ID, Group: g}, User: &User{ID: 1}, Account: &Account{ID: 3, Platform: g.Platform},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, logs.lastLog)
+	require.Equal(t, string(BillingModeToken), *logs.lastLog.BillingMode)
+	require.NotNil(t, ledger.lastCmd)
+	require.InDelta(t, .47, ledger.lastCmd.BalanceCost, 1e-12)
+}
+
+func TestDeepSeekToolNameAsOrdinaryPerRequestAccountStats(t *testing.T) {
+	const alias = "deepseek-tools-asr"
+	logs, ledger := &openAIRecordUsageLogRepoStub{inserted: true}, &openAIRecordUsageBillingRepoStub{}
+	s := newOpenAIRecordUsageServiceWithBillingRepoForTest(logs, ledger, nil, nil, nil)
+	p := NewPricingService(s.cfg, nil)
+	path := filepath.Join(t.TempDir(), "prices.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"deepseek-tools-asr":{"glory_billing_mode":"per_request","cost_per_request":0.84}}`), 0600))
+	require.NoError(t, p.loadPricingData(path))
+	s.billingService = NewBillingService(s.cfg, p)
+	g := &Group{ID: 22, Platform: PlatformDeepseek, RateMultiplier: 1, AudioSTTPricePerHour: float64Ptr(1000)}
+	rules := []AccountStatsPricingRule{{GroupIDs: []int64{g.ID}, Pricing: []ChannelModelPricing{{Models: []string{alias}, Platform: g.Platform, BillingMode: BillingModePerRequest, PerRequestPrice: float64Ptr(7)}}}}
+	s.channelService = &ChannelService{fixedPricingCache: populateChannelCache([]Channel{{ID: 9, Status: StatusActive, GroupIDs: []int64{g.ID}, AccountStatsPricingRules: rules}}, map[int64]string{g.ID: g.Platform})}
+	err := s.RecordUsage(t.Context(), &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{RequestID: "unit-chat-alias", Model: alias, UpstreamEndpoint: "/v1/chat/completions"},
+		APIKey: &APIKey{ID: 7, GroupID: &g.ID, Group: g}, User: &User{ID: 1}, Account: &Account{ID: 3, Platform: g.Platform},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, logs.lastLog)
+	require.Equal(t, float64Ptr(1), logs.lastLog.BillingUnits)
+	require.Equal(t, float64Ptr(7), logs.lastLog.AccountStatsCost)
+	require.NotNil(t, ledger.lastCmd)
+	require.InDelta(t, .84, ledger.lastCmd.BalanceCost, 1e-12)
 }
 
 func TestDeepSeekToolAccountStatsUseNativeQuantity(t *testing.T) {
@@ -71,7 +116,7 @@ func TestDeepSeekToolAccountStatsUseNativeQuantity(t *testing.T) {
 	logs, ledger := &openAIRecordUsageLogRepoStub{}, &openAIRecordUsageBillingRepoStub{}
 	s := newOpenAIRecordUsageServiceWithBillingRepoForTest(logs, ledger, nil, nil, nil)
 	s.channelService = &ChannelService{fixedPricingCache: populateChannelCache([]Channel{{ID: 9, Status: StatusActive, GroupIDs: []int64{22}, AccountStatsPricingRules: []AccountStatsPricingRule{{GroupIDs: []int64{22}, Pricing: []ChannelModelPricing{{Models: []string{model}, Platform: PlatformDeepseek, BillingMode: BillingModePerRequest, PerRequestPrice: float64Ptr(7)}}}}}}, map[int64]string{22: PlatformDeepseek})}
-	require.NoError(t, s.RecordUsage(t.Context(), &OpenAIRecordUsageInput{Result: &OpenAIForwardResult{RequestID: "stats", Model: model, DeepSeekToolUnits: 90}, APIKey: k, User: &User{ID: 1}, Account: &Account{ID: 3, Platform: PlatformDeepseek, Type: AccountTypeAPIKey}}))
+	require.NoError(t, s.RecordUsage(t.Context(), &OpenAIRecordUsageInput{Result: &OpenAIForwardResult{RequestID: "stats", Model: "display-alias", UpstreamEndpoint: "/v1/tools/asr", DeepSeekToolUnits: 90}, APIKey: k, User: &User{ID: 1}, Account: &Account{ID: 3, Platform: PlatformDeepseek, Type: AccountTypeAPIKey}}))
 	require.NotNil(t, logs.lastLog.AccountStatsCost)
 	require.InDelta(t, .175, *logs.lastLog.AccountStatsCost, 1e-12)
 }
@@ -94,7 +139,7 @@ func TestDeepSeekToolCardsAndPricePin(t *testing.T) {
 	k := &APIKey{ID: 7, Group: g, GroupID: &g.ID}
 	invoke := func(model string, units int, total float64, mode BillingMode, scope string) {
 		t.Helper()
-		err := s.RecordUsage(ctx, &OpenAIRecordUsageInput{Result: &OpenAIForwardResult{RequestID: t.Name() + model, Model: model, DeepSeekToolUnits: units}, APIKey: k, User: &User{ID: 1}, Account: &Account{ID: 3, Platform: PlatformDeepseek, Type: AccountTypeAPIKey}})
+		err := s.RecordUsage(ctx, &OpenAIRecordUsageInput{Result: &OpenAIForwardResult{RequestID: t.Name() + model, Model: model, UpstreamEndpoint: "/v1/tools/" + strings.TrimPrefix(model, "deepseek-tools-"), DeepSeekToolUnits: units}, APIKey: k, User: &User{ID: 1}, Account: &Account{ID: 3, Platform: PlatformDeepseek, Type: AccountTypeAPIKey}})
 		require.NoError(t, err)
 		u := logs.lastLog
 		require.NotNil(t, u)
@@ -118,6 +163,14 @@ func TestDeepSeekToolCardsAndPricePin(t *testing.T) {
 	cs := &ChannelService{fixedPricingCache: populateChannelCache([]Channel{{ID: 9, Status: StatusActive, GroupIDs: []int64{22}, ModelPricing: []ChannelModelPricing{{Models: []string{"deepseek-tools-tts"}, Platform: PlatformDeepseek, BillingMode: BillingModePerRequest, PerRequestPrice: float64Ptr(160)}}}}, map[int64]string{22: PlatformDeepseek})}
 	s.resolver = NewModelPricingResolver(cs, s.billingService)
 	invoke("deepseek-tools-tts", 2500, .4, BillingModePerRequest, "channel")
+	g.AudioTTSPricePerMillionChars = float64Ptr(0)
+	invoke("deepseek-tools-tts", 2500, 0, BillingModePerRequest, "group")
+	g.AudioTTSPricePerMillionChars = nil
+	g.ModelPricing[0].Models = []string{"deepseek-*"}
+	invoke("deepseek-tools-tts", 2500, .4, BillingModePerRequest, "channel")
+	cs = &ChannelService{fixedPricingCache: populateChannelCache([]Channel{{ID: 9, Status: StatusActive, GroupIDs: []int64{22}, ModelPricing: []ChannelModelPricing{{Models: []string{"deepseek-tools-*"}, Platform: PlatformDeepseek, BillingMode: BillingModePerRequest, PerRequestPrice: float64Ptr(42)}}}}, map[int64]string{22: PlatformDeepseek})}
+	s.resolver = NewModelPricingResolver(cs, s.billingService)
+	invoke("deepseek-tools-search", 3, 2.7, BillingModePerRequest, "catalog")
 }
 
 type deepSeekToolAudit struct {
@@ -132,7 +185,7 @@ func (a *deepSeekToolAudit) RecordTariffIssue(_ context.Context, in *OpsInsertEr
 func TestDeepSeekToolMissingPriceRetainsMeterWithoutDebit(t *testing.T) {
 	audit, ledger := &deepSeekToolAudit{}, &openAIRecordUsageBillingRepoStub{}
 	s := newOpenAIRecordUsageServiceWithBillingRepoForTest(audit, ledger, nil, nil, nil)
-	err := s.RecordUsage(t.Context(), &OpenAIRecordUsageInput{Result: &OpenAIForwardResult{RequestID: "missing", Model: "deepseek-tools-tts", DeepSeekToolUnits: 15}, APIKey: &APIKey{ID: 7}, User: &User{ID: 1}, Account: &Account{ID: 3, Platform: PlatformDeepseek, Type: AccountTypeAPIKey}})
+	err := s.RecordUsage(t.Context(), &OpenAIRecordUsageInput{Result: &OpenAIForwardResult{RequestID: "missing", Model: "deepseek-tools-tts", UpstreamEndpoint: "/v1/tools/tts", DeepSeekToolUnits: 15}, APIKey: &APIKey{ID: 7}, User: &User{ID: 1}, Account: &Account{ID: 3, Platform: PlatformDeepseek, Type: AccountTypeAPIKey}})
 	require.Error(t, err)
 	require.Zero(t, ledger.calls)
 	require.Zero(t, audit.calls)

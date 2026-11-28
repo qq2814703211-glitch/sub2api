@@ -20,8 +20,8 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// ForwardDeepSeekTool forwards the native body unchanged. Only a complete,
-// successful response with positive units yields a result for settlement.
+// ForwardDeepSeekTool forwards the native body unchanged. Recognition needs a
+// confirmed result; synthesis is also billable if the client leaves after audio starts.
 func (s *OpenAIGatewayService) ForwardDeepSeekTool(ctx context.Context, c *gin.Context, account *Account, tool string, body []byte) (*OpenAIForwardResult, error) {
 	if s == nil || s.httpUpstream == nil || ctx == nil || c == nil || c.Request == nil || account == nil || account.Platform != PlatformDeepseek || account.Type != AccountTypeAPIKey {
 		return nil, errors.New("deepseek tools: DeepSeek API key account and gateway required")
@@ -38,10 +38,15 @@ func (s *OpenAIGatewayService) ForwardDeepSeekTool(ctx context.Context, c *gin.C
 	default:
 		return nil, errors.New("deepseek tools: unsupported tool")
 	}
+	clientCtx := ctx
+	if tool == "ocr" || tool == "asr" {
+		ctx = context.WithoutCancel(ctx)
+	}
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
+		ctx = WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileDeepSeekMedia)
 	}
 	credential := strings.TrimSpace(account.GetCNAPIKey())
 	base, err := s.validateUpstreamBaseURL(account.GetOpenAIBaseURL())
@@ -97,6 +102,7 @@ func (s *OpenAIGatewayService) ForwardDeepSeekTool(ctx context.Context, c *gin.C
 	if result.RequestID != "" {
 		c.Header("X-Request-ID", result.RequestID)
 	}
+	downstream := deepSeekToolDownstream{ctx: clientCtx, writer: c.Writer}
 	var units int
 	if tool == "tts" && resp.StatusCode == http.StatusOK {
 		mediaType, _, parseErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
@@ -109,11 +115,11 @@ func (s *OpenAIGatewayService) ForwardDeepSeekTool(ctx context.Context, c *gin.C
 		if resp.ContentLength >= 0 {
 			c.Header("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
 		}
-		n, err := io.Copy(deepSeekToolFlushWriter{c.Writer}, resp.Body)
+		startedAudio, err := streamDeepSeekToolAudio(&downstream, resp.Body)
 		if err != nil {
 			return nil, errors.New("deepseek tools: audio stream interrupted")
 		}
-		if n > 0 {
+		if startedAudio {
 			units = deepSeekToolTTSUnits(body)
 		}
 	} else {
@@ -122,16 +128,18 @@ func (s *OpenAIGatewayService) ForwardDeepSeekTool(ctx context.Context, c *gin.C
 		var data []byte
 		if tool == "ocr" {
 			c.Header("X-Accel-Buffering", "no")
-			data, err = readDeepSeekToolOCR(c, resp.Body, min(limit, 64<<20))
+			data, err = readDeepSeekToolOCR(&downstream, resp.Body, min(limit, 64<<20))
 		} else {
 			data, err = readUpstreamResponseBodyLimited(resp.Body, limit)
 		}
 		if err != nil || !json.Valid(data) || !gjson.ParseBytes(data).IsObject() || gjson.GetBytes(data, "error").Exists() {
-			deepSeekToolError(c, http.StatusBadGateway)
+			if !downstream.gone && clientCtx.Err() == nil {
+				deepSeekToolError(c, http.StatusBadGateway)
+			}
 			return nil, nil
 		}
 		units = deepSeekToolJSONUnits(tool, data)
-		if _, err = c.Writer.Write(data); err != nil {
+		if !downstream.write(data, false) && tool != "ocr" && tool != "asr" {
 			return nil, errors.New("deepseek tools: client write failed")
 		}
 	}
@@ -139,6 +147,7 @@ func (s *OpenAIGatewayService) ForwardDeepSeekTool(ctx context.Context, c *gin.C
 		return nil, nil
 	}
 	result.DeepSeekToolUnits = units
+	result.ClientDisconnect = downstream.gone || clientCtx.Err() != nil
 	result.Duration = time.Since(started)
 	return result, nil
 }
@@ -155,7 +164,7 @@ func deepSeekToolError(c *gin.Context, status int) {
 
 // Forward only JSON whitespace eagerly. Buffer the envelope until validated so
 // an error after several keepalives never exposes private upstream diagnostics.
-func readDeepSeekToolOCR(c *gin.Context, body io.Reader, limit int64) ([]byte, error) {
+func readDeepSeekToolOCR(downstream *deepSeekToolDownstream, body io.Reader, limit int64) ([]byte, error) {
 	r := bufio.NewReader(body)
 	for {
 		if _, err := r.Peek(1); err != nil {
@@ -167,10 +176,7 @@ func readDeepSeekToolOCR(c *gin.Context, body io.Reader, limit int64) ([]byte, e
 			return nil, ErrUpstreamResponseBodyTooLarge
 		}
 		if whitespace > 0 {
-			if _, err := c.Writer.Write(chunk[:whitespace]); err != nil {
-				return nil, err
-			}
-			c.Writer.Flush()
+			downstream.write(chunk[:whitespace], true)
 			_, _ = r.Discard(whitespace)
 			limit -= int64(whitespace)
 		}
@@ -183,14 +189,47 @@ func readDeepSeekToolOCR(c *gin.Context, body io.Reader, limit int64) ([]byte, e
 	}
 }
 
-type deepSeekToolFlushWriter struct{ writer gin.ResponseWriter }
+type deepSeekToolDownstream struct {
+	ctx    context.Context
+	writer gin.ResponseWriter
+	gone   bool
+}
 
-func (w deepSeekToolFlushWriter) Write(p []byte) (int, error) {
-	n, err := w.writer.Write(p)
-	if err == nil {
-		w.writer.Flush()
+func (w *deepSeekToolDownstream) write(p []byte, flush bool) bool {
+	if !w.gone && w.ctx.Err() == nil {
+		n, err := w.writer.Write(p)
+		if n == len(p) && err == nil {
+			if flush {
+				// The server's per-operation write timeout cancels ctx on flush
+				// failure, even when Gin hides the underlying error.
+				err = http.NewResponseController(w.writer).Flush()
+			}
+			if err == nil && w.ctx.Err() == nil {
+				return true
+			}
+		}
 	}
-	return n, err
+	w.gone = true
+	return false
+}
+
+func streamDeepSeekToolAudio(w *deepSeekToolDownstream, body io.Reader) (started bool, err error) {
+	buf := make([]byte, 32<<10)
+	for {
+		n, readErr := body.Read(buf)
+		if n > 0 {
+			started = true
+			w.write(buf[:n], true)
+		}
+		// A read can return bytes and a truncation error together. Never
+		// convert a known upstream failure into a charge for those bytes.
+		if readErr != nil && readErr != io.EOF && !errors.Is(readErr, w.ctx.Err()) {
+			return false, readErr
+		}
+		if readErr != nil || w.gone || w.ctx.Err() != nil {
+			return started, nil
+		}
+	}
 }
 
 func deepSeekToolTTSUnits(body []byte) int {
@@ -240,7 +279,7 @@ func deepSeekToolJSONUnits(tool string, data []byte) int {
 	case "asr":
 		text := gjson.GetBytes(data, "text")
 		duration := gjson.GetBytes(data, "duration_ms")
-		if text.Type == gjson.String && strings.TrimSpace(text.String()) != "" && duration.Type == gjson.Number {
+		if text.Type == gjson.String && duration.Type == gjson.Number {
 			seconds := math.Ceil(duration.Float() / 1000)
 			if seconds > 0 && seconds < float64(math.MaxInt) {
 				return int(seconds)

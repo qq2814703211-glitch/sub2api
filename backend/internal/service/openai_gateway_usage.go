@@ -184,7 +184,8 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 	// Native endpoints only settle completed, measured responses. In particular,
 	// a missing meter must never enter the generic per-request fallback (one call).
-	if _, native := deepSeekMeter(result.Model, nil); native && (result.DeepSeekToolUnits <= 0 || input.CyberBlocked || !result.catalogUsage().success) {
+	toolSKU := result.deepSeekToolSKU()
+	if toolSKU != "" && (result.DeepSeekToolUnits <= 0 || input.CyberBlocked || !result.catalogUsage().success) {
 		return nil
 	}
 	if s.rateLimitService != nil && input.Account != nil && input.Account.Platform == PlatformOpenAI {
@@ -314,7 +315,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			ServiceTier: serviceTier, ReasoningEffort: optionalStringValue(result.ReasoningEffort),
 			PayloadHash: resolveUsageBillingPayloadFingerprint(ctx, input.RequestPayloadHash), QuotaPlatform: input.QuotaPlatform,
 		}
-		if result.DeepSeekToolUnits > 0 {
+		if toolSKU != "" {
 			evidence.DeepSeekToolUnits = result.DeepSeekToolUnits
 			evidence.RateMultiplier = deepSeekToolRate(apiKey.Group, baseMultiplier)
 		}
@@ -564,12 +565,16 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	// 计算账号统计定价费用（使用最终上游模型匹配自定义规则）
 	var statsErr error
 	if apiKey.GroupID != nil {
-		statsErr = applyAccountStatsCost(ctx, usageLog, s.channelService, s.billingService,
-			account.ID, *apiKey.GroupID, result.UpstreamModel, result.Model,
-			tokens, cost.TotalCost, pricingAt,
-			accountStatsLongContextPricingEnabled(longContextBillingGate) && !modelLongContextExempt, 1,
-			result.MediaUsage,
-		)
+		if toolSKU != "" {
+			usageLog.AccountStatsCost, statsErr = deepSeekAccountStatsCost(ctx, s.channelService.forRequestPricing(ctx), s.billingService.forRequest(ctx), account.ID, *apiKey.GroupID, toolSKU, float64(result.DeepSeekToolUnits), cost.TotalCost)
+		} else {
+			statsErr = applyAccountStatsCost(ctx, usageLog, s.channelService, s.billingService,
+				account.ID, *apiKey.GroupID, result.UpstreamModel, result.Model,
+				tokens, cost.TotalCost, pricingAt,
+				accountStatsLongContextPricingEnabled(longContextBillingGate) && !modelLongContextExempt, 1,
+				result.MediaUsage,
+			)
+		}
 		if statsErr != nil && ctx.Value(videoPreparedUsageKey{}) != nil {
 			return statsErr // A quote probe is not a completed request.
 		}
@@ -706,8 +711,8 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 	pricingAt time.Time,
 ) (*CostBreakdown, error) {
 	billingModel := firstUsageBillingModel(billingModels)
-	if result != nil && result.DeepSeekToolUnits > 0 {
-		return s.deepSeekToolCost(ctx, apiKey, result.Model, result.DeepSeekToolUnits, webSearchMultiplier)
+	if sku := result.deepSeekToolSKU(); sku != "" {
+		return s.deepSeekToolCost(ctx, apiKey, sku, result.DeepSeekToolUnits, webSearchMultiplier)
 	}
 	if result != nil && result.FrozenVideoQuote != nil {
 		quote := result.FrozenVideoQuote

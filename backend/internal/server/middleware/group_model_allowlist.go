@@ -31,12 +31,13 @@ import (
 func GroupModelAllowlist() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		apiKey, ok := GetAPIKeyFromContext(c)
-		if !ok || apiKey == nil || apiKey.Group == nil || (!apiKey.Group.ModelAllowlistEnabled() && apiKey.ConcurrencyLimit <= 0) {
+		if !ok || apiKey == nil || apiKey.Group == nil || c.Request == nil {
 			c.Next()
 			return
 		}
 		allowlist := apiKey.Group.ModelAllowlist
-		if c.Request == nil {
+		deferToToolRoute := apiKey.HasMultipleRoutes() && apiKey.Group.Platform == service.PlatformDeepseek && service.IsDeepSeekToolRequest(c.Request.Method, c.FullPath())
+		if !deferToToolRoute && !apiKey.Group.ModelAllowlistEnabled() && apiKey.ConcurrencyLimit <= 0 {
 			c.Next()
 			return
 		}
@@ -69,6 +70,14 @@ func GroupModelAllowlist() gin.HandlerFunc {
 			}
 		}
 
+		// Native tools do not bind their final group until after input validation.
+		// Give the selector all client model candidates; it checks every one
+		// against the same authorized DeepSeek group before reserving or forwarding.
+		if deferToToolRoute {
+			c.Request = c.Request.WithContext(service.ContextWithAPIKeyRouteModels(c.Request.Context(), models))
+			c.Next()
+			return
+		}
 		if apiKey.ConcurrencyLimit > 0 {
 			permissions := service.APIKeyQueueRequestPermissionsFromContext(c.Request.Context())
 			permissions.Models = models

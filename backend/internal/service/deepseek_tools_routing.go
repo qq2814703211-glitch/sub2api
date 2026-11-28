@@ -8,6 +8,18 @@ import (
 
 type deepSeekToolRouteKey struct{}
 
+// IsDeepSeekToolRequest identifies only the registered native tool endpoints.
+func IsDeepSeekToolRequest(method, path string) bool {
+	if method != "POST" {
+		return false
+	}
+	switch path {
+	case "/v1/tools/search", "/v1/tools/fetch", "/v1/tools/asr", "/v1/tools/ocr", "/v1/tools/tts":
+		return true
+	}
+	return false
+}
+
 func deepSeekToolRouting(ctx context.Context) bool {
 	b, _ := ctx.Value(deepSeekToolRouteKey{}).(bool)
 	return b

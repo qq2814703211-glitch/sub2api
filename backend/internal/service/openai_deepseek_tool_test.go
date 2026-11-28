@@ -48,6 +48,11 @@ func TestForwardDeepSeekToolNative(t *testing.T) {
 			}))
 			defer upstream.Close()
 			svc := &OpenAIGatewayService{httpUpstream: deepSeekToolHTTP{roundTrip: func(r *http.Request, proxy string, id int64, concurrency int) (*http.Response, error) {
+				wantProfile := HTTPUpstreamProfileDefault
+				if tc.tool == "ocr" || tc.tool == "asr" || tc.tool == "tts" {
+					wantProfile = HTTPUpstreamProfileDeepSeekMedia
+				}
+				assert.Equal(t, wantProfile, HTTPUpstreamProfileFromContext(r.Context()))
 				assert.EqualValues(t, 73, id)
 				assert.Equal(t, 3, concurrency)
 				return upstream.Client().Do(r)

@@ -7,7 +7,7 @@ export default {
   guideTitle: 'DeepSeek tool endpoints',
   access: 'Use a key from a DeepSeek entry group. Send Authorization: Bearer API_KEY to the same site. No model or messages field is needed. Check Model Plaza for rates and Usage for recorded charges.',
   price: { search: 'Search per 1,000 calls', fetch: 'Fetch per 1,000 calls', ocr: 'OCR per 1,000 pages', asr: 'ASR per audio hour', tts: 'TTS per million billable characters' },
-  quantity: { search: 'calls', fetch: 'calls', ocr: 'pages', asr: 'audio hours', tts: 'million billable characters' },
+  quantity: { search: 'calls', fetch: 'calls', ocr: 'pages', asr: 'audio seconds', tts: 'billable characters' },
   guide: {
     search: 'Send JSON with query. A successful, nonempty results array counts as one call.',
     fetch: 'Send JSON with url. A successful response with nonempty content counts as one call.',

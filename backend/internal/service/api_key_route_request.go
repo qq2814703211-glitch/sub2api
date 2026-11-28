@@ -11,6 +11,9 @@ func APIKeyRouteSelectionRequest(method, path string) bool {
 	if method != "POST" {
 		return false
 	}
+	if IsDeepSeekToolRequest(method, path) {
+		return true
+	}
 	for _, suffix := range []string{"/messages", "/responses", "/chat/completions", "/embeddings", "/images/generations", "/images/edits", "/alpha/search", "/cachedContents", "/web_search", "/x_search", "/tts", "/stt", "/custom-voices", "/systemone"} {
 		if strings.HasSuffix(path, suffix) {
 			return true

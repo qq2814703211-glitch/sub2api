@@ -579,9 +579,10 @@ function official(value: number | null | undefined): string {
 
 /** 非 token 计费的单位后缀:按图片 → “/ 张”,按次 → “/ 次”。 */
 function perUnitSuffix(m: PlazaModel, mode = billingMode(m)): string {
+  if (mode === 'per_second') return t('modelPlaza.table.perUnitSecond')
   const tool = deepseekTool(m.name)
   if (tool) return t(`modelPlaza.table.${tool.unit}`)
-  if (mode === 'per_second' || mode === BILLING_MODE_VIDEO) return t('modelPlaza.table.perUnitSecond')
+  if (mode === BILLING_MODE_VIDEO) return t('modelPlaza.table.perUnitSecond')
   return mode === 'per_image' || mode === BILLING_MODE_IMAGE
     ? t('modelPlaza.table.perUnitImage')
     : t('modelPlaza.table.perUnitRequest')
