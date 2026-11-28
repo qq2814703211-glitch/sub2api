@@ -103,6 +103,9 @@ import {
   submitSingleAgentToolResult,
 } from "./agentRuntime";
 
+// The Vite build defines the immutable URLs for this release's bundled scripts.
+declare const __STUDIO_EXT_FILES__: Readonly<Record<string, string>>;
+
 const SETTINGS_KV_KEY = "toonflow.settings";
 let settingsRevision = 1;
 let installed = false;
@@ -192,6 +195,50 @@ async function readRawBytes(body: BodyInit | null | undefined): Promise<Uint8Arr
     if (isBlobLike(file)) return new Uint8Array(await file.arrayBuffer());
   }
   return new Uint8Array();
+}
+
+async function documentExtensionResponse(url: URL, method: string, rawBody: BodyInit | null | undefined, signal?: AbortSignal): Promise<Response> {
+  const path = url.pathname;
+  if (path === "/api/ext/list") {
+    if (method !== "GET") return fail(405, "请求方法不支持");
+    return ok(await listInstalledExtensions(), "ok", { "Cache-Control": "no-store" });
+  }
+  // Installed scripts ship with the site. The browser has no upstream installer or filesystem to mutate.
+  if (path === "/api/ext/install" || path === "/api/ext/uninstall") {
+    const install = path === "/api/ext/install";
+    if (method !== (install ? "POST" : "DELETE")) return fail(405, "请求方法不支持");
+    return fail(403, install ? "请在桌面端或服务器本机安装文件扩展" : "请在桌面端或服务器本机卸载文件扩展");
+  }
+  const read = path === "/api/ext/read";
+  if (!read && path !== "/api/ext/save" && path !== "/api/ext/setEnabled") return fail(404, "文件扩展接口不存在");
+  if (method !== (read ? "GET" : "PUT")) return fail(405, "请求方法不支持");
+  const body = read ? {} : await readJsonBody(rawBody);
+  const name = read ? url.searchParams.get("name") : body?.name;
+  if (typeof name !== "string" || name.length > 96 || !/^(?:ext-)?[a-z][a-zA-Z0-9]*$/.test(name)) return fail(400, "文件扩展名称无效");
+
+  // The document host uses the full id; the market and existing KV keys use the short name.
+  const ext = (await listInstalledExtensions()).find(item => item.name === name || item.id === name);
+  if (!ext) return fail(404, "文件扩展不存在");
+  if (path === "/api/ext/save") {
+    const config = body.config;
+    if (!config || typeof config !== "object" || Array.isArray(config)) return fail(400, "文件扩展配置无效");
+    return ok(await savePluginConfig("ext", ext.name, config as Record<string, unknown>));
+  }
+  if (path === "/api/ext/setEnabled") {
+    if (typeof body.enabled !== "boolean") return fail(400, "文件扩展状态无效");
+    await setPluginEnabled("ext", ext.name, body.enabled);
+    return ok({ name, enabled: body.enabled });
+  }
+
+  if (!ext.enabled) return fail(404, "文件扩展已禁用");
+  const asset = __STUDIO_EXT_FILES__[ext.name];
+  if (!asset) return fail(404, "文件扩展不存在");
+  const script = await nativeFetch(asset, { signal, redirect: "error" });
+  const mime = script.headers.get("Content-Type")?.split(";", 1)[0]?.trim() ?? "";
+  if (!script.ok || !/^(text|application)\/(java|ecma)script$/i.test(mime)) return fail(404, "文件扩展不存在");
+  return new Response(script.body, { headers: {
+    "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-cache", "Content-Location": asset,
+  } });
 }
 
 async function routeToonflowApi(
@@ -524,17 +571,7 @@ async function routeToonflowApi(
       const saved = await savePluginConfig("node", String(body.name || ""), (body.config as Record<string, unknown>) ?? {});
       return ok(saved);
     }
-    if (path === "/api/ext/list") return ok(await listInstalledExtensions());
-    if (path === "/api/ext/save") {
-      const body = await readJsonBody(rawBody);
-      const saved = await savePluginConfig("ext", String(body.name || ""), (body.config as Record<string, unknown>) ?? {});
-      return ok(saved);
-    }
-    if (path === "/api/ext/setEnabled") {
-      const body = await readJsonBody(rawBody);
-      await setPluginEnabled("ext", String(body.name || ""), Boolean(body.enabled));
-      return ok();
-    }
+    if (path.startsWith("/api/ext/")) return await documentExtensionResponse(url, m, rawBody, signal);
     if (path === "/api/tools/get") return ok(await listInstalledTools());
     if (path === "/api/tools/renderers") return ok([]);
     if (path === "/api/tools/setEnabled") {

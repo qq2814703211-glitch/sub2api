@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import axios from "axios";
 import * as vue from "vue";
 import * as elementPlus from "element-plus";
@@ -88,7 +89,14 @@ function loadExtension(extension: InstalledExtension) {
       if (requestedRevision !== revision) throw new Error("文件扩展已更新，请重新打开");
       return new Promise<ExtDefinition>((resolve, reject) => {
         const script = document.createElement("script");
-        script.src = url.href;
+        // The local API returns the executable bytes and their immutable site asset.
+        // A script element is not intercepted by window.fetch; never point it at a virtual API.
+        const location = response.headers.get("Content-Location");
+        const asset = location && new URL(location, url);
+        if (!asset || asset.origin !== url.origin || !asset.pathname.startsWith(`${import.meta.env.BASE_URL}assets/ext/`)) {
+          throw new Error("扩展脚本地址无效");
+        }
+        script.src = asset.href;
         script.onload = () => {
           script.remove();
           try {

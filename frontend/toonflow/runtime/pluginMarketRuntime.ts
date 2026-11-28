@@ -1,10 +1,6 @@
 import { kvGet, kvSet } from "./vfs";
 import { translate } from "../upstream/packages/i18n/src/index";
-import extCanvasNodeMeta from "../upstream/packages/ext/canvasNode/src/metadata";
-import extImageMeta from "../upstream/packages/ext/image/src/metadata";
-import extMdMeta from "../upstream/packages/ext/md/src/metadata";
-import extMediaMeta from "../upstream/packages/ext/media/src/metadata";
-import extTxtMeta from "../upstream/packages/ext/txt/src/metadata";
+import { BUILTIN_EXTENSIONS } from "./builtinExtensions";
 import canvasSkillMd from "../upstream/packages/skills/canvas/SKILL.md?raw";
 import workflowSkillMd from "../upstream/packages/skills/workflow/SKILL.md?raw";
 import v118WorkflowSkillMd from "../upstream/packages/skills/v118workflow/SKILL.md?raw";
@@ -118,14 +114,6 @@ const BUILTIN_NODES: BuiltinNodeMeta[] = [
     description: "3D 白模片场预演节点：AI 搭景、角色走位、多机位运镜、天气光照与关键帧导出。",
     readme: "# 白模预演\n\n实时 3D 白模片场编辑器，支持多机位运镜与分镜导出。",
   },
-];
-
-const BUILTIN_EXTENSIONS = [
-  { name: "canvasNode", version: "1.0.0", meta: extCanvasNodeMeta },
-  { name: "image", version: "0.1.0", meta: extImageMeta },
-  { name: "md", version: "0.1.0", meta: extMdMeta },
-  { name: "media", version: "0.1.0", meta: extMediaMeta },
-  { name: "txt", version: "0.1.0", meta: extTxtMeta },
 ];
 
 export interface StoredSkill {
