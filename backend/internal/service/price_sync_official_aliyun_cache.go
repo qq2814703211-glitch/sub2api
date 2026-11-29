@@ -103,6 +103,19 @@ func aliyunCacheIDs(list string) ([]string, error) {
 	return ids, nil
 }
 
+var aliyunCacheGroupLinkRE = regexp.MustCompile(`^\[([^\[\]]+)\]\(/zh/model-studio/[^()]+\)$`)
+
+// aliyunCacheGroupLabel strips the Markdown link the industry-model groups use.
+// A linked group is one Alibaba documents as its own first-party SKU family;
+// the second return value says the group name came from such a link.
+func aliyunCacheGroupLabel(group string) (string, bool) {
+	group = strings.TrimSpace(group)
+	if match := aliyunCacheGroupLinkRE.FindStringSubmatch(group); match != nil {
+		return match[1], true
+	}
+	return group, false
+}
+
 func aliyunBeijingCacheModels(section string) (map[string]bool, error) {
 	tab, err := officialAliyunBeijingTab(section)
 	if err != nil {
@@ -111,19 +124,38 @@ func aliyunBeijingCacheModels(section string) (map[string]bool, error) {
 	models, groups := map[string]bool{}, map[string]bool{}
 	for line := range strings.SplitSeq(tab, "\n") {
 		line = strings.TrimPrefix(strings.TrimSpace(line), "- ")
-		group, list, ok := strings.Cut(line, "：")
-		if !strings.HasPrefix(group, "千问") {
+		if line == "" {
 			continue
 		}
-		if !ok || groups[group] {
-			return nil, fmt.Errorf("malformed or duplicate Beijing cache list for %s", group)
+		group, list, ok := strings.Cut(line, "：")
+		// Alibaba publishes its own SKUs under the 千问 families and, for the
+		// industry models, under Markdown-link groups (数据挖掘, 对话分析).
+		// Other vendors share the same tab under plain labels with their own
+		// cache rules, so a group name alone cannot decide ownership.
+		label, linked := aliyunCacheGroupLabel(group)
+		if !ok {
+			if strings.HasPrefix(line, "千问") {
+				return nil, fmt.Errorf("malformed Beijing cache list for %s", line)
+			}
+			continue
 		}
-		groups[group] = true
+		if !linked && !strings.HasPrefix(label, "千问") {
+			continue
+		}
+		if groups[label] {
+			return nil, fmt.Errorf("duplicate Beijing cache list for %s", label)
+		}
+		groups[label] = true
 		ids, err := aliyunCacheIDs(list)
 		if err != nil {
 			return nil, err
 		}
 		for _, id := range ids {
+			// Keep the vendor boundary at the SKU: a listed row is only this
+			// source's evidence when the model itself is Alibaba's.
+			if priceSyncV2ReservedNativeOwner(id) != "alibaba" {
+				continue
+			}
 			if models[id] {
 				return nil, fmt.Errorf("duplicate Beijing cache SKU %s", id)
 			}

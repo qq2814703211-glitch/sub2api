@@ -244,6 +244,47 @@ func TestQwenPriceSyncLedgerPostgres(t *testing.T) {
 	require.Contains(t, names.Data.Models, qwenLedgerAuto)
 	require.NotContains(t, names.Data.Models, "ledger-control")
 	t.Logf("platform=qwen models=%v", names.Data.Models)
+	t.Run("industry-cache-rows", func(t *testing.T) {
+		// 数据挖掘 advertises both an explicit 10% and an implicit 20% hit
+		// price. One cache_read field cannot bill both, so the SKU must carry a
+		// contradiction diagnostic instead of publishing the explicit rate as
+		// if it covered every cached token.
+		const sku = "qwen-doc-turbo"
+		m := autoHead.Models[sku]
+		cost, billErr := billing.CalculateCost(sku, service.UsageTokens{CacheReadTokens: 1_000_000}, 1)
+		t.Logf("%s auto=%v effective=%v issue=%q billing=%+v err=%v", sku, m.Auto != nil, m.Effective != nil, m.Issue, cost, billErr)
+		require.Nil(t, m.Auto, "the explicit-only cache rate contradicts the documented implicit discount")
+		require.Nil(t, m.Effective)
+		require.Empty(t, autoHead.Entries[sku], "a contradicted cache tariff must not stay projected")
+		require.Contains(t, m.Issue, "explicit hit 10%")
+		require.Contains(t, m.Issue, "implicit hit 20%")
+		require.Error(t, billErr, "an unverified cache tariff must fail closed")
+		for sku, want := range map[string]float64{"tongyi-xiaomi-analysis-pro": 0.2, "tongyi-xiaomi-analysis-flash": 0.04} {
+			m := autoHead.Models[sku]
+			cost, billErr := billing.CalculateCost(sku, service.UsageTokens{CacheReadTokens: 1_000_000}, 1)
+			t.Logf("%s issue=%q cost=%+v err=%v", sku, m.Issue, cost, billErr)
+			require.Empty(t, m.Issue, sku)
+			require.NotNil(t, m.Effective, sku)
+			require.NotEmpty(t, autoHead.Entries[sku], sku)
+			require.NoError(t, billErr, sku)
+			require.NotNil(t, cost, sku)
+			require.InDelta(t, want, cost.ActualCost, 1e-12, sku)
+		}
+	})
+	t.Run("industry-catalog", func(t *testing.T) {
+		// Alibaba's industry SKUs carry no qwen/qvq/qwq prefix. A verified
+		// published rate must still surface under platform=qwen, otherwise the
+		// channel price-sync dialog would silently drop them.
+		for _, sku := range []string{"gui-plus", "gui-plus-2026-02-26", "tongyi-intent-detect-v3"} {
+			require.NotNil(t, autoHead.Models[sku].Effective, sku)
+			require.Contains(t, names.Data.Models, sku, "%s is published but missing from platform=qwen", sku)
+		}
+		// Vendor boundary: other vendors in the same cache tables are not
+		// Alibaba's catalogue.
+		for _, foreign := range []string{"kimi-k2.5", "glm-5.1"} {
+			require.NotContains(t, names.Data.Models, foreign)
+		}
+	})
 	model := autoHead.Models[qwenLedgerAuto]
 	require.True(t, model.NativeCNY)
 	require.Equal(t, "auto", model.Mode)

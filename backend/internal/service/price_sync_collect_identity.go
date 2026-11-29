@@ -74,8 +74,16 @@ var priceSyncV2NativeIDs = map[string]string{
 // A price owner is not a LiteLLM platform. Infer the latter only for native
 // managed text rows without catalog metadata, never from a resale/qualified ID.
 func qwenPublishedCatalogProvider(model string, entry LiteLLMRawEntry) string {
-	if entry.CNYOfficial == nil || !*entry.CNYOfficial || strings.Contains(model, "/") ||
-		!(strings.HasPrefix(model, "qwen") || strings.HasPrefix(model, "qvq-") || strings.HasPrefix(model, "qwq-")) {
+	if entry.CNYOfficial == nil || !*entry.CNYOfficial || strings.Contains(model, "/") {
+		return ""
+	}
+	// Alibaba's own SKUs are the qwen/qvq/qwq families plus the industry models
+	// its Beijing price tables list under other names (tongyi-*, gui-plus,
+	// qwen-doc-turbo, ...). A prefix list alone silently drops those rows from
+	// the platform's catalogue; membership in the captured text catalogue is
+	// the identity check, and it stays bounded to documented Beijing SKUs.
+	if !(strings.HasPrefix(model, "qwen") || strings.HasPrefix(model, "qvq-") || strings.HasPrefix(model, "qwq-")) &&
+		!slices.Contains(officialAliyunTextModels, model) {
 		return ""
 	}
 	var source struct{ Provider, Currency string }
