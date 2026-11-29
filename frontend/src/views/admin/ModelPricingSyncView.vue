@@ -270,17 +270,29 @@
                     {{ t('admin.modelPricingSync.pricingSource.longContextBadge') }}
                   </span>
 
-                  <button
-                    v-if="row.persistedModel && config.revision !== undefined"
-                    type="button"
-                    class="btn btn-secondary btn-sm"
-                    :disabled="saving || dirty || Boolean(conflictError)"
-                    :title="dirty ? text('restoreCleanFirst') : text('restoreAuto')"
-                    :data-testid="`pricing-restore-row-${row.id}`"
-                    @click="restoreAuto(row.persistedModel)"
-                  >
-                    {{ text('restoreAuto') }}
-                  </button>
+                  <template v-if="row.persistedModel && config.revision !== undefined">
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-sm"
+                      :disabled="saving || dirty || Boolean(conflictError)"
+                      :title="dirty ? text('restoreCleanFirst') : text('restoreAuto')"
+                      :data-testid="`pricing-restore-row-${row.id}`"
+                      @click="restoreAuto(row.persistedModel)"
+                    >
+                      {{ text('restoreAuto') }}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm shrink-0 text-red-600 hover:text-red-700 dark:text-red-400"
+                      :disabled="saving || dirty || Boolean(conflictError)"
+                      :title="dirty ? text('restoreCleanFirst') : text('deleteOverride')"
+                      :aria-label="text('deleteOverride')"
+                      :data-testid="`pricing-delete-row-${row.id}`"
+                      @click="deleteOverride(row.persistedModel)"
+                    >
+                      <Icon name="trash" size="sm" />
+                    </button>
+                  </template>
                   <button
                     v-else
                     type="button"
@@ -1426,11 +1438,16 @@ async function refreshPricing() {
   else await reloadConfig()
 }
 
-function makeUpdate(current: PricingCnyOfficialConfig, manual: Record<string, PricingManualOverride>): PricingCnyOfficialUpdate {
+function makeUpdate(
+  current: PricingCnyOfficialConfig,
+  manual: Record<string, PricingManualOverride>,
+  deleted: string[] = []
+): PricingCnyOfficialUpdate {
   return {
     enabled: current.enabled,
     source_url: current.source_url || DEFAULT_CNY_SOURCE_URL,
     manual_overrides: manual,
+    ...(deleted.length > 0 ? { deleted_overrides: deleted } : {}),
     ...(current.revision !== undefined ? { revision: current.revision } : {})
   }
 }
@@ -1441,6 +1458,15 @@ async function restoreAuto(model: string) {
   delete manual[model]
   inspectedModel.value = model
   await submit(makeUpdate(config.value, manual), true)
+}
+
+async function deleteOverride(model: string) {
+  if (!config.value || config.value.revision === undefined || saving.value || dirty.value || conflictError.value) return
+  if (!window.confirm(text('deleteConfirm', { model }))) return
+  const manual = { ...config.value.manual_overrides }
+  delete manual[model]
+  inspectedModel.value = model
+  await submit(makeUpdate(config.value, manual, [model]), true)
 }
 
 async function save() {

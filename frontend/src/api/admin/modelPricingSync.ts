@@ -308,6 +308,7 @@ export interface PricingCnyOfficialUpdate {
   enabled: boolean
   source_url: string
   manual_overrides: Record<string, PricingManualOverride>
+  deleted_overrides?: string[]
   revision?: string
 }
 
@@ -400,6 +401,7 @@ export async function updateCnyOfficialConfig(
     enabled: config.enabled,
     source_url: config.source_url.trim() || DEFAULT_CNY_SOURCE_URL,
     manual_overrides: normalizeOverrides(config.manual_overrides),
+    ...(config.deleted_overrides?.length ? { deleted_overrides: config.deleted_overrides } : {}),
     ...(config.revision !== undefined ? { revision: config.revision } : {})
   }
   const { data } = await apiClient.put<unknown>('/admin/model-pricing-sync/cny-official', payload)

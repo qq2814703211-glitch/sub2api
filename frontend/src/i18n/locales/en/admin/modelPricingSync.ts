@@ -69,6 +69,8 @@ export default {
       unknownRate: 'Unknown or not applicable', unsetRate: 'Not configured', manualPinned: 'Keep manual override',
       autoRestore: 'Restore automatically when a trusted price returns', autoRestoreHint: 'Removes the override only after validation of a newly verified quote for the same model.',
       restoreAuto: 'Restore automatic price', restoreCleanFirst: 'Save or discard other drafts first.',
+      deleteOverride: 'Delete custom price',
+      deleteConfirm: 'Delete the custom price for {model}? After saving, this model will no longer have a manual price.',
       revisionConflict: 'The price revision changed. Your draft is still here. Note your edits before loading the latest revision.',
       discardAndReload: 'Discard draft and reload', discardDraft: 'Discard unsaved changes',
       sourceFailures: 'Source errors',

@@ -69,6 +69,8 @@ export default {
       unknownRate: '未知或不适用', unsetRate: '未配置', manualPinned: '保留手动覆盖',
       autoRestore: '可信价恢复后自动撤销', autoRestoreHint: '只有新核实的同模型报价通过校验后才撤销。',
       restoreAuto: '恢复自动价', restoreCleanFirst: '请先保存或撤销其他草稿。',
+      deleteOverride: '删除自定义价表',
+      deleteConfirm: '删除 {model} 的自定义价表？保存后该模型不再有手工价。',
       revisionConflict: '价格修订已变更。草稿仍保留；请记录需要的改动，再读取最新修订。',
       discardAndReload: '放弃草稿并重新读取', discardDraft: '撤销未保存改动',
       sourceFailures: '采集来源错误',

@@ -1,7 +1,7 @@
 import { defineComponent } from 'vue'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { flushPromises, mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import ModelPricingSyncView from '@/views/admin/ModelPricingSyncView.vue'
 import { apiClient } from '@/api/client'
@@ -1166,6 +1166,20 @@ describe('Pricing V2 contract', () => {
     }
   })
 
+  it('forwards an explicit deletion in the PUT body without changing the other overrides', async () => {
+    const manual = { 'another/model': { billing_mode: 'per_request' as const, per_request_price: 0 } }
+    const put = vi.spyOn(apiClient, 'put').mockResolvedValue({ data: { ...persisted, manual_overrides: manual, revision: 'r2' } })
+    try {
+      const update = { ...persisted, manual_overrides: manual, deleted_overrides: [model] }
+      await putConfig(update)
+      expect(put).toHaveBeenCalledWith('/admin/model-pricing-sync/cny-official', {
+        ...defaultConfig(), revision: 'r1', manual_overrides: manual, deleted_overrides: [model]
+      })
+    } finally {
+      put.mockRestore()
+    }
+  })
+
   it.each([
     ['per_request', 'per_request_price', '站内单位 / 次', '0'],
     ['per_second', 'per_second_price', '站内单位 / 秒', '0.375'],
@@ -1293,6 +1307,90 @@ describe('Pricing V2 contract', () => {
     expect(updateCnyOfficialConfig).toHaveBeenCalledTimes(1)
     writeFileSync(exportPath!, JSON.stringify(updateCnyOfficialConfig.mock.calls[0][0]), { mode: 0o600 })
     wrapper.unmount()
+  })
+
+  describe('deleting a saved custom price', () => {
+    beforeEach(() => { vi.spyOn(window, 'confirm').mockReturnValue(true) })
+    afterEach(() => { vi.mocked(window.confirm).mockRestore() })
+
+    it('confirms the model and submits only its explicit deletion at the current revision', async () => {
+      const keep = { 'z-keep': { billing_mode: 'per_request' as const, per_request_price: 0 } }
+      const wrapper = await mountReady({ ...persisted, manual_overrides: { ...persisted.manual_overrides, ...keep } })
+      updateCnyOfficialConfig.mockResolvedValue({ ...persisted, manual_overrides: keep, revision: 'r2', active_revision: 'r2' })
+      const id = rowSuffix(wrapper)
+      expect(wrapper.get(byId(`pricing-restore-row-${id}`)).text()).toBe('恢复自动价')
+      const button = wrapper.find(byId(`pricing-delete-row-${id}`))
+      expect(button.exists()).toBe(true)
+      expect(button.attributes('aria-label')).toBe('删除自定义价表')
+      await button.trigger('click')
+      await flushPromises()
+      expect(window.confirm).toHaveBeenCalledWith(`删除 ${model} 的自定义价表？保存后该模型不再有手工价。`)
+      expect(updateCnyOfficialConfig).toHaveBeenCalledTimes(1)
+      expect(updateCnyOfficialConfig).toHaveBeenCalledWith({ ...defaultConfig(), manual_overrides: keep, revision: 'r1', deleted_overrides: [model] })
+      expect(wrapper.findAll<HTMLInputElement>('input[data-testid^="pricing-row-model-"]').map(el => el.element.value)).toEqual(['z-keep'])
+      expect(wrapper.get(byId('pricing-revisions')).text()).toContain('r2')
+      wrapper.unmount()
+    })
+
+    it('keeps the saved row without a request when confirmation is cancelled', async () => {
+      vi.mocked(window.confirm).mockReturnValue(false)
+      const wrapper = await mountReady(persisted)
+      const id = rowSuffix(wrapper)
+      await wrapper.get(byId(`pricing-delete-row-${id}`)).trigger('click')
+      expect(window.confirm).toHaveBeenCalledTimes(1)
+      expect(updateCnyOfficialConfig).not.toHaveBeenCalled()
+      expect(wrapper.get<HTMLInputElement>(byId(`pricing-row-model-${id}`)).element.value).toBe(model)
+      wrapper.unmount()
+    })
+
+    it('disables deletion while dirty and keeps draft removal local', async () => {
+      const wrapper = await mountReady(persisted)
+      const id = rowSuffix(wrapper)
+      const button = wrapper.get<HTMLButtonElement>(byId(`pricing-delete-row-${id}`))
+      await wrapper.get(byId('pricing-add-row')).trigger('click')
+      const draft = rowSuffix(wrapper, 1)
+      expect(button.element.disabled).toBe(true)
+      expect(button.attributes('title')).toBe('请先保存或撤销其他草稿。')
+      expect(wrapper.find(byId(`pricing-remove-row-${id}`)).exists()).toBe(false)
+      expect(wrapper.find(byId(`pricing-delete-row-${draft}`)).exists()).toBe(false)
+      expect(wrapper.find(byId(`pricing-restore-row-${draft}`)).exists()).toBe(false)
+      await button.trigger('click')
+      await wrapper.get(byId(`pricing-remove-row-${draft}`)).trigger('click')
+      expect(button.element.disabled).toBe(false)
+      expect(window.confirm).not.toHaveBeenCalled()
+      expect(updateCnyOfficialConfig).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it('blocks repeat deletion while saving and shows a validation error on the saved row', async () => {
+      const message = `${model} 同时出现在 manual_overrides 和 deleted_overrides`
+      let rejectUpdate!: (reason: unknown) => void
+      updateCnyOfficialConfig.mockReturnValueOnce(new Promise((_, reject) => { rejectUpdate = reject }))
+      const wrapper = await mountReady(persisted)
+      const button = wrapper.get<HTMLButtonElement>(byId(`pricing-delete-row-${rowSuffix(wrapper)}`))
+      await button.trigger('click')
+      expect(button.element.disabled).toBe(true)
+      await button.trigger('click')
+      expect(window.confirm).toHaveBeenCalledTimes(1)
+      expect(updateCnyOfficialConfig).toHaveBeenCalledTimes(1)
+      rejectUpdate({ status: 400, message })
+      await flushPromises()
+      expect(wrapper.get(byId('pricing-save-error')).text()).toContain(message)
+      expect(wrapper.find(byId('pricing-revision-conflict')).exists()).toBe(false)
+      expect(button.element.disabled).toBe(false)
+      wrapper.unmount()
+    })
+
+    it('locks deletion when the server reports a stale revision', async () => {
+      updateCnyOfficialConfig.mockRejectedValueOnce({ status: 409, message: '价格修订已变更，请重新读取后保存' })
+      const wrapper = await mountReady(persisted)
+      const button = wrapper.get<HTMLButtonElement>(byId(`pricing-delete-row-${rowSuffix(wrapper)}`))
+      await button.trigger('click')
+      await flushPromises()
+      expect(wrapper.get(byId('pricing-revision-conflict')).text()).toContain('请重新读取后保存')
+      expect(button.element.disabled).toBe(true)
+      wrapper.unmount()
+    })
   })
 
   it('keeps manual on failed restore and removes only that model on a revisioned retry', async () => {
