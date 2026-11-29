@@ -73,15 +73,71 @@ var officialAliyunTextFamilies = []aliyunTextFamily{
 	}},
 	{"千问Long", []aliyunTextSchema{aliyunFlatTextSchema}, []string{"qwen-long"}},
 	{"Qwen3.8", []aliyunTextSchema{aliyunModeTextSchema}, []string{"qwen3.8-2.4t-a95b", "qwen3.8-27b"}},
+	{"千问VL", []aliyunTextSchema{aliyunModeTextSchema}, []string{"qwen3-vl-plus"}},
+	{"千问OCR", []aliyunTextSchema{aliyunFlatTextSchema}, []string{
+		"qwen3.5-ocr", "qwen-vl-ocr", "qwen-vl-ocr-2025-11-20", "qwen-vl-ocr-2024-10-28",
+	}},
+	{"千问Coder", []aliyunTextSchema{aliyunCoderTextSchema}, []string{
+		"qwen3-coder-flash", "qwen3-coder-flash-2025-07-28",
+	}},
+	{"千问翻译模型", []aliyunTextSchema{aliyunFlatTextSchema}, []string{
+		"qwen-mt-plus", "qwen-mt-flash", "qwen-mt-lite",
+	}},
+	{"千问数据挖掘模型", []aliyunTextSchema{aliyunFlatTextSchema}, []string{"qwen-doc-turbo"}},
+	{"千问深入研究模型", []aliyunTextSchema{aliyunFlatTextSchema}, []string{
+		"qwen-deep-research", "qwen-deep-research-2025-12-15",
+	}},
+	{"通义晓蜜对话分析模型", []aliyunTextSchema{aliyunFlatTextSchema}, []string{
+		"tongyi-xiaomi-analysis-flash", "tongyi-xiaomi-analysis-pro",
+	}},
+	{"Qwen3.6", []aliyunTextSchema{aliyunSplitOutputTextSchema}, []string{"qwen3.6-35b-a3b", "qwen3.6-27b"}},
+	{"Qwen3.5", []aliyunTextSchema{aliyunSplitOutputTextSchema}, []string{
+		"qwen3.5-397b-a17b", "qwen3.5-122b-a10b", "qwen3.5-27b", "qwen3.5-35b-a3b",
+	}},
+	{"意图理解", []aliyunTextSchema{aliyunFlatTextSchema}, []string{"tongyi-intent-detect-v3"}},
+	{"角色扮演", []aliyunTextSchema{aliyunFlatTextSchema}, []string{
+		"qwen-plus-character", "qwen-flash-character", "qwen-flash-character-2026-02-26",
+	}},
+	{"界面交互", []aliyunTextSchema{aliyunFlatTextSchema}, []string{"gui-plus", "gui-plus-2026-02-26"}},
 }
 
 const aliyunUnlisted = "expected gap: no exact Beijing tariff row for "
+
+// A Beijing text section whose table bills something the managed token tariff
+// has no field for still needs a per-SKU diagnosis; dropping the SKU silently
+// is the defect these entries exist to prevent.
+const aliyunMultimodalInputGap = "expected gap: Alibaba prices this Beijing row per input modality (it has several separate input columns); the managed token tariff has one input rate"
+const aliyunMultimodalRealtimeGap = "expected gap: Alibaba prices this Beijing realtime row per input and per output modality (several separate columns); the managed token tariff has one input and one output rate"
+const aliyunFreeTrialGap = "expected gap: Alibaba publishes this Beijing row as free-trial only (no metered CNY rate); there is nothing to bill"
+const aliyunPerCharacterGap = "expected gap: Alibaba bills this Beijing row per 10,000 characters, not per token; the managed token tariff cannot represent it"
+const aliyunInputOnlyGap = "expected gap: Alibaba publishes only an input rate for this Beijing row; a quote without an output rate would misbill output tokens"
 
 var officialAliyunGaps = map[string]string{
 	"qwen3-max":                 aliyunUnlisted + "qwen3-max; no documented same-price alias",
 	"qwen-image-3.0":            "Alibaba prices both input and output images; the single output-image mode cannot represent the complete quote",
 	"qwen-image-3.0-pro":        "Alibaba prices both input and output images and different output resolutions; the single output-image mode cannot represent the complete quote",
 	"happyoyster-1.0-adventure": "Alibaba lists mixed world-create per-request and experience per-second charges; one billing mode cannot represent the complete quote",
+
+	"qwen3.5-omni-plus":                      aliyunMultimodalInputGap,
+	"qwen3.5-omni-plus-2026-03-15":           aliyunMultimodalInputGap,
+	"qwen3.5-omni-flash":                     aliyunMultimodalInputGap,
+	"qwen3.5-omni-flash-2026-03-15":          aliyunMultimodalInputGap,
+	"qwen3-omni-flash":                       aliyunMultimodalInputGap,
+	"qwen3.8-omni-flash-realtime":            aliyunMultimodalRealtimeGap,
+	"qwen3.5-omni-plus-realtime":             aliyunMultimodalRealtimeGap,
+	"qwen3.5-omni-plus-realtime-2026-03-15":  aliyunMultimodalRealtimeGap,
+	"qwen3.5-omni-flash-realtime":            aliyunMultimodalRealtimeGap,
+	"qwen3.5-omni-flash-realtime-2026-03-15": aliyunMultimodalRealtimeGap,
+	"qwen3-omni-flash-realtime-2025-09-15":   aliyunMultimodalRealtimeGap,
+	"qwen-mt-uni":                            aliyunMultimodalInputGap,
+
+	"qwen-audio-turbo":        aliyunFreeTrialGap,
+	"qwen-audio-turbo-latest": aliyunFreeTrialGap,
+	"qwen2-audio-instruct":    aliyunFreeTrialGap,
+	"qwen-audio-chat":         aliyunFreeTrialGap,
+	"decision-model-preview":  aliyunUnlisted + "decision-model-preview; the row is limited-time free with no metered rate",
+	"decision-model":          aliyunInputOnlyGap,
+	"qwen3-tts-flash":         aliyunPerCharacterGap,
 }
 
 var officialAliyunModels = func() []string {
@@ -349,6 +405,14 @@ func officialAliyunRichTables(tab string) ([][]officialAliyunRichTableRow, error
 				if cell != nil {
 					cellText.WriteByte(' ')
 				}
+			case "blockquote":
+				// A note attached to a SKU (e.g. 通义晓蜜's cache discount) is
+				// rendered as a blockquote; keep the Markdown "> " annotation
+				// separator the other rows use, so the cell reads
+				// "<SKU> > <note>" and the SKU id stays the first token.
+				if cell != nil {
+					cellText.WriteString(" > ")
+				}
 			case "table":
 				tableDepth++
 				if tableDepth == 1 {
@@ -499,6 +563,12 @@ var (
 	aliyunFlatTextSchema = aliyunTextSchema{
 		headers: [][]string{{aliyunModelHeader, aliyunInputHeader, aliyunOutputHeader, aliyunQuotaHeader}},
 		mode:    -1, span: -1, input: 1, outputs: []int{2},
+	}
+	// 千问Coder prices tiers by request size but publishes no inference-mode
+	// column; the mode column is the only difference from aliyunModeTextSchema.
+	aliyunCoderTextSchema = aliyunTextSchema{
+		headers: [][]string{{aliyunModelHeader, aliyunSpanCountHeader, aliyunInputHeader, aliyunOutputHeader, aliyunQuotaHeader}},
+		mode:    -1, span: 1, input: 2, outputs: []int{3},
 	}
 )
 
@@ -762,12 +832,23 @@ func officialAliyunTextSchemaQuote(model string, schema aliyunTextSchema, rows [
 			return PriceSyncQuote{}, "Alibaba text SKU has missing or invalid CNY output amount"
 		}
 		if len(schema.outputs) == 2 {
-			thinking, thinkingOK := officialAliyunTextAmount(row[schema.outputs[1]].text)
-			if !thinkingOK || thinking != output {
-				// The row is complete; the managed token tariff has one output
-				// rate and cannot express the split. That is a documented gap,
-				// not a broken document.
-				return PriceSyncQuote{}, "expected gap: Alibaba text SKU has different non-thinking and thinking output prices"
+			thinkingRaw := strings.TrimSpace(row[schema.outputs[1]].text)
+			thinking, thinkingOK := officialAliyunTextAmount(thinkingRaw)
+			switch {
+			case !thinkingOK:
+				// A column we cannot read is a broken capture, not a statement
+				// about the tariff. It must never retire a published quote.
+				return PriceSyncQuote{}, "Alibaba text SKU has missing or invalid CNY thinking-mode output amount"
+			case thinking != output:
+				// Two valid, unequal amounts are a definitive first-party
+				// conflict: the managed tariff has one output rate, and the
+				// row proves the previously published single rate is wrong for
+				// at least one of the two modes. Name both amounts so the
+				// publisher can retire the stale projection instead of
+				// continuing to bill it.
+				return PriceSyncQuote{}, fmt.Sprintf(
+					"expected gap: Beijing %s non-thinking and thinking output prices differ (verified CNY/MTok: non-thinking %.12g, thinking %.12g); the managed token tariff has one output rate",
+					model, output*officialMillion, thinking*officialMillion)
 			}
 		}
 		rates := map[string]float64{"input_cost_per_token": input, "output_cost_per_token": output}

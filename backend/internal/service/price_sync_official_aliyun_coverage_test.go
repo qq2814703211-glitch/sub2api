@@ -4,65 +4,176 @@ import (
 	"context"
 	"encoding/json"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-// documentedAliyunBeijingTextSKUs reads the SKU ids straight out of the
-// captured Beijing price tables, so the denominator of a coverage assertion
-// never comes from the implementation's own model list.
+// The Beijing price document groups Alibaba-hosted text models under these
+// top-level sections; the section bodies themselves say whether the meter is
+// per token. Enumerating SKUs from the document (not from the implementation's
+// heading list) is the point: a heading the parser forgets must fail here.
+var aliyunNativeTextParents = []string{"文本生成-千问", "文本生成-千问-开源版", "行业模型"}
+
+var aliyunTokenBillingRule = regexp.MustCompile(`(?i)token[^。\n]{0,24}计费|计费[^。\n]{0,24}token`)
+
 func documentedAliyunBeijingTextSKUs(t *testing.T, doc string) map[string]string {
 	t.Helper()
-	idPattern := regexp.MustCompile(`^qwen(?:-[a-z0-9.-]+|[0-9][0-9a-zA-Z.-]*)$`)
 	found := map[string]string{}
-	for _, heading := range []string{"千问Max", "千问Plus", "千问Flash", "千问Long", "Qwen3.8"} {
-		sections := officialAliyunSections(doc)[heading]
-		require.Len(t, sections, 1, heading)
-		beijing, err := officialAliyunBeijingTab(sections[0])
+	sections := officialAliyunSections(doc)
+	for _, heading := range aliyunTokenTextSections(t, doc) {
+		require.Len(t, sections[heading], 1, heading)
+		beijing, err := officialAliyunBeijingTab(sections[heading][0])
 		require.NoError(t, err, heading)
 		tables, err := officialAliyunRichTables(beijing)
 		require.NoError(t, err, heading)
+		require.NotEmpty(t, tables, heading)
 		for _, table := range tables {
 			for _, row := range table {
-				for _, cell := range row.cells {
-					if cell.header {
-						continue
-					}
-					id, _, _ := strings.Cut(cell.text, " ")
-					if idPattern.MatchString(id) {
-						found[id] = heading
-					}
+				if len(row.cells) == 0 || row.cells[0].header {
+					continue
 				}
+				// A SKU cell reads "<id>" or "<id> > <annotation>"; the id is
+				// everything before the first space.
+				id, _, _ := strings.Cut(row.cells[0].text, " ")
+				if !aliyunDocumentSKU.MatchString(id) {
+					continue
+				}
+				require.NotContains(t, found, id, "%s is priced by two Beijing headings", id)
+				found[id] = heading
 			}
+		}
+		// 千问Omni prices one SKU in a plain Markdown table inside the tab.
+		for id := range aliyunMarkdownTokenRows(beijing) {
+			require.NotContains(t, found, id, "%s is priced by two Beijing headings", id)
+			found[id] = heading
 		}
 	}
 	return found
 }
 
-// Every SKU the Beijing text tables bill must either publish a verified quote
-// or carry an explicit per-SKU diagnostic. Silently dropping one is the defect
-// this asserts against.
+var aliyunDocumentSKU = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9._/-]*$`)
+
+// aliyunMarkdownTokenRows pulls SKU ids out of the plain pipe tables the
+// document also uses inside a Beijing tab, restricted to tables whose header
+// line carries a per-million-token rate.
+func aliyunMarkdownTokenRows(tab string) map[string]string {
+	rows := map[string]string{}
+	tokenTable := false
+	for _, line := range strings.Split(tab, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "|") {
+			tokenTable = false
+			continue
+		}
+		cells := strings.Split(strings.Trim(line, "|"), "|")
+		if len(cells) < 2 {
+			continue
+		}
+		if !tokenTable {
+			if strings.Contains(line, "每百万") && strings.Contains(line, "模型") {
+				tokenTable = true
+			}
+			continue
+		}
+		cell := strings.TrimSpace(cells[0])
+		if cell == "" || strings.HasPrefix(cell, "-") {
+			continue
+		}
+		id := strings.Trim(cell, "`")
+		if !aliyunDocumentSKU.MatchString(id) || strings.EqualFold(id, "model") {
+			continue
+		}
+		rows[id] = ""
+	}
+	return rows
+}
+
+// aliyunTokenTextSections lists the level-3 headings under the Alibaba text
+// sections whose body states a per-token billing rule. The rule text comes from
+// the document, so a new section cannot be skipped by being absent from a Go
+// list, and a section that stops being token-priced drops out on its own.
+func aliyunTokenTextSections(t *testing.T, doc string) []string {
+	t.Helper()
+	matches := officialAliyunHeading.FindAllStringSubmatchIndex(doc, -1)
+	var parent string
+	var headings []string
+	for i, m := range matches {
+		depth := strings.Count(doc[m[0]:m[2]], "#")
+		title, _, _ := strings.Cut(doc[m[2]:m[3]], " <span")
+		title = strings.TrimSpace(title)
+		end := len(doc)
+		if i+1 < len(matches) {
+			end = matches[i+1][0]
+		}
+		body := doc[m[1]:end]
+		switch depth {
+		case 2:
+			parent = title
+		case 3:
+			if slices.Contains(aliyunNativeTextParents, parent) && aliyunTokenBillingRule.MatchString(body) {
+				headings = append(headings, title)
+			}
+		}
+	}
+	require.NotEmpty(t, headings)
+	return headings
+}
+
+// Every SKU the Beijing token-priced tables bill must either publish a verified
+// quote or carry an explicit per-SKU diagnostic. Silently dropping one is the
+// defect this asserts against.
 func TestPriceSyncOfficialAliyunCoversDocumentedBeijingRows(t *testing.T) {
 	price, cache := officialFixture(t, "aliyun-current.mdx"), officialFixture(t, "aliyun-context-cache.mdx")
 	documented := documentedAliyunBeijingTextSKUs(t, string(price))
 	require.NotEmpty(t, documented)
 	quotes, problems := parseOfficialAliyun(price, cache)
 	published := 0
-	for id := range documented {
+	headings := map[string]bool{}
+	for id, heading := range documented {
+		headings[heading] = true
 		_, hasQuote := quotes[id]
-		require.True(t, hasQuote || problems[id] != "", "%s (%s): documented Beijing SKU has neither a quote nor a diagnostic", id, documented[id])
+		require.True(t, hasQuote || problems[id] != "", "%s (%s): documented Beijing SKU has neither a quote nor a diagnostic", id, heading)
 		if hasQuote {
 			published++
 		}
 	}
-	t.Logf("documented Beijing text SKUs=%d published=%d diagnosed=%d", len(documented), published, len(documented)-published)
+	t.Logf("documented Beijing token SKUs=%d headings=%d published=%d diagnosed=%d", len(documented), len(headings), published, len(documented)-published)
 	// Guard the sample itself: a table-shape regression that stops seeing rows
 	// must fail here instead of shrinking the assertion set.
-	require.GreaterOrEqual(t, len(documented), 36)
-	for _, id := range []string{"qwen-max", "qwen4-max", "qwen3.5-plus", "qwen3.6-flash", "qwen-long", "qwen-plus", "qwen-flash", "qwen-plus-2024-12-20"} {
+	require.GreaterOrEqual(t, len(documented), 80)
+	require.GreaterOrEqual(t, len(headings), 20)
+	for _, id := range []string{
+		"qwen-max", "qwen4-max", "qwen3.5-plus", "qwen3.6-flash", "qwen-long", "qwen-plus", "qwen-flash", "qwen-plus-2024-12-20",
+		// Sections the sampled five headings never covered.
+		"qwen3-coder-flash", "qwen3-coder-flash-2025-07-28",
+		"qwen-mt-plus", "qwen-mt-flash", "qwen-mt-lite",
+		"qwen-doc-turbo", "qwen-deep-research", "qwen-deep-research-2025-12-15",
+		"qwen3.6-27b", "qwen3.6-35b-a3b",
+		"qwen3.5-397b-a17b", "qwen3.5-122b-a10b", "qwen3.5-27b", "qwen3.5-35b-a3b",
+		"qwen3-vl-plus", "qwen3.5-ocr", "qwen-vl-ocr", "qwen-vl-ocr-2025-11-20", "qwen-vl-ocr-2024-10-28",
+		"tongyi-xiaomi-analysis-flash", "tongyi-xiaomi-analysis-pro", "tongyi-intent-detect-v3",
+		"qwen-plus-character", "qwen-flash-character", "qwen-flash-character-2026-02-26",
+		"gui-plus", "gui-plus-2026-02-26",
+	} {
 		require.Contains(t, documented, id)
+	}
+	// A text SKU must not acquire a quote outside the documented set, which
+	// would mean the parser invented a row the document does not price.
+	for id := range quotes {
+		if slices.Contains(officialAliyunTextModels, id) {
+			require.Contains(t, documented, id, "%s was published without a documented Beijing row", id)
+		}
+	}
+	// Every tracked SKU must be priced by the document or carry a declared gap,
+	// so a stale allowlist entry cannot hide a dropped row.
+	for _, id := range officialAliyunTextModels {
+		if _, declared := officialAliyunGaps[id]; declared {
+			continue
+		}
+		require.Contains(t, documented, id, "%s is tracked but the Beijing document does not price it", id)
 	}
 }
 
@@ -224,4 +335,75 @@ func TestPriceSyncOfficialAliyunContradictedTariffRetiresProjection(t *testing.T
 	require.NotEmpty(t, s.active.Entries["manual-kept"], "a manual override is untouched")
 	_, billErr := billing.CalculateCost(sku, usage, 1)
 	require.Error(t, billErr, "an unverified cache tariff must fail closed, not settle at the stale rate")
+}
+
+// A row whose two documented output prices are both readable and different is
+// first-party evidence that the single managed output rate is wrong. The stale
+// auto price must stop settling, while an unreadable column is only a broken
+// capture and must never be treated as a tariff change.
+func TestPriceSyncOfficialAliyunSplitOutputConflictRetiresAndCorruptionDoesNot(t *testing.T) {
+	ctx := context.Background()
+	const sku, sibling = "qwen-plus-2025-07-14", "qwen-long"
+	original := string(officialFixture(t, "aliyun-current.mdx"))
+	// Offline positive control: make both documented output columns 2 so a
+	// single-rate quote is genuinely publishable first.
+	start := strings.Index(original, "\n            "+sku+"\n")
+	require.Greater(t, start, 0)
+	end := start + strings.Index(original[start:], "</tr>")
+	require.Contains(t, original[start:end], "8元")
+	equal := original[:start] + strings.Replace(original[start:end], "            8元", "            2元", 1) + original[end:]
+	corrupt := original[:start] + strings.Replace(original[start:end], "            8元", "            损坏", 1) + original[end:]
+	require.NotEqual(t, original, equal)
+	require.NotEqual(t, original, corrupt)
+
+	f := &officialFixtureFetcher{count: map[string]int{}, bodies: map[string][]byte{
+		modelPricingSyncRegistryURL: officialFixture(t, "../price_sync_v2_models-dev.json"),
+		cnyOfficialDefaultSourceURL: officialFixture(t, "../llm-metadata-all.json"),
+		officialAliyunURL:           []byte(equal),
+		officialAliyunCacheURL:      officialFixture(t, "aliyun-context-cache.mdx"),
+	}}
+	s, billing := publishFixture(t, &publishTestStore{})
+	cfg := publishConfig(t, s)
+	cfg.Enabled = true
+	cfg.ManualOverrides["manual-kept"] = publishManual(t, `{"input":13,"output":68}`)
+	publishSet(t, s, cfg)
+	s.cfg.Collector, s.fetcher = collectPriceSyncV2, f
+	_, err := s.Sync(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, s.active.Models[sku].Effective)
+	require.NotEmpty(t, s.active.Entries[sku])
+	usage := UsageTokens{OutputTokens: 10000}
+	before, err := billing.CalculateCost(sku, usage, 1)
+	require.NoError(t, err)
+	require.InDelta(t, .02, before.OutputCost, 1e-12)
+
+	// A column we cannot read is a capture defect, not a new tariff.
+	f.bodies[officialAliyunURL] = []byte(corrupt)
+	_, err = s.Sync(ctx)
+	require.NoError(t, err)
+	m := s.active.Models[sku]
+	require.NotNil(t, m.Effective, "an unreadable column must not retire a verified projection")
+	require.NotEmpty(t, s.active.Entries[sku])
+	kept, err := billing.CalculateCost(sku, usage, 1)
+	require.NoError(t, err)
+	require.InDelta(t, .02, kept.OutputCost, 1e-12)
+	t.Logf("corrupt issue=%q auto=%v effective=%v", m.Issue, m.Auto != nil, m.Effective != nil)
+	require.NotContains(t, m.Issue, "verified CNY/MTok:", "an unreadable column is not a verified tariff change")
+
+	// Two readable, unequal amounts are a definitive contradiction.
+	f.bodies[officialAliyunURL] = []byte(original)
+	_, err = s.Sync(ctx)
+	require.NoError(t, err)
+	m = s.active.Models[sku]
+	require.Contains(t, m.Issue, "non-thinking and thinking output prices differ")
+	require.Contains(t, m.Issue, "verified CNY/MTok:")
+	require.Nil(t, m.Auto)
+	require.Nil(t, m.Effective)
+	require.Empty(t, s.active.Entries[sku], "the contradicted single-rate projection must stop billing")
+	require.NotContains(t, s.active.SourceErrors, officialAliyunURL, "a fetched contradictory document is not a source outage")
+	require.NotEmpty(t, s.active.Entries[sibling], "an unrelated verified SKU keeps billing")
+	require.NotEmpty(t, s.active.Entries["manual-kept"], "a manual override is untouched")
+	after, err := billing.CalculateCost(sku, usage, 1)
+	require.Error(t, err, "a contradicted output tariff must fail closed, not settle at the stale rate")
+	require.Nil(t, after, "a retired quote must not silently fall back to zero or USD")
 }
