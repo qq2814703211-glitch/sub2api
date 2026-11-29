@@ -103,15 +103,22 @@ func (s *ModelPricingSyncService) syncPublished(ctx context.Context) (applied in
 				// A first-party document that proves this exact SKU carries a
 				// meter the managed tariff cannot express contradicts the
 				// projection the previous revision billed from. Stop using it
-				// rather than keep settling cache hits at the stale rate.
-				if m.Mode == "auto" && m.Auto != nil && officialContradictedTariff(issue) {
-					m.Auto = nil
-					m.Effective = nil
-					m.PreserveRestoreProjection = false
-					changed = true
-					if _, projected := h.Entries[k]; projected {
-						delete(h.Entries, k)
-						applied++
+				// rather than keep settling cache hits at the stale rate. This
+				// holds for the first contradictory sync too, where no prior
+				// Auto exists: the same-named base catalog row must not bill
+				// either, so its projection is retired as well.
+				if m.Mode == "auto" && !m.External && officialContradictedTariff(issue) {
+					if _, manual := h.Settings.ManualOverrides[k]; !manual {
+						if m.Auto != nil || m.Effective != nil {
+							m.Auto = nil
+							m.Effective = nil
+							changed = true
+						}
+						m.PreserveRestoreProjection = false
+						if _, projected := h.Entries[k]; projected {
+							delete(h.Entries, k)
+							applied++
+						}
 					}
 				}
 				if m.Issue != issue {

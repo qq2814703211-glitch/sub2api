@@ -3,9 +3,12 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/stretchr/testify/require"
 )
@@ -161,4 +164,103 @@ func TestPriceSyncOfficialAliyunIndustryCacheConflictRetiresProjection(t *testin
 		require.NoError(t, err, model)
 		require.InDelta(t, want, cost.ActualCost, 1e-12, model)
 	}
+}
+
+// A same-named base catalog row must not bill after the first-party document
+// retires its projection. Before this, only the override projection was
+// removed, so pricing_service kept serving model_pricing.json's qwen-doc-turbo
+// row and a million cached tokens settled at the catalog rate (0.000071) with
+// no error. Every path that installs a catalog — first sync, a contradiction
+// after a verified publish, a fresh node replaying the revision — must drop it,
+// while a manual card, an unrelated catalog SKU and a transient source outage
+// keep their rows.
+func TestPriceSyncWithheldCatalogRowsFailClosed(t *testing.T) {
+	ctx := context.Background()
+	const sku = "qwen-doc-turbo"
+	const catalogJSON = `{"ledger-control":{"input_cost_per_token":0.003},"qwen-doc-turbo":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000081,"output_cost_per_token":0.000091,"cache_read_input_token_cost":0.000071}}`
+	newNode := func(store PriceSyncPublishStore) (*ModelPricingSyncService, *BillingService) {
+		t.Helper()
+		c := &config.Config{}
+		c.Pricing.DataDir = t.TempDir()
+		c.Pricing.OverrideFile = filepath.Join(c.Pricing.DataDir, "projection.json")
+		require.NoError(t, os.WriteFile(filepath.Join(c.Pricing.DataDir, "model_pricing.json"), []byte(catalogJSON), 0600))
+		p := NewPricingService(c, nil)
+		svc := NewModelPricingSyncService(&ModelPricingSyncConfig{OverrideFile: c.Pricing.OverrideFile, LegacyOverrideFile: filepath.Join(c.Pricing.DataDir, "v1.json"), Store: store}, p, nil, nil)
+		return svc, NewBillingService(c, p)
+	}
+	real := string(officialFixture(t, "aliyun-context-cache.mdx"))
+	explicitOnly := strings.Replace(real, "      - [数据挖掘](/zh/model-studio/data-mining-qwen-doc)：qwen-doc-turbo\n", "", 1)
+	require.NotEqual(t, real, explicitOnly)
+	f := &officialFixtureFetcher{count: map[string]int{}, bodies: map[string][]byte{
+		modelPricingSyncRegistryURL: officialFixture(t, "../price_sync_v2_models-dev.json"),
+		cnyOfficialDefaultSourceURL: officialFixture(t, "../llm-metadata-all.json"),
+		officialAliyunURL:           officialFixture(t, "aliyun-current.mdx"),
+		officialAliyunCacheURL:      []byte(real),
+	}}
+	store := &publishTestStore{}
+	s, billing := newNode(store)
+	cfg := publishConfig(t, s)
+	cfg.Enabled = true
+	cfg.ManualOverrides["manual-kept"] = publishManual(t, `{"input":13,"output":68}`)
+	publishSet(t, s, cfg)
+	s.cfg.Collector, s.fetcher = collectPriceSyncV2, f
+	_, err := s.Sync(ctx)
+	require.NoError(t, err)
+
+	// The contradiction is present from the very first sync: no prior Auto ever
+	// existed, so the base catalog row was the only billable tariff.
+	m := s.active.Models[sku]
+	require.Nil(t, m.Auto)
+	require.Nil(t, m.Effective)
+	require.Contains(t, m.Issue, "verified CNY/MTok:")
+	require.Empty(t, s.active.Entries[sku])
+	require.Nil(t, s.pricing.GetModelPricing(sku), "the contradicted base catalog row must not stay installed")
+	s.pricing.mu.RLock()
+	_, installed := s.pricing.pricingData[sku]
+	withheld := s.pricing.withheldCatalogRows[sku]
+	s.pricing.mu.RUnlock()
+	require.False(t, installed, "pricingData must not carry the contradicted SKU")
+	require.True(t, withheld, "the revision must record the withholding so rebuilds keep it out")
+	for _, usage := range []UsageTokens{
+		{CacheReadTokens: 1_000_000},
+		{InputTokens: 1_000, OutputTokens: 1_000},
+	} {
+		cost, billErr := billing.CalculateCost(sku, usage, 1)
+		require.Error(t, billErr, "billing must fail closed for %+v", usage)
+		require.Nil(t, cost)
+	}
+	require.NotEmpty(t, s.active.Entries["manual-kept"], "a manual card is untouched")
+	manualCost, err := billing.CalculateCost("manual-kept", UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000}, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 81.0, manualCost.ActualCost, 1e-9)
+	controlCost, err := billing.CalculateCost("ledger-control", UsageTokens{InputTokens: 1_000_000}, 1)
+	require.NoError(t, err, "an unrelated catalog SKU keeps billing")
+	require.InDelta(t, 3000.0, controlCost.ActualCost, 1e-9)
+
+	// A fresh node replays the same revision from the store and must reach the
+	// same verdict without refetching.
+	peer, peerBilling := newNode(store)
+	peer.cfg.Collector, peer.fetcher = collectPriceSyncV2, f
+	_, err = peer.Sync(ctx)
+	require.NoError(t, err)
+	require.Empty(t, peer.active.Entries[sku])
+	require.Nil(t, peer.pricing.GetModelPricing(sku))
+	peerCost, peerErr := peerBilling.CalculateCost(sku, UsageTokens{CacheReadTokens: 1_000_000}, 1)
+	require.Error(t, peerErr)
+	require.Nil(t, peerCost)
+
+	// A transient cache-source outage is not evidence about this SKU: the
+	// diagnostic loses the verified list prices, so the earlier published
+	// projection (none here) and a future verified quote are not vetoed.
+	// Publishing the explicit-only document again must restore a projection and
+	// put the catalog row back on equal footing with the published tariff.
+	f.bodies[officialAliyunCacheURL] = []byte(explicitOnly)
+	_, err = s.Sync(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, s.active.Entries[sku])
+	require.Empty(t, s.active.Models[sku].Issue)
+	require.NotNil(t, s.pricing.GetModelPricing(sku), "a restored verified tariff must be installed again")
+	restored, err := billing.CalculateCost(sku, UsageTokens{CacheReadTokens: 1_000_000}, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 0.06, restored.ActualCost, 1e-12)
 }

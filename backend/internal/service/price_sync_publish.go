@@ -50,6 +50,37 @@ type priceSyncRevision struct {
 	SourceErrors map[string]string          `json:"source_errors,omitempty"`
 }
 
+// priceSyncWithheldCatalogRows lists the SKUs this revision proves must not be
+// billed from a same-named base catalog row: a first-party document names the
+// SKU's verified list prices and the managed single-rate tariff cannot express
+// its meters, so Auto/Effective were retired. A row left in the independently
+// refreshed catalog (model_pricing.json / LiteLLM) would keep settling the very
+// rate the document contradicted, so installation must drop it.
+//
+// Narrow by construction: an external row, a manual card and a transient
+// "no quote this round" diagnosis are all skipped, and only a diagnostic that
+// carries verified CNY/MTok list prices (or the split-output contradiction)
+// counts as first-party evidence.
+func priceSyncWithheldCatalogRows(h *priceSyncRevision) map[string]bool {
+	if h == nil || len(h.Models) == 0 {
+		return nil
+	}
+	out := map[string]bool{}
+	for k, m := range h.Models {
+		if m == nil || m.Mode != "auto" || m.External || m.Auto != nil || m.Effective != nil {
+			continue
+		}
+		if _, manual := h.Settings.ManualOverrides[k]; manual {
+			continue
+		}
+		if !officialContradictedTariff(m.Issue) {
+			continue
+		}
+		out[k] = true
+	}
+	return out
+}
+
 func priceSyncStatus(h *priceSyncRevision) map[string]any {
 	if h == nil {
 		return map[string]any{"active_revision": "", "models": map[string]any{}}
@@ -126,6 +157,7 @@ func (s *ModelPricingSyncService) publish(ctx context.Context, mutate priceSyncM
 	defer p.buildMu.Unlock()
 	var head *priceSyncRevision
 	var ready map[string]*LiteLLMModelPricing
+	var withheld map[string]bool
 	var fp, baseHash string
 	var previous []byte
 	var existed, written bool
@@ -194,6 +226,14 @@ func (s *ModelPricingSyncService) publish(ctx context.Context, mutate priceSyncM
 		if fp != p.customPricingFilesFingerprint() {
 			return "", nil, errors.New("pricing layers changed during publish")
 		}
+		// A SKU this revision proves carries a meter the managed tariff cannot
+		// express must not fall back to a same-named base catalog row: dropping
+		// only the override projection left pricing_service's base row billing
+		// the contradicted rate. Remove it from the installed view as well.
+		withheld = priceSyncWithheldCatalogRows(head)
+		for model := range withheld {
+			delete(ready, model)
+		}
 		for model, row := range head.Models {
 			if row.Effective != nil && ready[model] == nil {
 				return "", nil, fmt.Errorf("价卡未被结算目录加载: %s", model)
@@ -224,6 +264,7 @@ func (s *ModelPricingSyncService) publish(ctx context.Context, mutate priceSyncM
 		p.catalogRevision = head.Revision
 		p.catalogBaseHash = baseHash
 		p.customFilesHash = fp
+		p.setWithheldCatalogRows(withheld, p.pricingData)
 		p.mu.Unlock()
 		// Same critical path as the map swap: before this line the process is
 		// still billing the previous revision, so it must not be reported as

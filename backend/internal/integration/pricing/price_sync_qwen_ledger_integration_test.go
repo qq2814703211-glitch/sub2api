@@ -31,15 +31,19 @@ import (
 )
 
 const (
-	qwenLedgerRoute   = "/api/v1/admin/model-pricing-sync/cny-official"
-	qwenLedgerDB      = "qwen_ledger_test"
-	qwenLedgerPort    = 55433
-	qwenLedgerAuto    = "qwen3.6-plus"
-	qwenLedgerManual  = "qwen-flash"
-	qwenLedgerPrice   = "https://help.aliyun.com/zh/model-studio/model-pricing.md?mode=pure"
-	qwenLedgerCache   = "https://help.aliyun.com/zh/model-studio/context-cache.md?mode=pure"
-	qwenLedgerCNY     = "https://raw.githubusercontent.com/basellm/llm-metadata/main/dist/api/all.json"
-	qwenLedgerCatalog = `{"ledger-control":{"input_cost_per_token":0.003}}`
+	qwenLedgerRoute  = "/api/v1/admin/model-pricing-sync/cny-official"
+	qwenLedgerDB     = "qwen_ledger_test"
+	qwenLedgerPort   = 55433
+	qwenLedgerAuto   = "qwen3.6-plus"
+	qwenLedgerManual = "qwen-flash"
+	qwenLedgerPrice  = "https://help.aliyun.com/zh/model-studio/model-pricing.md?mode=pure"
+	qwenLedgerCache  = "https://help.aliyun.com/zh/model-studio/context-cache.md?mode=pure"
+	qwenLedgerCNY    = "https://raw.githubusercontent.com/basellm/llm-metadata/main/dist/api/all.json"
+	// The base catalog carries the same-named row qwen-doc-turbo. The official
+	// document contradicts its single cache_read rate, so the published
+	// revision must keep it out of the installed catalog entirely: dropping
+	// only the override projection left this row billing.
+	qwenLedgerCatalog = `{"ledger-control":{"input_cost_per_token":0.003},"qwen-doc-turbo":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000081,"output_cost_per_token":0.000091,"cache_read_input_token_cost":0.000071}}`
 )
 
 type qwenLedgerSources struct {
@@ -259,6 +263,25 @@ func TestQwenPriceSyncLedgerPostgres(t *testing.T) {
 		require.Contains(t, m.Issue, "explicit hit 10%")
 		require.Contains(t, m.Issue, "implicit hit 20%")
 		require.Error(t, billErr, "an unverified cache tariff must fail closed")
+		// The base catalog ships the same-named row. Dropping only the
+		// override projection left it billing 0.000071/token, so the row must
+		// be gone from the installed catalog as well. The platform=qwen list is
+		// a public read of that catalog, so it must not offer the SKU either.
+		require.Contains(t, qwenLedgerCatalog, `"qwen-doc-turbo"`)
+		require.NotContains(t, names.Data.Models, sku, "a withheld catalog row must not be offered for price sync")
+		for _, usage := range []service.UsageTokens{
+			{CacheReadTokens: 1_000_000},
+			{InputTokens: 1_000, OutputTokens: 1_000},
+		} {
+			rowCost, rowErr := billing.CalculateCost(sku, usage, 1)
+			require.Error(t, rowErr, "catalog fallback must not bill %+v", usage)
+			require.Nil(t, rowCost)
+		}
+		// Unrelated catalog rows keep billing at their own rate.
+		control, controlErr := billing.CalculateCost("ledger-control", service.UsageTokens{InputTokens: 1_000_000}, 1)
+		require.NoError(t, controlErr)
+		require.NotNil(t, control)
+		require.InDelta(t, 3000.0, control.ActualCost, 1e-9)
 		for sku, want := range map[string]float64{"tongyi-xiaomi-analysis-pro": 0.2, "tongyi-xiaomi-analysis-flash": 0.04} {
 			m := autoHead.Models[sku]
 			cost, billErr := billing.CalculateCost(sku, service.UsageTokens{CacheReadTokens: 1_000_000}, 1)
@@ -351,6 +374,11 @@ func TestQwenPriceSyncLedgerPostgres(t *testing.T) {
 	peerCost, err := peerBilling.CalculateCost(qwenLedgerManual, usage, 1)
 	require.NoError(t, err)
 	require.InDelta(t, cost.ActualCost, peerCost.ActualCost, 1e-9)
+	// A node that only replays the committed revision reaches the same
+	// fail-closed verdict for the contradicted SKU without refetching.
+	peerCacheCost, peerCacheErr := peerBilling.CalculateCost("qwen-doc-turbo", service.UsageTokens{CacheReadTokens: 1_000_000}, 1)
+	require.Error(t, peerCacheErr, "a fresh node must not bill the contradicted catalog row")
+	require.Nil(t, peerCacheCost)
 	t.Logf("qwen-flash fixture cost: publisher=%g fresh-node=%g", cost.ActualCost, peerCost.ActualCost)
 
 	call(router, "unsafe restore PUT", http.MethodPut, fmt.Sprintf(`{"revision":%q,"enabled":true,"source_url":%q,"manual_overrides":{}}`, saved.Revision, saved.SourceURL), 409)

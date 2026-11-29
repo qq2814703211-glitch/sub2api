@@ -384,6 +384,11 @@ type PricingService struct {
 	// without a verified publisher head is identified by its file hashes.
 	catalogRevision string
 	catalogBaseHash string // exact bytes behind the installed view, independent of remote sync state
+	// withheldCatalogRows holds SKUs whose published revision proves the base
+	// catalog row must not be billed (see priceSyncWithheldCatalogRows). It is
+	// applied on every catalog install so a remote refresh or a fallback-layer
+	// rebuild cannot resurrect the contradicted row.
+	withheldCatalogRows map[string]bool
 
 	// 停止信号
 	stopCh chan struct{}
@@ -698,6 +703,7 @@ func (s *PricingService) reloadCustomPricingLayers() error {
 	}
 
 	s.mu.Lock()
+	data = s.dropWithheldCatalogRows(data)
 	warnDroppedLongContextLadders(s.pricingData, data)
 	s.pricingData = data
 	s.catalogRevision = ""
@@ -772,6 +778,7 @@ func (s *PricingService) downloadPricingData() error {
 
 	// 更新内存数据
 	s.mu.Lock()
+	data = s.dropWithheldCatalogRows(data)
 	warnDroppedLongContextLadders(s.pricingData, data)
 	s.pricingData = data
 	s.catalogRevision = ""
@@ -1246,6 +1253,29 @@ func (s *PricingService) mergeOverrideOnlyModels(data map[string]*LiteLLMModelPr
 	return data, nil
 }
 
+// dropWithheldCatalogRows removes SKUs whose current revision proves the base
+// catalog row must not be billed. The catalog layers below are refreshed from
+// independent sources, so a contradicted row can reappear at any rebuild; this
+// filter runs on every install and keeps settlement fail-closed until a
+// verified quote or an operator card replaces the diagnosis. Caller holds s.mu.
+func (s *PricingService) dropWithheldCatalogRows(data map[string]*LiteLLMModelPricing) map[string]*LiteLLMModelPricing {
+	if len(s.withheldCatalogRows) == 0 || len(data) == 0 {
+		return data
+	}
+	for model := range s.withheldCatalogRows {
+		delete(data, model)
+	}
+	return data
+}
+
+// setWithheldCatalogRows records the contradicted SKUs of the revision about to
+// be installed and drops their rows from the freshly built map in the same
+// critical section. Caller holds s.mu.
+func (s *PricingService) setWithheldCatalogRows(withheld map[string]bool, data map[string]*LiteLLMModelPricing) {
+	s.withheldCatalogRows = withheld
+	s.dropWithheldCatalogRows(data)
+}
+
 // buildPricingData 解析目录正文并依次叠加 fallback、override 两层，返回合并结果与
 // 叠加层文件指纹。指纹在合并读取之前采样：并发改文件只会让存下的指纹落后于实际
 // 合并的数据、不会领先，下一轮定时比对因此会再次重建。
@@ -1285,6 +1315,7 @@ func (s *PricingService) loadPricingData(filePath string) error {
 	hashStr := hex.EncodeToString(hash[:])
 
 	s.mu.Lock()
+	pricingData = s.dropWithheldCatalogRows(pricingData)
 	warnDroppedLongContextLadders(s.pricingData, pricingData)
 	s.pricingData = pricingData
 	s.catalogRevision = ""
