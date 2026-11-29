@@ -51,6 +51,11 @@ func TestChannelMonitorV2QwenErrorTaxonomyPostgres(t *testing.T) {
 			code: "model_not_found", message: modelMessage, category: "model_unsupported", upstreamStatus: 404,
 		},
 		{
+			// A competing content-policy message makes this test depend on the vendor code, not a status/text fallback.
+			name: "snake_case_auth", rawPlatform: "qwen", platform: "qwen",
+			code: "invalid_api_key", message: "content policy", category: "authentication", upstreamStatus: 401,
+		},
+		{
 			name: "throttling_429", rawPlatform: "qwen", platform: "qwen",
 			code: "Throttling", message: "Requests throttling triggered.", category: "rate_or_capacity", upstreamStatus: 429,
 		},

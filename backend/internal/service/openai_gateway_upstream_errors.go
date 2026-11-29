@@ -587,7 +587,8 @@ func qwenHTTPUpstreamErrorCode(account *Account, status int, body []byte) string
 		switch field.Str {
 		case "DataInspectionFailed", "datainspectionfailed", "data_inspection_failed",
 			"Arrearage", "arrearage", "Throttling", "throttling",
-			"InvalidApiKey", "invalidapikey", "ModelNotFound", "modelnotfound", "model_not_found":
+			"InvalidApiKey", "invalidapikey", "invalid_api_key",
+			"ModelNotFound", "modelnotfound", "model_not_found":
 			return field.Str
 		}
 	}

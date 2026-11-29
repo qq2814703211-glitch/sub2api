@@ -39,7 +39,7 @@ func ClassifyChannelMonitorV2Error(input ChannelMonitorV2ErrorInput) string {
 			return "quota_or_balance"
 		case "throttling":
 			return "rate_or_capacity"
-		case "invalidapikey":
+		case "invalidapikey", "invalid_api_key":
 			return "authentication"
 		case "modelnotfound", "model_not_found":
 			return "model_unsupported"

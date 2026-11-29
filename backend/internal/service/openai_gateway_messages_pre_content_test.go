@@ -155,7 +155,7 @@ func TestWriteAnthropicErrorAfterCommittedSSE(t *testing.T) {
 	_, err := io.WriteString(c.Writer, "event: ping\ndata: {\"type\":\"ping\"}\n\n")
 	require.NoError(t, err)
 
-	writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", "prompt is too long")
+	writeAnthropicErrorWithCode(c, http.StatusBadRequest, "invalid_request_error", "prompt is too long", "DataInspectionFailed")
 
 	body := rec.Body.String()
 	require.True(t, strings.HasSuffix(body, "event: error\ndata: {\"error\":{\"message\":\"prompt is too long\",\"type\":\"invalid_request_error\"},\"type\":\"error\"}\n\n"), "body: %q", body)

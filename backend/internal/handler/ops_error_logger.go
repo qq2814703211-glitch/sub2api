@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1167,7 +1168,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		}
 
 		// Skip logging if the error should be filtered based on settings
-		if shouldSkipOpsErrorLog(c.Request.Context(), ops, parsed.Message, string(body), c.Request.URL.Path) {
+		if shouldSkipOpsErrorLog(c, ops, parsed.Message, string(body), parsed.Code) {
 			return
 		}
 		if shouldSkipOpsClientClosed(c, ops, status) {
@@ -1473,7 +1474,7 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 	}
 
 	// 复用与 status>=400 分支相同的设置过滤（context canceled / 无可用账号等）。
-	if shouldSkipOpsErrorLog(c.Request.Context(), ops, streamErr.Message, streamErr.Message, c.Request.URL.Path) {
+	if shouldSkipOpsErrorLog(c, ops, streamErr.Message, streamErr.Message, "") {
 		return
 	}
 
@@ -2514,22 +2515,37 @@ func strconvItoa(v int) string {
 	return strconv.Itoa(v)
 }
 
+// A Qwen credential rejection uses the same code as an invalid client key.
+// Attribute it to the final upstream attempt, including in composite groups.
+func isQwenUpstreamInvalidAPIKey(c *gin.Context, code string) bool {
+	if code != opsErrInvalidAPIKey {
+		return false
+	}
+	v, _ := c.Get(service.OpsUpstreamErrorsKey)
+	events, _ := v.([]*service.OpsUpstreamErrorEvent)
+	for _, event := range slices.Backward(events) {
+		if event != nil {
+			return event.Platform == service.PlatformQwen && event.UpstreamStatusCode == http.StatusUnauthorized
+		}
+	}
+	return false
+}
+
 // shouldSkipOpsErrorLog determines if an error should be skipped from logging based on settings.
 // Returns true for errors that should be filtered according to OpsAdvancedSettings.
-func shouldSkipOpsErrorLog(ctx context.Context, ops *service.OpsService, message, body, requestPath string) bool {
+func shouldSkipOpsErrorLog(c *gin.Context, ops *service.OpsService, message, body, code string) bool {
 	if ops == nil {
 		return false
 	}
 
 	// Get advanced settings to check filter configuration
-	_ = ctx
 	settings := ops.OpsAdvancedSettingsSnapshot()
 
 	msgLower := strings.ToLower(message)
 	bodyLower := strings.ToLower(body)
 
 	// Check if count_tokens errors should be ignored
-	if settings.IgnoreCountTokensErrors && isTokenCountRequestPath(requestPath) {
+	if settings.IgnoreCountTokensErrors && isCountTokensRequest(c) {
 		return true
 	}
 
@@ -2549,7 +2565,8 @@ func shouldSkipOpsErrorLog(ctx context.Context, ops *service.OpsService, message
 
 	// Check if invalid/missing API key errors should be ignored (user misconfiguration)
 	if settings.IgnoreInvalidApiKeyErrors {
-		if strings.Contains(bodyLower, opsErrInvalidAPIKey) || strings.Contains(bodyLower, opsErrAPIKeyRequired) {
+		if strings.Contains(bodyLower, opsErrAPIKeyRequired) ||
+			(strings.Contains(bodyLower, opsErrInvalidAPIKey) && !isQwenUpstreamInvalidAPIKey(c, code)) {
 			return true
 		}
 	}

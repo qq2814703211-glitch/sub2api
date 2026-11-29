@@ -33,6 +33,28 @@ const (
 	qwenOpsAuthBody    = `{"code":"InvalidApiKey","message":"The upstream credential was rejected.","echo":"upstream-only-fixture"}`
 )
 
+func TestOpsErrorLoggerQwenInvalidAPIKeyFilter(t *testing.T) {
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	qwen := &service.OpsUpstreamErrorEvent{Platform: service.PlatformQwen, UpstreamStatusCode: 401}
+	openai := &service.OpsUpstreamErrorEvent{Platform: service.PlatformOpenAI, UpstreamStatusCode: 401}
+	for _, tc := range []struct {
+		name   string
+		events []*service.OpsUpstreamErrorEvent
+		skip   bool
+	}{
+		{"client_admission", nil, true},
+		{"final_other_provider", []*service.OpsUpstreamErrorEvent{qwen, openai}, true},
+		{"final_qwen", []*service.OpsUpstreamErrorEvent{openai, qwen}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, qwenOpsRequestPath, nil)
+			c.Set(service.OpsUpstreamErrorsKey, tc.events)
+			require.Equal(t, tc.skip, shouldSkipOpsErrorLog(c, ops, "", `{"error":{"code":"invalid_api_key"}}`, "invalid_api_key"))
+		})
+	}
+}
+
 func TestOpsErrorLoggerQwenForwardedHTTPError(t *testing.T) {
 	client, entry, event := forwardQwenOpsHTTPError(t, qwenOpsRequestPath, service.PlatformQwen, http.StatusBadRequest, qwenOpsPolicyBody, false)
 	require.Equal(t, http.StatusBadRequest, client.status)
@@ -301,8 +323,13 @@ func replayQwenOpsHTTPFailures(t *testing.T, path, platform string, logBody bool
 		}
 		failure := failures[i]
 		assert.Equal(t, http.MethodPost, r.Method)
-		assert.Equal(t, "/compatible-mode/v1/chat/completions", r.URL.Path)
-		assert.Equal(t, "Bearer "+fixtureKey(i), r.Header.Get("Authorization"))
+		if path == "/v1/messages" {
+			assert.Equal(t, "/apps/anthropic/v1/messages", r.URL.Path)
+			assert.Equal(t, fixtureKey(i), r.Header.Get("X-Api-Key"))
+		} else {
+			assert.Equal(t, "/compatible-mode/v1/chat/completions", r.URL.Path)
+			assert.Equal(t, "Bearer "+fixtureKey(i), r.Header.Get("Authorization"))
+		}
 		body, err := io.ReadAll(r.Body)
 		assert.NoError(t, err)
 		assert.Equal(t, model, gjson.GetBytes(body, "model").String())
@@ -323,10 +350,13 @@ func replayQwenOpsHTTPFailures(t *testing.T, path, platform string, logBody bool
 			ID: int64(701 + i), Name: "ops-fixture", Platform: platform, Type: service.AccountTypeAPIKey,
 			Status: service.StatusActive, Schedulable: true, Concurrency: 1, Priority: i + 1,
 			Credentials: map[string]any{
-				"api_key":       fixtureKey(i),
-				"api_protocol":  service.APIProtocolAdaptive,
-				"account_mode":  "payg_cn",
-				"api_base_urls": map[string]any{service.APIProtocolChatCompletions: upstream.URL + "/compatible-mode/v1"},
+				"api_key":      fixtureKey(i),
+				"api_protocol": service.APIProtocolAdaptive,
+				"account_mode": "payg_cn",
+				"api_base_urls": map[string]any{
+					service.APIProtocolChatCompletions: upstream.URL + "/compatible-mode/v1",
+					service.APIProtocolAnthropic:       upstream.URL + "/apps/anthropic",
+				},
 			},
 		}
 		if platform == service.PlatformOpenAI {
@@ -354,13 +384,16 @@ func replayQwenOpsHTTPFailures(t *testing.T, path, platform string, logBody bool
 		c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{ID: 17, GroupID: &group.ID, Group: group, User: &service.User{ID: 23}})
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 23})
 	})
+	router.POST("/v1/messages", h.Messages)
 	router.POST(qwenOpsRequestPath, h.ChatCompletions)
 	router.POST(qwenOpsResponses, h.Responses)
 	gatewayHTTP := httptest.NewServer(router)
 	t.Cleanup(gatewayHTTP.Close)
 
 	request := `{"model":"` + model + `","stream":false,"messages":[{"role":"user","content":"ping"}]}`
-	if path == qwenOpsResponses {
+	if path == "/v1/messages" {
+		request = `{"model":"` + model + `","max_tokens":32,"messages":[{"role":"user","content":"ping"}]}`
+	} else if path == qwenOpsResponses {
 		request = `{"model":"` + model + `","stream":false,"input":"ping"}`
 	}
 	httpClient := gatewayHTTP.Client()

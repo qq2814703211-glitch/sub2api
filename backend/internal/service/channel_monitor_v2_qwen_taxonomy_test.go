@@ -13,6 +13,7 @@ func TestChannelMonitorV2QwenErrorCodes(t *testing.T) {
 		"Arrearage":              "quota_or_balance",
 		"Throttling":             "rate_or_capacity",
 		"InvalidApiKey":          "authentication",
+		"invalid_api_key":        "authentication",
 		"ModelNotFound":          "model_unsupported",
 		"model_not_found":        "model_unsupported",
 	} {

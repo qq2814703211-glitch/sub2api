@@ -31,19 +31,29 @@ func TestChannelMonitorQwenForwardedHTTPPostgres(t *testing.T) {
 	counts := map[string]int64{}
 	var start, end time.Time
 	for _, tc := range []struct {
-		name, body, code, category string
-		status                     int
+		name, path, body, code, category string
+		status                           int
 	}{
-		{"content_camel", qwenOpsPolicyBody, "DataInspectionFailed", "content_policy", http.StatusBadRequest},
-		{"content_snake", `{"error":{"code":"data_inspection_failed","message":"Input data may contain inappropriate content."},"echo":"upstream-only-fixture"}`, "data_inspection_failed", "content_policy", http.StatusBadRequest},
-		{"model_camel", `{"error":{"code":"ModelNotFound","message":"The provided model was not found."},"echo":"upstream-only-fixture"}`, "ModelNotFound", "model_unsupported", http.StatusNotFound},
-		{"model_snake", `{"error":{"code":"model_not_found","message":"The provided model was not found."},"echo":"upstream-only-fixture"}`, "model_not_found", "model_unsupported", http.StatusNotFound},
-		{"arrearage", `{"code":"Arrearage","message":"The request was rejected.","echo":"upstream-only-fixture"}`, "Arrearage", "quota_or_balance", http.StatusBadRequest},
-		{"429", qwenOpsPolicyBody, "", "rate_or_capacity", http.StatusTooManyRequests},
-		{"529", qwenOpsPolicyBody, "", "upstream_5xx", 529},
+		{"content_camel", qwenOpsRequestPath, qwenOpsPolicyBody, "DataInspectionFailed", "content_policy", http.StatusBadRequest},
+		{"content_snake", qwenOpsRequestPath, `{"error":{"code":"data_inspection_failed","message":"Input data may contain inappropriate content."},"echo":"upstream-only-fixture"}`, "data_inspection_failed", "content_policy", http.StatusBadRequest},
+		{"model_camel", qwenOpsRequestPath, `{"error":{"code":"ModelNotFound","message":"The provided model was not found."},"echo":"upstream-only-fixture"}`, "ModelNotFound", "model_unsupported", http.StatusNotFound},
+		{"model_snake", qwenOpsRequestPath, `{"error":{"code":"model_not_found","message":"The provided model was not found."},"echo":"upstream-only-fixture"}`, "model_not_found", "model_unsupported", http.StatusNotFound},
+		{"arrearage", qwenOpsRequestPath, `{"code":"Arrearage","message":"The request was rejected.","echo":"upstream-only-fixture"}`, "Arrearage", "quota_or_balance", http.StatusBadRequest},
+		{"429", qwenOpsRequestPath, qwenOpsPolicyBody, "", "rate_or_capacity", http.StatusTooManyRequests},
+		{"529", qwenOpsRequestPath, qwenOpsPolicyBody, "", "upstream_5xx", 529},
+		{"native_messages", "/v1/messages", qwenOpsPolicyBody, "DataInspectionFailed", "content_policy", http.StatusBadRequest},
+		{"auth_camel", qwenOpsRequestPath, qwenOpsAuthBody, "InvalidApiKey", "authentication", http.StatusUnauthorized},
+		{"auth_snake", qwenOpsRequestPath, `{"error":{"type":"invalid_request_error","message":"Invalid API-key provided.","code":"invalid_api_key"},"echo":"upstream-only-fixture"}`, "invalid_api_key", "authentication", http.StatusUnauthorized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client, entry, event := forwardQwenOpsHTTPError(t, qwenOpsRequestPath, service.PlatformQwen, tc.status, tc.body, false)
+			client, entry, event := forwardQwenOpsHTTPError(t, tc.path, service.PlatformQwen, tc.status, tc.body, false)
+			if tc.path == "/v1/messages" {
+				require.Equal(t, http.StatusBadRequest, client.status)
+				require.JSONEq(t, `{"type":"error","error":{"type":"invalid_request_error","message":"Input data may contain inappropriate content.","code":"DataInspectionFailed"}}`, client.body)
+			}
+			if tc.status == http.StatusUnauthorized {
+				require.Equal(t, http.StatusBadGateway, client.status)
+			}
 			clientCode := gjson.Get(client.body, "error.code").String()
 			require.Equal(t, tc.code, clientCode)
 			if tc.code != "" {

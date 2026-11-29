@@ -272,9 +272,9 @@ const channelMonitorV2ErrorPlatformJoinsSQL = `
     END AS platform
   ) error_scope`
 
-// Match supported DashScope spellings and normalize the two underscore aliases
+// Match supported DashScope spellings and normalize underscore aliases
 // to the existing classification keys.
-const channelMonitorV2DashScopeCodeSQL = `replace(substring(lower(concat_ws(' ', current_error.upstream_error_detail, current_error.error_body, current_error.upstream_error_message, current_error.error_message)) from '"code"[[:space:]]*:[[:space:]]*"(datainspectionfailed|data_inspection_failed|arrearage|throttling|invalidapikey|modelnotfound|model_not_found)"'), '_', '')`
+const channelMonitorV2DashScopeCodeSQL = `replace(substring(lower(concat_ws(' ', current_error.upstream_error_detail, current_error.error_body, current_error.upstream_error_message, current_error.error_message)) from '"code"[[:space:]]*:[[:space:]]*"(datainspectionfailed|data_inspection_failed|arrearage|throttling|invalidapikey|invalid_api_key|modelnotfound|model_not_found)"'), '_', '')`
 
 // Bound the request_id branch to the chunk start minus 90 minutes to avoid a
 // full-history scan of ops_error_logs.
