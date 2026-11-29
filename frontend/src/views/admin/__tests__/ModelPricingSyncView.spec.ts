@@ -1313,6 +1313,20 @@ describe('Pricing V2 contract', () => {
     beforeEach(() => { vi.spyOn(window, 'confirm').mockReturnValue(true) })
     afterEach(() => { vi.mocked(window.confirm).mockRestore() })
 
+    it('keeps restore and delete in one ordered group when the saved row wraps', async () => {
+      const wrapper = await mountReady(persisted)
+      const id = rowSuffix(wrapper)
+      const header = wrapper.get(byId(`pricing-row-toggle-${id}`)).element.parentElement
+      const actions = wrapper.get(byId(`pricing-restore-row-${id}`)).element.parentElement!
+
+      expect(Array.from(actions.children, el => el.getAttribute('data-testid'))).toEqual([
+        `pricing-restore-row-${id}`,
+        `pricing-delete-row-${id}`
+      ])
+      expect(actions.parentElement).toBe(header)
+      wrapper.unmount()
+    })
+
     it('confirms the model and submits only its explicit deletion at the current revision', async () => {
       const keep = { 'z-keep': { billing_mode: 'per_request' as const, per_request_price: 0 } }
       const wrapper = await mountReady({ ...persisted, manual_overrides: { ...persisted.manual_overrides, ...keep } })
