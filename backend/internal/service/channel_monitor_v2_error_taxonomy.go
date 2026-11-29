@@ -1,8 +1,12 @@
 package service
 
-import "strings"
+import (
+	"strings"
+)
 
 type ChannelMonitorV2ErrorInput struct {
+	Platform           string
+	VendorCode         string
 	ErrorType          string
 	ErrorOwner         string
 	ErrorSource        string
@@ -26,6 +30,20 @@ func ClassifyChannelMonitorV2Error(input ChannelMonitorV2ErrorInput) string {
 	}
 	if input.StatusCode == 529 || input.UpstreamStatusCode == 529 {
 		return "upstream_5xx"
+	}
+	if input.Platform == PlatformQwen {
+		switch strings.ToLower(input.VendorCode) {
+		case "datainspectionfailed":
+			return "content_policy"
+		case "arrearage":
+			return "quota_or_balance"
+		case "throttling":
+			return "rate_or_capacity"
+		case "invalidapikey":
+			return "authentication"
+		case "modelnotfound":
+			return "model_unsupported"
+		}
 	}
 	if strings.Contains(errorType, "cyber_policy") || channelMonitorV2ContainsAny(text, "content policy", "content_policy", "safety policy", "moderation", "blocked keyword", "new_sensitive", "content_filter") {
 		return "content_policy"

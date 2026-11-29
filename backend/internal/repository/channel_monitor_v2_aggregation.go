@@ -260,6 +260,8 @@ ELSE 2147483647 END`
 
 // Error dedup lookback: request_id branch is bounded by chunk start minus 90
 // minutes so candidate_ids never forces a full-history scan of ops_error_logs.
+const channelMonitorV2DashScopeCodeSQL = `substring(lower(concat_ws(' ', current_error.upstream_error_detail, current_error.error_body, current_error.upstream_error_message, current_error.error_message)) from '"code"[[:space:]]*:[[:space:]]*"(datainspectionfailed|arrearage|throttling|invalidapikey|modelnotfound)"')`
+
 const channelMonitorV2ErrorAggregationSQL = `
 WITH dedup AS (
   WITH candidate_ids AS MATERIALIZED (
@@ -282,6 +284,7 @@ WITH dedup AS (
     COALESCE(NULLIF(TRIM(current_error.requested_model), ''), NULLIF(TRIM(current_error.model), ''), 'unknown') AS model,
     current_error.user_id, current_error.error_type, current_error.error_owner, COALESCE(current_error.status_code, 0) AS status_code,
     COALESCE(current_error.upstream_status_code, 0) AS upstream_status_code,
+    CASE WHEN lower(trim(current_error.platform)) = 'qwen' OR a.platform = 'qwen' THEN ` + channelMonitorV2DashScopeCodeSQL + ` END AS vendor_code,
     lower(CONCAT_WS(' ', current_error.error_type, current_error.error_source, current_error.error_message, current_error.upstream_error_message, current_error.upstream_error_detail, current_error.error_body)) AS text,
     (CASE WHEN jsonb_typeof(current_error.upstream_errors) = 'array' THEN jsonb_array_length(current_error.upstream_errors) > 0 ELSE FALSE END
       OR current_error.error_owner = 'provider' OR current_error.upstream_status_code IS NOT NULL) AS upstream_affected,
@@ -306,6 +309,11 @@ WITH dedup AS (
     WHEN status_code = 403 OR upstream_status_code = 403 THEN 'upstream_forbidden'
     WHEN status_code = 429 OR upstream_status_code = 429 THEN 'rate_or_capacity'
     WHEN status_code = 529 OR upstream_status_code = 529 THEN 'upstream_5xx'
+    WHEN platform = 'qwen' AND vendor_code = 'datainspectionfailed' THEN 'content_policy'
+    WHEN platform = 'qwen' AND vendor_code = 'arrearage' THEN 'quota_or_balance'
+    WHEN platform = 'qwen' AND vendor_code = 'throttling' THEN 'rate_or_capacity'
+    WHEN platform = 'qwen' AND vendor_code = 'invalidapikey' THEN 'authentication'
+    WHEN platform = 'qwen' AND vendor_code = 'modelnotfound' THEN 'model_unsupported'
     WHEN strpos(lower(error_type), 'cyber_policy') > 0 OR strpos(text, 'new_sensitive') > 0 OR strpos(text, 'content_filter') > 0 OR text LIKE ANY(ARRAY['%content policy%','%content_policy%','%safety policy%','%moderation%','%blocked keyword%']) THEN 'content_policy'
     WHEN status_code = 401 OR upstream_status_code = 401 OR text LIKE ANY(ARRAY['%unauthorized%','%invalid api key%','%invalid_api_key%','%authentication%','%api_key_disabled%']) THEN 'authentication'
     WHEN text LIKE ANY(ARRAY['%context window%','%context length%','%maximum prompt length%','%too many tokens%','%max_tokens%']) THEN 'context_limit'

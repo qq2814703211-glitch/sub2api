@@ -49,6 +49,7 @@ func measureFirstToken(ctx context.Context, provider, endpoint, apiKey, model st
 	if err := validateAPIMode(provider, requestedAPIMode); err != nil {
 		return nil, err
 	}
+	provider, endpoint = monitorProbeTarget(provider, endpoint)
 	adapter, apiMode, ok := providerAdapterFor(provider, requestedAPIMode)
 	if !ok {
 		return nil, fmt.Errorf("unsupported provider %q", provider)

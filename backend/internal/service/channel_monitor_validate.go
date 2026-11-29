@@ -23,6 +23,7 @@ var monitorProviders = map[string]struct{}{
 	MonitorProviderZhipu:       {},
 	MonitorProviderDeepseek:    {},
 	MonitorProviderMiniMax:     {},
+	MonitorProviderQwen:        {},
 }
 
 // probeCapableProviders 支持探活（probe / quota_probe）的 provider。
@@ -38,6 +39,7 @@ var probeCapableProviders = map[string]struct{}{
 	MonitorProviderZhipu:     {},
 	MonitorProviderDeepseek:  {},
 	MonitorProviderMiniMax:   {},
+	MonitorProviderQwen:      {},
 }
 
 // validateProvider 校验 provider 字符串。
