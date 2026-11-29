@@ -281,6 +281,13 @@ func (c *priceSyncV2Collector) mergeSupplements(supplement PriceSyncCollection) 
 			(strings.HasPrefix(officialAliyunGaps[model], aliyunUnlisted) && strings.HasPrefix(problem, officialAliyunURL+": no complete "))) {
 			continue
 		}
+		// A sub-source that could not be read says nothing about this SKU. Keep
+		// its diagnostic only where no other source verified a tariff.
+		if strings.HasPrefix(problem, officialUnavailablePrefix) {
+			if _, verified := c.result.Quotes[model]; verified {
+				continue
+			}
+		}
 		// First-party diagnostics supersede the aggregate for the managed SKU;
 		// unrelated upstream failures remain in SourceErrors, not here.
 		if !c.conflicts[model] {

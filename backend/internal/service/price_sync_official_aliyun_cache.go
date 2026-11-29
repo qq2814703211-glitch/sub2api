@@ -54,7 +54,12 @@ type aliyunCacheRates struct {
 	fixedHitAnchor string
 }
 
-type aliyunCachePolicy struct{ explicit, implicit aliyunCacheMode }
+type aliyunCachePolicy struct {
+	// unavailable records that the separate context-cache document could not be
+	// read. Its rules are then unknown, which is not evidence about any tariff.
+	unavailable        bool
+	explicit, implicit aliyunCacheMode
+}
 
 func aliyunCacheSection(body, title string, level int) (string, error) {
 	var start, end int
@@ -298,7 +303,11 @@ func (p aliyunCachePolicy) apply(q *PriceSyncQuote, cacheNote bool) string {
 	model := q.Model
 	for _, mode := range []aliyunCacheMode{p.explicit, p.implicit} {
 		if mode.err != nil && (mode.models == nil || mode.models[model]) {
-			return fmt.Sprintf("Beijing %s context-cache evidence: %v", model, mode.err)
+			problem := fmt.Sprintf("Beijing %s context-cache evidence: %v", model, mode.err)
+			if p.unavailable {
+				return officialUnavailablePrefix + problem
+			}
+			return problem
 		}
 	}
 	exp, imp := p.explicit.models[model], p.implicit.models[model]

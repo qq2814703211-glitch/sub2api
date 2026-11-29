@@ -100,6 +100,20 @@ func (s *ModelPricingSyncService) syncPublished(ctx context.Context) (applied in
 				if m.LegacyQuarantine != nil {
 					issue = m.Issue
 				}
+				// A first-party document that proves this exact SKU carries a
+				// meter the managed tariff cannot express contradicts the
+				// projection the previous revision billed from. Stop using it
+				// rather than keep settling cache hits at the stale rate.
+				if m.Mode == "auto" && m.Auto != nil && officialContradictedTariff(issue) {
+					m.Auto = nil
+					m.Effective = nil
+					m.PreserveRestoreProjection = false
+					changed = true
+					if _, projected := h.Entries[k]; projected {
+						delete(h.Entries, k)
+						applied++
+					}
+				}
 				if m.Issue != issue {
 					m.Issue = issue
 					changed = true

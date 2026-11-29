@@ -33,15 +33,46 @@ var officialAliyunTextModels = func() []string {
 	return models
 }()
 
-var officialAliyunTextFamilies = []struct {
+type aliyunTextSchema struct {
+	headers [][]string
+	mode    int   // column holding 模式, or -1 when the table has no such column
+	span    int   // column holding 单次请求的输入Token数/范围, or -1 for a single tariff
+	input   int   // column holding 输入单价（每百万Token）
+	outputs []int // non-thinking output column, plus the thinking column when split
+}
+
+type aliyunTextFamily struct {
 	heading string
+	schemas []aliyunTextSchema
 	models  []string
-}{
-	{"千问Max", []string{"qwen3-max", "qwen3.7-max", "qwen3.7-max-2026-06-08", "qwen3.7-max-2026-05-20", "qwen3.7-max-preview", "qwen3.7-max-2026-05-17", "qwen3.8-max", "qwen3.8-max-0902"}},
-	{"千问Plus", []string{"qwen3.7-plus", "qwen3.7-plus-2026-05-26", "qwen3.6-plus", "qwen3.6-plus-2026-04-02"}},
-	{"千问Flash", []string{"qwen3.8-flash", "qwen3.7-flash", "qwen3.7-flash-2026-07-15", "qwen-flash", "qwen-flash-2025-07-28"}},
-	{"千问Long", []string{"qwen-long"}},
-	{"Qwen3.8", []string{"qwen3.8-2.4t-a95b", "qwen3.8-27b"}},
+}
+
+// One tariff row per documented Beijing text SKU. A listed model that the
+// captured table stops publishing gets a per-SKU diagnostic, so this list is
+// the document contract, not an optimisation.
+var officialAliyunTextFamilies = []aliyunTextFamily{
+	{"千问Max", []aliyunTextSchema{aliyunModeTextSchema}, []string{
+		"qwen4-max", "qwen3.8-max", "qwen3.8-max-0902", "qwen3.7-max",
+		"qwen3.7-max-2026-06-08", "qwen3.7-max-2026-05-20",
+		"qwen3.7-max-preview", "qwen3.7-max-2026-05-17", "qwen-max",
+		// Tracked but absent from the Beijing table; officialAliyunGaps carries
+		// the per-SKU reason it cannot be published.
+		"qwen3-max",
+	}},
+	{"千问Plus", []aliyunTextSchema{aliyunSplitOutputTextSchema, aliyunArchivedTextSchema}, []string{
+		"qwen3.7-plus", "qwen3.7-plus-2026-05-26", "qwen3.6-plus", "qwen3.6-plus-2026-04-02",
+		"qwen3.5-plus", "qwen3.5-plus-2026-04-20", "qwen3.5-plus-2026-02-15",
+		"qwen-plus", "qwen-plus-latest", "qwen-plus-2025-12-01", "qwen-plus-2025-07-14",
+		"qwen-plus-2025-04-28", "qwen-plus-2025-01-25", "qwen-plus-2025-01-12",
+		"qwen-plus-2024-12-20",
+	}},
+	{"千问Flash", []aliyunTextSchema{aliyunModeTextSchema}, []string{
+		"qwen3.8-flash", "qwen3.7-flash", "qwen3.7-flash-2026-07-15",
+		"qwen3.6-flash", "qwen3.6-flash-2026-04-16", "qwen3.5-flash",
+		"qwen3.5-flash-2026-02-23", "qwen-flash", "qwen-flash-2025-07-28",
+	}},
+	{"千问Long", []aliyunTextSchema{aliyunFlatTextSchema}, []string{"qwen-long"}},
+	{"Qwen3.8", []aliyunTextSchema{aliyunModeTextSchema}, []string{"qwen3.8-2.4t-a95b", "qwen3.8-27b"}},
 }
 
 const aliyunUnlisted = "expected gap: no exact Beijing tariff row for "
@@ -170,7 +201,9 @@ func parseOfficialAliyun(body, cache []byte) (map[string]PriceSyncQuote, map[str
 	}
 	doc := string(body)
 	sections := officialAliyunSections(doc)
-	policy := aliyunCachePolicy{explicit: parseAliyunCacheMode(string(cache), "显式缓存", true), implicit: parseAliyunCacheMode(string(cache), "隐式缓存", false)}
+	// An absent cache document is a sub-source outage: the rules it would carry
+	// are unknown, which is not evidence against any SKU's tariff.
+	policy := aliyunCachePolicy{unavailable: len(cache) == 0, explicit: parseAliyunCacheMode(string(cache), "显式缓存", true), implicit: parseAliyunCacheMode(string(cache), "隐式缓存", false)}
 	for _, schema := range officialAliyunSchemas {
 		rows, err := officialAliyunSectionRows(sections[schema.heading], schema)
 		for _, model := range schema.models {
@@ -211,7 +244,14 @@ func parseOfficialAliyun(body, cache []byte) (map[string]PriceSyncQuote, map[str
 			delete(problems, model)
 		}
 		maps.Copy(quotes, familyQuotes)
-		maps.Copy(problems, familyProblems)
+		for model, problem := range familyProblems {
+			// A declared gap states exactly why this SKU has no publishable
+			// Beijing row; a generic row lookup cannot supersede it.
+			if _, declared := officialAliyunGaps[model]; declared {
+				continue
+			}
+			problems[model] = problem
+		}
 	}
 	if q, err := officialAliyunOmniQuote(doc, sections["千问Omni"], policy); err != nil {
 		problems[aliyunOmniSKU] = err.Error()
@@ -425,24 +465,48 @@ func officialAliyunExpandRichTable(table []officialAliyunRichTableRow, width int
 }
 
 const (
-	aliyunModelHeader  = "模型 ID（Model ID）"
-	aliyunInputHeader  = "输入单价（每百万Token）"
-	aliyunOutputHeader = "输出单价（每百万Token）"
-	aliyunQuotaHeader  = "免费额度[（注）](/zh/model-studio/new-free-quota#977b13081ab56) 有效期：自开通百炼/模型发布/申请通过之日起90天内（以较晚者为准）"
+	aliyunModelHeader       = "模型 ID（Model ID）"
+	aliyunModeHeader        = "模式"
+	aliyunSpanCountHeader   = "单次请求的输入Token数"
+	aliyunSpanRangeHeader   = "单次请求的输入Token范围"
+	aliyunInputHeader       = "输入单价（每百万Token）"
+	aliyunOutputHeader      = "输出单价（每百万Token）"
+	aliyunPlainOutHeader    = "非思考模式"
+	aliyunThinkingOutHeader = "思考模式（思维链+回答）"
+	aliyunQuotaHeader       = "免费额度[（注）](/zh/model-studio/new-free-quota#977b13081ab56) 有效期：自开通百炼/模型发布/申请通过之日起90天内（以较晚者为准）"
+	// 更多模型 repeats the same tariff columns as a flat table.
+	aliyunFlatSpan = "无阶梯计价"
 )
 
-func officialAliyunTextHeaders(heading string) [][]string {
-	switch heading {
-	case "千问Long":
-		return [][]string{{aliyunModelHeader, aliyunInputHeader, aliyunOutputHeader, aliyunQuotaHeader}}
-	case "千问Plus":
-		return [][]string{
-			{aliyunModelHeader, "单次请求的输入Token范围", aliyunInputHeader, aliyunOutputHeader, aliyunOutputHeader, aliyunQuotaHeader},
-			{aliyunModelHeader, "单次请求的输入Token范围", aliyunInputHeader, "非思考模式", "思考模式（思维链+回答）", aliyunQuotaHeader},
-		}
-	default:
-		return [][]string{{aliyunModelHeader, "模式", "单次请求的输入Token数", aliyunInputHeader, aliyunOutputHeader + " > 思维链+回答", aliyunQuotaHeader}}
+// Each Beijing text table shape gets its own column contract; the models of a
+// heading may be spread over several tables (tiered + 更多模型).
+var (
+	aliyunModeTextSchema = aliyunTextSchema{
+		headers: [][]string{{aliyunModelHeader, aliyunModeHeader, aliyunSpanCountHeader, aliyunInputHeader, aliyunOutputHeader, aliyunQuotaHeader}},
+		mode:    1, span: 2, input: 3, outputs: []int{4},
 	}
+	aliyunSplitOutputTextSchema = aliyunTextSchema{
+		headers: [][]string{
+			{aliyunModelHeader, aliyunSpanRangeHeader, aliyunInputHeader, aliyunOutputHeader, aliyunOutputHeader, aliyunQuotaHeader},
+			{aliyunModelHeader, aliyunSpanRangeHeader, aliyunInputHeader, aliyunPlainOutHeader, aliyunThinkingOutHeader, aliyunQuotaHeader},
+		},
+		mode: -1, span: 1, input: 2, outputs: []int{3, 4},
+	}
+	aliyunArchivedTextSchema = aliyunTextSchema{
+		headers: [][]string{{aliyunModelHeader, aliyunSpanRangeHeader, aliyunInputHeader, aliyunOutputHeader, aliyunQuotaHeader}},
+		mode:    -1, span: 1, input: 2, outputs: []int{3},
+	}
+	aliyunFlatTextSchema = aliyunTextSchema{
+		headers: [][]string{{aliyunModelHeader, aliyunInputHeader, aliyunOutputHeader, aliyunQuotaHeader}},
+		mode:    -1, span: -1, input: 1, outputs: []int{2},
+	}
+)
+
+// The document splits the thinking-chain output into a sub-column of its own
+// on some tables; that suffix describes the column, not a different tariff.
+func officialAliyunHeaderLabel(raw string) string {
+	label, _, _ := strings.Cut(raw, " > ")
+	return strings.TrimSpace(label)
 }
 
 func officialAliyunTextHeaderOK(grid [][]*officialAliyunRichCell, headers [][]string) bool {
@@ -455,7 +519,18 @@ func officialAliyunTextHeaderOK(grid [][]*officialAliyunRichCell, headers [][]st
 		}
 		for c, label := range header {
 			cell := grid[r][c]
-			if cell == nil || !cell.header || cell.text != label {
+			if cell == nil || !cell.header {
+				return false
+			}
+			// The quota column carries a doc-anchor link whose id changes
+			// between revisions; the stable contract is its leading label.
+			if c == len(header)-1 && strings.HasPrefix(label, "免费额度") {
+				if !strings.HasPrefix(cell.text, "免费额度") {
+					return false
+				}
+				continue
+			}
+			if officialAliyunHeaderLabel(cell.text) != officialAliyunHeaderLabel(label) {
 				return false
 			}
 		}
@@ -513,10 +588,7 @@ func officialAliyunTextAmount(raw string) (float64, bool) {
 	return rate, err == nil
 }
 
-func officialAliyunTextSectionQuotes(sections []string, family struct {
-	heading string
-	models  []string
-}, policy aliyunCachePolicy) (map[string]PriceSyncQuote, map[string]string) {
+func officialAliyunTextSectionQuotes(sections []string, family aliyunTextFamily, policy aliyunCachePolicy) (map[string]PriceSyncQuote, map[string]string) {
 	quotes := make(map[string]PriceSyncQuote)
 	problems := make(map[string]string)
 	setProblem := func(model, problem string) {
@@ -551,8 +623,8 @@ func officialAliyunTextSectionQuotes(sections []string, family struct {
 		}
 		return quotes, problems
 	}
-	headers := officialAliyunTextHeaders(family.heading)
 	matches := make(map[string][][]*officialAliyunRichCell)
+	matched := make(map[string]int)
 	schemaSeen := false
 	for _, table := range tables {
 		// Inspect raw identities before validation: a malformed second copy of a
@@ -566,21 +638,47 @@ func officialAliyunTextSectionQuotes(sections []string, family struct {
 				}
 			}
 		}
-		grid, err := officialAliyunExpandRichTable(table, len(headers[0]))
-		if err != nil || !officialAliyunTextHeaderOK(grid, headers) {
+		if len(candidates) == 0 {
+			// Still prove the heading publishes a recognizable tariff table, so
+			// an absent SKU is reported as unlisted rather than a broken table.
+			for _, schema := range family.schemas {
+				if grid, err := officialAliyunExpandRichTable(table, len(schema.headers[0])); err == nil && officialAliyunTextHeaderOK(grid, schema.headers) {
+					schemaSeen = true
+					break
+				}
+			}
+			continue
+		}
+		tariff := false
+		for si, schema := range family.schemas {
+			grid, err := officialAliyunExpandRichTable(table, len(schema.headers[0]))
+			if err != nil || !officialAliyunTextHeaderOK(grid, schema.headers) {
+				continue
+			}
+			tariff = true
+			for _, row := range grid[len(schema.headers):] {
+				id, _, _ := strings.Cut(row[0].text, " ")
+				if !candidates[id] {
+					continue
+				}
+				// Two tables billing the same SKU under different column
+				// contracts cannot both describe its whole tariff.
+				if prior, ok := matched[id]; ok && prior != si {
+					problems[id] = "ambiguous Beijing " + family.heading + " tariff tables"
+					continue
+				}
+				matched[id] = si
+				matches[id] = append(matches[id], row)
+			}
+			break
+		}
+		if !tariff {
 			for id := range candidates {
 				problems[id] = "malformed Beijing " + family.heading + " table columns or spans"
 			}
 			continue
 		}
 		schemaSeen = true
-		for _, row := range grid[len(headers):] {
-			id, _, _ := strings.Cut(row[0].text, " ")
-			if !candidates[id] {
-				continue
-			}
-			matches[id] = append(matches[id], row)
-		}
 	}
 	for _, model := range family.models {
 		if problems[model] != "" {
@@ -595,7 +693,7 @@ func officialAliyunTextSectionQuotes(sections []string, family struct {
 			}
 			continue
 		}
-		quote, problem := officialAliyunTextQuote(model, family.heading, rows)
+		quote, problem := officialAliyunTextSchemaQuote(model, family.schemas[matched[model]], rows)
 		if problem != "" {
 			setProblem(model, problem)
 			continue
@@ -610,23 +708,24 @@ func officialAliyunTextSectionQuotes(sections []string, family struct {
 	return quotes, problems
 }
 
+// officialAliyunTextQuote keeps the schema-free entry point for the negative
+// controls: it picks the column contract that the row width allows.
 func officialAliyunTextQuote(model, heading string, rows [][]*officialAliyunRichCell) (PriceSyncQuote, string) {
-	inputIndex, outputIndex, thinkingOutputIndex, rangeIndex := 0, 0, -1, -1
-	switch heading {
-	case "千问Long":
-		if len(rows) != 1 {
-			return PriceSyncQuote{}, "ambiguous Beijing flat tariff rows"
+	for _, family := range officialAliyunTextFamilies {
+		if family.heading != heading {
+			continue
 		}
-		inputIndex, outputIndex = 1, 2
-	default:
-		rangeIndex = 2
-		inputIndex, outputIndex = 3, 4
-		if heading == "千问Plus" {
-			rangeIndex = 1
-			inputIndex, outputIndex, thinkingOutputIndex = 2, 3, 4
+		for _, schema := range family.schemas {
+			if len(rows) > 0 && len(rows[0]) == len(schema.headers[0]) {
+				return officialAliyunTextSchemaQuote(model, schema, rows)
+			}
 		}
 	}
-	width := len(officialAliyunTextHeaders(heading)[0])
+	return PriceSyncQuote{}, "missing or unexpected Beijing tariff column"
+}
+
+func officialAliyunTextSchemaQuote(model string, schema aliyunTextSchema, rows [][]*officialAliyunRichCell) (PriceSyncQuote, string) {
+	width := len(schema.headers[0])
 	if len(rows) == 0 {
 		return PriceSyncQuote{}, "empty Beijing tariff"
 	}
@@ -643,34 +742,48 @@ func officialAliyunTextQuote(model, heading string, rows [][]*officialAliyunRich
 		}
 		for c, cell := range row {
 			// Only the model, mode and quota may carry down to another tier.
-			if cell.header || cell.colspan != 1 || (cell.rowspan != 1 && c != 0 && c != len(row)-1 && !(rangeIndex == 2 && c == 1)) {
+			if cell.header || cell.colspan != 1 || (cell.rowspan != 1 && c != 0 && c != len(row)-1 && c != schema.mode) {
 				return PriceSyncQuote{}, "unexpected header or merged Beijing tariff dimension"
 			}
 		}
-		if rangeIndex == 2 {
-			switch row[1].text {
+		if schema.mode >= 0 {
+			switch row[schema.mode].text {
 			case "非思考和思考模式", "仅思考模式", "仅非思考模式":
 			default:
 				return PriceSyncQuote{}, "unknown Beijing inference mode"
 			}
 		}
-		input, ok := officialAliyunTextAmount(row[inputIndex].text)
+		input, ok := officialAliyunTextAmount(row[schema.input].text)
 		if !ok {
 			return PriceSyncQuote{}, "Alibaba text SKU has missing or invalid CNY input amount"
 		}
-		output, ok := officialAliyunTextAmount(row[outputIndex].text)
+		output, ok := officialAliyunTextAmount(row[schema.outputs[0]].text)
 		if !ok {
 			return PriceSyncQuote{}, "Alibaba text SKU has missing or invalid CNY output amount"
 		}
-		if thinkingOutputIndex >= 0 {
-			thinking, thinkingOK := officialAliyunTextAmount(row[thinkingOutputIndex].text)
+		if len(schema.outputs) == 2 {
+			thinking, thinkingOK := officialAliyunTextAmount(row[schema.outputs[1]].text)
 			if !thinkingOK || thinking != output {
-				return PriceSyncQuote{}, "Alibaba text SKU has different non-thinking and thinking output prices"
+				// The row is complete; the managed token tariff has one output
+				// rate and cannot express the split. That is a documented gap,
+				// not a broken document.
+				return PriceSyncQuote{}, "expected gap: Alibaba text SKU has different non-thinking and thinking output prices"
 			}
 		}
 		rates := map[string]float64{"input_cost_per_token": input, "output_cost_per_token": output}
-		if rangeIndex >= 0 {
-			lower, upper, rangeOK := officialAliyunTextRange(row[rangeIndex].text)
+		switch {
+		case schema.span < 0:
+			// A table without a token range prices exactly one flat tariff.
+			if len(rows) != 1 {
+				return PriceSyncQuote{}, "ambiguous Beijing flat tariff rows"
+			}
+		case strings.TrimSpace(row[schema.span].text) == aliyunFlatSpan:
+			// 无阶梯计价 marks the one flat row inside a tiered table.
+			if len(rows) != 1 {
+				return PriceSyncQuote{}, "ambiguous Beijing flat tariff rows"
+			}
+		default:
+			lower, upper, rangeOK := officialAliyunTextRange(row[schema.span].text)
 			if !rangeOK || lower != previousUpper {
 				return PriceSyncQuote{}, "Alibaba text SKU has invalid or non-contiguous input-token tiers"
 			}

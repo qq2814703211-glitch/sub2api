@@ -264,6 +264,20 @@ func cloneOfficialQuote(q PriceSyncQuote) PriceSyncQuote {
 	return q
 }
 
+// officialContradictedTariff reports a first-party diagnostic that proves an
+// already published single-rate projection cannot bill this exact SKU: the
+// document names its verified list prices together with an extra meter the
+// managed quote has no field for. An unreadable or malformed source says
+// nothing of the kind, so its diagnosis must not stop settlement.
+func officialContradictedTariff(problem string) bool {
+	return strings.HasPrefix(problem, "expected gap:") && strings.Contains(problem, "verified CNY/MTok:")
+}
+
+// A per-SKU diagnostic caused by an unreadable source document carries this
+// marker. It may not veto an independently verified quote and may not retire an
+// existing projection: an outage is not evidence about the SKU's tariff.
+const officialUnavailablePrefix = "unavailable source: "
+
 // Expected gaps are diagnosed per SKU, without treating a healthy source as down.
 func officialExpectedGap(model string) bool {
 	switch model {
