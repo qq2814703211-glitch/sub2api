@@ -115,10 +115,21 @@ func (s *ModelPricingSyncService) syncPublished(ctx context.Context) (applied in
 							changed = true
 						}
 						m.PreserveRestoreProjection = false
-						if _, projected := h.Entries[k]; projected {
-							delete(h.Entries, k)
-							applied++
-						}
+					}
+				}
+				// Whatever the diagnosis says, a native CNY automatic SKU that
+				// ends this round without a billable quote may not keep a
+				// projection either: the retired rate, the unlisted row and the
+				// unavailable sub-source are all "no supported tariff", and the
+				// leftover override layer would bill a rate no document stands
+				// behind. A verified quote republishes the row on a later round;
+				// a manual card is excluded by the predicate itself.
+				if priceSyncWithheldModel(h, k, m) {
+					m.PreserveRestoreProjection = false
+					if _, projected := h.Entries[k]; projected {
+						delete(h.Entries, k)
+						applied++
+						changed = true
 					}
 				}
 				if m.Issue != issue {

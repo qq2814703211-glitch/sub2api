@@ -50,35 +50,56 @@ type priceSyncRevision struct {
 	SourceErrors map[string]string          `json:"source_errors,omitempty"`
 }
 
-// priceSyncWithheldCatalogRows lists the SKUs this revision proves must not be
-// billed from a same-named base catalog row: a first-party document names the
-// SKU's verified list prices and the managed single-rate tariff cannot express
-// its meters, so Auto/Effective were retired. A row left in the independently
-// refreshed catalog (model_pricing.json / LiteLLM) would keep settling the very
-// rate the document contradicted, so installation must drop it.
+// priceSyncWithheldCatalogRows lists the SKUs this revision proves carry no
+// usable managed tariff, so a same-named base catalog row must not bill them.
+// Two proven states qualify:
 //
-// Narrow by construction: an external row, a manual card and a transient
-// "no quote this round" diagnosis are all skipped, and only a diagnostic that
-// carries verified CNY/MTok list prices (or the split-output contradiction)
-// counts as first-party evidence.
+//   - a first-party document names the SKU's verified list prices together with
+//     a meter the single-rate tariff cannot express, so Auto/Effective were
+//     retired; and
+//   - a native CNY automatic SKU has no auto quote and no effective quote at
+//     all (first sync, an unlisted Beijing row, or a sub-source outage), so the
+//     only remaining price is the foreign-currency catalog row a CNY policy
+//     must never fall back to.
+//
+// The predicate reads persisted revision state only, never the transient Issue
+// text: after a retirement the next round may carry the outage or the missing
+// row diagnosis instead of the original contradiction, and that rewrite must
+// not resurrect the catalog row. Only a verified quote that republishes
+// Auto/Effective, or an operator card, clears the withholding.
 func priceSyncWithheldCatalogRows(h *priceSyncRevision) map[string]bool {
 	if h == nil || len(h.Models) == 0 {
 		return nil
 	}
 	out := map[string]bool{}
 	for k, m := range h.Models {
-		if m == nil || m.Mode != "auto" || m.External || m.Auto != nil || m.Effective != nil {
-			continue
+		if priceSyncWithheldModel(h, k, m) {
+			out[k] = true
 		}
-		if _, manual := h.Settings.ManualOverrides[k]; manual {
-			continue
-		}
-		if !officialContradictedTariff(m.Issue) {
-			continue
-		}
-		out[k] = true
 	}
 	return out
+}
+
+// priceSyncWithheldModel is the single predicate behind withholding: a native
+// CNY automatic SKU with no billable quote of its own. The manual card, the
+// external file row and the explicitly priced group/channel keep their own
+// precedence outside this revision, and a legacy quarantined row keeps its
+// import projection because the tariff layer already refuses it with a
+// TariffPriceIssue (the legacy evidence machinery needs that row to restore).
+func priceSyncWithheldModel(h *priceSyncRevision, k string, m *priceSyncModel) bool {
+	if h == nil || m == nil {
+		return false
+	}
+	if m.Mode != "auto" || m.External || !m.NativeCNY || m.Auto != nil || m.Effective != nil {
+		return false
+	}
+	if m.LegacyQuarantine != nil || m.LegacyAuto {
+		return false
+	}
+	if _, manual := h.Settings.ManualOverrides[k]; manual {
+		return false
+	}
+	return true
 }
 
 func priceSyncStatus(h *priceSyncRevision) map[string]any {

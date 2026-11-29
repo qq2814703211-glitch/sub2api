@@ -39,11 +39,12 @@ const (
 	qwenLedgerPrice  = "https://help.aliyun.com/zh/model-studio/model-pricing.md?mode=pure"
 	qwenLedgerCache  = "https://help.aliyun.com/zh/model-studio/context-cache.md?mode=pure"
 	qwenLedgerCNY    = "https://raw.githubusercontent.com/basellm/llm-metadata/main/dist/api/all.json"
-	// The base catalog carries the same-named row qwen-doc-turbo. The official
-	// document contradicts its single cache_read rate, so the published
-	// revision must keep it out of the installed catalog entirely: dropping
-	// only the override projection left this row billing.
-	qwenLedgerCatalog = `{"ledger-control":{"input_cost_per_token":0.003},"qwen-doc-turbo":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000081,"output_cost_per_token":0.000091,"cache_read_input_token_cost":0.000071}}`
+	// The base catalog carries the same-named rows qwen-doc-turbo and
+	// qwen3-max. The official document contradicts qwen-doc-turbo's single
+	// cache_read rate, and never publishes a qwen3-max row at all, so the
+	// published revision must keep both out of the installed catalog
+	// entirely: dropping only the override projection left those rows billing.
+	qwenLedgerCatalog = `{"ledger-control":{"input_cost_per_token":0.003},"qwen3-max":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000083},"qwen-doc-turbo":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000081,"output_cost_per_token":0.000091,"cache_read_input_token_cost":0.000071}}`
 )
 
 type qwenLedgerSources struct {
@@ -248,6 +249,33 @@ func TestQwenPriceSyncLedgerPostgres(t *testing.T) {
 	require.Contains(t, names.Data.Models, qwenLedgerAuto)
 	require.NotContains(t, names.Data.Models, "ledger-control")
 	t.Logf("platform=qwen models=%v", names.Data.Models)
+	t.Run("initial-gap-catalog-row", func(t *testing.T) {
+		// The Beijing text tables never publish a qwen3-max row and the CNY
+		// snapshot has no model-level price for it, so the first sync leaves
+		// Auto/Effective/Entries empty. That state is a persisted decision, not
+		// a transient diagnosis: the same-named base catalog row must not bill
+		// input, output or cache hits while no supported CNY tariff exists.
+		const sku = "qwen3-max"
+		m, ok := autoHead.Models[sku]
+		require.True(t, ok)
+		t.Logf("sku=%s native=%v mode=%s issue=%q auto=false effective=false entry=false", sku, m.NativeCNY, m.Mode, m.Issue)
+		require.True(t, m.NativeCNY)
+		require.Nil(t, m.Auto)
+		require.Nil(t, m.Effective)
+		require.Empty(t, autoHead.Entries[sku])
+		require.Contains(t, qwenLedgerCatalog, `"qwen3-max"`)
+		require.NotContains(t, names.Data.Models, sku, "an unpriced native SKU must not be offered for price sync")
+		for _, usage := range []service.UsageTokens{
+			{InputTokens: 1_000_000},
+			{OutputTokens: 1_000_000},
+			{CacheReadTokens: 1_000_000},
+		} {
+			rowCost, rowErr := billing.CalculateCost(sku, usage, 1)
+			t.Logf("%s %+v cost=%+v err=%v", sku, usage, rowCost, rowErr)
+			require.Error(t, rowErr, "the base catalog row must not bill %+v", usage)
+			require.Nil(t, rowCost)
+		}
+	})
 	t.Run("industry-cache-rows", func(t *testing.T) {
 		// 数据挖掘 advertises both an explicit 10% and an implicit 20% hit
 		// price. One cache_read field cannot bill both, so the SKU must carry a

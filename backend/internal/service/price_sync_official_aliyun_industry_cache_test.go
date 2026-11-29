@@ -174,10 +174,20 @@ func TestPriceSyncOfficialAliyunIndustryCacheConflictRetiresProjection(t *testin
 // after a verified publish, a fresh node replaying the revision — must drop it,
 // while a manual card, an unrelated catalog SKU and a transient source outage
 // keep their rows.
+//
+// The same requirement covers the opposite first round: qwen3-max has no
+// published Beijing row at all, so the revision ends with no Auto, no
+// Effective and no Entries. The decision must be persisted in that state
+// instead of in the diagnostic text, because a later round replaces the text
+// with an outage or "no exact row" message.
 func TestPriceSyncWithheldCatalogRowsFailClosed(t *testing.T) {
 	ctx := context.Background()
 	const sku = "qwen-doc-turbo"
-	const catalogJSON = `{"ledger-control":{"input_cost_per_token":0.003},"qwen-doc-turbo":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000081,"output_cost_per_token":0.000091,"cache_read_input_token_cost":0.000071}}`
+	// qwen3-max is the other half of the contract: Beijing never publishes an
+	// exact row for it, so the very first sync has no Auto/Effective/Entries at
+	// all. The base catalog row must not bill that state either.
+	const uncatalogued = "qwen3-max"
+	const catalogJSON = `{"ledger-control":{"input_cost_per_token":0.003},"qwen3-max":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000083},"qwen-doc-turbo":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000081,"output_cost_per_token":0.000091,"cache_read_input_token_cost":0.000071}}`
 	newNode := func(store PriceSyncPublishStore) (*ModelPricingSyncService, *BillingService) {
 		t.Helper()
 		c := &config.Config{}
@@ -237,23 +247,113 @@ func TestPriceSyncWithheldCatalogRowsFailClosed(t *testing.T) {
 	require.NoError(t, err, "an unrelated catalog SKU keeps billing")
 	require.InDelta(t, 3000.0, controlCost.ActualCost, 1e-9)
 
-	// A fresh node replays the same revision from the store and must reach the
-	// same verdict without refetching.
-	peer, peerBilling := newNode(store)
-	peer.cfg.Collector, peer.fetcher = collectPriceSyncV2, f
-	_, err = peer.Sync(ctx)
+	// The first sync never published a qwen3-max row (no exact Beijing tariff),
+	// so its state is "native CNY auto with no quote at all" rather than a
+	// documented contradiction. That is the same settled decision: the
+	// same-named catalog row must not bill input, output or cache hits.
+	gap := s.active.Models[uncatalogued]
+	require.NotNil(t, gap)
+	require.True(t, gap.NativeCNY)
+	require.Nil(t, gap.Auto)
+	require.Nil(t, gap.Effective)
+	require.Empty(t, s.active.Entries[uncatalogued])
+	require.Contains(t, gap.Issue, "no exact Beijing tariff row")
+	require.Nil(t, s.pricing.GetModelPricing(uncatalogued), "an unpriced native SKU must not fall back to the catalog row")
+	for _, usage := range []UsageTokens{
+		{InputTokens: 1_000_000},
+		{OutputTokens: 1_000_000},
+		{CacheReadTokens: 1_000_000},
+	} {
+		cost, billErr := billing.CalculateCost(uncatalogued, usage, 1)
+		require.Error(t, billErr, "billing must fail closed for %+v", usage)
+		require.Nil(t, cost)
+	}
+
+	// The withholding is persisted revision state, not the transient diagnostic
+	// text. The next round can lose the cache document entirely (deadline, 500,
+	// empty body, missing section) and the diagnosis becomes "unavailable
+	// source: ..." instead of the contradiction; that rewrite must not put the
+	// contradicted catalog row back into billing.
+	beforeRevision := s.active.Revision
+	for _, outage := range []struct {
+		name string
+		body []byte
+		err  error
+	}{
+		{"deadline", nil, context.DeadlineExceeded},
+		{"empty-body", []byte(""), nil},
+		{"missing-section", []byte(strings.ReplaceAll(real, "## 显式缓存", "## 显式缓存(已下线)")), nil},
+	} {
+		t.Run("outage-"+outage.name, func(t *testing.T) {
+			f.err = nil
+			if outage.err != nil {
+				f.err = map[string]error{officialAliyunCacheURL: outage.err}
+			}
+			if outage.body != nil {
+				f.bodies[officialAliyunCacheURL] = outage.body
+			}
+			_, err := s.Sync(ctx)
+			require.NoError(t, err)
+			m := s.active.Models[sku]
+			require.Nil(t, m.Auto)
+			require.Nil(t, m.Effective)
+			require.Empty(t, s.active.Entries[sku])
+			require.Nil(t, s.pricing.GetModelPricing(sku), "an outage cannot resurrect the withheld catalog row")
+			s.pricing.mu.RLock()
+			_, installed := s.pricing.pricingData[sku]
+			withheld := s.pricing.withheldCatalogRows[sku]
+			s.pricing.mu.RUnlock()
+			require.False(t, installed, outage.name)
+			require.True(t, withheld, outage.name)
+			for _, usage := range []UsageTokens{
+				{CacheReadTokens: 1_000_000},
+				{InputTokens: 1_000_000},
+				{OutputTokens: 1_000_000},
+			} {
+				cost, billErr := billing.CalculateCost(sku, usage, 1)
+				require.Error(t, billErr, "%s: billing must stay closed for %+v", outage.name, usage)
+				require.Nil(t, cost)
+			}
+			require.NotEmpty(t, s.active.Entries["manual-kept"], outage.name)
+			manualCost, err := billing.CalculateCost("manual-kept", UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000}, 1)
+			require.NoError(t, err)
+			require.InDelta(t, 81.0, manualCost.ActualCost, 1e-9)
+			controlCost, err := billing.CalculateCost("ledger-control", UsageTokens{InputTokens: 1_000_000}, 1)
+			require.NoError(t, err)
+			require.InDelta(t, 3000.0, controlCost.ActualCost, 1e-9)
+			// A fresh node replaying this revision from the store must reach the
+			// same fail-closed verdict, without any refetch of the documents.
+			peer, peerBilling := newNode(store)
+			peer.cfg.Collector = func(context.Context, modelPricingSyncFetcher, string, *CNYOfficialPricingSettings) (PriceSyncCollection, error) {
+				t.Fatal("a fresh node replaying a committed revision must not re-collect")
+				return PriceSyncCollection{}, nil
+			}
+			_, err = peer.PublishedSettings(ctx)
+			require.NoError(t, err)
+			require.Empty(t, peer.active.Entries[sku])
+			require.Nil(t, peer.pricing.GetModelPricing(sku))
+			peerCost, peerErr := peerBilling.CalculateCost(sku, UsageTokens{CacheReadTokens: 1_000_000}, 1)
+			require.Error(t, peerErr)
+			require.Nil(t, peerCost)
+		})
+	}
+	require.NotEqual(t, beforeRevision, s.active.Revision)
+
+	// A fresh node replaying the committed revision (no refetch) also reaches
+	// the fail-closed verdict.
+	peerReplay, peerReplayBilling := newNode(store)
+	_, err = peerReplay.PublishedSettings(ctx)
 	require.NoError(t, err)
-	require.Empty(t, peer.active.Entries[sku])
-	require.Nil(t, peer.pricing.GetModelPricing(sku))
-	peerCost, peerErr := peerBilling.CalculateCost(sku, UsageTokens{CacheReadTokens: 1_000_000}, 1)
+	require.Empty(t, peerReplay.active.Entries[sku])
+	require.Nil(t, peerReplay.pricing.GetModelPricing(sku))
+	peerCost, peerErr := peerReplayBilling.CalculateCost(sku, UsageTokens{CacheReadTokens: 1_000_000}, 1)
 	require.Error(t, peerErr)
 	require.Nil(t, peerCost)
 
-	// A transient cache-source outage is not evidence about this SKU: the
-	// diagnostic loses the verified list prices, so the earlier published
-	// projection (none here) and a future verified quote are not vetoed.
-	// Publishing the explicit-only document again must restore a projection and
-	// put the catalog row back on equal footing with the published tariff.
+	// A verified quote releases the withholding: publishing the explicit-only
+	// document (a single readable 10% hit rate) republishes the projection and
+	// installs the catalog row agreement again.
+	f.err = nil
 	f.bodies[officialAliyunCacheURL] = []byte(explicitOnly)
 	_, err = s.Sync(ctx)
 	require.NoError(t, err)
