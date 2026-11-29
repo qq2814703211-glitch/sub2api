@@ -429,6 +429,7 @@ func TestRunCheckForModel_MergeMode_UserFieldsWinButDenyListProtects(t *testing.
 			"max_tokens": float64(999),   // 应该覆盖默认 50
 			"model":      "hacked-model", // 应该被黑名单挡住，保留原 model
 			"messages":   []any{},        // 同上，被挡
+			"stream":     true,
 		},
 		ExtraHeaders: map[string]string{
 			"User-Agent":     "claude-cli/1.0",
@@ -448,6 +449,9 @@ func TestRunCheckForModel_MergeMode_UserFieldsWinButDenyListProtects(t *testing.
 	// model 在黑名单 — 应该保留默认值
 	if h.lastBody["model"] != "claude-x" {
 		t.Errorf("model should be protected by deny list, got %v", h.lastBody["model"])
+	}
+	if h.lastBody["stream"] != true {
+		t.Errorf("native Anthropic merge should still allow a stream override, got %v", h.lastBody["stream"])
 	}
 	// messages 在黑名单 — 应该保留默认值（非空）
 	msgs, _ := h.lastBody["messages"].([]any)

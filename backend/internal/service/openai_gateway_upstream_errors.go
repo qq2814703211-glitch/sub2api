@@ -574,6 +574,49 @@ func (s *OpenAIGatewayService) readUpstreamErrorBody(resp *http.Response) []byte
 	return body
 }
 
+// qwenHTTPUpstreamErrorCode is the allowlist shared by client and Ops errors.
+// A provider can put arbitrary text in its code field, so size is not a safe filter.
+func qwenHTTPUpstreamErrorCode(account *Account, status int, body []byte) string {
+	if account == nil || account.Platform != PlatformQwen || status == http.StatusTooManyRequests || status == 529 || !gjson.ValidBytes(body) {
+		return ""
+	}
+	for _, field := range gjson.GetManyBytes(body, "error.code", "code") {
+		if field.Type != gjson.String {
+			continue
+		}
+		switch field.Str {
+		case "DataInspectionFailed", "datainspectionfailed", "data_inspection_failed",
+			"Arrearage", "arrearage", "Throttling", "throttling",
+			"InvalidApiKey", "invalidapikey", "ModelNotFound", "modelnotfound", "model_not_found":
+			return field.Str
+		}
+	}
+	return ""
+}
+
+func (s *OpenAIGatewayService) httpUpstreamErrorDetailForOps(body []byte, qwenCode string) string {
+	if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
+		maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
+		if maxBytes <= 0 {
+			maxBytes = 2048
+		}
+		return truncateString(string(body), maxBytes)
+	}
+	if qwenCode != "" {
+		return `{"error":{"code":` + strconv.Quote(qwenCode) + `}}`
+	}
+	return ""
+}
+
+// Keep the projection on the specific failed attempt that the handler may
+// ultimately report to the client.
+func (e *UpstreamFailoverError) withQwenHTTPErrorCode(account *Account, code string) *UpstreamFailoverError {
+	if account != nil && account.Platform == PlatformQwen {
+		e.QwenHTTPErrorCode = &code
+	}
+	return e
+}
+
 func (s *OpenAIGatewayService) handleFailoverSideEffects(ctx context.Context, resp *http.Response, account *Account, responseBody []byte, canonicalModel ...string) bool {
 	if len(canonicalModel) > 0 {
 		return s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, responseBody, canonicalModel[0])
@@ -634,14 +677,8 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessageForAccount(account, body))
 	upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
-	upstreamDetail := ""
-	if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
-		maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
-		if maxBytes <= 0 {
-			maxBytes = 2048
-		}
-		upstreamDetail = truncateString(string(body), maxBytes)
-	}
+	qwenCode := qwenHTTPUpstreamErrorCode(account, resp.StatusCode, body)
+	upstreamDetail := s.httpUpstreamErrorDetailForOps(body, qwenCode)
 	setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, upstreamDetail)
 	logOpenAIInstructionsRequiredDebug(ctx, c, account, resp.StatusCode, upstreamMsg, requestBody, body)
 
@@ -758,11 +795,11 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		Detail:             upstreamDetail,
 	})
 	if shouldDisable {
-		return nil, &UpstreamFailoverError{
+		return nil, (&UpstreamFailoverError{
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           body,
 			RetryableOnSameAccount: false,
-		}
+		}).withQwenHTTPErrorCode(account, qwenCode)
 	}
 
 	MarkResponseCommitted(c)
@@ -778,7 +815,11 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	// 回真实状态码 + invalid_request_error + 真实 message；/v1/images 还额外透传
 	// code/param。原生 Responses 是唯一漏掉的一条。
 	if isOpenAIDeterministicClientError(resp.StatusCode) {
-		writeOpenAIUpstreamClientError(c, resp.StatusCode, body, upstreamMsg)
+		var qwenCodeOverride *string
+		if account.Platform == PlatformQwen {
+			qwenCodeOverride = &qwenCode
+		}
+		WriteOpenAIUpstreamClientError(c, resp.StatusCode, body, upstreamMsg, qwenCodeOverride)
 		if upstreamMsg == "" {
 			return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
 		}
@@ -815,12 +856,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		errMsg = upstreamMsg
 	}
 
-	c.JSON(statusCode, gin.H{
-		"error": gin.H{
-			"type":    errType,
-			"message": errMsg,
-		},
-	})
+	writeOpenAIErrorWithCode(c, statusCode, errType, errMsg, qwenCode)
 
 	if upstreamMsg == "" {
 		return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
@@ -841,7 +877,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	resp *http.Response,
 	c *gin.Context,
 	account *Account,
-	writeError compatErrorWriter,
+	writeError func(c *gin.Context, statusCode int, errType, message, code string),
 	requestedModel ...string,
 ) (*OpenAIForwardResult, error) {
 	body := s.readUpstreamErrorBody(resp)
@@ -863,7 +899,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		if clientMsg == "" {
 			clientMsg = "Request blocked by upstream cyber-security policy"
 		}
-		writeError(c, resp.StatusCode, "invalid_request_error", clientMsg)
+		writeError(c, resp.StatusCode, "invalid_request_error", clientMsg, "")
 		if cyberMsg == "" {
 			return nil, fmt.Errorf("openai cyber_policy: %d", resp.StatusCode)
 		}
@@ -874,7 +910,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		setOpsUpstreamError(c, resp.StatusCode, clientMsg, truncateString(string(body), 2048))
 		s.chargeGrokViolationFeeForRefusal(c.Request.Context(), c, account, resp.StatusCode, body, requestedModel...)
 		MarkResponseCommitted(c)
-		writeError(c, http.StatusForbidden, "invalid_request_error", clientMsg)
+		writeError(c, http.StatusForbidden, "invalid_request_error", clientMsg, "")
 		return nil, fmt.Errorf("grok content policy rejection: %s", clientMsg)
 	}
 
@@ -884,14 +920,8 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	}
 	upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 
-	upstreamDetail := ""
-	if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
-		maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
-		if maxBytes <= 0 {
-			maxBytes = 2048
-		}
-		upstreamDetail = truncateString(string(body), maxBytes)
-	}
+	qwenCode := qwenHTTPUpstreamErrorCode(account, resp.StatusCode, body)
+	upstreamDetail := s.httpUpstreamErrorDetailForOps(body, qwenCode)
 	setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, upstreamDetail)
 
 	// Apply error passthrough rules
@@ -900,7 +930,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		http.StatusBadGateway, "api_error", "Upstream request failed",
 	); matched {
 		MarkResponseCommitted(c)
-		writeError(c, status, errType, errMsg)
+		writeError(c, status, errType, errMsg, "")
 		if upstreamMsg == "" {
 			upstreamMsg = errMsg
 		}
@@ -926,7 +956,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 			Detail:             upstreamDetail,
 		})
 		MarkResponseCommitted(c)
-		writeError(c, http.StatusInternalServerError, "api_error", "Upstream gateway error")
+		writeError(c, http.StatusInternalServerError, "api_error", "Upstream gateway error", "")
 		if upstreamMsg == "" {
 			return nil, fmt.Errorf("upstream error: %d (not in custom error codes)", resp.StatusCode)
 		}
@@ -958,11 +988,11 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		Detail:             upstreamDetail,
 	})
 	if shouldDisable {
-		return nil, &UpstreamFailoverError{
+		return nil, (&UpstreamFailoverError{
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           body,
 			RetryableOnSameAccount: false,
-		}
+		}).withQwenHTTPErrorCode(account, qwenCode)
 	}
 
 	MarkResponseCommitted(c)
@@ -980,6 +1010,6 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		errType = "api_error"
 	}
 
-	writeError(c, resp.StatusCode, errType, upstreamMsg)
+	writeError(c, resp.StatusCode, errType, upstreamMsg, qwenCode)
 	return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 }

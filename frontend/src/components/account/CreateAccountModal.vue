@@ -247,7 +247,7 @@
             form.platform === 'qwen' ? 'bg-white text-violet-700 shadow-sm dark:bg-dark-600 dark:text-violet-300' : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
           ]">
             <PlatformIcon platform="qwen" size="sm" />
-            Qwen / Bailian
+            Qwen
           </button>
         </div>
 

@@ -72,6 +72,11 @@ func TestBuildPlatformCatalogJSONShape(t *testing.T) {
 		byID[p.ID] = p
 	}
 
+	qwen := byID["qwen"]
+	require.Equal(t, "qwen", qwen.ID)
+	require.Equal(t, "Qwen", qwen.DisplayName)
+	require.Equal(t, "openai", qwen.Gateway)
+
 	anthropic := byID[PlatformAnthropic]
 	require.Equal(t, "Anthropic", anthropic.DisplayName)
 	require.Equal(t, "anthropic", anthropic.Gateway)

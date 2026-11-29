@@ -3827,7 +3827,7 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 	if statusCode == http.StatusBadRequest && service.IsOpenAICompatibleModelNotFound400(responseBody) && !streamStarted {
 		upstreamMsg := service.SanitizeUpstreamErrorMessage(service.ExtractUpstreamErrorMessage(responseBody))
 		service.SetOpsUpstreamError(c, statusCode, upstreamMsg, "")
-		service.WriteOpenAIUpstreamClientError(c, statusCode, responseBody, upstreamMsg)
+		service.WriteOpenAIUpstreamClientError(c, statusCode, responseBody, upstreamMsg, failoverErr.QwenHTTPErrorCode)
 		return
 	}
 	if service.IsOpenAISilentRefusalErrorBody(responseBody) {
@@ -3845,8 +3845,13 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 	upstreamMsg := service.ExtractUpstreamErrorMessage(responseBody)
 	service.SetOpsUpstreamError(c, statusCode, upstreamMsg, "")
 
-	// 使用默认的错误映射
+	// 使用默认的错误映射。已提交的 SSE 保留原有终止事件。
 	status, errType, errMsg := h.mapUpstreamError(statusCode)
+	code := failoverErr.QwenHTTPErrorCode
+	if !streamStarted && code != nil && *code != "" && !service.StopOpenAICompactSSEKeepaliveCommitted(c) {
+		h.handleStreamingAwareErrorWithCode(c, status, errType, *code, errMsg, false, false)
+		return
+	}
 	h.handleStreamingAwareError(c, status, errType, errMsg, streamStarted)
 }
 

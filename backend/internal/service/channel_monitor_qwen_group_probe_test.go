@@ -9,8 +9,59 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCallProvider_QwenMergePreservesChallenge(t *testing.T) {
+	swapMonitorHTTPClient(t)
+	const model = "qwen-plus"
+	const prompt = "Reply with only 7."
+	const chatResponse = `{"choices":[{"message":{"content":"7"}}]}`
+	const anthropicResponse = `{"content":[{"type":"text","text":"7"}]}`
+	for _, tc := range []struct{ base, path, response string }{
+		{"/compatible-mode/v1", "/compatible-mode/v1/chat/completions", chatResponse},
+		{"/apps/anthropic", "/apps/anthropic/v1/messages", anthropicResponse},
+		{"/apps/anthropic/v1", "/apps/anthropic/v1/messages", anthropicResponse},
+	} {
+		t.Run(tc.base, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, tc.path, r.URL.Path)
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				assert.Equal(t, model, body["model"])
+				assert.Equal(t, []any{map[string]any{"role": "user", "content": prompt}}, body["messages"])
+				assert.Equal(t, 0.25, body["temperature"])
+				assert.Equal(t, false, body["stream"], "challenge explicitly disables streaming")
+				if body["stream"] == true {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprint(w, "data: {}\n\n")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, tc.response)
+			}))
+			t.Cleanup(srv.Close)
+			opts := &CheckOptions{
+				BodyOverrideMode: MonitorBodyOverrideModeMerge,
+				BodyOverride: map[string]any{
+					"model":       "different-model",
+					"messages":    []any{},
+					"stream":      true,
+					"temperature": 0.25,
+				},
+			}
+			text, _, status, err := callProvider(t.Context(), MonitorProviderQwen, srv.URL+tc.base, "fixture", model, prompt, opts)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, status)
+			require.Equal(t, "7", text, "the challenge must receive a non-streaming response")
+		})
+	}
+}
 
 func TestChannelMonitorQwenEndpoints(t *testing.T) {
 	require.NoError(t, validateTemplateCreateParams(ChannelMonitorRequestTemplateCreateParams{Name: "Qwen", Provider: "qwen", BodyOverrideMode: "off"}))
@@ -37,7 +88,7 @@ func TestChannelMonitorV3QwenProbe(t *testing.T) {
 	repo := &channelMonitorV3RepoStub{}
 	svc := NewChannelMonitorV3Service(repo, stubV3Encryptor{prefix: "enc:"})
 	cfg := defaultTestV3Config()
-	cfg.Groups = []ChannelMonitorV3Group{{GroupID: 41, Enabled: true, ProbeEnabled: true, Probe: ChannelMonitorV3Probe{Endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1", Provider: "qwen", PrimaryModel: model, IntervalSeconds: 120}}}
+	cfg.Groups = []ChannelMonitorV3Group{{GroupID: 41, Enabled: true, ProbeEnabled: true, Probe: ChannelMonitorV3Probe{Endpoint: "https://203.0.113.20/compatible-mode/v1", Provider: "qwen", PrimaryModel: model, IntervalSeconds: 120}}}
 	_, err := svc.UpdateConfig(t.Context(), *cfg, map[int64]string{41: key}, 1, 9)
 	require.NoError(t, err)
 	got, err := svc.GetConfig(t.Context())
@@ -66,6 +117,7 @@ func TestChannelMonitorV3QwenProbe(t *testing.T) {
 					t.Error("incorrect chat authorization")
 				}
 				if isProbeRequest(r) {
+					assert.Equal(t, true, body["stream"], "the TTFT request must stream")
 					if tc.anthropic {
 						w.Header().Set("Content-Type", "text/event-stream")
 						fmt.Fprint(w, `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"1"}}`+"\n\n")

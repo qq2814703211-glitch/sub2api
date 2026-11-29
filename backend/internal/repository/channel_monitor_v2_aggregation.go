@@ -258,10 +258,26 @@ WHEN ` + column + ` <= 300000 THEN 300000 WHEN ` + column + ` <= 600000 THEN 600
 ELSE 2147483647 END`
 }
 
-// Error dedup lookback: request_id branch is bounded by chunk start minus 90
-// minutes so candidate_ids never forces a full-history scan of ops_error_logs.
-const channelMonitorV2DashScopeCodeSQL = `substring(lower(concat_ws(' ', current_error.upstream_error_detail, current_error.error_body, current_error.upstream_error_message, current_error.error_message)) from '"code"[[:space:]]*:[[:space:]]*"(datainspectionfailed|arrearage|throttling|invalidapikey|modelnotfound)"')`
+const channelMonitorV2RawErrorPlatformSQL = `lower(COALESCE(NULLIF(TRIM(current_error.platform), ''), 'unknown'))`
 
+// In a composite group, use the concrete account platform to match the usage
+// facts. Fall back to the recorded provider when the account is unavailable.
+const channelMonitorV2ErrorPlatformJoinsSQL = `
+  LEFT JOIN groups g ON g.id = current_error.group_id
+  LEFT JOIN accounts a ON a.id = current_error.account_id
+  CROSS JOIN LATERAL (
+    SELECT CASE
+      WHEN g.platform = 'composite' THEN COALESCE(lower(NULLIF(TRIM(a.platform), '')), NULLIF(` + channelMonitorV2RawErrorPlatformSQL + `, 'composite'), 'unknown')
+      ELSE ` + channelMonitorV2RawErrorPlatformSQL + `
+    END AS platform
+  ) error_scope`
+
+// Match supported DashScope spellings and normalize the two underscore aliases
+// to the existing classification keys.
+const channelMonitorV2DashScopeCodeSQL = `replace(substring(lower(concat_ws(' ', current_error.upstream_error_detail, current_error.error_body, current_error.upstream_error_message, current_error.error_message)) from '"code"[[:space:]]*:[[:space:]]*"(datainspectionfailed|data_inspection_failed|arrearage|throttling|invalidapikey|modelnotfound|model_not_found)"'), '_', '')`
+
+// Bound the request_id branch to the chunk start minus 90 minutes to avoid a
+// full-history scan of ops_error_logs.
 const channelMonitorV2ErrorAggregationSQL = `
 WITH dedup AS (
   WITH candidate_ids AS MATERIALIZED (
@@ -271,27 +287,17 @@ WITH dedup AS (
   )
   SELECT DISTINCT ON (COALESCE(NULLIF(current_error.request_id, ''), 'error:' || current_error.id::text))
     date_trunc('minute', current_error.created_at) AS bucket_start,
-    -- Composite groups are a routing layer: resolve the concrete account
-    -- platform (mirrors usageLogEffectivePlatformExpr on the usage side) so
-    -- error facts share the usage facts' platform key. Without this, composite
-    -- group errors aggregate under platform 'composite', which is never an
-    -- enabled config platform, and are filtered out of every monitor v2 query.
-    lower(CASE
-      WHEN g.platform = 'composite' THEN COALESCE(NULLIF(TRIM(a.platform), ''), NULLIF(NULLIF(lower(TRIM(current_error.platform)), ''), 'composite'), 'unknown')
-      ELSE COALESCE(NULLIF(TRIM(current_error.platform), ''), 'unknown')
-    END) AS platform,
+    error_scope.platform,
     COALESCE(current_error.group_id, 0) AS group_id,
     COALESCE(NULLIF(TRIM(current_error.requested_model), ''), NULLIF(TRIM(current_error.model), ''), 'unknown') AS model,
     current_error.user_id, current_error.error_type, current_error.error_owner, COALESCE(current_error.status_code, 0) AS status_code,
     COALESCE(current_error.upstream_status_code, 0) AS upstream_status_code,
-    CASE WHEN lower(trim(current_error.platform)) = 'qwen' OR a.platform = 'qwen' THEN ` + channelMonitorV2DashScopeCodeSQL + ` END AS vendor_code,
+    CASE WHEN error_scope.platform = 'qwen' THEN ` + channelMonitorV2DashScopeCodeSQL + ` END AS vendor_code,
     lower(CONCAT_WS(' ', current_error.error_type, current_error.error_source, current_error.error_message, current_error.upstream_error_message, current_error.upstream_error_detail, current_error.error_body)) AS text,
     (CASE WHEN jsonb_typeof(current_error.upstream_errors) = 'array' THEN jsonb_array_length(current_error.upstream_errors) > 0 ELSE FALSE END
       OR current_error.error_owner = 'provider' OR current_error.upstream_status_code IS NOT NULL) AS upstream_affected,
     CASE WHEN jsonb_typeof(current_error.upstream_errors) = 'array' THEN jsonb_array_length(current_error.upstream_errors) ELSE 0 END AS upstream_attempts
-  FROM ops_error_logs current_error
-  LEFT JOIN groups g ON g.id = current_error.group_id
-  LEFT JOIN accounts a ON a.id = current_error.account_id
+  FROM ops_error_logs current_error ` + channelMonitorV2ErrorPlatformJoinsSQL + `
   WHERE (
       (NULLIF(current_error.request_id, '') IS NULL AND current_error.created_at >= $1 AND current_error.created_at < $2)
       OR (

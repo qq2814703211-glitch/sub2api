@@ -353,22 +353,27 @@ func callProvider(ctx context.Context, provider, endpoint, apiKey, model, prompt
 	if err := validateAPIMode(provider, requestedAPIMode); err != nil {
 		return "", "", 0, err
 	}
-	provider, endpoint = monitorProbeTarget(provider, endpoint)
-	adapter, apiMode, ok := providerAdapterFor(provider, requestedAPIMode)
+	wireProvider, endpoint := monitorProbeTarget(provider, endpoint)
+	adapter, apiMode, ok := providerAdapterFor(wireProvider, requestedAPIMode)
 	if !ok {
-		return "", "", 0, fmt.Errorf("unsupported provider %q", provider)
+		return "", "", 0, fmt.Errorf("unsupported provider %q", wireProvider)
 	}
-	body, err := buildRequestBody(adapter, provider, apiMode, model, prompt, opts)
+	bodyProvider := wireProvider
+	if bodyOverrideMode(opts) == MonitorBodyOverrideModeMerge {
+		// Merge protects the configured provider's challenge fields across wire protocols.
+		bodyProvider = provider
+	}
+	body, err := buildRequestBody(adapter, bodyProvider, apiMode, model, prompt, opts)
 	if err != nil {
 		return "", "", 0, err
 	}
 	headers := mergeHeaders(adapter.buildHeaders(apiKey), opts)
-	full := joinURL(endpoint, monitorRequestPath(provider, endpoint, adapter, model))
+	full := joinURL(endpoint, monitorRequestPath(wireProvider, endpoint, adapter, model))
 	respBytes, status, err := postRawJSON(ctx, full, body, headers)
 	if err != nil {
 		return "", "", status, err
 	}
-	if provider == MonitorProviderOpenAI && apiMode == MonitorAPIModeResponses {
+	if wireProvider == MonitorProviderOpenAI && apiMode == MonitorAPIModeResponses {
 		return extractOpenAIResponsesText(respBytes), string(respBytes), status, nil
 	}
 	return extractMonitorResponseText(adapter, respBytes), string(respBytes), status, nil
@@ -498,6 +503,10 @@ func buildRequestBody(adapter providerAdapter, provider, apiMode, model, prompt 
 	var defaultMap map[string]any
 	if err := json.Unmarshal(defaultBody, &defaultMap); err != nil {
 		return nil, fmt.Errorf("unmarshal default body for merge: %w", err)
+	}
+	if provider == MonitorProviderQwen {
+		// The Anthropic wire adapter omits stream by default. Keep Qwen challenges explicitly non-streaming.
+		defaultMap["stream"] = false
 	}
 	deny := bodyMergeKeyDenyList[bodyMergeDenyKey(provider, apiMode)]
 	for k, v := range opts.BodyOverride {

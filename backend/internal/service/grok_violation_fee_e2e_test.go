@@ -94,11 +94,10 @@ func TestGrokMarker403ThroughCompatErrorResponseChargesFee(t *testing.T) {
 	c, recorder := newGrokFeeErrorContext(t)
 	account := &Account{ID: 9002, Platform: PlatformGrok, Type: AccountTypeOAuth}
 
-	_, err := svc.handleCompatErrorResponse(
+	_, err := svc.handleChatCompletionsErrorResponse(
 		newGrokFeeUpstreamResponse(grokFeeMarkerUpstreamBody),
 		c,
 		account,
-		writeChatCompletionsError,
 		"grok-4.7-build-fast",
 	)
 	require.Error(t, err)

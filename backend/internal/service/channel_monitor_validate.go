@@ -216,6 +216,7 @@ func normalizeMonitorPrimaryModel(provider, checkMode, model string) string {
 //   - kimi/zhipu/deepseek/minimax payg：仅 kimi/deepseek 有公开余额端点
 //   - anthropic：OAuth / Setup Token（API-Key 型无 usage 通道，永久 error）
 //   - openai：OAuth（API-Key 型无 usage 通道）
+//   - qwen：API-Key 型无 usage 通道
 //   - gemini/grok/antigravity：本地统计/值通道降级，不会永久 error，放行
 func monitorAccountQuotaCapability(account *Account) error {
 	switch account.Platform {
@@ -242,6 +243,11 @@ func monitorAccountQuotaCapability(account *Account) error {
 			return nil
 		}
 		return ErrChannelMonitorAccountNotSupportable
+	case PlatformQwen:
+		if account.Type == AccountTypeAPIKey {
+			return ErrChannelMonitorAccountNotSupportable
+		}
+		return nil
 	default:
 		return nil
 	}

@@ -33,7 +33,7 @@ func ClassifyChannelMonitorV2Error(input ChannelMonitorV2ErrorInput) string {
 	}
 	if input.Platform == PlatformQwen {
 		switch strings.ToLower(input.VendorCode) {
-		case "datainspectionfailed":
+		case "datainspectionfailed", "data_inspection_failed":
 			return "content_policy"
 		case "arrearage":
 			return "quota_or_balance"
@@ -41,7 +41,7 @@ func ClassifyChannelMonitorV2Error(input ChannelMonitorV2ErrorInput) string {
 			return "rate_or_capacity"
 		case "invalidapikey":
 			return "authentication"
-		case "modelnotfound":
+		case "modelnotfound", "model_not_found":
 			return "model_unsupported"
 		}
 	}

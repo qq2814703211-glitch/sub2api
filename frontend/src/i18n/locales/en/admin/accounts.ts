@@ -111,7 +111,7 @@ export default {
         antigravity: 'Antigravity',
         grok: 'Grok',
         kimi: 'Kimi',
-        qwen: 'Qwen / Bailian',
+        qwen: 'Qwen',
         zhipu: 'Zhipu GLM',
         deepseek: 'DeepSeek',
         minimax: 'MiniMax',

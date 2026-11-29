@@ -885,7 +885,7 @@ func (r *channelMonitorV2Repository) loadErrorDetails(ctx context.Context, filte
 	}
 	if len(platforms) > 0 {
 		args = append(args, pq.Array(platforms))
-		conditions = append(conditions, fmt.Sprintf("lower(COALESCE(NULLIF(TRIM(current_error.platform), ''), 'unknown')) = ANY($%d)", len(args)))
+		conditions = append(conditions, fmt.Sprintf("detail_scope.platform = ANY($%d)", len(args)))
 	} else {
 		conditions = append(conditions, "FALSE")
 	}
@@ -896,8 +896,14 @@ func (r *channelMonitorV2Repository) loadErrorDetails(ctx context.Context, filte
 		args = append(args, pq.Array(groups))
 		conditions = append(conditions, fmt.Sprintf("COALESCE(current_error.group_id, 0) = ANY($%d)", len(args)))
 	}
+	// Match the summary's attribution when either the logged or resolved
+	// platform is Qwen.
+	const detailPlatformSQL = `CASE
+		WHEN error_scope.platform = 'qwen' OR ` + channelMonitorV2RawErrorPlatformSQL + ` = 'qwen' THEN error_scope.platform
+		ELSE ` + channelMonitorV2RawErrorPlatformSQL + `
+	END`
 	query := `SELECT
-			lower(COALESCE(NULLIF(TRIM(current_error.platform), ''), 'unknown')) AS platform,
+			detail_scope.platform,
 			COALESCE(current_error.group_id, 0) AS group_id,
 			COALESCE(NULLIF(TRIM(current_error.requested_model), ''), NULLIF(TRIM(current_error.model), ''), 'unknown') AS model,
 			COALESCE(current_error.error_type, '') AS error_type,
@@ -906,9 +912,10 @@ func (r *channelMonitorV2Repository) loadErrorDetails(ctx context.Context, filte
 			COALESCE(current_error.status_code, 0) AS status_code,
 			COALESCE(current_error.upstream_status_code, 0) AS upstream_status_code,
 			LEFT(COALESCE(NULLIF(current_error.upstream_error_message, ''), NULLIF(current_error.error_message, ''), NULLIF(current_error.upstream_error_detail, ''), NULLIF(current_error.error_body, ''), current_error.error_type, ''), 600) AS message,
-			CASE WHEN lower(trim(current_error.platform)) = 'qwen' THEN COALESCE(` + channelMonitorV2DashScopeCodeSQL + `, '') ELSE '' END AS vendor_code,
+			CASE WHEN detail_scope.platform = 'qwen' THEN COALESCE(` + channelMonitorV2DashScopeCodeSQL + `, '') ELSE '' END AS vendor_code,
 			COUNT(*) AS count
-		FROM ops_error_logs current_error
+		FROM ops_error_logs current_error ` + channelMonitorV2ErrorPlatformJoinsSQL + `
+		CROSS JOIN LATERAL (SELECT ` + detailPlatformSQL + ` AS platform) detail_scope
 		WHERE ` + strings.Join(conditions, " AND ") + `
 		GROUP BY 1,2,3,4,5,6,7,8,9,10
 		ORDER BY count DESC

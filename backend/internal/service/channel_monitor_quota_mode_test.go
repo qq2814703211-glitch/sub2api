@@ -383,6 +383,63 @@ func TestProviderProbeCapabilityMatrix(t *testing.T) {
 
 // --- 关联账号校验 ---
 
+func TestChannelMonitorQwenAPIKeyQuotaWrites(t *testing.T) {
+	const endpoint = "https://203.0.113.20/apps/anthropic"
+	const model = "qwen-plus"
+	const monitorID = 1
+	account := &Account{ID: 701, Platform: PlatformQwen, Type: AccountTypeAPIKey}
+	for _, tc := range []struct {
+		mode      string
+		accountID *int64
+		wantErr   error
+	}{
+		{MonitorCheckModeQuota, &account.ID, ErrChannelMonitorAccountNotSupportable},
+		{MonitorCheckModeQuotaProbe, &account.ID, ErrChannelMonitorAccountNotSupportable},
+		{MonitorCheckModeProbe, nil, nil},
+	} {
+		t.Run(tc.mode+"/create", func(t *testing.T) {
+			repo := &duplicateChannelMonitorRepoStub{}
+			svc := NewChannelMonitorService(repo, &duplicateChannelMonitorEncryptor{})
+			svc.SetQuotaFetcher(newQuotaModeFetcher(map[int64]*Account{account.ID: account}, nil))
+
+			created, err := svc.Create(t.Context(), ChannelMonitorCreateParams{
+				Name: "qwen monitor", Provider: MonitorProviderQwen,
+				Endpoint: endpoint, APIKey: "fixture", PrimaryModel: model, IntervalSeconds: 60,
+				CheckMode: tc.mode, AccountID: tc.accountID,
+			})
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Empty(t, repo.created)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, MonitorCheckModeProbe, created.CheckMode)
+			require.Len(t, repo.created, 1)
+		})
+		t.Run(tc.mode+"/update", func(t *testing.T) {
+			repo := &quotaModeRepoStub{monitor: &ChannelMonitor{
+				ID: monitorID, Provider: MonitorProviderQwen,
+				Endpoint: endpoint, APIKey: "OLD:fixture", PrimaryModel: model, IntervalSeconds: 60,
+				CheckMode: MonitorCheckModeProbe,
+			}}
+			svc := newQuotaModeService(repo)
+			svc.SetQuotaFetcher(newQuotaModeFetcher(map[int64]*Account{account.ID: account}, nil))
+
+			updated, err := svc.Update(t.Context(), monitorID, ChannelMonitorUpdateParams{
+				CheckMode: &tc.mode, AccountID: tc.accountID,
+			})
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Empty(t, repo.updated)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, MonitorCheckModeProbe, updated.CheckMode)
+			require.Len(t, repo.updated, 1)
+		})
+	}
+}
+
 func TestValidateLinkedAccount_Matrix(t *testing.T) {
 	svc := NewChannelMonitorService(nil, nil)
 	fetcher := newQuotaModeFetcher(map[int64]*Account{
@@ -507,6 +564,10 @@ func TestMonitorAccountQuotaCapability_Matrix(t *testing.T) {
 		{
 			name:    "openai oauth ok",
 			account: &Account{ID: 12, Platform: domain.PlatformOpenAI, Type: AccountTypeOAuth},
+		},
+		{
+			name:    "qwen setup token",
+			account: &Account{ID: 17, Platform: PlatformQwen, Type: AccountTypeSetupToken},
 		},
 		{
 			// 防过度拦截：gemini/grok/antigravity 走本地统计/值通道降级，不会永久 error。

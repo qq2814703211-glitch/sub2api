@@ -153,7 +153,7 @@ func TestHandleErrorResponse_MatchesCompatSiblingForDeterministic400(t *testing.
 	compatCtx, _ := newOpenAIUpstreamErrorTestContext(t)
 	var compatStatus int
 	var compatType, compatMsg string
-	writeError := func(_ *gin.Context, statusCode int, errType, message string) {
+	writeError := func(_ *gin.Context, statusCode int, errType, message, _ string) {
 		compatStatus, compatType, compatMsg = statusCode, errType, message
 	}
 	_, compatErr := svc.handleCompatErrorResponse(
@@ -337,7 +337,7 @@ func TestWriteOpenAIUpstreamClientError_PayloadShape(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c, rec := newOpenAIUpstreamErrorTestContext(t)
 
-			writeOpenAIUpstreamClientError(c, http.StatusBadRequest, []byte(tc.body), tc.upstreamMsg)
+			WriteOpenAIUpstreamClientError(c, http.StatusBadRequest, []byte(tc.body), tc.upstreamMsg, nil)
 
 			require.Equal(t, http.StatusBadRequest, rec.Code)
 			body := rec.Body.String()

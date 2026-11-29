@@ -27,21 +27,28 @@ func isOpenAIDeterministicClientError(statusCode int) bool {
 	return statusCode == http.StatusBadRequest
 }
 
-// writeOpenAIUpstreamClientError 以 OpenAI 错误体形状回写确定性客户端错误。
+// WriteOpenAIUpstreamClientError 以 OpenAI 错误体形状回写确定性客户端错误。
 //
 // 保留上游的 type/code/param：客户端靠 param 定位是哪个字段非法（上游会给出形如
 // input[8].tools[1].tools[2].parameters 的路径），靠 code 判断是否值得重试。归一成
 // {type:"upstream_error", message:"Upstream request failed"} 会把这些信息全部抹掉。
 //
+// qwenCode 非 nil 时只使用本次 Qwen HTTP 响应经白名单验证的错误码。
 // upstreamMsg 由调用方传入，调用方已做过 sanitizeUpstreamErrorMessage 与
 // redactAgentIdentitySensitiveBody；这里不重复清洗，也不回落读取原始 body 的
 // message，避免绕开那两道脱敏。
-func writeOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte, upstreamMsg string) {
+func WriteOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte, upstreamMsg string, qwenCode *string) {
 	errorPayload := gin.H{"type": openAIUpstreamClientErrorFallbackType}
 	if errType := strings.TrimSpace(gjson.GetBytes(body, "error.type").String()); errType != "" {
 		errorPayload["type"] = errType
 	}
-	if code := strings.TrimSpace(extractUpstreamErrorCode(body)); code != "" {
+	var code string
+	if qwenCode != nil {
+		code = *qwenCode
+	} else {
+		code = strings.TrimSpace(extractUpstreamErrorCode(body))
+	}
+	if code != "" {
 		errorPayload["code"] = code
 	}
 	if param := strings.TrimSpace(gjson.GetBytes(body, "error.param").String()); param != "" {
@@ -56,8 +63,10 @@ func writeOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte,
 	c.JSON(statusCode, gin.H{"error": errorPayload})
 }
 
-// WriteOpenAIUpstreamClientError preserves a structured deterministic upstream
-// client error when the handler has exhausted all eligible accounts.
-func WriteOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte, upstreamMsg string) {
-	writeOpenAIUpstreamClientError(c, statusCode, body, upstreamMsg)
+func writeOpenAIErrorWithCode(c *gin.Context, statusCode int, errType, message, code string) {
+	errorPayload := gin.H{"type": errType, "message": message}
+	if code != "" {
+		errorPayload["code"] = code
+	}
+	c.JSON(statusCode, gin.H{"error": errorPayload})
 }

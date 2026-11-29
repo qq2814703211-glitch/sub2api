@@ -263,7 +263,7 @@
     },
     {
       "id": "qwen",
-      "display_name": "Qwen / Bailian",
+      "display_name": "Qwen",
       "gateway": "openai",
       "cn_provider": false,
       "litellm_provider": "dashscope",
