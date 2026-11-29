@@ -96,52 +96,15 @@ func (r *channelMonitorV2Repository) pruneChannelMonitorV2Retention(ctx context.
 	return nil
 }
 
-type monitorRange struct{ start, end time.Time }
-
 func (r *channelMonitorV2Repository) RecomputeRange(ctx context.Context, start, end time.Time) error {
-	return r.recomputeRange(ctx, start, end, monitorRange{start, end})
+	return r.recomputeRange(ctx, start, end, false)
 }
 
-// Scheduled rewrites often straddle a boundary in short increments. A bucket can
-// be finalized once the union of those committed increments covers its whole width.
 func (r *channelMonitorV2Repository) RecomputeScheduledRange(ctx context.Context, start, end time.Time) error {
-	r.scheduledMu.Lock()
-	defer r.scheduledMu.Unlock()
-	start = start.UTC().Truncate(time.Minute)
-	end = end.UTC().Truncate(time.Minute)
-	if !start.Before(end) {
-		return nil
-	}
-	covered := monitorRange{start, end}
-	// Users have the shortest 1m TTL. Older spans cannot certify complete input.
-	cutoff := channelMonitorV2RetentionCutoff(time.Now(), channelMonitorV2RetentionUser1m)
-	remaining := make([]monitorRange, 0, len(r.scheduledCoverage)+1)
-	for _, span := range r.scheduledCoverage {
-		if !span.end.After(cutoff) {
-			continue
-		}
-		if span.start.Before(cutoff) {
-			span.start = cutoff
-		}
-		if span.end.Before(start) || span.start.After(end) {
-			remaining = append(remaining, span)
-			continue
-		}
-		if span.start.Before(covered.start) {
-			covered.start = span.start
-		}
-		if span.end.After(covered.end) {
-			covered.end = span.end
-		}
-	}
-	if err := r.recomputeRange(ctx, start, end, covered); err != nil {
-		return err
-	}
-	r.scheduledCoverage = append(remaining, covered)
-	return nil
+	return r.recomputeRange(ctx, start, end, true)
 }
 
-func (r *channelMonitorV2Repository) recomputeRange(ctx context.Context, start, end time.Time, covered monitorRange) (err error) {
+func (r *channelMonitorV2Repository) recomputeRange(ctx context.Context, start, end time.Time, scheduled bool) (err error) {
 	start = start.UTC().Truncate(time.Minute)
 	end = end.UTC().Truncate(time.Minute)
 	now := time.Now().UTC().Truncate(time.Minute)
@@ -149,6 +112,9 @@ func (r *channelMonitorV2Repository) recomputeRange(ctx context.Context, start, 
 	maxCutoff := channelMonitorV2RetentionCutoff(now, channelMonitorV2MaxRetention())
 	if start.Before(maxCutoff) {
 		start = maxCutoff
+	}
+	if scheduled && end.After(now) {
+		end = now
 	}
 	if !start.Before(end) {
 		return nil
@@ -162,6 +128,16 @@ func (r *channelMonitorV2Repository) recomputeRange(ctx context.Context, start, 
 			_ = tx.Rollback()
 		}
 	}()
+
+	// Watermarks describe the requested work. A scheduled repair beyond a source
+	// tier's TTL also needs raw inputs for the edges of its first retained bucket.
+	watermarkStart, watermarkEnd := start, end
+	if scheduled {
+		start, end = scheduledFactBounds(start, end, now)
+		if start.Before(maxCutoff) {
+			start = maxCutoff
+		}
+	}
 
 	// Replace minute facts. Each rollup tier owns its aligned delete/rebuild below.
 	for _, table := range []string{
@@ -187,10 +163,10 @@ func (r *channelMonitorV2Repository) recomputeRange(ctx context.Context, start, 
 	if _, err = tx.ExecContext(ctx, channelMonitorV2ErrorAggregationSQL, start, end); err != nil {
 		return fmt.Errorf("aggregate channel monitor v2 errors: %w", err)
 	}
-	if err = r.recomputeFixedRollups(ctx, tx, start, end, covered); err != nil {
+	if err = r.recomputeFixedRollups(ctx, tx, start, end, scheduled); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, channelMonitorV2WatermarkSQL, start, end); err != nil {
+	if _, err = tx.ExecContext(ctx, channelMonitorV2WatermarkSQL, watermarkStart, watermarkEnd); err != nil {
 		return err
 	}
 	// Drop rows past per-tier TTL (1m short, coarse rollups long). Safe after rollup
@@ -397,42 +373,61 @@ ON CONFLICT (id) DO UPDATE SET
 
 var channelMonitorV2FixedRollupSeconds = []int{300, 3600, 43200, 86400}
 
-func (r *channelMonitorV2Repository) recomputeFixedRollups(ctx context.Context, tx *sql.Tx, start, end time.Time, covered monitorRange) error {
+// A parent can be rebuilt from its persisted children while those children are
+// retained across the entire bucket. Beyond that cutoff, regenerate the parent's
+// full raw interval before pruning. User minutes are the first input to expire.
+func scheduledFactBounds(start, end, now time.Time) (time.Time, time.Time) {
+	for _, tier := range []struct{ width, inputTTL time.Duration }{
+		{5 * time.Minute, channelMonitorV2RetentionUser1m},
+		{time.Hour, channelMonitorV2RetentionRollup5m},
+		{12 * time.Hour, channelMonitorV2RetentionRollup1h},
+		{24 * time.Hour, channelMonitorV2RetentionRollup12h},
+	} {
+		if start.Truncate(tier.width).Before(channelMonitorV2RetentionCutoff(now, tier.inputTTL)) {
+			start, end = touchingRollupBounds(start, end, tier.width)
+		}
+	}
+	if end.After(now) {
+		end = now
+	}
+	return start, end
+}
+
+func touchingRollupBounds(start, end time.Time, width time.Duration) (time.Time, time.Time) {
+	return start.Truncate(width), end.Add(-time.Nanosecond).Truncate(width).Add(width)
+}
+
+func (r *channelMonitorV2Repository) recomputeFixedRollups(ctx context.Context, tx *sql.Tx, start, end time.Time, scheduled bool) error {
+	inputSeconds := 60
 	for _, seconds := range channelMonitorV2FixedRollupSeconds {
-		from, to := completeFixedRollupBounds(covered.start, covered.end, seconds)
-		// Only buckets touching the current rewrite can have changed.
-		width := time.Duration(seconds) * time.Second
-		if first := start.Truncate(width); from.Before(first) {
-			from = first
+		from, to := completeFixedRollupBounds(start, end, seconds)
+		if scheduled {
+			from, to = touchingRollupBounds(start, end, time.Duration(seconds)*time.Second)
 		}
-		if limit := end.Add(-time.Nanosecond).Truncate(width).Add(width); to.After(limit) {
-			to = limit
-		}
-		if !from.Before(to) {
-			continue
-		}
-		interval := fmt.Sprintf("%d seconds", seconds)
-		for _, table := range []string{
-			"channel_monitor_v2_latency_histograms_rollup",
-			"channel_monitor_v2_error_metrics_rollup",
-			"channel_monitor_v2_user_metrics_rollup",
-			"channel_monitor_v2_metrics_rollup",
-		} {
-			if _, err := tx.ExecContext(ctx, fmt.Sprintf(channelMonitorV2FixedRollupDeleteSQL, table), seconds, from, to); err != nil {
-				return err
+		if from.Before(to) {
+			for _, spec := range []struct{ base, query string }{
+				{"channel_monitor_v2_metrics", channelMonitorV2MetricsRollupSQL},
+				{"channel_monitor_v2_user_metrics", channelMonitorV2UserMetricsRollupSQL},
+				{"channel_monitor_v2_latency_histograms", channelMonitorV2HistogramRollupSQL},
+				{"channel_monitor_v2_error_metrics", channelMonitorV2ErrorRollupSQL},
+			} {
+				dest := spec.base + "_rollup"
+				if _, err := tx.ExecContext(ctx, fmt.Sprintf(channelMonitorV2FixedRollupDeleteSQL, dest), seconds, from, to); err != nil {
+					return err
+				}
+				source := spec.base + "_1m"
+				if inputSeconds != 60 {
+					source = fmt.Sprintf("(SELECT * FROM %s WHERE bucket_seconds = %d)", dest, inputSeconds)
+				}
+				if _, err := tx.ExecContext(ctx, fmt.Sprintf(spec.query, source), fmt.Sprintf("%d seconds", seconds), seconds, from, to); err != nil {
+					return fmt.Errorf("roll up %s %ds: %w", dest, seconds, err)
+				}
 			}
 		}
-		if _, err := tx.ExecContext(ctx, channelMonitorV2MetricsRollupSQL, interval, seconds, from, to); err != nil {
-			return fmt.Errorf("roll up channel monitor v2 metrics %ds: %w", seconds, err)
-		}
-		if _, err := tx.ExecContext(ctx, channelMonitorV2UserMetricsRollupSQL, interval, seconds, from, to); err != nil {
-			return fmt.Errorf("roll up channel monitor v2 user metrics %ds: %w", seconds, err)
-		}
-		if _, err := tx.ExecContext(ctx, channelMonitorV2HistogramRollupSQL, interval, seconds, from, to); err != nil {
-			return fmt.Errorf("roll up channel monitor v2 histograms %ds: %w", seconds, err)
-		}
-		if _, err := tx.ExecContext(ctx, channelMonitorV2ErrorRollupSQL, interval, seconds, from, to); err != nil {
-			return fmt.Errorf("roll up channel monitor v2 errors %ds: %w", seconds, err)
+		// Manual replay owns only complete buckets and has all minutes in its
+		// window. Scheduled chunks compose committed adjacent buckets across ticks.
+		if scheduled {
+			inputSeconds = seconds
 		}
 	}
 	return nil
@@ -480,7 +475,7 @@ SELECT date_bin($1::interval, m.bucket_start, ` + channelMonitorV2DateBinOrigin 
        SUM(upstream_affected_requests), SUM(upstream_attempt_count), SUM(input_tokens),
        SUM(output_tokens), SUM(cache_creation_tokens), SUM(cache_read_tokens),
        SUM(ttft_sum_ms), SUM(ttft_count), SUM(duration_sum_ms), SUM(duration_count), NOW()
-FROM channel_monitor_v2_metrics_1m m, bounds
+FROM %s m, bounds
 WHERE m.bucket_start >= bounds.start_at AND m.bucket_start < bounds.end_at
 GROUP BY 1, 2, 3, 4, 5`
 
@@ -495,7 +490,7 @@ SELECT date_bin($1::interval, m.bucket_start, ` + channelMonitorV2DateBinOrigin 
        platform, group_id, model, user_id, SUM(success_requests), SUM(error_requests),
        SUM(input_tokens), SUM(output_tokens), SUM(cache_creation_tokens), SUM(cache_read_tokens),
        SUM(ttft_sum_ms), SUM(ttft_count), SUM(duration_sum_ms), SUM(duration_count), NOW()
-FROM channel_monitor_v2_user_metrics_1m m, bounds
+FROM %s m, bounds
 WHERE m.bucket_start >= bounds.start_at AND m.bucket_start < bounds.end_at
 GROUP BY 1, 2, 3, 4, 5, 6`
 
@@ -506,7 +501,7 @@ INSERT INTO channel_monitor_v2_latency_histograms_rollup (
 ` + channelMonitorV2FixedRollupBoundsSQL + `
 SELECT date_bin($1::interval, h.bucket_start, ` + channelMonitorV2DateBinOrigin + `), $2::integer,
        platform, group_id, model, user_id, metric, upper_bound_ms, SUM(sample_count)
-FROM channel_monitor_v2_latency_histograms_1m h, bounds
+FROM %s h, bounds
 WHERE h.bucket_start >= bounds.start_at AND h.bucket_start < bounds.end_at
 GROUP BY 1, 2, 3, 4, 5, 6, 7, 8`
 
@@ -517,6 +512,6 @@ INSERT INTO channel_monitor_v2_error_metrics_rollup (
 ` + channelMonitorV2FixedRollupBoundsSQL + `
 SELECT date_bin($1::interval, e.bucket_start, ` + channelMonitorV2DateBinOrigin + `), $2::integer,
        platform, group_id, model, error_category, taxonomy_version, SUM(error_requests)
-FROM channel_monitor_v2_error_metrics_1m e, bounds
+FROM %s e, bounds
 WHERE e.bucket_start >= bounds.start_at AND e.bucket_start < bounds.end_at
 GROUP BY 1, 2, 3, 4, 5, 6, 7`

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -15,11 +14,7 @@ import (
 )
 
 type channelMonitorV2Repository struct {
-	// Scheduled chunks can be shorter than a rollup. Keep only contiguous, committed
-	// minute coverage whose source facts have not expired, separate from manual replays.
-	scheduledMu       sync.Mutex
-	scheduledCoverage []monitorRange
-	db                *sql.DB
+	db *sql.DB
 	// monitorHistory 提供主动探针历史，用于在无真实流量的时间桶上做兜底。
 	// 与 V2 的 usage_logs 聚合是两条独立数据源，绝不互相写入。
 	monitorHistory service.ChannelMonitorRepository

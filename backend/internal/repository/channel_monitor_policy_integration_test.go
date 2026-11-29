@@ -4,13 +4,14 @@ package repository
 
 import (
 	"fmt"
-	"github.com/lib/pq"
+	"net/url"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
 
@@ -109,6 +110,88 @@ func TestChannelMonitorPolicyRangePostgres(t *testing.T) {
 	}
 }
 
+func TestChannelMonitorScheduledRollupsPostgres(t *testing.T) {
+	db, client := newIsolatedIntegrationDB(t)
+	ctx := t.Context()
+	u := mustCreateUser(t, client, &service.User{Email: "coverage@example.invalid", PasswordHash: "fixture"})
+	r := NewChannelMonitorV2Repository(db, nil)
+	cfg, err := r.GetConfig(ctx)
+	require.NoError(t, err)
+	cfg.Platforms = []service.ChannelMonitorV2PlatformConfig{{Platform: "grok", Enabled: true}}
+	insert := func(t *testing.T, model string, at time.Time) {
+		t.Helper()
+		_, err := db.Exec(`INSERT INTO ops_error_logs(created_at,platform,model,user_id,error_phase,error_type,error_owner,status_code) VALUES ($1,'grok',$2,$3,'upstream','api_error','provider',403)`, at, model, u.ID)
+		require.NoError(t, err)
+	}
+	snapshot := func(t *testing.T, model string, start, end time.Time, bucket time.Duration, want int64) {
+		t.Helper()
+		f := service.ChannelMonitorV2Filter{Start: start, End: end, Bucket: bucket, Models: []string{model}, Platforms: []string{"grok"}}
+		snap, err := r.GetSnapshot(ctx, f, *cfg, true)
+		require.NoError(t, err)
+		require.Equal(t, want, snap.Metrics.RequestCount, "model=%s bucket=%s", model, bucket)
+		detail, err := r.GetErrors(ctx, f, *cfg, true)
+		require.NoError(t, err)
+		require.Len(t, detail.Items, 1)
+		require.Equal(t, want, detail.Items[0].Count)
+		require.True(t, detail.Items[0].Ignored)
+	}
+	now := time.Now().UTC().Truncate(time.Minute)
+	t.Run("live edge", func(t *testing.T) {
+		edge := now.Truncate(5 * time.Minute).Add(-5 * time.Minute)
+		insert(t, "edge", edge)
+		insert(t, "edge", edge.Add(time.Minute))
+		for _, after := range []time.Duration{2 * time.Minute, 5 * time.Minute} {
+			end := edge.Add(after)
+			require.NoError(t, r.RecomputeScheduledRange(ctx, end.Add(-10*time.Minute), end))
+			for _, bucket := range []time.Duration{time.Minute, 5 * time.Minute} {
+				snapshot(t, "edge", end.Add(-90*time.Minute), end, bucket, 2)
+			}
+		}
+	})
+	for _, mature := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart/mature=%t", mature), func(t *testing.T) {
+			model := fmt.Sprintf("split-%t", mature)
+			day := now.Truncate(24 * time.Hour).Add(-5 * 24 * time.Hour)
+			for _, at := range []time.Duration{time.Hour, 13 * time.Hour, 24*time.Hour - time.Minute} {
+				insert(t, model, day.Add(at))
+			}
+			// A mature database prunes user minutes after every commit. Reload the
+			// repository between chunks, as happens after a leader or process change.
+			if mature {
+				_, err := db.Exec(`UPDATE channel_monitor_v2_watermarks SET backfill_cursor=$1 WHERE id=1`, now.Add(-91*24*time.Hour))
+				require.NoError(t, err)
+			}
+			next := day.Add(24*time.Hour + 37*time.Minute)
+			for hour := 24; hour >= 0; hour -= 4 {
+				end := next
+				r = NewChannelMonitorV2Repository(db, nil)
+				require.NoError(t, r.RecomputeScheduledRange(ctx, end.Add(-4*time.Hour), end))
+				wm, err := NewChannelMonitorV2Repository(db, nil).GetAggregationWatermark(ctx)
+				require.NoError(t, err)
+				next = end.Add(-4 * time.Hour)
+				if !mature {
+					require.True(t, next.Equal(wm.BackfillCursor))
+					next = wm.BackfillCursor
+				}
+
+			}
+			var remaining int
+			require.NoError(t, db.QueryRow(`SELECT count(*) FROM channel_monitor_v2_user_metrics_1m WHERE model=$1`, model).Scan(&remaining))
+			if mature {
+				require.Zero(t, remaining)
+			} else {
+				require.Equal(t, 3, remaining)
+			}
+			for _, bucket := range []time.Duration{time.Hour, 12 * time.Hour, 24 * time.Hour} {
+				snapshot(t, model, day, day.Add(24*time.Hour), bucket, 3)
+				var userErrors int64
+				require.NoError(t, db.QueryRow(`SELECT COALESCE(sum(error_requests),0) FROM channel_monitor_v2_user_metrics_rollup WHERE user_id=$1 AND model=$5 AND bucket_seconds=$2 AND bucket_start >= $3 AND bucket_start < $4`, u.ID, int(bucket.Seconds()), day, day.Add(24*time.Hour), model).Scan(&userErrors))
+				require.EqualValues(t, 3, userErrors, "user bucket=%s", bucket)
+			}
+		})
+	}
+}
+
 // Compare the shipped psql backfill with both live query paths and normal aggregation.
 func TestOpsMixedPolicyCapacityPostgres(t *testing.T) {
 	psql, err := exec.LookPath("psql")
@@ -147,8 +230,16 @@ func TestOpsMixedPolicyCapacityPostgres(t *testing.T) {
 	var name string
 	require.NoError(t, db.QueryRow(`SELECT current_database()`).Scan(&name))
 	dsn := integrationDSN
-	if strings.Contains(dsn, "://") {
-		dsn, err = pq.ParseURL(dsn)
+	var sessionZone string
+	if strings.HasPrefix(dsn, "postgresql://") || strings.HasPrefix(dsn, "postgres://") {
+		connURL, err := url.Parse(dsn)
+		require.NoError(t, err)
+		q := connURL.Query()
+		// lib/pq accepts this startup GUC in the harness URL. psql accepts it via PGTZ.
+		sessionZone = q.Get("TimeZone")
+		q.Del("TimeZone")
+		connURL.RawQuery = q.Encode()
+		dsn, err = pq.ParseURL(connURL.String())
 		require.NoError(t, err)
 	}
 	run := func(apply bool) {
@@ -158,7 +249,11 @@ func TestOpsMixedPolicyCapacityPostgres(t *testing.T) {
 			args = append(args, "-v", "apply=true")
 		}
 		args = append(args, "-f", "../../scripts/ops_backfill_policy_403.sql")
-		out, err := exec.CommandContext(ctx, psql, args...).CombinedOutput()
+		cmd := exec.CommandContext(ctx, psql, args...)
+		if sessionZone != "" {
+			cmd.Env = append(cmd.Environ(), "PGTZ="+sessionZone)
+		}
+		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, "%s", out)
 	}
 	rebuild()
