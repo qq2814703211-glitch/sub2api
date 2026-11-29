@@ -1,8 +1,10 @@
 package service
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
@@ -67,6 +69,28 @@ var priceSyncV2NativeFamilies = []struct{ prefix, owner string }{
 var priceSyncV2NativeIDs = map[string]string{
 	"hy3": "tencent", "hy3-preview": "tencent", "hy4": "tencent", "hy4-preview": "tencent",
 	"image-01": "minimax", "image-01-live": "minimax", "facechain-finetune": "alibaba", "happyoyster-1.0-adventure": "alibaba",
+}
+
+// A price owner is not a LiteLLM platform. Infer the latter only for native
+// managed text rows without catalog metadata, never from a resale/qualified ID.
+func qwenPublishedCatalogProvider(model string, entry LiteLLMRawEntry) string {
+	if entry.CNYOfficial == nil || !*entry.CNYOfficial || strings.Contains(model, "/") ||
+		!(strings.HasPrefix(model, "qwen") || strings.HasPrefix(model, "qvq-") || strings.HasPrefix(model, "qwq-")) {
+		return ""
+	}
+	var source struct{ Provider, Currency string }
+	if json.Unmarshal(entry.PriceSource, &source) != nil {
+		return ""
+	}
+	vendor := source.Currency == "CNY" && (source.Provider == "alibaba" || source.Provider == "alibaba-cn")
+	// An operator price is not proof of upstream support. Only recognize a
+	// manual correction for a SKU independently tracked by the official source.
+	correction := source.Provider == "operator" && source.Currency == "SITE" && slices.Contains(officialAliyunTextModels, model)
+	if !vendor && !correction {
+		return ""
+	}
+	spec, _ := domain.LookupPlatform(domain.PlatformQwen)
+	return spec.LiteLLMProvider
 }
 
 func priceSyncV2ProviderKnown(provider string) bool {

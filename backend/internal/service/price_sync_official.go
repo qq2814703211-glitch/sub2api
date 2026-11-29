@@ -68,7 +68,7 @@ func officialSimpleSource(url, region string, models []string, parse func([]byte
 var officialSources = []officialSource{
 	officialSimpleSource(officialKimiURL, "CN", officialKimiModels, parseOfficialKimi),
 	officialSimpleSource(officialDeepSeekURL, "CN", officialDeepSeekModels, parseOfficialDeepSeek),
-	officialSimpleSource(officialAliyunURL, "CN-Beijing", officialAliyunModels, parseOfficialAliyun),
+	{url: officialAliyunURL, region: "CN-Beijing", native: true, models: officialAliyunModels, load: loadOfficialAliyun},
 	{url: officialOpenAIURL, region: "OpenAI API Standard", models: officialOpenAIModels, load: loadOfficialOpenAI},
 }
 
@@ -93,6 +93,11 @@ func officialPriceCacheForFetcher(fetcher modelPricingSyncFetcher) *officialPric
 }
 
 func officialPriceRequiresVendor(model string) bool {
+	// Text supplements can fill a registry gap or veto an incompatible meter.
+	// Allow the registry to validate the native text row first.
+	if slices.Contains(officialAliyunTextModels, model) {
+		return false
+	}
 	for _, source := range officialSources {
 		if slices.Contains(source.models, model) {
 			return true
@@ -178,6 +183,13 @@ func (c *officialPriceCache) collectSource(ctx context.Context, f modelPricingSy
 	if state.good == nil {
 		state.good = make(map[string]PriceSyncQuote)
 	}
+	// A newly documented incompatible tariff invalidates the previous single
+	// rate, even on a later retry. Transport failures still retain good quotes.
+	for model, reason := range problems {
+		if officialExpectedGapProblem(reason) {
+			delete(state.good, model)
+		}
+	}
 	state.problems = maps.Clone(problems)
 	if state.problems == nil {
 		state.problems = make(map[string]string)
@@ -188,7 +200,7 @@ func (c *officialPriceCache) collectSource(ctx context.Context, f modelPricingSy
 	}
 	var missing []string
 	for _, model := range source.models {
-		if _, ok := quotes[model]; ok || officialExpectedGap(model) {
+		if _, ok := quotes[model]; ok || officialExpectedGap(model) || officialExpectedGapProblem(state.problems[model]) {
 			continue
 		}
 		missing = append(missing, model)
@@ -262,6 +274,10 @@ func officialExpectedGap(model string) bool {
 	}
 }
 
+func officialExpectedGapProblem(problem string) bool {
+	return strings.HasPrefix(problem, "expected gap:")
+}
+
 type officialDocumentFetcher interface {
 	FetchOfficialPricingDocument(context.Context, string, int64) ([]byte, error)
 }
@@ -294,7 +310,7 @@ func officialFetch(ctx context.Context, f modelPricingSyncFetcher, url string) (
 
 func officialAllowedURL(url string) bool {
 	switch url {
-	case officialKimiURL, officialDeepSeekURL, officialAliyunURL, officialOpenAIURL:
+	case officialKimiURL, officialDeepSeekURL, officialAliyunURL, officialAliyunCacheURL, officialOpenAIURL:
 		return true
 	}
 	return slices.ContainsFunc(officialOpenAIModels, func(model string) bool { return url == officialOpenAIModelURL(model) })

@@ -274,6 +274,13 @@ func (c *priceSyncV2Collector) mergeSupplements(supplement PriceSyncCollection) 
 		}
 	}
 	for model, problem := range supplement.Problems {
+		// An absent Beijing SKU is not evidence against an independently
+		// validated model-level CNY price. In contrast, incompatible cache
+		// meters below must veto publication of an aggregate single rate.
+		if c.result.Quotes[model].Currency == "CNY" && (strings.HasPrefix(problem, aliyunUnlisted) ||
+			(strings.HasPrefix(officialAliyunGaps[model], aliyunUnlisted) && strings.HasPrefix(problem, officialAliyunURL+": no complete "))) {
+			continue
+		}
 		// First-party diagnostics supersede the aggregate for the managed SKU;
 		// unrelated upstream failures remain in SourceErrors, not here.
 		if !c.conflicts[model] {

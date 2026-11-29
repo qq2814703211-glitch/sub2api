@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -842,6 +843,9 @@ func (s *PricingService) parsePricingData(body []byte) (map[string]*LiteLLMModel
 				return nil, err
 			}
 			pricing.tariff = tariff
+			if pricing.LiteLLMProvider == "" {
+				pricing.LiteLLMProvider = qwenPublishedCatalogProvider(modelName, entry)
+			}
 		}
 
 		if entry.InputCostPerToken != nil {

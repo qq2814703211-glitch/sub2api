@@ -306,6 +306,30 @@ func TestFillGlobalPricingFallback_KeepsExistingPrice(t *testing.T) {
 	require.Same(t, existing, models[0].Pricing)
 }
 
+func TestListAvailable_QwenModelPricingRetainsPlatformAndPrices(t *testing.T) {
+	channels := []Channel{{
+		ID: 1, Name: "qwen-channel", Status: StatusActive, GroupIDs: []int64{10},
+		ModelPricing: []ChannelModelPricing{{
+			Platform: PlatformQwen, Models: []string{"qwen3-max"}, BillingMode: BillingModeToken,
+			InputPrice: testPtrFloat64(0.359e-6), OutputPrice: testPtrFloat64(1.434e-6),
+		}},
+	}}
+	groups := &stubGroupRepoForAvailable{activeGroups: []Group{{ID: 10, Name: "qwen-cny", Platform: PlatformQwen}}}
+
+	out, err := newAvailableChannelService(channels, groups).ListAvailable(context.Background())
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	require.Len(t, out[0].Groups, 1)
+	require.Equal(t, PlatformQwen, out[0].Groups[0].Platform)
+	require.Len(t, out[0].SupportedModels, 1)
+	model := out[0].SupportedModels[0]
+	require.Equal(t, "qwen3-max", model.Name)
+	require.Equal(t, PlatformQwen, model.Platform)
+	require.NotNil(t, model.Pricing)
+	require.InDelta(t, 0.359e-6, *model.Pricing.InputPrice, 1e-15)
+	require.InDelta(t, 1.434e-6, *model.Pricing.OutputPrice, 1e-15)
+}
+
 func newStubPricingServiceFromMap(data map[string]*LiteLLMModelPricing) *PricingService {
 	return &PricingService{pricingData: data}
 }

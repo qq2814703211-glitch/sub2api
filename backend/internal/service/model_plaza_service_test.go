@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -799,4 +800,82 @@ func TestPlazaCacheWrite30mFromSchedule(t *testing.T) {
 	require.NotNil(t, mixed)
 	require.Nil(t, mixed.Base)
 	require.Equal(t, &second, mixed.Intervals[1])
+}
+
+func TestListPlazaGroups_QwenConcreteCardsWithWildcardAllowlist(t *testing.T) {
+	channels := []Channel{plazaPricedChannel(1, "qwen", []int64{10}, PlatformQwen, "qwen3-max", "other-model")}
+	groups := []Group{{
+		ID: 10, Name: "qwen-cny", Platform: PlatformQwen, RateMultiplier: 1, ModelPlazaEnabled: true,
+		ModelPricing: []ChannelModelPricing{{
+			Platform: PlatformQwen, Models: []string{"qwen3-max", "qwen3-coder-plus"}, BillingMode: BillingModeToken,
+			InputPrice: testPtrFloat64(0.8e-6), OutputPrice: testPtrFloat64(3.2e-6),
+		}},
+		ModelAllowlist: GroupModelAllowlist{Enabled: true, Models: []string{"qwen*"}},
+	}}
+
+	out, err := newPlazaService(channels, groups, nil).ListGroups(context.Background())
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	require.Equal(t, PlatformQwen, out[0].Platform)
+	require.Len(t, out[0].Models, 2)
+
+	models := plazaModelsByName(out[0].Models)
+	require.Contains(t, models, "qwen3-max")
+	require.Contains(t, models, "qwen3-coder-plus")
+	for _, model := range models {
+		require.Equal(t, PlatformQwen, model.Platform)
+		require.NotNil(t, model.Pricing)
+		require.Equal(t, testPtrFloat64(0.8e-6), model.Pricing.InputPrice)
+		require.Equal(t, testPtrFloat64(3.2e-6), model.Pricing.OutputPrice)
+	}
+}
+
+func TestListPlazaGroups_QwenCNYCatalogReferenceIsSeparateFromSellingPrice(t *testing.T) {
+	const model = "qwen3-max"
+	channels := []Channel{plazaPricedChannel(1, "qwen", []int64{10}, PlatformQwen, model)}
+	groups := []Group{{
+		ID: 10, Name: "qwen-cny", Platform: PlatformQwen, RateMultiplier: 1, ModelPlazaEnabled: true,
+		ModelPricing: []ChannelModelPricing{{
+			Platform: PlatformQwen, Models: []string{model}, BillingMode: BillingModeToken,
+			InputPrice: testPtrFloat64(0.8e-6), OutputPrice: testPtrFloat64(3.2e-6),
+		}},
+	}}
+	row, err := priceSyncRender(nil, &PriceSyncQuote{
+		Model: model, Provider: "alibaba-cn", Currency: "CNY", BillingMode: string(BillingModeToken),
+		Rates: map[string]float64{"input_cost_per_token": 0.359e-6, "output_cost_per_token": 1.434e-6},
+	}, nil, true)
+	require.NoError(t, err)
+	body, err := json.Marshal(map[string]json.RawMessage{model: row})
+	require.NoError(t, err)
+	catalog := newStubPricingServiceFromJSON(t, string(body))
+	loaded := catalog.exactCatalogRow(model)
+	require.NotNil(t, loaded)
+	require.True(t, loaded.CNYOfficial)
+
+	out, err := newPlazaServiceWithBilling(channels, groups, map[int64]string{10: PlatformQwen}, catalog).ListGroups(context.Background())
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	require.Len(t, out[0].Models, 1)
+	m := out[0].Models[0]
+	require.Equal(t, model, m.Name)
+	require.Equal(t, PlatformQwen, m.Platform)
+	require.NotNil(t, m.Pricing)
+	require.NotNil(t, m.Pricing.InputPrice)
+	require.NotNil(t, m.Pricing.OutputPrice)
+	require.InDelta(t, 0.8e-6, *m.Pricing.InputPrice, 1e-15)
+	require.InDelta(t, 3.2e-6, *m.Pricing.OutputPrice, 1e-15)
+	require.NotNil(t, m.OfficialPricing)
+	require.Equal(t, testPtrFloat64(0.359e-6), m.OfficialPricing.InputPrice)
+	require.Equal(t, testPtrFloat64(1.434e-6), m.OfficialPricing.OutputPrice)
+}
+
+func TestListPlazaGroups_QwenWildcardAllowlistWithoutPriceOrChannelIsOmitted(t *testing.T) {
+	groups := []Group{{
+		ID: 10, Name: "qwen-cny", Platform: PlatformQwen, RateMultiplier: 1, ModelPlazaEnabled: true,
+		ModelAllowlist: GroupModelAllowlist{Enabled: true, Models: []string{"qwen*"}},
+	}}
+
+	out, err := newPlazaService(nil, groups, nil).ListGroups(context.Background())
+	require.NoError(t, err)
+	require.Empty(t, out, "只有 wildcard 白名单、没有具体价卡或渠道模型时不展示通配字面量")
 }

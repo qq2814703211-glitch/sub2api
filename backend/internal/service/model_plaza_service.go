@@ -7,7 +7,9 @@ import (
 	"strings"
 )
 
-// PlazaOfficialPricing 模型广场展示用的官方参考价（USD per token），与计费同源：
+// PlazaOfficialPricing 模型广场展示用的全局目录参考价，按计费目录口径返回，不做币种换算。
+// Token 价格按每 token 返回，其他单价按 BillingMode 对应的计费单位返回。
+// 与计费同源：
 // LiteLLM → 内置兜底价卡 → 模型策略。字段为 nil 表示该项缺失；30m/12h 支持显式 0。
 type PlazaOfficialPricing struct {
 	BillingMode        BillingMode

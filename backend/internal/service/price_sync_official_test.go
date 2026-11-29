@@ -102,9 +102,91 @@ func TestPriceSyncOfficialOpenAI(t *testing.T) {
 	require.Contains(t, quotes, "gpt-6.2-sol")
 }
 
+func TestPriceSyncOfficialAliyunCurrentTextFamilies(t *testing.T) {
+	body := officialFixture(t, "aliyun-current.mdx")
+	require.Contains(t, string(body), "## 阶梯计费规则")
+	require.Contains(t, string(body), "计费区间中的 K 表示 1,000")
+	require.Contains(t, string(body), "上下文缓存")
+	require.Contains(t, string(body), `<Tab title="华北2（北京）">`)
+	require.Contains(t, string(body), "输入单价（每百万Token）")
+	quotes, problems := parseOfficialAliyun(body, officialFixture(t, "aliyun-context-cache.mdx"))
+	wantModels := []string{"qwen3.6-plus", "qwen3.6-plus-2026-04-02", "qwen3.7-max-preview", "qwen3.7-max-2026-05-17", "qwen-flash-2025-07-28", "qwen-long"}
+	for _, model := range wantModels {
+		require.NotContains(t, problems, model)
+		require.Equal(t, "alibaba", quotes[model].Provider, model)
+		require.Equal(t, "CNY", quotes[model].Currency, model)
+		require.Equal(t, "token", quotes[model].BillingMode, model)
+	}
+	// The dated SKU is absent from both Beijing cache lists, independently
+	// of its undated counterpart's explicit-cache terms.
+	require.Equal(t, map[string]float64{officialInput: 2e-6, officialOutput: 12e-6}, quotes["qwen3.6-plus-2026-04-02"].Rates)
+	require.Equal(t, []PriceSyncTier{{Threshold: 256000, Rates: map[string]float64{officialInput: 8e-6, officialOutput: 48e-6}}}, quotes["qwen3.6-plus-2026-04-02"].Tiers)
+	require.Equal(t, map[string]float64{officialInput: .15e-6, officialOutput: 1.5e-6}, quotes["qwen-flash-2025-07-28"].Rates)
+	require.Equal(t, []PriceSyncTier{
+		{Threshold: 128000, Rates: map[string]float64{officialInput: .6e-6, officialOutput: 6e-6}},
+		{Threshold: 256000, Rates: map[string]float64{officialInput: 1.2e-6, officialOutput: 12e-6}},
+	}, quotes["qwen-flash-2025-07-28"].Tiers)
+	require.Equal(t, map[string]float64{officialInput: 12e-6, officialOutput: 36e-6}, quotes["qwen3.7-max-preview"].Rates)
+	require.Empty(t, quotes["qwen3-max"], "do not alias this absent SKU to a neighboring Qwen model")
+	require.Contains(t, problems["qwen3-max"], "exact")
+	require.Equal(t, map[string]float64{officialInput: .5e-6, officialOutput: 2e-6}, quotes["qwen-long"].Rates, "the Batch endpoint has its own tariff; ordinary realtime calls pay list price")
+	require.NotContains(t, problems, "qwen-long")
+
+	for model, why := range map[string]string{
+		"qwen-flash":              "cache",
+		"qwen3.7-plus":            "cache",
+		"qwen3.7-plus-2026-05-26": "cache",
+		"qwen3.7-max":             "cache",
+		"qwen3.7-flash":           "cache",
+		"qwen3.8-max":             "cache",
+		"qwen3.8-max-0902":        "cache",
+		"qwen3.8-flash":           "cache",
+		"qwen3.8-2.4t-a95b":       "cache",
+		"qwen3.8-27b":             "cache",
+	} {
+		require.Empty(t, quotes[model], "%s has a documented tariff dimension the quote schema cannot represent: %s", model, why)
+		require.Contains(t, problems[model], why, model)
+	}
+}
+
+func TestPriceSyncOfficialAliyunCurrentTextFamilyCoverageAndErrors(t *testing.T) {
+	body := officialFixture(t, "aliyun-current.mdx")
+	quotes, problems := parseOfficialAliyun(body, officialFixture(t, "aliyun-context-cache.mdx"))
+	models := []string{
+		"qwen-flash", "qwen-flash-2025-07-28", "qwen-long", "qwen3-max",
+		"qwen3.6-plus", "qwen3.6-plus-2026-04-02",
+		"qwen3.7-flash", "qwen3.7-flash-2026-07-15",
+		"qwen3.7-max", "qwen3.7-max-2026-05-17", "qwen3.7-max-2026-05-20", "qwen3.7-max-2026-06-08", "qwen3.7-max-preview",
+		"qwen3.7-plus", "qwen3.7-plus-2026-05-26",
+		"qwen3.8-2.4t-a95b", "qwen3.8-27b", "qwen3.8-flash", "qwen3.8-max", "qwen3.8-max-0902",
+	}
+	for _, model := range models {
+		_, hasQuote := quotes[model]
+		_, hasProblem := problems[model]
+		require.NotEqual(t, hasQuote, hasProblem, "%s must have exactly one of a complete quote or a diagnosed gap", model)
+	}
+	brokenDoc := string(body)
+	plusStart := strings.Index(brokenDoc, "### 千问Plus")
+	require.NotEqual(t, -1, plusStart)
+	plusEndRel := strings.Index(brokenDoc[plusStart+len("### 千问Plus"):], "### ")
+	require.NotEqual(t, -1, plusEndRel)
+	plusEnd := plusStart + len("### 千问Plus") + plusEndRel
+	brokenSection := strings.Replace(brokenDoc[plusStart:plusEnd], "模型 ID（Model ID）", "未知列名", 1)
+	brokenDoc = brokenDoc[:plusStart] + brokenSection + brokenDoc[plusEnd:]
+	badCollection := newOfficialPriceCache().collect(context.Background(), &officialFixtureFetcher{bodies: map[string][]byte{
+		officialAliyunURL: []byte(brokenDoc), officialAliyunCacheURL: officialFixture(t, "aliyun-context-cache.mdx"),
+	}, count: map[string]int{}, err: map[string]error{}}, true, time.Now().UTC())
+	require.Contains(t, badCollection.SourceErrors[officialAliyunURL], "incomplete official document")
+	collection := newOfficialPriceCache().collect(context.Background(), &officialFixtureFetcher{bodies: map[string][]byte{
+		officialAliyunURL: body, officialAliyunCacheURL: officialFixture(t, "aliyun-context-cache.mdx"),
+	}, count: map[string]int{}, err: map[string]error{}}, true, time.Now().UTC())
+	require.NotContains(t, collection.SourceErrors, officialAliyunURL, "the explicitly diagnosed expected Qwen gaps must not look like an unavailable source")
+	require.Contains(t, collection.Problems["qwen3-max"], "exact")
+}
+
 func TestPriceSyncOfficialAliyun(t *testing.T) {
 	body := officialFixture(t, "aliyun.mdx")
-	quotes, problems := parseOfficialAliyun(body)
+	quotes, problems := parseOfficialAliyun(body, officialFixture(t, "aliyun-context-cache.mdx"))
 	want := map[string]struct {
 		mode, key string
 		rate      float64
@@ -124,7 +206,7 @@ func TestPriceSyncOfficialAliyun(t *testing.T) {
 	require.Contains(t, problems["qwen-image-3.0-pro"], "input")
 	require.NotContains(t, quotes, "happyoyster-1.0-adventure")
 	require.Contains(t, problems["happyoyster-1.0-adventure"], "mixed")
-	quotes, problems = parseOfficialAliyun([]byte(strings.Replace(string(body), `<Tab title="华北2（北京）">`, `<Tab title="华东1（杭州）">`, 1)))
+	quotes, problems = parseOfficialAliyun([]byte(strings.Replace(string(body), `<Tab title="华北2（北京）">`, `<Tab title="华东1（杭州）">`, 1)), nil)
 	require.NotContains(t, quotes, "qwen3-asr-flash")
 	require.Contains(t, problems["qwen3-asr-flash"], "Beijing")
 	require.Contains(t, quotes, "wan2.6-t2i")
@@ -133,7 +215,7 @@ func TestPriceSyncOfficialAliyun(t *testing.T) {
 func TestPriceSyncOfficialRetainsCompleteQuoteAndBacksOffIndependently(t *testing.T) {
 	now := time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC)
 	f := &officialFixtureFetcher{bodies: map[string][]byte{
-		officialKimiURL: officialFixture(t, "kimi.html"), officialDeepSeekURL: officialFixture(t, "deepseek.md"), officialAliyunURL: officialFixture(t, "aliyun.mdx"), officialOpenAIURL: officialFixture(t, "openai-pricing.md"),
+		officialKimiURL: officialFixture(t, "kimi.html"), officialDeepSeekURL: officialFixture(t, "deepseek.md"), officialAliyunURL: officialFixture(t, "aliyun-current.mdx"), officialAliyunCacheURL: officialFixture(t, "aliyun-context-cache.mdx"), officialOpenAIURL: officialFixture(t, "openai-pricing.md"),
 		officialOpenAIModelURL("gpt-6.2-astra"): officialFixture(t, "astra.md"), officialOpenAIModelURL("gpt-6.2-sol"): officialFixture(t, "sol.md"),
 	}, count: map[string]int{}, err: map[string]error{}}
 	state := newOfficialPriceCache()
