@@ -212,6 +212,15 @@ func enqueueOpsErrorLog(ops *service.OpsService, entry *service.OpsInsertErrorLo
 	if ops == nil || entry == nil {
 		return
 	}
+	// Upstream attribution is finalized after client-error classification. Use
+	// the final attempt only; an earlier 403 must not hide a later outage.
+	if !entry.IsBusinessLimited && entry.UpstreamStatusCode != nil {
+		upstreamMessage := ""
+		if entry.UpstreamErrorMessage != nil {
+			upstreamMessage = *entry.UpstreamErrorMessage
+		}
+		entry.IsBusinessLimited = isOpsPolicyLimited(entry.ErrorType, "", *entry.UpstreamStatusCode, upstreamMessage)
+	}
 	entry.UserAgent = normalizeOpsPersistentUserAgent(entry.UserAgent)
 	if entry.ErrorBody != "" {
 		originalBody := entry.ErrorBody
@@ -1207,7 +1216,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		}
 		normalizedType := normalizeOpsErrorType(parsed.ErrorType, parsed.Code)
 
-		phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, normalizedType, parsed.Message, parsed.Code, status)
+		phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, parsed.ErrorType, parsed.Message, parsed.Code, status)
 
 		entry := &service.OpsInsertErrorLogInput{
 			RequestID:       requestID,
@@ -1482,7 +1491,7 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 		errorOwner = classifyOpsErrorOwner(phase, streamErr.Message)
 		errorSource = classifyOpsErrorSource(phase, streamErr.Message)
 	} else {
-		phase, isBusinessLimited, errorOwner, errorSource = classifyOpsErrorLog(c, normalizedType, streamErr.Message, streamErr.Code, classifyStatus)
+		phase, isBusinessLimited, errorOwner, errorSource = classifyOpsErrorLog(c, streamErr.ErrType, streamErr.Message, streamErr.Code, classifyStatus)
 	}
 	recordedStatus := wireStatus
 	if streamErr.IntendedStatus >= 400 && (streamErr.CountTowardsSLA || streamErr.RequestScoped) {
@@ -2235,7 +2244,7 @@ func classifyOpsSeverity(errType string, status int) string {
 }
 
 func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status int) (phase string, isBusinessLimited bool, errorOwner string, errorSource string) {
-	phase = classifyOpsPhase(errType, message, code)
+	phase = classifyOpsPhase(normalizeOpsErrorType(errType, code), message, code)
 	if service.IsOpsRequestScopedError(c) {
 		// 失败由请求内容决定：只按错误类型分类，上游错误上下文不参与归因。
 		isBusinessLimited = classifyOpsIsBusinessLimited(errType, phase, code, status, message)
@@ -2270,15 +2279,18 @@ func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status i
 	msg := strings.ToLower(message)
 	effectiveUpstreamError := upstreamError && !localModelConfiguration
 	localClientAuthError := !effectiveUpstreamError && phase == "auth" && isOpsClientAuthError(code, msg)
-	localBusinessLimited := !effectiveUpstreamError && classifyOpsIsBusinessLimited(errType, phase, code, status, message, localClientAuthError)
-	isBusinessLimited = localModelConfiguration || routingCapacityLimited || (clientBusinessLimited && !effectiveUpstreamError) || localBusinessLimited
+	if effectiveUpstreamError {
+		isBusinessLimited = routingCapacityLimited || isOpsPolicyLimited(errType, code, status, message)
+	} else {
+		isBusinessLimited = localModelConfiguration || routingCapacityLimited || clientBusinessLimited || classifyOpsIsBusinessLimited(errType, phase, code, status, message, localClientAuthError)
+	}
 	errorOwner = classifyOpsErrorOwner(phase, message)
 	errorSource = classifyOpsErrorSource(phase, message)
 	return phase, isBusinessLimited, errorOwner, errorSource
 }
 
 func classifyOpsIsBusinessLimited(errType, phase, code string, status int, message string, localClientAuthError ...bool) bool {
-	if len(localClientAuthError) > 0 && localClientAuthError[0] {
+	if isOpsPolicyLimited(errType, code, status, message) || (len(localClientAuthError) > 0 && localClientAuthError[0]) {
 		return true
 	}
 	if isOpsLocalBusinessLimitError(code, strings.ToLower(message)) {
@@ -2288,11 +2300,27 @@ func classifyOpsIsBusinessLimited(errType, phase, code string, status int, messa
 		// SLA/错误率排除“用户级业务限制”
 		return true
 	}
+	return false
+}
+
+func isOpsPolicyLimited(errType, code string, status int, message string) bool {
+	if status == http.StatusForbidden {
+		return true
+	}
 	// Avoid treating upstream rate limits as business-limited.
 	if errType == "rate_limit_error" && strings.Contains(strings.ToLower(message), "upstream") {
 		return false
 	}
-	_ = status
+	errType = strings.ToLower(errType)
+	if strings.Contains(errType, "cyber_policy") || strings.Contains(errType, "content_policy") {
+		return true
+	}
+	text := strings.ToLower(code + " " + message)
+	for _, token := range []string{"content policy", "content_policy", "safety policy", "moderation", "blocked keyword", "new_sensitive", "content_filter"} {
+		if strings.Contains(text, token) {
+			return true
+		}
+	}
 	return false
 }
 

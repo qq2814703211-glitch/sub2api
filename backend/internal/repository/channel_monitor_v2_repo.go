@@ -44,9 +44,7 @@ func (r *channelMonitorV2Repository) GetConfig(ctx context.Context) (*service.Ch
 	if err := json.Unmarshal(platforms, &cfg.Platforms); err != nil {
 		return nil, fmt.Errorf("decode channel monitor v2 platforms: %w", err)
 	}
-	if cfg.IgnoredErrorCategories == nil {
-		cfg.IgnoredErrorCategories = []string{}
-	}
+	cfg.IgnoredErrorCategories = service.ChannelMonitorV2EffectiveIgnoredErrorCategories(cfg)
 	cfg.HealthThresholds = service.DefaultChannelMonitorV2HealthThresholds()
 	if len(thresholds) > 0 {
 		_ = json.Unmarshal(thresholds, &cfg.HealthThresholds)
@@ -60,9 +58,7 @@ func (r *channelMonitorV2Repository) UpdateConfig(ctx context.Context, cfg servi
 	if err != nil {
 		return nil, err
 	}
-	if cfg.IgnoredErrorCategories == nil {
-		cfg.IgnoredErrorCategories = []string{}
-	}
+	cfg.IgnoredErrorCategories = service.ChannelMonitorV2EffectiveIgnoredErrorCategories(cfg)
 	cfg.HealthThresholds = service.NormalizeChannelMonitorV2HealthThresholds(cfg.HealthThresholds)
 	thresholds, err := json.Marshal(cfg.HealthThresholds)
 	if err != nil {
@@ -812,7 +808,7 @@ func (r *channelMonitorV2Repository) GetErrors(ctx context.Context, filter servi
 	}
 	filter = channelMonitorV2CommonCoverageFilter(filter, *coverage)
 	where, args, _ := channelMonitorV2WhereWithRollup(filter, cfg, "e")
-	rows, err := r.db.QueryContext(ctx, `SELECT e.platform,e.model,e.error_category,SUM(e.error_requests) FROM `+channelMonitorV2ErrorMetricsTable(filter)+` e `+where+` AND e.taxonomy_version = `+fmt.Sprint(service.ChannelMonitorV2TaxonomyVersion)+` GROUP BY e.platform,e.model,e.error_category`, args...)
+	rows, err := r.db.QueryContext(ctx, `SELECT e.platform,e.model,e.error_category,SUM(e.error_requests) FROM `+channelMonitorV2ErrorMetricsTable(filter)+` e `+where+` AND e.taxonomy_version BETWEEN 1 AND `+fmt.Sprint(service.ChannelMonitorV2TaxonomyVersion)+` GROUP BY e.platform,e.model,e.error_category`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1522,37 +1518,25 @@ func histPercentile(hist map[int64]int64, p float64) *int64 {
 	return &v
 }
 
-// applyIgnoredErrors rewrites ErrorRate so ignored categories do not inflate the
-// scored error rate used by health. Absolute ErrorRequests / RequestCount stay
-// for volume/RPM. SuccessRate remains true success/request (ignored errors are
-// not treated as successes).
+// Ignored errors are excluded from both rate denominators and remain visible in the breakdown.
 func applyIgnoredErrors(m *service.ChannelMonitorV2Metric, ignoredCount int64) {
 	if m == nil || ignoredCount <= 0 || m.RequestCount <= 0 {
 		return
 	}
-	if ignoredCount > m.ErrorRequests {
-		ignoredCount = m.ErrorRequests
+	ignoredCount = min(ignoredCount, m.ErrorRequests)
+	scored := m.RequestCount - ignoredCount
+	if scored <= 0 {
+		m.ErrorRate, m.SuccessRate = 0, 1
+		return
 	}
-	countedErrors := m.ErrorRequests - ignoredCount
-	if countedErrors < 0 {
-		countedErrors = 0
-	}
-	m.ErrorRate = float64(countedErrors) / float64(m.RequestCount)
-	// Keep SuccessRate = SuccessRequests / RequestCount when absolute success is
-	// known; fall back to residual only if SuccessRequests was never populated.
+	m.ErrorRate = max(0, min(1, float64(m.ErrorRequests-ignoredCount)/float64(scored)))
 	if m.SuccessRequests > 0 || m.ErrorRequests >= m.RequestCount {
-		m.SuccessRate = float64(m.SuccessRequests) / float64(m.RequestCount)
-	}
-	if m.SuccessRate < 0 {
-		m.SuccessRate = 0
-	}
-	if m.SuccessRate > 1 {
-		m.SuccessRate = 1
+		m.SuccessRate = max(0, min(1, float64(m.SuccessRequests)/float64(scored)))
 	}
 }
 
 // loadIgnoredErrorCounts returns per-bucket and total ignored error request counts
-// for categories listed in cfg.IgnoredErrorCategories. Buckets use the same
+// for the effective ignored categories. Buckets use the same
 // date_bin alignment as loadFacts when filter.Bucket is set.
 func (r *channelMonitorV2Repository) loadIgnoredErrorCounts(
 	ctx context.Context,
@@ -1560,9 +1544,7 @@ func (r *channelMonitorV2Repository) loadIgnoredErrorCounts(
 	cfg service.ChannelMonitorV2Config,
 ) (byBucket map[string]int64, total int64, err error) {
 	byBucket = map[string]int64{}
-	if len(cfg.IgnoredErrorCategories) == 0 {
-		return byBucket, 0, nil
-	}
+	categories := service.ChannelMonitorV2EffectiveIgnoredErrorCategories(cfg)
 	where, args, bucketSeconds := channelMonitorV2WhereWithRollup(filter, cfg, "e")
 	bucketExpr := "e.bucket_start"
 	groupBy := "e.bucket_start, e.platform, e.model"
@@ -1572,13 +1554,13 @@ func (r *channelMonitorV2Repository) loadIgnoredErrorCounts(
 		bucketExpr = channelMonitorV2DateBinExpr("e.bucket_start")
 		groupBy = bucketExpr + ", e.platform, e.model"
 	}
-	args = append(args, pq.Array(cfg.IgnoredErrorCategories), service.ChannelMonitorV2TaxonomyVersion)
+	args = append(args, pq.Array(categories), service.ChannelMonitorV2TaxonomyVersion)
 	catIdx := len(args) - 1
 	taxIdx := len(args)
 	query := fmt.Sprintf(
 		`SELECT %s, e.platform, e.model, SUM(e.error_requests)
 		 FROM `+channelMonitorV2ErrorMetricsTable(filter)+` e %s
-		 AND e.error_category = ANY($%d) AND e.taxonomy_version = $%d
+		 AND e.error_category = ANY($%d) AND e.taxonomy_version BETWEEN 1 AND $%d
 		 GROUP BY %s`,
 		bucketExpr, where, catIdx, taxIdx, groupBy,
 	)
@@ -1611,17 +1593,15 @@ func (r *channelMonitorV2Repository) loadIgnoredErrorCountsByPlatformModel(
 	cfg service.ChannelMonitorV2Config,
 ) (byPM map[string]int64, total int64, err error) {
 	byPM = map[string]int64{}
-	if len(cfg.IgnoredErrorCategories) == 0 {
-		return byPM, 0, nil
-	}
+	categories := service.ChannelMonitorV2EffectiveIgnoredErrorCategories(cfg)
 	where, args, _ := channelMonitorV2WhereWithRollup(filter, cfg, "e")
-	args = append(args, pq.Array(cfg.IgnoredErrorCategories), service.ChannelMonitorV2TaxonomyVersion)
+	args = append(args, pq.Array(categories), service.ChannelMonitorV2TaxonomyVersion)
 	catIdx := len(args) - 1
 	taxIdx := len(args)
 	query := fmt.Sprintf(
 		`SELECT e.platform, e.model, SUM(e.error_requests)
 		 FROM `+channelMonitorV2ErrorMetricsTable(filter)+` e %s
-		 AND e.error_category = ANY($%d) AND e.taxonomy_version = $%d
+		 AND e.error_category = ANY($%d) AND e.taxonomy_version BETWEEN 1 AND $%d
 		 GROUP BY e.platform, e.model`,
 		where, catIdx, taxIdx,
 	)
@@ -1656,9 +1636,7 @@ func (r *channelMonitorV2Repository) loadIgnoredErrorCountsByMatrixKey(
 ) (byDimBucket map[channelMonitorV2MatrixKey]map[string]int64, byDim map[channelMonitorV2MatrixKey]int64, err error) {
 	byDimBucket = map[channelMonitorV2MatrixKey]map[string]int64{}
 	byDim = map[channelMonitorV2MatrixKey]int64{}
-	if len(cfg.IgnoredErrorCategories) == 0 {
-		return byDimBucket, byDim, nil
-	}
+	categories := service.ChannelMonitorV2EffectiveIgnoredErrorCategories(cfg)
 	where, args, bucketSeconds := channelMonitorV2WhereWithRollup(filter, cfg, "e")
 	bucketExpr := "e.bucket_start"
 	groupSQL := "e.bucket_start, e.platform, e.group_id, e.model"
@@ -1668,13 +1646,13 @@ func (r *channelMonitorV2Repository) loadIgnoredErrorCountsByMatrixKey(
 		bucketExpr = channelMonitorV2DateBinExpr("e.bucket_start")
 		groupSQL = bucketExpr + ", e.platform, e.group_id, e.model"
 	}
-	args = append(args, pq.Array(cfg.IgnoredErrorCategories), service.ChannelMonitorV2TaxonomyVersion)
+	args = append(args, pq.Array(categories), service.ChannelMonitorV2TaxonomyVersion)
 	catIdx := len(args) - 1
 	taxIdx := len(args)
 	query := fmt.Sprintf(
 		`SELECT %s, e.platform, e.group_id, e.model, SUM(e.error_requests)
 		 FROM `+channelMonitorV2ErrorMetricsTable(filter)+` e %s
-		 AND e.error_category = ANY($%d) AND e.taxonomy_version = $%d
+		 AND e.error_category = ANY($%d) AND e.taxonomy_version BETWEEN 1 AND $%d
 		 GROUP BY %s`,
 		bucketExpr, where, catIdx, taxIdx, groupSQL,
 	)

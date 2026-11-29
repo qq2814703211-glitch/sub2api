@@ -116,9 +116,20 @@ func TestOpsErrorLoggerMiddleware_RequestScopedUpstreamErrorClassifiedAsClient(t
 	require.Equal(t, "request", entry.ErrorPhase)
 	require.Equal(t, "client", entry.ErrorOwner)
 	require.Equal(t, "client_request", entry.ErrorSource)
-	require.False(t, entry.IsBusinessLimited)
+	require.True(t, entry.IsBusinessLimited)
 	require.NotNil(t, entry.UpstreamStatusCode, "上游原始错误保留为明细")
 	require.Equal(t, http.StatusBadRequest, *entry.UpstreamStatusCode)
+}
+
+func TestOpsWrappedUpstreamForbiddenExcludedFromSLA(t *testing.T) {
+	entry := recordGoogleFormatOpsError(t, func(c *gin.Context) {
+		service.SetOpsUpstreamError(c, http.StatusForbidden, "access denied", "")
+		c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"type": "upstream_error", "message": "upstream failed"}})
+	})
+	require.Equal(t, http.StatusBadGateway, entry.StatusCode)
+	require.Equal(t, http.StatusForbidden, *entry.UpstreamStatusCode)
+	require.Equal(t, "provider", entry.ErrorOwner)
+	require.True(t, entry.IsBusinessLimited)
 }
 
 func TestSetOpsLocalErrorTypeClearsRequestScopedMark(t *testing.T) {

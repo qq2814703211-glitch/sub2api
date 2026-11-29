@@ -87,12 +87,15 @@ func (h *ModelPricingSyncHandler) UpdateCNYOfficialConfig(c *gin.Context) {
 		response.Error(c, http.StatusServiceUnavailable, "settings service unavailable")
 		return
 	}
-	var payload service.CNYOfficialPricingSettings
+	var payload struct {
+		service.CNYOfficialPricingSettings
+		DeletedOverrides []string `json:"deleted_overrides,omitempty"`
+	}
 	if err := c.ShouldBindJSON(&payload); err != nil {
 		response.Error(c, http.StatusBadRequest, "invalid payload: "+err.Error())
 		return
 	}
-	saved, err := h.syncService.SavePublishedSettings(c.Request.Context(), &payload)
+	saved, err := h.syncService.SavePublishedSettingsWithDeletions(c.Request.Context(), &payload.CNYOfficialPricingSettings, payload.DeletedOverrides)
 	if err != nil {
 		status := http.StatusServiceUnavailable
 		if errors.Is(err, service.ErrPriceSyncConflict) {

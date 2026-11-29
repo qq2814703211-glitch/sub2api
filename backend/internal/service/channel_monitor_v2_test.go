@@ -188,7 +188,8 @@ func TestChannelMonitorV2ErrorTaxonomyPriority(t *testing.T) {
 		want string
 	}{
 		{"cyber", ChannelMonitorV2ErrorInput{ErrorType: "cyber_policy", StatusCode: 200}, "content_policy"},
-		{"auth before forbidden", ChannelMonitorV2ErrorInput{StatusCode: 403, Message: "invalid API key"}, "authentication"},
+		{"403 before auth text", ChannelMonitorV2ErrorInput{StatusCode: 403, Message: "invalid API key"}, "upstream_forbidden"},
+		{"auth", ChannelMonitorV2ErrorInput{StatusCode: 401, Message: "invalid API key"}, "authentication"},
 		{"context", ChannelMonitorV2ErrorInput{Message: "maximum prompt length exceeded"}, "context_limit"},
 		{"unsupported", ChannelMonitorV2ErrorInput{Message: "not supported by any configured account"}, "model_unsupported"},
 		{"pool", ChannelMonitorV2ErrorInput{Message: "No available accounts"}, "account_pool_unavailable"},

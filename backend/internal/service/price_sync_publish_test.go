@@ -82,6 +82,35 @@ func TestPricePublishLegacyMigration(t *testing.T) {
 	t.Logf("protected %d manual cards, %d override rows", len(wantCfg.ManualOverrides), len(wantRows))
 }
 
+func TestPricePublishDeleteManualOverride(t *testing.T) {
+	store := &publishTestStore{}
+	s, _ := publishFixture(t, store)
+	cfg := publishConfig(t, s)
+	cfg.ManualOverrides["x"] = publishManual(t, `{"billing_mode":"per_request","per_request_price":3}`)
+	cfg.ManualOverrides["keep"] = publishManual(t, `{"input":2,"output":4}`)
+	cfg = publishSet(t, s, cfg)
+	keep, entry := cfg.ManualOverrides["keep"], s.active.Entries["keep"]
+	require.Nil(t, s.active.Models["x"].Auto)
+	require.Contains(t, string(s.active.Entries["x"]), "cost_per_request")
+	_, err := s.SavePublishedSettingsWithDeletions(t.Context(), cfg, []string{" x "})
+	require.ErrorIs(t, err, ErrPriceSyncInvalid)
+	delete(cfg.ManualOverrides, "x")
+	saved, err := s.SavePublishedSettingsWithDeletions(t.Context(), cfg, []string{" x ", "", "x"})
+	require.NoError(t, err)
+	require.NotEqual(t, cfg.Revision, saved.Revision)
+	require.NotContains(t, saved.ManualOverrides, "x")
+	require.NotContains(t, s.active.Models, "x")
+	require.NotContains(t, s.active.Entries, "x")
+	require.Equal(t, keep, saved.ManualOverrides["keep"])
+	require.JSONEq(t, string(entry), string(s.active.Entries["keep"]))
+	peer, _ := publishFixture(t, store)
+	reloaded := publishConfig(t, peer)
+	require.NotContains(t, reloaded.ManualOverrides, "x")
+	replay, err := peer.SavePublishedSettingsWithDeletions(t.Context(), reloaded, []string{"missing"})
+	require.NoError(t, err)
+	require.Equal(t, saved.Revision, replay.Revision)
+}
+
 func TestPricePublishRejectsIncompleteManual(t *testing.T) {
 	for _, raw := range []string{`{}`, `{"input":0}`, `{"billing_mode":"per_second"}`, `{"billing_mode":"per_image","image_output_per_image":null}`, `{"billing_mode":"per_request","per_request_price":-1}`, `{"input":1,"output":3,"cache_write_12h":-0.00001}`, `{"billing_mode":"per_second","per_second_price":1,"per_request_price":0}`} {
 		s, _ := publishFixture(t, &publishTestStore{})

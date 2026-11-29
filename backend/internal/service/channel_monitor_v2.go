@@ -11,7 +11,7 @@ import (
 
 const (
 	ChannelMonitorV2OtherModel      = "__other__"
-	ChannelMonitorV2TaxonomyVersion = 1
+	ChannelMonitorV2TaxonomyVersion = 2
 )
 
 var (
@@ -43,7 +43,7 @@ type ChannelMonitorV2Config struct {
 	Platforms              []ChannelMonitorV2PlatformConfig `json:"platforms"`
 	GroupIDs               []int64                          `json:"group_ids"`
 	HealthThresholds       ChannelMonitorV2HealthThresholds `json:"health_thresholds"`
-	// IgnoredErrorCategories are excluded from error_rate / health scoring.
+	// IgnoredErrorCategories are excluded from both rate denominators and health scoring.
 	// They still appear in the error breakdown with ignored=true (greyed in UI).
 	// Unknown categories always roll into "other" via the taxonomy classifier.
 	IgnoredErrorCategories []string  `json:"ignored_error_categories"`
@@ -925,10 +925,18 @@ func normalizeChannelMonitorV2IgnoredCategories(values []string) []string {
 	return out
 }
 
+var ChannelMonitorV2AlwaysIgnoredErrorCategories = []string{"content_policy", "upstream_forbidden"}
+
+func ChannelMonitorV2EffectiveIgnoredErrorCategories(cfg ChannelMonitorV2Config) []string {
+	values := append([]string(nil), cfg.IgnoredErrorCategories...)
+	return normalizeStringSet(append(values, ChannelMonitorV2AlwaysIgnoredErrorCategories...))
+}
+
 // ChannelMonitorV2IgnoredCategorySet returns a set for O(1) membership checks.
 func ChannelMonitorV2IgnoredCategorySet(cfg ChannelMonitorV2Config) map[string]struct{} {
-	set := make(map[string]struct{}, len(cfg.IgnoredErrorCategories))
-	for _, c := range cfg.IgnoredErrorCategories {
+	categories := ChannelMonitorV2EffectiveIgnoredErrorCategories(cfg)
+	set := make(map[string]struct{}, len(categories))
+	for _, c := range categories {
 		set[c] = struct{}{}
 	}
 	return set

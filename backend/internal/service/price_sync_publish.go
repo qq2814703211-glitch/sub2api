@@ -271,15 +271,29 @@ func priceSyncEqual(a, b any) bool {
 }
 
 func (s *ModelPricingSyncService) SavePublishedSettings(ctx context.Context, in *CNYOfficialPricingSettings) (*CNYOfficialPricingSettings, error) {
+	return s.SavePublishedSettingsWithDeletions(ctx, in, nil)
+}
+
+func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context.Context, in *CNYOfficialPricingSettings, deleted []string) (*CNYOfficialPricingSettings, error) {
 	cfg, err := normalizePriceSyncSettings(in)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPriceSyncInvalid, err)
+	}
+	deletedKeys := normalizeStringSet(deleted)
+	deletedSet := make(map[string]struct{}, len(deletedKeys))
+	for _, key := range deletedKeys {
+		deletedSet[key] = struct{}{}
 	}
 	h, err := s.publish(ctx, func(h *priceSyncRevision) (bool, error) {
 		// Omitted manual_overrides is a settings-only request. An explicit {}
 		// is the full replacement which can request restoration of every card.
 		if in.ManualOverrides == nil {
 			cfg.ManualOverrides = h.Settings.ManualOverrides
+		}
+		for _, key := range deletedKeys {
+			if _, keep := cfg.ManualOverrides[key]; keep {
+				return false, fmt.Errorf("%w: %s 同时出现在 manual_overrides 和 deleted_overrides", ErrPriceSyncInvalid, key)
+			}
 		}
 		if priceSyncEqual(h.Settings, *cfg) {
 			return false, nil
@@ -297,6 +311,11 @@ func (s *ModelPricingSyncService) SavePublishedSettings(ctx context.Context, in 
 		}
 		for k, manual := range h.Settings.ManualOverrides {
 			if _, keep := cfg.ManualOverrides[k]; !keep {
+				if _, remove := deletedSet[k]; remove {
+					delete(h.Models, k)
+					delete(h.Entries, k)
+					continue
+				}
 				if err := restorePriceSync(k, h.Models[k], now, h.Entries[k], manual); err != nil {
 					return false, fmt.Errorf("%w: %v", ErrPriceSyncConflict, err)
 				}

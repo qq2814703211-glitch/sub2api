@@ -18,8 +18,11 @@ func ClassifyChannelMonitorV2Error(input ChannelMonitorV2ErrorInput) string {
 	owner := strings.ToLower(strings.TrimSpace(input.ErrorOwner))
 	text := strings.ToLower(strings.Join([]string{input.ErrorType, input.ErrorSource, input.Message}, " "))
 
-	if errorType == "cyber_policy" || channelMonitorV2ContainsAny(text, "content policy", "content_policy", "safety policy", "moderation", "blocked keyword") {
+	if strings.Contains(errorType, "cyber_policy") || channelMonitorV2ContainsAny(text, "content policy", "content_policy", "safety policy", "moderation", "blocked keyword", "new_sensitive", "content_filter") {
 		return "content_policy"
+	}
+	if input.StatusCode == 403 || input.UpstreamStatusCode == 403 {
+		return "upstream_forbidden"
 	}
 	if input.StatusCode == 401 || input.UpstreamStatusCode == 401 || channelMonitorV2ContainsAny(text, "unauthorized", "invalid api key", "invalid_api_key", "authentication", "api_key_disabled") {
 		return "authentication"
@@ -50,9 +53,6 @@ func ClassifyChannelMonitorV2Error(input ChannelMonitorV2ErrorInput) string {
 	}
 	if channelMonitorV2ContainsAny(text, "transport", "stream_read_error", "connection reset", "connection refused", "tls", "http2", "missing terminal event", "unexpected eof") {
 		return "transport_or_stream"
-	}
-	if input.StatusCode == 403 || input.UpstreamStatusCode == 403 {
-		return "upstream_forbidden"
 	}
 	if input.StatusCode == 404 || input.UpstreamStatusCode == 404 {
 		return "not_found"

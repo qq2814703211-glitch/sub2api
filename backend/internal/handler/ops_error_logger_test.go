@@ -1344,6 +1344,33 @@ func TestClassifyOpsLocalBusinessLimitErrorsExcludedFromSLA(t *testing.T) {
 	}
 }
 
+func TestOpsPolicySLAClassification(t *testing.T) {
+	for _, tc := range []struct {
+		status             int
+		typ, message, code string
+		limited            bool
+	}{
+		{403, "permission_error", "", "", true},
+		{403, "forbidden_error", "", "", true},
+		{400, "api_error", "content policy violation", "", true},
+		{400, "vendor_CYBER_POLICY_error", "", "", true},
+		{400, "content_policy_error", "", "", true},
+		{400, "api_error", "", "NEW_SENSITIVE", true},
+		{429, "rate_limit_error", "upstream rate limit", "", false},
+		{529, "overloaded_error", "upstream overloaded", "", false},
+		{500, "api_error", "", "", false},
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		for _, upstream := range []bool{false, true} {
+			if upstream {
+				c.Set(service.OpsUpstreamStatusCodeKey, tc.status)
+			}
+			_, limited, _, _ := classifyOpsErrorLog(c, tc.typ, tc.message, tc.code, tc.status)
+			require.Equal(t, tc.limited, limited, "%+v upstream=%v", tc, upstream)
+		}
+	}
+}
+
 func TestClassifyOpsIPRestrictionAccessDeniedExcludedFromSLA(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
@@ -1437,7 +1464,7 @@ func TestClassifyOpsUnmarkedNoAvailableTextStillCountsForSLA(t *testing.T) {
 	require.Equal(t, "gateway", errorSource)
 }
 
-func TestClassifyOpsUpstreamAuthTextStillCountsForSLA(t *testing.T) {
+func TestClassifyOpsUpstreamAuthTextCountsExceptForbidden(t *testing.T) {
 	tests := []struct {
 		name    string
 		message string
@@ -1570,7 +1597,7 @@ func TestClassifyOpsUpstreamAuthTextStillCountsForSLA(t *testing.T) {
 			)
 
 			require.Equal(t, "upstream", phase)
-			require.False(t, isBusinessLimited)
+			require.Equal(t, tt.status == http.StatusForbidden, isBusinessLimited)
 			require.Equal(t, "provider", errorOwner)
 			require.Equal(t, "upstream_http", errorSource)
 		})

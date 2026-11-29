@@ -404,32 +404,49 @@ func TestChannelMonitorV2SQLTaxonomyContainsGoNeedles(t *testing.T) {
 	}
 }
 
-func TestApplyIgnoredErrorsAdjustsRatesKeepsAbsoluteVolume(t *testing.T) {
+func TestIgnoredErrorsExcludedFromBothRatesKeepAbsoluteVolume(t *testing.T) {
 	m := service.ChannelMonitorV2Metric{
 		RequestCount:  100,
 		ErrorRequests: 20,
 		ErrorRate:     0.20,
 		SuccessRate:   0.80,
 	}
-	// Success absolute still 80 → success rate stays 0.80 even after ignoring 5 errors.
+	// Both rates use the 95 scored requests.
 	m.SuccessRequests = 80
 	applyIgnoredErrors(&m, 5)
 	require.Equal(t, int64(100), m.RequestCount)
 	require.Equal(t, int64(20), m.ErrorRequests)
-	require.InDelta(t, 0.15, m.ErrorRate, 0.0001)
-	require.InDelta(t, 0.80, m.SuccessRate, 0.0001)
+	require.Equal(t, int64(80), m.SuccessRequests)
+	require.InDelta(t, 15.0/95, m.ErrorRate, 0.0001)
+	require.InDelta(t, 80.0/95, m.SuccessRate, 0.0001)
 
-	// Clamp ignored > errors: scored error_rate → 0; success stays true ratio.
+	// Clamp ignored count to errors.
 	m2 := service.ChannelMonitorV2Metric{RequestCount: 10, ErrorRequests: 2, SuccessRequests: 8, ErrorRate: 0.2, SuccessRate: 0.8}
 	applyIgnoredErrors(&m2, 99)
 	require.InDelta(t, 0.0, m2.ErrorRate, 0.0001)
-	require.InDelta(t, 0.8, m2.SuccessRate, 0.0001)
+	require.InDelta(t, 1.0, m2.SuccessRate, 0.0001)
 
 	// No-op when ignored is zero
 	m3 := service.ChannelMonitorV2Metric{RequestCount: 10, ErrorRequests: 2, SuccessRequests: 8, ErrorRate: 0.2, SuccessRate: 0.8}
 	applyIgnoredErrors(&m3, 0)
 	require.InDelta(t, 0.2, m3.ErrorRate, 0.0001)
 	require.InDelta(t, 0.8, m3.SuccessRate, 0.0001)
+}
+
+func TestForbiddenAlwaysExcludedFromChannelHealth(t *testing.T) {
+	cfg := service.ChannelMonitorV2Config{}
+	require.Equal(t, []string{"content_policy", "upstream_forbidden"}, service.ChannelMonitorV2EffectiveIgnoredErrorCategories(cfg))
+	ignored := service.ChannelMonitorV2IgnoredCategorySet(cfg)
+	require.Contains(t, ignored, "content_policy")
+	for _, message := range []string{"", "upstream timeout"} {
+		category := service.ClassifyChannelMonitorV2Error(service.ChannelMonitorV2ErrorInput{StatusCode: 403, Message: message})
+		require.Equal(t, "upstream_forbidden", category)
+		require.Contains(t, ignored, category)
+	}
+	m := service.ChannelMonitorV2Metric{RequestCount: 1, ErrorRequests: 1, ErrorRate: 1}
+	applyIgnoredErrors(&m, 1)
+	require.Zero(t, m.ErrorRate)
+	require.Equal(t, "healthy", probeBucketHealth(m).Overall)
 }
 
 func TestRedactChannelMonitorV2MetricZerosVolume(t *testing.T) {

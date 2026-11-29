@@ -218,6 +218,20 @@ func TestPricePublishAdminPostgres(t *testing.T) {
 	}
 	require.Equal(t, 1, wins)
 	require.Equal(t, 1, conflicts)
+	v = call("GET", url, "", 200)
+	v["deleted_overrides"] = []string{"one-call"}
+	body, e = json.Marshal(v)
+	require.NoError(t, e)
+	call("PUT", url, string(body), 400)
+	delete(requireJSONValue[map[string]any](t, v["manual_overrides"]), "one-call")
+	body, e = json.Marshal(v)
+	require.NoError(t, e)
+	saved = call("PUT", url, string(body), 200)
+	require.NotContains(t, saved["manual_overrides"], "one-call")
+	v = call("GET", url, "", 200)
+	require.Equal(t, saved["revision"], v["revision"])
+	require.NotContains(t, v, "deleted_overrides")
+	require.NotContains(t, v["manual_overrides"], "one-call")
 }
 
 func requireJSONValue[T any](t *testing.T, value any) T {
