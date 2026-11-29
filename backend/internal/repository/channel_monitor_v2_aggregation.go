@@ -260,13 +260,24 @@ ELSE 2147483647 END`
 
 // Error dedup lookback: request_id branch is bounded by chunk start minus 90
 // minutes so candidate_ids never forces a full-history scan of ops_error_logs.
+//
+// The candidate lookup is a real join, not `request_id IN (SELECT ...)`: an IN
+// subquery nested inside an OR can never be pulled up into a semi-join, so
+// PostgreSQL keeps it as a SubPlan filter and hashes the candidate list only
+// while it fits in work_mem. Above that it degrades to a linear scan of the
+// candidate list per row (7.5 day window at the 32MB default: cost 8.6e9, 47
+// minutes and 36GB of temp files). Splitting the two disjoint branches of the
+// OR into an UNION ALL lets each one stay an index range scan plus a hash join,
+// which does not depend on the work_mem threshold. The union is aliased
+// `current_error` so the projection, joins and DISTINCT ON below stay shared by
+// both branches; each branch is a disjoint half of the original predicate
+// (request_id NULL/empty vs. request_id matching a candidate).
 const channelMonitorV2ErrorAggregationSQL = `
-WITH dedup AS (
-  WITH candidate_ids AS MATERIALIZED (
-    SELECT DISTINCT request_id
-    FROM ops_error_logs
-    WHERE created_at >= $1 AND created_at < $2 AND NULLIF(request_id, '') IS NOT NULL
-  )
+WITH candidate_ids AS MATERIALIZED (
+  SELECT DISTINCT request_id
+  FROM ops_error_logs
+  WHERE created_at >= $1 AND created_at < $2 AND NULLIF(request_id, '') IS NOT NULL
+), dedup AS (
   SELECT DISTINCT ON (COALESCE(NULLIF(current_error.request_id, ''), 'error:' || current_error.id::text))
     date_trunc('minute', current_error.created_at) AS bucket_start,
     -- Composite groups are a routing layer: resolve the concrete account
@@ -286,19 +297,30 @@ WITH dedup AS (
     (CASE WHEN jsonb_typeof(current_error.upstream_errors) = 'array' THEN jsonb_array_length(current_error.upstream_errors) > 0 ELSE FALSE END
       OR current_error.error_owner = 'provider' OR current_error.upstream_status_code IS NOT NULL) AS upstream_affected,
     CASE WHEN jsonb_typeof(current_error.upstream_errors) = 'array' THEN jsonb_array_length(current_error.upstream_errors) ELSE 0 END AS upstream_attempts
-  FROM ops_error_logs current_error
+  -- The two branches of the original OR are disjoint (empty/NULL request_id vs.
+  -- a request_id present in candidate_ids), so splitting them into UNION ALL
+  -- keeps the row set identical while turning the candidate lookup into a real
+  -- join. An IN (SELECT ...) subquery cannot be pulled up out of an OR, which
+  -- is what left it as a work_mem-sensitive SubPlan filter.
+  FROM (
+    SELECT candidate_error.*
+    FROM ops_error_logs candidate_error
+    WHERE NULLIF(candidate_error.request_id, '') IS NULL
+      AND candidate_error.created_at >= $1
+      AND candidate_error.created_at < $2
+      AND NOT candidate_error.is_count_tokens
+      AND (COALESCE(candidate_error.status_code, 0) >= 400 OR candidate_error.error_type = 'cyber_policy')
+    UNION ALL
+    SELECT candidate_error.*
+    FROM candidate_ids candidate
+    JOIN ops_error_logs candidate_error ON candidate_error.request_id = candidate.request_id
+    WHERE candidate_error.created_at >= $1 - INTERVAL '90 minutes'
+      AND candidate_error.created_at < $2
+      AND NOT candidate_error.is_count_tokens
+      AND (COALESCE(candidate_error.status_code, 0) >= 400 OR candidate_error.error_type = 'cyber_policy')
+  ) current_error
   LEFT JOIN groups g ON g.id = current_error.group_id
   LEFT JOIN accounts a ON a.id = current_error.account_id
-  WHERE (
-      (NULLIF(current_error.request_id, '') IS NULL AND current_error.created_at >= $1 AND current_error.created_at < $2)
-      OR (
-        current_error.request_id IN (SELECT request_id FROM candidate_ids)
-        AND current_error.created_at >= $1 - INTERVAL '90 minutes'
-        AND current_error.created_at < $2
-      )
-    )
-    AND NOT current_error.is_count_tokens
-    AND (COALESCE(current_error.status_code, 0) >= 400 OR current_error.error_type = 'cyber_policy')
   ORDER BY COALESCE(NULLIF(current_error.request_id, ''), 'error:' || current_error.id::text), current_error.created_at DESC, current_error.id DESC
 ), classified AS (
   SELECT *, CASE
