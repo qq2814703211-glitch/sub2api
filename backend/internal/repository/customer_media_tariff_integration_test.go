@@ -22,9 +22,9 @@ import (
 
 // The ledger commits on its own connections, so a rollback around the test
 // cannot isolate its groups, outbox events and charge records from other suites.
-func newCustomerMediaTariffDB(t *testing.T) (*sql.DB, *dbent.Client) {
+func newIsolatedIntegrationDB(t *testing.T) (*sql.DB, *dbent.Client) {
 	t.Helper()
-	name := "media_tariff_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	name := "integration_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	quoted := pq.QuoteIdentifier(name)
 	dsn := integrationDSN
 	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
@@ -51,7 +51,7 @@ func newCustomerMediaTariffDB(t *testing.T) (*sql.DB, *dbent.Client) {
 // Use separate selling and reporting cards on the same successful outputs. A
 // missing selling dimension holds the event; a missing reporting dimension does not.
 func TestCustomerMediaTariffPostgres(t *testing.T) {
-	db, client := newCustomerMediaTariffDB(t)
+	db, client := newIsolatedIntegrationDB(t)
 	no := false
 	audio := service.MediaPricingConditions{Audio: &no}
 	layer := service.MediaPricingConditions{Layer: &no}

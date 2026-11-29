@@ -76,7 +76,7 @@ func (r *channelMonitorV2CatchupRepo) GetAggregationWatermark(context.Context) (
 	return &wm, nil
 }
 
-func (r *channelMonitorV2CatchupRepo) RecomputeRange(_ context.Context, start, end time.Time) error {
+func (r *channelMonitorV2CatchupRepo) RecomputeScheduledRange(_ context.Context, start, end time.Time) error {
 	r.ranges = append(r.ranges, channelMonitorV2RecomputeRange{start, end})
 	if start.Equal(r.failAtStart) {
 		r.failAtStart = time.Time{}

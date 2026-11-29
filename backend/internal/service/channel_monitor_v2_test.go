@@ -76,6 +76,10 @@ func (s *channelMonitorV2RepoStub) GetErrors(_ context.Context, _ ChannelMonitor
 func (s *channelMonitorV2RepoStub) GetUsers(context.Context, ChannelMonitorV2Filter, ChannelMonitorV2Config, bool) (*ChannelMonitorV2List[ChannelMonitorV2UserRow], error) {
 	return s.users, nil
 }
+func (s *channelMonitorV2RepoStub) RecomputeScheduledRange(context.Context, time.Time, time.Time) error {
+	return nil
+}
+
 func (s *channelMonitorV2RepoStub) RecomputeRange(context.Context, time.Time, time.Time) error {
 	return nil
 }
@@ -188,6 +192,9 @@ func TestChannelMonitorV2ErrorTaxonomyPriority(t *testing.T) {
 		want string
 	}{
 		{"cyber", ChannelMonitorV2ErrorInput{ErrorType: "cyber_policy", StatusCode: 200}, "content_policy"},
+		{"moderation service throttled", ChannelMonitorV2ErrorInput{StatusCode: 429, Message: "moderation service rate limit exceeded"}, "rate_or_capacity"},
+		{"moderation service overloaded", ChannelMonitorV2ErrorInput{UpstreamStatusCode: 529, Message: "moderation service unavailable"}, "upstream_5xx"},
+		{"403 with upstream capacity", ChannelMonitorV2ErrorInput{StatusCode: 403, UpstreamStatusCode: 429, Message: "moderation"}, "upstream_forbidden"},
 		{"403 before auth text", ChannelMonitorV2ErrorInput{StatusCode: 403, Message: "invalid API key"}, "upstream_forbidden"},
 		{"auth", ChannelMonitorV2ErrorInput{StatusCode: 401, Message: "invalid API key"}, "authentication"},
 		{"context", ChannelMonitorV2ErrorInput{Message: "maximum prompt length exceeded"}, "context_limit"},

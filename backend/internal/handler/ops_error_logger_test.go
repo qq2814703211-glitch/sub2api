@@ -1344,6 +1344,13 @@ func TestClassifyOpsLocalBusinessLimitErrorsExcludedFromSLA(t *testing.T) {
 	}
 }
 
+func TestOpsWrappedCapacityPolicyText(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set(service.OpsUpstreamStatusCodeKey, 529)
+	_, limited, _, _ := classifyOpsErrorLog(c, "api_error", "Moderation service unavailable", "", 502)
+	require.False(t, limited)
+}
+
 func TestOpsPolicySLAClassification(t *testing.T) {
 	for _, tc := range []struct {
 		status             int
@@ -1358,6 +1365,8 @@ func TestOpsPolicySLAClassification(t *testing.T) {
 		{400, "api_error", "", "NEW_SENSITIVE", true},
 		{429, "rate_limit_error", "upstream rate limit", "", false},
 		{529, "overloaded_error", "upstream overloaded", "", false},
+		{429, "rate_limit_error", "Moderation service rate limit exceeded", "", false},
+		{529, "overloaded_error", "Moderation service unavailable", "", false},
 		{500, "api_error", "", "", false},
 	} {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())

@@ -17,7 +17,6 @@ func TestChannelMonitorV2DateBinOriginIsUTC(t *testing.T) {
 	require.Equal(t, "date_bin($1::interval,m.bucket_start,TIMESTAMPTZ '1970-01-01 00:00:00+00')", channelMonitorV2DateBinExpr("m.bucket_start"))
 
 	for _, query := range []string{
-		channelMonitorV2FixedRollupBoundsSQL,
 		channelMonitorV2MetricsRollupSQL,
 		channelMonitorV2UserMetricsRollupSQL,
 		channelMonitorV2HistogramRollupSQL,
@@ -375,11 +374,17 @@ func TestChannelMonitorV2TierRetentionPolicy(t *testing.T) {
 	require.Equal(t, now.Add(-90*24*time.Hour), channelMonitorV2RetentionCutoff(now, channelMonitorV2MaxRetention()))
 }
 
-func TestSameFixedRollupBucket(t *testing.T) {
-	start := time.Date(2026, 8, 7, 10, 0, 0, 0, time.UTC)
-	require.True(t, sameFixedRollupBucket(start, start.Add(10*time.Minute), 86400))
-	require.False(t, sameFixedRollupBucket(start, start.Add(15*time.Hour), 43200))
-	require.False(t, sameFixedRollupBucket(start, start.Add(24*time.Hour), 86400))
+func TestCompleteFixedRollupBounds(t *testing.T) {
+	day := time.Date(2026, 8, 7, 0, 0, 0, 0, time.UTC)
+	for _, seconds := range channelMonitorV2FixedRollupSeconds {
+		width := time.Duration(seconds) * time.Second
+		from, to := completeFixedRollupBounds(day, day.Add(width), seconds)
+		require.Equal(t, day, from)
+		require.Equal(t, day.Add(width), to)
+		from, to = completeFixedRollupBounds(day.Add(time.Minute), day.Add(3*width-time.Minute), seconds)
+		require.Equal(t, day.Add(width), from)
+		require.Equal(t, day.Add(2*width), to)
+	}
 }
 
 // Needles present in service.ClassifyChannelMonitorV2Error must appear in the

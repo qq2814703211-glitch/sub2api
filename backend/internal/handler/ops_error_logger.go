@@ -219,7 +219,8 @@ func enqueueOpsErrorLog(ops *service.OpsService, entry *service.OpsInsertErrorLo
 		if entry.UpstreamErrorMessage != nil {
 			upstreamMessage = *entry.UpstreamErrorMessage
 		}
-		entry.IsBusinessLimited = isOpsPolicyLimited(entry.ErrorType, "", *entry.UpstreamStatusCode, upstreamMessage)
+		entry.IsBusinessLimited = *entry.UpstreamStatusCode == http.StatusForbidden ||
+			(!isOpsCapacityStatus(entry.StatusCode) && isOpsPolicyLimited(entry.ErrorType, "", *entry.UpstreamStatusCode, upstreamMessage))
 	}
 	entry.UserAgent = normalizeOpsPersistentUserAgent(entry.UserAgent)
 	if entry.ErrorBody != "" {
@@ -2280,7 +2281,16 @@ func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status i
 	effectiveUpstreamError := upstreamError && !localModelConfiguration
 	localClientAuthError := !effectiveUpstreamError && phase == "auth" && isOpsClientAuthError(code, msg)
 	if effectiveUpstreamError {
-		isBusinessLimited = routingCapacityLimited || isOpsPolicyLimited(errType, code, status, message)
+		policy := isOpsPolicyLimited(errType, code, status, message)
+		if policy && status != http.StatusForbidden {
+			// A wrapper may repeat the final capacity failure's moderation-service text.
+			var attribution service.OpsInsertErrorLogInput
+			applyOpsUpstreamFieldsFromContext(c, &attribution)
+			if attribution.UpstreamStatusCode != nil && isOpsCapacityStatus(*attribution.UpstreamStatusCode) {
+				policy = false
+			}
+		}
+		isBusinessLimited = routingCapacityLimited || policy
 	} else {
 		isBusinessLimited = localModelConfiguration || routingCapacityLimited || clientBusinessLimited || classifyOpsIsBusinessLimited(errType, phase, code, status, message, localClientAuthError)
 	}
@@ -2303,9 +2313,17 @@ func classifyOpsIsBusinessLimited(errType, phase, code string, status int, messa
 	return false
 }
 
+func isOpsCapacityStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status == 529
+}
+
 func isOpsPolicyLimited(errType, code string, status int, message string) bool {
 	if status == http.StatusForbidden {
 		return true
+	}
+	// A moderation service can itself be throttled or unavailable.
+	if isOpsCapacityStatus(status) {
+		return false
 	}
 	// Avoid treating upstream rate limits as business-limited.
 	if errType == "rate_limit_error" && strings.Contains(strings.ToLower(message), "upstream") {

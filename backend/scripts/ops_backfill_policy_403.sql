@@ -56,7 +56,12 @@ WHERE m.bucket_date = d.bucket_date AND m.platform IS NOT DISTINCT FROM d.platfo
   AND m.group_id IS NOT DISTINCT FROM d.group_id;
 \else
 SET TRANSACTION READ ONLY;
-SELECT count(*), min(created_at), max(created_at) FROM ops_error_logs
+-- Capacity counters describe actual provider responses independently of SLA.
+-- Mixed client-403 / upstream-capacity rows already contribute to these counts.
+SELECT count(*), min(created_at), max(created_at),
+       count(*) FILTER (WHERE error_owner = 'provider' AND NOT is_count_tokens AND upstream_status_code = 429) AS mixed_upstream_429,
+       count(*) FILTER (WHERE error_owner = 'provider' AND NOT is_count_tokens AND upstream_status_code = 529) AS mixed_upstream_529
+FROM ops_error_logs
 WHERE status_code = 403 AND NOT is_business_limited
   AND created_at >= :'from_ts'::timestamptz AND created_at < :'to_ts'::timestamptz;
 \endif

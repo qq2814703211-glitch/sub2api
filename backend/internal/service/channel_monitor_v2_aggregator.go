@@ -310,7 +310,7 @@ func (s *ChannelMonitorV2Aggregator) runOnce() {
 	if !hasData || cursor.IsZero() {
 		start := now.Add(-channelMonitorV2BootstrapFirst)
 		started := time.Now()
-		if err := s.repo.RecomputeRange(ctx, start, now); err != nil {
+		if err := s.repo.RecomputeScheduledRange(ctx, start, now); err != nil {
 			logger.LegacyPrintf("service.channel_monitor_v2", "[ChannelMonitorV2] bootstrap recent aggregation failed: %v", err)
 			s.recordBackfillFailure(now, cursor)
 			return
@@ -342,7 +342,7 @@ func (s *ChannelMonitorV2Aggregator) runOnce() {
 	if !liveSeeded && wm != nil {
 		if _, _, stale := channelMonitorForwardCatchup(wm.DataThrough, now, forwardChunk); stale {
 			seedStart := now.Add(-forwardChunk)
-			if err := s.repo.RecomputeRange(ctx, seedStart, now); err != nil {
+			if err := s.repo.RecomputeScheduledRange(ctx, seedStart, now); err != nil {
 				logger.LegacyPrintf("service.channel_monitor_v2", "[ChannelMonitorV2] live aggregation seed failed: %v", err)
 				return
 			}
@@ -375,7 +375,7 @@ func (s *ChannelMonitorV2Aggregator) runOnce() {
 	s.mu.Unlock()
 	catchingUp := !gapCursor.IsZero() || !holeCursor.IsZero()
 	if !catchingUp || edgeAt.IsZero() || now.Sub(edgeAt) >= 5*time.Minute {
-		if err := s.repo.RecomputeRange(ctx, now.Add(-channelMonitorV2RecentOverlap), now); err != nil {
+		if err := s.repo.RecomputeScheduledRange(ctx, now.Add(-channelMonitorV2RecentOverlap), now); err != nil {
 			logger.LegacyPrintf("service.channel_monitor_v2", "[ChannelMonitorV2] overlap aggregation failed: %v", err)
 			return
 		}
@@ -393,7 +393,7 @@ func (s *ChannelMonitorV2Aggregator) runOnce() {
 				end = gapLimit
 			}
 			if end.After(start) {
-				if err := s.repo.RecomputeRange(ctx, start, end); err != nil {
+				if err := s.repo.RecomputeScheduledRange(ctx, start, end); err != nil {
 					logger.LegacyPrintf("service.channel_monitor_v2", "[ChannelMonitorV2] forward catch-up failed %s..%s: %v", start, end, err)
 					return
 				}
@@ -457,7 +457,7 @@ func (s *ChannelMonitorV2Aggregator) runOnce() {
 		return
 	}
 	started := time.Now()
-	if err := s.repo.RecomputeRange(ctx, start, end); err != nil {
+	if err := s.repo.RecomputeScheduledRange(ctx, start, end); err != nil {
 		logger.LegacyPrintf("service.channel_monitor_v2", "[ChannelMonitorV2] backfill failed %s..%s: %v", start, end, err)
 		s.recordBackfillFailure(now, end)
 		return

@@ -96,7 +96,52 @@ func (r *channelMonitorV2Repository) pruneChannelMonitorV2Retention(ctx context.
 	return nil
 }
 
-func (r *channelMonitorV2Repository) RecomputeRange(ctx context.Context, start, end time.Time) (err error) {
+type monitorRange struct{ start, end time.Time }
+
+func (r *channelMonitorV2Repository) RecomputeRange(ctx context.Context, start, end time.Time) error {
+	return r.recomputeRange(ctx, start, end, monitorRange{start, end})
+}
+
+// Scheduled rewrites often straddle a boundary in short increments. A bucket can
+// be finalized once the union of those committed increments covers its whole width.
+func (r *channelMonitorV2Repository) RecomputeScheduledRange(ctx context.Context, start, end time.Time) error {
+	r.scheduledMu.Lock()
+	defer r.scheduledMu.Unlock()
+	start = start.UTC().Truncate(time.Minute)
+	end = end.UTC().Truncate(time.Minute)
+	if !start.Before(end) {
+		return nil
+	}
+	covered := monitorRange{start, end}
+	// Users have the shortest 1m TTL. Older spans cannot certify complete input.
+	cutoff := channelMonitorV2RetentionCutoff(time.Now(), channelMonitorV2RetentionUser1m)
+	remaining := make([]monitorRange, 0, len(r.scheduledCoverage)+1)
+	for _, span := range r.scheduledCoverage {
+		if !span.end.After(cutoff) {
+			continue
+		}
+		if span.start.Before(cutoff) {
+			span.start = cutoff
+		}
+		if span.end.Before(start) || span.start.After(end) {
+			remaining = append(remaining, span)
+			continue
+		}
+		if span.start.Before(covered.start) {
+			covered.start = span.start
+		}
+		if span.end.After(covered.end) {
+			covered.end = span.end
+		}
+	}
+	if err := r.recomputeRange(ctx, start, end, covered); err != nil {
+		return err
+	}
+	r.scheduledCoverage = append(remaining, covered)
+	return nil
+}
+
+func (r *channelMonitorV2Repository) recomputeRange(ctx context.Context, start, end time.Time, covered monitorRange) (err error) {
 	start = start.UTC().Truncate(time.Minute)
 	end = end.UTC().Truncate(time.Minute)
 	now := time.Now().UTC().Truncate(time.Minute)
@@ -118,12 +163,8 @@ func (r *channelMonitorV2Repository) RecomputeRange(ctx context.Context, start, 
 		}
 	}()
 
-	// Idempotent window rewrite: drop existing facts/rollups in [start,end) then re-insert.
+	// Replace minute facts. Each rollup tier owns its aligned delete/rebuild below.
 	for _, table := range []string{
-		"channel_monitor_v2_latency_histograms_rollup",
-		"channel_monitor_v2_error_metrics_rollup",
-		"channel_monitor_v2_user_metrics_rollup",
-		"channel_monitor_v2_metrics_rollup",
 		"channel_monitor_v2_latency_histograms_1m",
 		"channel_monitor_v2_error_metrics_1m",
 		"channel_monitor_v2_user_metrics_1m",
@@ -146,15 +187,15 @@ func (r *channelMonitorV2Repository) RecomputeRange(ctx context.Context, start, 
 	if _, err = tx.ExecContext(ctx, channelMonitorV2ErrorAggregationSQL, start, end); err != nil {
 		return fmt.Errorf("aggregate channel monitor v2 errors: %w", err)
 	}
-	if err = r.recomputeFixedRollups(ctx, tx, start, end); err != nil {
+	if err = r.recomputeFixedRollups(ctx, tx, start, end, covered); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, channelMonitorV2WatermarkSQL, start, end); err != nil {
 		return err
 	}
 	// Drop rows past per-tier TTL (1m short, coarse rollups long). Safe after rollup
 	// so a backfill chunk can build 1d rollups from temporary 1m rows then discard 1m.
 	if err = r.pruneChannelMonitorV2Retention(ctx, tx, now); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, channelMonitorV2WatermarkSQL, start, end); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
@@ -286,8 +327,10 @@ WITH dedup AS (
 ), classified AS (
   SELECT *, CASE
     -- Keep in lockstep with service.ClassifyChannelMonitorV2Error needles.
-    WHEN strpos(lower(error_type), 'cyber_policy') > 0 OR strpos(text, 'new_sensitive') > 0 OR strpos(text, 'content_filter') > 0 OR text LIKE ANY(ARRAY['%content policy%','%content_policy%','%safety policy%','%moderation%','%blocked keyword%']) THEN 'content_policy'
     WHEN status_code = 403 OR upstream_status_code = 403 THEN 'upstream_forbidden'
+    WHEN status_code = 429 OR upstream_status_code = 429 THEN 'rate_or_capacity'
+    WHEN status_code = 529 OR upstream_status_code = 529 THEN 'upstream_5xx'
+    WHEN strpos(lower(error_type), 'cyber_policy') > 0 OR strpos(text, 'new_sensitive') > 0 OR strpos(text, 'content_filter') > 0 OR text LIKE ANY(ARRAY['%content policy%','%content_policy%','%safety policy%','%moderation%','%blocked keyword%']) THEN 'content_policy'
     WHEN status_code = 401 OR upstream_status_code = 401 OR text LIKE ANY(ARRAY['%unauthorized%','%invalid api key%','%invalid_api_key%','%authentication%','%api_key_disabled%']) THEN 'authentication'
     WHEN text LIKE ANY(ARRAY['%context window%','%context length%','%maximum prompt length%','%too many tokens%','%max_tokens%']) THEN 'context_limit'
     WHEN text LIKE ANY(ARRAY['%failed to deserialize%','%missing required parameter%','%invalid request%','%invalid_request%','%tool_choice%']) THEN 'invalid_request'
@@ -295,7 +338,7 @@ WITH dedup AS (
     WHEN text LIKE ANY(ARRAY['%group not allowed%','%group_not_allowed%','%group access%']) THEN 'group_access'
     WHEN text LIKE ANY(ARRAY['%run out of credits%','%insufficient balance%','%insufficient quota%','%subscription%','%quota exceeded%','%billing hard limit%']) THEN 'quota_or_balance'
     WHEN text LIKE ANY(ARRAY['%no available accounts%','%no healthy account%','%no healthy upstream account%','%failover budget exhausted%','%account pool%']) THEN 'account_pool_unavailable'
-    WHEN status_code = 429 OR upstream_status_code = 429 OR text LIKE ANY(ARRAY['%rate limit%','%rate_limit%','%high demand%','%overloaded%','%concurrency limit%','%capacity%']) THEN 'rate_or_capacity'
+    WHEN text LIKE ANY(ARRAY['%rate limit%','%rate_limit%','%high demand%','%overloaded%','%concurrency limit%','%capacity%']) THEN 'rate_or_capacity'
     WHEN status_code IN (408,504) OR text LIKE ANY(ARRAY['%timeout%','%deadline exceeded%','%error code: 524%','%gateway time-out%','%gateway timeout%']) THEN 'timeout'
     WHEN text LIKE ANY(ARRAY['%transport%','%stream_read_error%','%connection reset%','%connection refused%','%tls%','%http2%','%missing terminal event%','%unexpected eof%']) THEN 'transport_or_stream'
     WHEN status_code = 404 OR upstream_status_code = 404 THEN 'not_found'
@@ -354,13 +397,18 @@ ON CONFLICT (id) DO UPDATE SET
 
 var channelMonitorV2FixedRollupSeconds = []int{300, 3600, 43200, 86400}
 
-func (r *channelMonitorV2Repository) recomputeFixedRollups(ctx context.Context, tx *sql.Tx, start, end time.Time) error {
+func (r *channelMonitorV2Repository) recomputeFixedRollups(ctx context.Context, tx *sql.Tx, start, end time.Time, covered monitorRange) error {
 	for _, seconds := range channelMonitorV2FixedRollupSeconds {
-		// Coarse buckets are immutable between boundaries during the normal
-		// trailing refresh. Historical backfills and boundary-crossing windows
-		// still rebuild them; this avoids repeatedly regrouping the full current
-		// day/user table every few minutes.
-		if seconds >= 43200 && sameFixedRollupBucket(start, end, seconds) {
+		from, to := completeFixedRollupBounds(covered.start, covered.end, seconds)
+		// Only buckets touching the current rewrite can have changed.
+		width := time.Duration(seconds) * time.Second
+		if first := start.Truncate(width); from.Before(first) {
+			from = first
+		}
+		if limit := end.Add(-time.Nanosecond).Truncate(width).Add(width); to.After(limit) {
+			to = limit
+		}
+		if !from.Before(to) {
 			continue
 		}
 		interval := fmt.Sprintf("%d seconds", seconds)
@@ -370,32 +418,34 @@ func (r *channelMonitorV2Repository) recomputeFixedRollups(ctx context.Context, 
 			"channel_monitor_v2_user_metrics_rollup",
 			"channel_monitor_v2_metrics_rollup",
 		} {
-			if _, err := tx.ExecContext(ctx, fmt.Sprintf(channelMonitorV2FixedRollupDeleteSQL, table), interval, seconds, start, end); err != nil {
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf(channelMonitorV2FixedRollupDeleteSQL, table), seconds, from, to); err != nil {
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, channelMonitorV2MetricsRollupSQL, interval, seconds, start, end); err != nil {
+		if _, err := tx.ExecContext(ctx, channelMonitorV2MetricsRollupSQL, interval, seconds, from, to); err != nil {
 			return fmt.Errorf("roll up channel monitor v2 metrics %ds: %w", seconds, err)
 		}
-		if _, err := tx.ExecContext(ctx, channelMonitorV2UserMetricsRollupSQL, interval, seconds, start, end); err != nil {
+		if _, err := tx.ExecContext(ctx, channelMonitorV2UserMetricsRollupSQL, interval, seconds, from, to); err != nil {
 			return fmt.Errorf("roll up channel monitor v2 user metrics %ds: %w", seconds, err)
 		}
-		if _, err := tx.ExecContext(ctx, channelMonitorV2HistogramRollupSQL, interval, seconds, start, end); err != nil {
+		if _, err := tx.ExecContext(ctx, channelMonitorV2HistogramRollupSQL, interval, seconds, from, to); err != nil {
 			return fmt.Errorf("roll up channel monitor v2 histograms %ds: %w", seconds, err)
 		}
-		if _, err := tx.ExecContext(ctx, channelMonitorV2ErrorRollupSQL, interval, seconds, start, end); err != nil {
+		if _, err := tx.ExecContext(ctx, channelMonitorV2ErrorRollupSQL, interval, seconds, from, to); err != nil {
 			return fmt.Errorf("roll up channel monitor v2 errors %ds: %w", seconds, err)
 		}
 	}
 	return nil
 }
 
-func sameFixedRollupBucket(start, end time.Time, seconds int) bool {
-	if !end.After(start) {
-		return true
+// Rebuilding an edge bucket from a fragment can erase facts already pruned from 1m.
+func completeFixedRollupBounds(start, end time.Time, seconds int) (time.Time, time.Time) {
+	width := time.Duration(seconds) * time.Second
+	from := start.UTC().Truncate(width)
+	if from.Before(start) {
+		from = from.Add(width)
 	}
-	interval := time.Duration(seconds) * time.Second
-	return start.Truncate(interval).Equal(end.Add(-time.Nanosecond).Truncate(interval))
+	return from, end.UTC().Truncate(width)
 }
 
 // PostgreSQL interprets a TIMESTAMPTZ literal without an explicit offset in
@@ -410,17 +460,12 @@ func channelMonitorV2DateBinExpr(column string) string {
 
 const channelMonitorV2FixedRollupBoundsSQL = `
 WITH bounds AS (
-  SELECT
-    date_bin($1::interval, $3::timestamptz, ` + channelMonitorV2DateBinOrigin + `) AS start_at,
-    date_bin($1::interval, $4::timestamptz - INTERVAL '1 microsecond', ` + channelMonitorV2DateBinOrigin + `) + $1::interval AS end_at
+  SELECT $3::timestamptz AS start_at, $4::timestamptz AS end_at
 )`
 
-const channelMonitorV2FixedRollupDeleteSQL = channelMonitorV2FixedRollupBoundsSQL + `
+const channelMonitorV2FixedRollupDeleteSQL = `
 DELETE FROM %s
-USING bounds
-WHERE bucket_seconds = $2::integer
-  AND bucket_start >= bounds.start_at
-  AND bucket_start < bounds.end_at`
+WHERE bucket_seconds = $1 AND bucket_start >= $2 AND bucket_start < $3`
 
 const channelMonitorV2MetricsRollupSQL = `
 INSERT INTO channel_monitor_v2_metrics_rollup (
