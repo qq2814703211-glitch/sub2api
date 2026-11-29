@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"math"
 	"mime"
 	"net/http"
@@ -81,7 +82,11 @@ func (s *OpenAIGatewayService) ForwardDeepSeekTool(ctx context.Context, c *gin.C
 		}
 		return nil, errors.New("deepseek tools: upstream request failed")
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			slog.WarnContext(ctx, "failed to close DeepSeek tool response body", "tool", tool)
+		}
+	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// Neither the provider's diagnostics nor proxy headers are public API data.
 		status := resp.StatusCode

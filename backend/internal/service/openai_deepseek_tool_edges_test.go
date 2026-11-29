@@ -128,7 +128,10 @@ func TestForwardDeepSeekToolStreamsBeforeCompletion(t *testing.T) {
 			svc, a := deepSeekToolService(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", tc.media)
 				_, _ = io.WriteString(w, tc.first)
-				w.(http.Flusher).Flush()
+				if err := http.NewResponseController(w).Flush(); err != nil {
+					t.Errorf("flush first chunk: %v", err)
+					return
+				}
 				select {
 				case <-release:
 				case <-r.Context().Done():
@@ -157,7 +160,7 @@ func TestForwardDeepSeekToolStreamsBeforeCompletion(t *testing.T) {
 			cli := &http.Client{Timeout: 4 * time.Second}
 			resp, err := cli.Get(gateway.URL)
 			require.NoError(t, err)
-			defer resp.Body.Close()
+			defer func() { require.NoError(t, resp.Body.Close()) }()
 			first := make([]byte, len(tc.first))
 			_, err = io.ReadFull(resp.Body, first)
 			require.NoError(t, err)
@@ -291,7 +294,10 @@ func TestForwardDeepSeekToolClientClosesConnection(t *testing.T) {
 				}
 				if tc.first != "" {
 					_, _ = io.WriteString(w, tc.first)
-					w.(http.Flusher).Flush()
+					if err := http.NewResponseController(w).Flush(); err != nil {
+						t.Errorf("flush first chunk: %v", err)
+						return
+					}
 				}
 				close(ready)
 				if tc.tool == "tts" {
@@ -326,7 +332,11 @@ func TestForwardDeepSeekToolClientClosesConnection(t *testing.T) {
 			defer gateway.Close()
 			conn, err := net.DialTimeout("tcp", gateway.Listener.Addr().String(), 3*time.Second)
 			require.NoError(t, err)
-			defer conn.Close()
+			defer func() {
+				if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+					t.Errorf("close client connection: %v", err)
+				}
+			}()
 			require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
 			_, err = io.WriteString(conn, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
 			require.NoError(t, err)

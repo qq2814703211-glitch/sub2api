@@ -1,4 +1,4 @@
-package service_test
+package repository_test
 
 import (
 	"context"
@@ -41,7 +41,7 @@ func TestDeepSeekToolHeaderTimeoutIsLocal(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			defer resp.Body.Close()
+			defer func() { require.NoError(t, resp.Body.Close()) }()
 			require.Equal(t, http.StatusNoContent, resp.StatusCode)
 		})
 	}

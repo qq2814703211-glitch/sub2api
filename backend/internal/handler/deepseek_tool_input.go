@@ -26,7 +26,7 @@ type deepSeekInput struct {
 func validateDeepSeekInput(tool, ct string, body []byte) (in deepSeekInput, err error) {
 	media, params, parseErr := mime.ParseMediaType(ct)
 	if ct != "" && parseErr != nil {
-		return in, errors.New("Invalid Content-Type")
+		return in, errors.New("invalid Content-Type")
 	}
 	if tool == "asr" || tool == "ocr" {
 		if media != "multipart/form-data" || params["boundary"] == "" {
@@ -41,7 +41,7 @@ func validateDeepSeekInput(tool, ct string, body []byte) (in deepSeekInput, err 
 		return in, errors.New("Content-Type must be application/json")
 	}
 	if !utf8.Valid(body) || !json.Valid(body) || !gjson.ParseBytes(body).IsObject() {
-		return in, errors.New("A JSON object is required")
+		return in, errors.New("a JSON object is required")
 	}
 	field := map[string]string{"search": "query", "fetch": "url", "tts": "text"}[tool]
 	seen := map[string]bool{}
@@ -52,7 +52,7 @@ func validateDeepSeekInput(tool, ct string, body []byte) (in deepSeekInput, err 
 			return true
 		}
 		if seen[lower] || name != lower {
-			err = errors.New("Ambiguous request field")
+			err = errors.New("ambiguous request field")
 			return false
 		}
 		seen[lower] = true
@@ -65,17 +65,17 @@ func validateDeepSeekInput(tool, ct string, body []byte) (in deepSeekInput, err 
 			}
 		case "model":
 			if x.Type != gjson.String || strings.TrimSpace(x.Str) == "" {
-				err = errors.New("Invalid model hint")
+				err = errors.New("invalid model hint")
 			} else {
 				in.model = strings.TrimSpace(x.Str)
 			}
 		case "format":
 			if x.Type != gjson.String || (x.Str != "wav" && x.Str != "pcm") {
-				err = errors.New("Unsupported audio format")
+				err = errors.New("unsupported audio format")
 			}
 		case "voice_id":
 			if x.Type != gjson.String || (x.Str != "stella" && x.Str != "tide") {
-				err = errors.New("Unsupported voice_id")
+				err = errors.New("unsupported voice_id")
 			}
 		case "filter_markdown":
 			if x.Type != gjson.True && x.Type != gjson.False {
@@ -115,17 +115,17 @@ func deepSeekUpload(tool, boundary string, body []byte) (in deepSeekInput, err e
 			break
 		}
 		if e != nil {
-			return in, errors.New("Invalid multipart body")
+			return in, errors.New("invalid multipart body")
 		}
 		name := part.FormName()
 		if seen[name] || part.Header.Get("Content-Transfer-Encoding") != "" {
-			return in, errors.New("Duplicate or encoded multipart field")
+			return in, errors.New("duplicate or encoded multipart field")
 		}
 		seen[name] = true
 		switch name {
 		case "purpose":
 			if tool != "ocr" || part.FileName() != "" {
-				return in, errors.New("Unexpected purpose field")
+				return in, errors.New("unexpected purpose field")
 			}
 			value, e := io.ReadAll(io.LimitReader(part, 32))
 			if e != nil || (string(value) != "text_recognition" && string(value) != "rich_layout_recognition") {
@@ -133,15 +133,15 @@ func deepSeekUpload(tool, boundary string, body []byte) (in deepSeekInput, err e
 			}
 		case "file":
 			if part.FileName() == "" {
-				return in, errors.New("Expected a file upload")
+				return in, errors.New("expected a file upload")
 			}
 			header, e := io.ReadAll(io.LimitReader(part, 64<<10))
 			if e != nil || len(header) == 0 {
-				return in, errors.New("Empty or unreadable file")
+				return in, errors.New("empty or unreadable file")
 			}
 			n, e := io.Copy(io.Discard, part)
 			if e != nil {
-				return in, errors.New("Invalid file part")
+				return in, errors.New("invalid file part")
 			}
 			size := n + int64(len(header))
 			if size > limit {
@@ -149,14 +149,14 @@ func deepSeekUpload(tool, boundary string, body []byte) (in deepSeekInput, err e
 			}
 			in.units = deepSeekUploadUnits(tool, part.FileName(), header, size)
 			if in.units == 0 {
-				return in, errors.New("Unsupported file format")
+				return in, errors.New("unsupported file format")
 			}
 		default:
-			return in, errors.New("Unexpected multipart field")
+			return in, errors.New("unexpected multipart field")
 		}
 	}
 	if !seen["file"] || (tool == "ocr" && !seen["purpose"]) {
-		return in, errors.New("Missing required multipart field")
+		return in, errors.New("missing required multipart field")
 	}
 	return in, nil
 }

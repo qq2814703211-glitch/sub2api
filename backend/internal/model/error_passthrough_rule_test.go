@@ -20,6 +20,7 @@ func TestAllPlatformsIncludesEveryConcretePlatform(t *testing.T) {
 		"opencode_go",
 		"typesafe",
 		"command_code",
+		"qwen",
 		"cline",
 	}, AllPlatforms())
 }
