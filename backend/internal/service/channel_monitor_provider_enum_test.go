@@ -79,18 +79,70 @@ func TestQwenProviderUsableEndToEndAtServiceLayer(t *testing.T) {
 	require.ErrorIs(t, validateAPIMode(MonitorProviderQwen, MonitorAPIModeResponses), ErrChannelMonitorInvalidAPIMode)
 }
 
-// TestMigration925ProviderCheckMatchesServiceAllowlist 校验迁移 925 的 CHECK 约束
-// 与 service 白名单一致：DB 层不接受 qwen 时，即使 Go 层放行，落库仍会失败。
+// TestMigration925ProviderCheckMatchesServiceAllowlist 校验迁移 925 的两个具名 CHECK
+// 约束各自与 service 白名单一致：DB 层不接受 qwen 时，即使 Go 层放行，落库仍会失败。
+//
+// 必须按约束逐个解析 IN 列表，不能对整份 SQL 查字符串：该文件里两次 ALTER 的白名单
+// 内容相同，整文件匹配会让任意一处漏项被另一处掩盖。
 func TestMigration925ProviderCheckMatchesServiceAllowlist(t *testing.T) {
 	body, err := readMigrationFile("925_channel_monitor_qwen_provider_v2_defaults.sql")
 	require.NoError(t, err)
 
-	for _, provider := range monitorProviderEnumValues {
-		require.Contains(t, body, "'"+provider+"'", "migration 925 CHECK should list %q", provider)
+	const (
+		monitorsCheck  = "channel_monitors_provider_check"
+		templatesCheck = "channel_monitor_request_templates_provider_check"
+	)
+
+	monitorsValues := migrationProviderCheckValues(t, body, monitorsCheck)
+	templatesValues := migrationProviderCheckValues(t, body, templatesCheck)
+
+	// 固定顺序遍历（map 遍历顺序随机，会让漏项时的首条失败信息在两张表之间跳变）。
+	for _, c := range []struct {
+		constraint string
+		values     []string
+	}{
+		{monitorsCheck, monitorsValues},
+		{templatesCheck, templatesValues},
+	} {
+		require.Contains(t, c.values, MonitorProviderQwen, "%s must accept qwen", c.constraint)
+		for _, provider := range monitorProviderEnumValues {
+			require.Contains(t, c.values, provider, "%s should list %q", c.constraint, provider)
+		}
 	}
-	require.Equal(t, 2, strings.Count(body, "ADD CONSTRAINT channel_monitors_provider_check")+
-		strings.Count(body, "ADD CONSTRAINT channel_monitor_request_templates_provider_check"),
-		"migration 925 should widen both channel monitor provider CHECK constraints")
+
+	// 迁移里两张表共用同一份监控 provider 白名单。
+	require.ElementsMatch(t, monitorsValues, templatesValues,
+		"both provider CHECK constraints should accept the same provider set")
+}
+
+// migrationProviderCheckValues 解析迁移 SQL 中指定具名约束自己的 provider IN (...) 列表。
+// 只读取 "ADD CONSTRAINT <name> CHECK (provider IN (...))" 这一段，约束缺失或列表未闭合
+// 都直接失败。
+func migrationProviderCheckValues(t *testing.T, body, constraint string) []string {
+	t.Helper()
+
+	marker := "ADD CONSTRAINT " + constraint + " CHECK (provider IN"
+	start := strings.Index(body, marker)
+	require.GreaterOrEqual(t, start, 0, "migration 925 should define constraint %q", constraint)
+
+	rest := strings.TrimLeft(body[start+len(marker):], " 	\r\n")
+	require.True(t, strings.HasPrefix(rest, "("),
+		"constraint %q should open a provider IN list, got %q", constraint, strings.SplitN(rest, "\n", 2)[0])
+	rest = rest[1:]
+
+	end := strings.Index(rest, ")")
+	require.GreaterOrEqual(t, end, 0, "constraint %q provider IN list should be closed with ')'", constraint)
+
+	var values []string
+	for _, item := range strings.Split(rest[:end], ",") {
+		value := strings.TrimSpace(item)
+		require.True(t, len(value) >= 2 && strings.HasPrefix(value, "'") && strings.HasSuffix(value, "'"),
+			"constraint %q has a non-quoted list item %q", constraint, value)
+		values = append(values, strings.Trim(value, "'"))
+	}
+	require.NotEmpty(t, values, "constraint %q should list at least one provider", constraint)
+
+	return values
 }
 
 // readMigrationFile 读取 backend/migrations 下的迁移文件。
