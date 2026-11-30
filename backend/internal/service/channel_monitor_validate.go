@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"net/url"
+	"sort"
 	"strings"
 )
 
@@ -48,6 +49,19 @@ func validateProvider(p string) error {
 		return ErrChannelMonitorInvalidProvider
 	}
 	return nil
+}
+
+// MonitorProviderValues 返回 monitorProviders 的完整取值（升序）。
+// 这是 handler 侧 binding oneof 白名单与错误文案的唯一真源：集合直接由
+// monitorProviders 派生，增删 provider 时自动同步，不会出现第二份手抄列表。
+// handler 包用 admin 的 binding 测试逐值比对，任一侧漂移都会失败。
+func MonitorProviderValues() []string {
+	out := make([]string, 0, len(monitorProviders))
+	for p := range monitorProviders {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // providerSupportsProbe 该 provider 是否注册了探活 adapter（antigravity 为 false）。

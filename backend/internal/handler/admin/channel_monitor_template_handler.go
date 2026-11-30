@@ -24,9 +24,27 @@ func NewChannelMonitorRequestTemplateHandler(templateService *service.ChannelMon
 
 // --- DTO ---
 
+// channelMonitorTemplateCreateRequest.Provider 的 binding oneof 白名单必须与 service 层
+// monitorProviders（validateProvider 的合法集合）逐值相等。Service 层是该集合的唯一真源，
+// 这里因为 gin binding 只接受编译期字面量而保留一份副本，由
+// TestChannelMonitorTemplateProviderOneofMatchesServiceAllowlist 用反射读取本结构体的
+// 真实 tag、与 service.MonitorProviderValues() 逐值比对；改动任一侧而未同步另一侧，
+// 该测试立刻失败（历史上这份列表停在 openai/anthropic/gemini/grok/qwen 五值，
+// 导致 kimi/zhipu/deepseek/minimax/antigravity 建模板被 400 挡下）。
+//
+// 与 monitor handler 的 provider oneof 相比，这里刻意不包含 opencode_go：
+// opencode_go 只存在于 ent enum 与迁移 925 的 DB CHECK（平台批量扫库带入），渠道监控
+// 侧没有 MonitorProviderOpenCodeGo 常量、没有探活 adapter，quota_fetcher /
+// monitorAccountQuotaCapability 的 PlatformOpenCodeGo 分支覆盖的是「账号平台」而非
+// 「监控 provider」，因此它不在 monitorProviders 里。启用它属于新增功能，不在本白名单内，
+// 这正是两侧集合的显式差异，而不是漏加。
+//
+// antigravity 属于白名单：它在 monitorProviders 内（支持配额模式），模板语义上完全合法。
+// 「只允许 quota 模式」由 validateCheckMode 在监控侧强制，模板本身不携带 check_mode，
+// 因此不能据此把 antigravity 排除在模板白名单之外。
 type channelMonitorTemplateCreateRequest struct {
 	Name             string            `json:"name" binding:"required,max=100"`
-	Provider         string            `json:"provider" binding:"required,oneof=openai anthropic gemini grok qwen"`
+	Provider         string            `json:"provider" binding:"required,oneof=openai anthropic gemini grok antigravity kimi zhipu deepseek minimax qwen"`
 	APIMode          string            `json:"api_mode" binding:"omitempty,oneof=chat_completions responses"`
 	Description      string            `json:"description" binding:"max=500"`
 	ExtraHeaders     map[string]string `json:"extra_headers"`
