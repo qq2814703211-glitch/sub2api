@@ -1253,6 +1253,58 @@ describe('Pricing V2 contract', () => {
     wrapper.unmount()
   })
 
+  it('filters the CNY price table by platform from the quote owners', async () => {
+    const qwenQuote = {
+      model: 'qwen3.6-plus', provider: 'alibaba', currency: 'CNY', billing_mode: 'token',
+      rates: { input_cost_per_token: 2e-6, output_cost_per_token: 12e-6 },
+      source_url: 'https://help.aliyun.com/zh/model-studio/model-pricing.md', evidence: 'sha256:qwen', verified_at: '2026-11-30T00:00:00Z'
+    }
+    const kimiQuote = { ...qwenQuote, model: 'kimi-k2.5', provider: 'moonshotai' }
+    getStatus.mockResolvedValue({ enabled: true, pricing_v2: { active_revision: 'r1', models: {
+      'qwen3.6-plus': { mode: 'auto', auto: qwenQuote, effective: qwenQuote },
+      'kimi-k2.5': { mode: 'auto', auto: kimiQuote, effective: kimiQuote }
+    } } })
+    const wrapper = await mountReady({
+      ...defaultConfig({
+        'qwen-flash': { input: 1.7, output: 4.1, cache_read: 0.2 },
+        'kimi-k2.5': { input: 3, output: 6, cache_read: 0.3 }
+      }),
+      revision: 'r1',
+      active_revision: 'r1'
+    })
+
+    const select = wrapper.get<HTMLSelectElement>(byId('pricing-platform-filter'))
+    expect(Array.from(select.element.options).map((option) => option.text)).toEqual(['全部平台', 'Kimi', 'Qwen'])
+
+    await select.setValue('qwen')
+    const chips = wrapper.findAll('[data-testid^="pricing-platform-model-"]').map((chip) => chip.text())
+    expect(chips).toEqual(['qwen-flash', 'qwen3.6-plus'])
+    expect(wrapper.find(byId('pricing-platform-model-kimi-k2.5')).exists()).toBe(false)
+    // 人工价表同步收窄：只剩 Qwen 的行。
+    expect(wrapper.findAll<HTMLInputElement>('input[data-testid^="pricing-row-model-"]').map((input) => input.element.value))
+      .toEqual(['qwen-flash'])
+
+    await select.setValue('')
+    expect(wrapper.findAll('input[data-testid^="pricing-row-model-"]')).toHaveLength(2)
+    expect(wrapper.findAll('[data-testid^="pricing-platform-model-"]')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('classifies manual-only rows through the shared model whitelist', async () => {
+    const wrapper = await mountReady({
+      ...defaultConfig({ 'qwen-flash': { input: 1.7, output: 4.1, cache_read: 0.2 } }),
+      revision: 'r1'
+    })
+
+    const select = wrapper.get<HTMLSelectElement>(byId('pricing-platform-filter'))
+    expect(Array.from(select.element.options).map((option) => option.text)).toEqual(['全部平台', 'Qwen'])
+
+    await select.setValue('qwen')
+    expect(wrapper.find(byId('pricing-platform-model-qwen-flash')).exists()).toBe(true)
+    expect(wrapper.findAll('input[data-testid^="pricing-row-model-"]')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
   it('shows a dated original-currency quote with its absolute window conditions', async () => {
     const quote = {
       model, provider: 'fixture vendor', currency: 'CNY', billing_mode: 'token',

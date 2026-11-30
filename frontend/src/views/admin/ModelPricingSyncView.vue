@@ -159,16 +159,40 @@
 
           <section v-if="config.revision !== undefined || inspectModels.length" class="mt-4 border-t border-gray-200 pt-4 dark:border-dark-700">
             <div class="flex flex-wrap items-end gap-2">
+              <label class="block w-full sm:w-48">
+                <span class="input-label">{{ text('platformFilter') }}</span>
+                <select v-model="platformFilter" class="input w-full text-sm" data-testid="pricing-platform-filter" @change="onPlatformChange">
+                  <option v-for="option in platformOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+                </select>
+              </label>
               <label class="block min-w-0 grow sm:max-w-sm">
                 <span class="input-label">{{ text('inspectModel') }}</span>
-                <input v-model.trim="inspectedModel" list="pricing-v2-models" :placeholder="inspectModels[0]" class="input w-full font-mono text-sm" data-testid="pricing-inspect-model" />
+                <input v-model.trim="inspectedModel" list="pricing-v2-models" :placeholder="filteredInspectModels[0]" class="input w-full font-mono text-sm" data-testid="pricing-inspect-model" />
               </label>
               <datalist id="pricing-v2-models">
-                <option v-for="model in inspectModels" :key="model" :value="model" />
+                <option v-for="model in filteredInspectModels" :key="model" :value="model" />
               </datalist>
               <button type="button" class="btn btn-secondary btn-sm" :disabled="saving || !selectedModel || selectedStatus?.external" @click="editSelectedModel">
                 {{ text('editSelected') }}
               </button>
+            </div>
+            <div v-if="platformFilter" class="mt-2 flex flex-wrap items-center gap-1.5" data-testid="pricing-platform-models">
+              <button
+                v-for="model in filteredInspectModels"
+                :key="model"
+                type="button"
+                class="rounded-md px-2 py-0.5 font-mono text-[11px] transition"
+                :class="selectedModel === model
+                  ? 'bg-primary-100 text-primary-800 dark:bg-primary-900/40 dark:text-primary-200'
+                  : 'bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-dark-700 dark:text-gray-200 dark:hover:bg-dark-600'"
+                :data-testid="`pricing-platform-model-${model}`"
+                @click="inspectedModel = model"
+              >
+                {{ model }}
+              </button>
+              <span v-if="filteredInspectModels.length === 0" class="text-xs text-gray-500 dark:text-dark-400">
+                {{ text('platformEmpty') }}
+              </span>
             </div>
             <div v-if="selectedModel" class="mt-3 grid gap-3 lg:grid-cols-3">
               <PricingSyncQuotePanel v-for="item in quotePanels" :key="item.kind" v-bind="item" />
@@ -230,9 +254,13 @@
               </p>
             </div>
 
+            <div v-else-if="visibleOverrideRows.length === 0" class="mt-3 flex flex-col items-center rounded-xl border border-dashed border-gray-200 px-4 py-8 text-center dark:border-dark-700" data-testid="pricing-manual-platform-empty">
+              <p class="text-sm text-gray-500 dark:text-dark-400">{{ text('platformEmpty') }}</p>
+            </div>
+
             <div v-else class="mt-2 divide-y divide-gray-100 dark:divide-dark-700">
               <div
-                v-for="row in overrideRows"
+                v-for="row in visibleOverrideRows"
                 :key="row.id"
                 class="py-2"
                 :data-testid="`pricing-row-${row.id}`"
@@ -759,6 +787,8 @@ import PricingSyncQuotePanel from '@/components/admin/PricingSyncQuotePanel.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { useAppStore } from '@/stores/app'
 import { extractApiErrorCode, extractApiErrorMessage } from '@/utils/apiError'
+import { platformLabel } from '@/utils/platformColors'
+import { platformForPricingModel, pricingPlatformIds } from '@/utils/pricingPlatform'
 
 const { t } = useI18n()
 const text = (key: string, params?: Record<string, unknown>) => t(`admin.modelPricingSync.v2.${key}`, params ?? {})
@@ -1331,7 +1361,35 @@ const pricingScope = computed(() => {
 const inspectModels = computed(() => [...new Set([
   ...Object.keys(config.value?.manual_overrides ?? {}), ...Object.keys(pricingStatus.value?.models ?? {})
 ])].sort((a, b) => a.localeCompare(b)))
-const selectedModel = computed(() => inspectedModel.value || inspectModels.value[0] || '')
+
+/**
+ * 平台筛选：选项只包含当前数据里真正出现的平台（自动行看报价 owner，人工行
+ * 看白名单清单），选一个平台后模型下拉、模型芯片和人工价表一起收窄。
+ */
+const platformFilter = ref('')
+const platformOptions = computed(() => [
+  { value: '', label: text('allPlatforms') },
+  ...pricingPlatformIds(inspectModels.value, pricingStatus.value?.models)
+    .map((platform) => ({ value: platform, label: platformLabel(platform) }))
+])
+const filteredInspectModels = computed(() => platformFilter.value
+  ? inspectModels.value.filter((model) => platformForPricingModel(model, pricingStatus.value?.models) === platformFilter.value)
+  : inspectModels.value)
+/** 人工价表按平台收窄；新增/未落库的草稿行始终可见，避免筛选把正在填的行藏掉。 */
+const visibleOverrideRows = computed(() => {
+  if (!platformFilter.value) return overrideRows.value
+  return overrideRows.value.filter((row) => {
+    if (!row.persistedModel || !row.model.trim()) return true
+    return platformForPricingModel(row.model.trim(), pricingStatus.value?.models) === platformFilter.value
+  })
+})
+function onPlatformChange() {
+  const current = inspectedModel.value.trim()
+  if (current && platformFilter.value && platformForPricingModel(current, pricingStatus.value?.models) !== platformFilter.value) {
+    inspectedModel.value = ''
+  }
+}
+const selectedModel = computed(() => inspectedModel.value || filteredInspectModels.value[0] || '')
 const selectedStatus = computed(() => {
   const models = pricingStatus.value?.models
   return models && Object.prototype.hasOwnProperty.call(models, selectedModel.value) ? models[selectedModel.value] : undefined

@@ -33,8 +33,10 @@ describe('PlazaFilterBar platform chips', () => {
     expect(labels).not.toContain('qwen')
   })
 
-  it('keeps the existing label for other platforms', () => {
+  it('keeps the existing raw id for other platforms', () => {
     const wrapper = mountBar(['anthropic'])
-    expect(wrapper.findAll('button').map((button) => button.text())).toContain('Anthropic')
+    const labels = wrapper.findAll('button').map((button) => button.text())
+    expect(labels).toContain('anthropic')
+    expect(labels).not.toContain('Anthropic')
   })
 })

@@ -17,7 +17,7 @@
           @click="$emit('update:platform', p)"
         >
           <PlatformIcon v-if="p !== 'all'" :platform="p as GroupPlatform" size="xs" />
-          {{ p === 'all' ? t('modelPlaza.filters.all') : platformLabel(p) }}
+          {{ p === 'all' ? t('modelPlaza.filters.all') : p === 'qwen' ? platformLabel('qwen') : p }}
         </button>
       </div>
     </div>

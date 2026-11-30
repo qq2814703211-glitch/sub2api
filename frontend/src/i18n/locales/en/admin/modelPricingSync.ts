@@ -65,6 +65,7 @@ export default {
       day: { 0: 'Sun', 1: 'Mon', 2: 'Tue', 3: 'Wed', 4: 'Thu', 5: 'Fri', 6: 'Sat' },
       excludeHolidays: 'Excludes Chinese public holidays',
       inspectModel: 'Inspect model prices (exact model name)', editSelected: 'Edit manual override',
+      platformFilter: 'Filter by platform', allPlatforms: 'All platforms', platformEmpty: 'No models on this platform',
       missingReason: 'Quote diagnostics', noVerifiedQuote: 'No verified automatic quote for this model; the service supplied no further reason.',
       unknownRate: 'Unknown or not applicable', unsetRate: 'Not configured', manualPinned: 'Keep manual override',
       autoRestore: 'Restore automatically when a trusted price returns', autoRestoreHint: 'Removes the override only after validation of a newly verified quote for the same model.',
