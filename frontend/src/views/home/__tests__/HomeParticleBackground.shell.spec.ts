@@ -11,6 +11,7 @@ const { engine, construct } = vi.hoisted(() => ({
     resize: vi.fn(),
     setTheme: vi.fn(),
     setReducedMotion: vi.fn(),
+    setScrollProgress: vi.fn(),
     dispose: vi.fn(),
     getStats: vi.fn(() => null),
   },
@@ -59,7 +60,7 @@ describe('HomeParticleBackground cosmos shell', () => {
     document.documentElement.classList.toggle('dark', theme === 'dark')
     wrapper = mount(HomeParticleBackground)
 
-    expect(construct).toHaveBeenCalledWith(expect.objectContaining({ isLightTheme: false }))
+    expect(construct).toHaveBeenCalledWith(expect.objectContaining({ isLightTheme: false, reducedMotion: false }))
     expect(wrapper.get('.home-space-sky').isVisible()).toBe(true)
     expect(wrapper.classes()).toContain('pointer-events-none')
     expect(wrapper.attributes('aria-hidden')).toBe('true')
@@ -97,7 +98,7 @@ describe('HomeParticleBackground cosmos shell', () => {
     expect(wrapper.get('.home-particle-fallback').classes()).toContain('bg-transparent')
   })
 
-  it('preserves active, visibility, motion, resize and disposal behavior', async () => {
+  it('preserves active, visibility, explicit reducedMotion prop, scroll parallax, resize and disposal behavior', async () => {
     wrapper = mount(HomeParticleBackground, { props: { active: false } })
     expect(engine.start).not.toHaveBeenCalled()
     await wrapper.setProps({ active: true })
@@ -113,9 +114,10 @@ describe('HomeParticleBackground cosmos shell', () => {
     document.dispatchEvent(new Event('visibilitychange'))
     expect(engine.start).toHaveBeenCalledTimes(2)
 
-    const onMotion = vi.mocked(motion.addEventListener).mock.calls[0][1] as (event: MediaQueryListEvent) => void
-    onMotion({ matches: true } as MediaQueryListEvent)
+    await wrapper.setProps({ reducedMotion: true })
     expect(engine.setReducedMotion).toHaveBeenCalledWith(true)
+    window.dispatchEvent(new Event('scroll'))
+    expect(engine.setScrollProgress).toHaveBeenCalled()
     expect(observe).toHaveBeenCalledWith(wrapper.element)
     resize([], {} as ResizeObserver)
     expect(engine.resize).toHaveBeenCalledOnce()
@@ -124,18 +126,22 @@ describe('HomeParticleBackground cosmos shell', () => {
     wrapper = undefined
     expect(engine.dispose).toHaveBeenCalledOnce()
     expect(disconnect).toHaveBeenCalledOnce()
-    expect(motion.removeEventListener).toHaveBeenCalledWith('change', onMotion)
     document.dispatchEvent(new Event('visibilitychange'))
     expect(engine.start).toHaveBeenCalledTimes(2)
   })
 
-  it('passes the initial reduced-motion preference and cleans up window resize fallback', () => {
+  it('keeps animations active by default even under OS prefers-reduced-motion unless prop requests reducedMotion', async () => {
     vi.stubGlobal('ResizeObserver', undefined)
     vi.spyOn(window, 'matchMedia').mockReturnValue({ ...motion, matches: true })
     wrapper = mount(HomeParticleBackground)
-    expect(construct).toHaveBeenCalledWith(expect.objectContaining({ reducedMotion: true }))
+    expect(construct).toHaveBeenCalledWith(expect.objectContaining({ reducedMotion: false }))
     window.dispatchEvent(new Event('resize'))
     expect(engine.resize).toHaveBeenCalledOnce()
+    wrapper.unmount()
+    wrapper = undefined
+
+    wrapper = mount(HomeParticleBackground, { props: { reducedMotion: true } })
+    expect(construct).toHaveBeenLastCalledWith(expect.objectContaining({ reducedMotion: true }))
     wrapper.unmount()
     wrapper = undefined
     window.dispatchEvent(new Event('resize'))

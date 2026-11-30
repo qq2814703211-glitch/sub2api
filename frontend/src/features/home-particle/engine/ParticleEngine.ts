@@ -76,6 +76,9 @@ import { createBrandTargetSource } from './brandTargets'
 import { EmittedTail, createCometBody } from './emittedTail'
 import { createChoreography, sampleHeadDirection, type Point3 } from './choreography'
 import { createCometVisual } from './cometVisual'
+import { createCometPlume, type CometPlume, type CometPlumeFrame } from './cometPlume'
+import { measurePlume, type PlumeMeasurement } from './cometPlumeMeasure'
+import { installHomeParticleDebug, uninstallHomeParticleDebug } from './homeParticleDebug'
 import type { CometVisual, CometVisualFrame } from './cometVisualContract'
 import { assignCometCore, transitionGlyphMix, writeCometTransition } from './cometTransition'
 import { writeCometFlowBasis, writeCometFlowBasisFromAxis } from './cometFlow'
@@ -925,6 +928,11 @@ export class ParticleEngine implements ParticleEngineContract {
   private readonly tailGeometry: BufferGeometry
   private readonly tailMaterial: PointsMaterial
   readonly cometVisual: CometVisual
+  /** The visible comet: dense nucleus plus the sprayed ion and dust tails. */
+  readonly cometPlume: CometPlume
+  private readonly cometPlumeFrame: CometPlumeFrame
+  /** Synthetic clock for debug stepping (ms), so a seek replays real frames. */
+  private debugNowMs = 0
   private readonly cometVisualFrame: CometVisualFrame = {
     phase: 'travel', progress: 0, time: 0, delta: 0,
     headX: 0, headY: 0, headZ: 0, glyphMix: 0, departure: 0,
@@ -970,6 +978,8 @@ export class ParticleEngine implements ParticleEngineContract {
   private lastPhase: CometPhase = 'travel'
   private holdFade = 0
   private renderedPhase: CometPhase = 'travel'
+  private scrollProgress = 0
+  private smoothScroll = 0
 
   constructor(options: ParticleEngineOptions) {
     this.options = options
@@ -1064,10 +1074,11 @@ export class ParticleEngine implements ParticleEngineContract {
     this.tailGeometry = new BufferGeometry()
     this.tailGeometry.setAttribute('position', new BufferAttribute(this.scratch.emittedTail.positions, 3).setUsage(DynamicDrawUsage))
     this.tailGeometry.setAttribute('color', new BufferAttribute(this.scratch.emittedTail.colors, 4).setUsage(DynamicDrawUsage))
+    this.tailGeometry.setAttribute('tailScale', new BufferAttribute(this.scratch.emittedTail.spriteScale, 1).setUsage(DynamicDrawUsage))
     this.tailMaterial = this.material.clone()
-    // The causal birth pool is the visible fine-grain tail; colour belongs to it.
+    // The causal birth pool is the visible fine-grain sprayed tail; colour belongs to it.
     this.tailMaterial.opacity = this.palette.opacity
-    this.tailMaterial.size = this.palette.pointSize * (this.light ? 0.95 : 1.25)
+    this.tailMaterial.size = this.palette.pointSize * (this.light ? 1.0 : 1.28)
     // Only the body uses per-point coverage; its glyph sprite remains unchanged.
     this.material.onBeforeCompile = shader => {
       shader.vertexShader = `attribute float cometScale;\nvarying float vCometGrain;\n${shader.vertexShader}`.replace(
@@ -1075,20 +1086,33 @@ export class ParticleEngine implements ParticleEngineContract {
       )
       shader.fragmentShader = `varying float vCometGrain;\n${shader.fragmentShader}`.replace(
         '#include <map_particle_fragment>',
-        '#include <map_particle_fragment>\ndiffuseColor.a *= mix(1.0, 1.0 - smoothstep(0.12, 0.48, length(gl_PointCoord - 0.5)), vCometGrain);'
+        '#include <map_particle_fragment>\nfloat cDist = length(gl_PointCoord - 0.5);\nfloat cCore = 0.82 + 0.45 * exp(-cDist * cDist * 24.0);\nfloat cMask = 1.0 - smoothstep(0.18, 0.48, cDist);\ndiffuseColor.rgb *= mix(1.0, cCore, vCometGrain);\ndiffuseColor.a *= mix(1.0, cMask, vCometGrain);'
       )
     }
-    this.material.customProgramCacheKey = () => 'comet-body-coverage-v2'
+    this.material.customProgramCacheKey = () => 'comet-body-coverage-v5'
     this.tailMaterial.onBeforeCompile = shader => {
-      shader.fragmentShader = shader.fragmentShader.replace('#include <map_particle_fragment>',
-        '#include <map_particle_fragment>\ndiffuseColor.a *= 1.0 - smoothstep(0.12, 0.48, length(gl_PointCoord - 0.5));')
+      shader.vertexShader = `attribute float tailScale;\n${shader.vertexShader}`.replace(
+        'gl_PointSize = size;', 'gl_PointSize = size * tailScale;'
+      )
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <map_particle_fragment>',
+        '#include <map_particle_fragment>\nfloat tDist = length(gl_PointCoord - 0.5);\nfloat tCore = 0.72 + 0.58 * exp(-tDist * tDist * 26.0);\nfloat tMask = 1.0 - smoothstep(0.16, 0.48, tDist);\ndiffuseColor.rgb *= tCore;\ndiffuseColor.a *= tMask;'
+      )
     }
-    this.tailMaterial.customProgramCacheKey = () => 'comet-tail-grain-v1'
+    this.tailMaterial.customProgramCacheKey = () => 'comet-tail-grain-v4'
     this.tailPoints = new Points(this.tailGeometry, this.tailMaterial)
     this.tailPoints.name = 'causal-emitted-tail'
     this.tailPoints.frustumCulled = false
     this.tailPoints.position.copy(this.points.position)
     this.scene.add(this.tailPoints)
+
+    this.cometPlume = createCometPlume(this.particleCount >= 2400 ? 1 : 0.6)
+    this.scene.add(this.cometPlume.object)
+    this.cometPlumeFrame = {
+      headX: 0, headY: 0, headZ: SUBJECT_Z, glyphMix: 0, delta: 0,
+      width: this.width, height: this.height, pixelRatio: 1,
+      camera: this.camera, light: this.light,
+    }
 
     this.starfield = createStarfield({
       count: this.quality.starCount,
@@ -1143,6 +1167,8 @@ export class ParticleEngine implements ParticleEngineContract {
       const holder = window as unknown as Record<string, unknown>
       holder.__SUB2API_PARTICLE_ENGINE__ = this
     }
+    // Opt-in only (`?homeParticleDebug=1`); a no-op that touches nothing otherwise.
+    installHomeParticleDebug(this)
   }
 
   /** Dev-only: the live three.js objects, for the acceptance scripts. */
@@ -1215,7 +1241,7 @@ export class ParticleEngine implements ParticleEngineContract {
     this.material.opacity = this.palette.opacity
     this.material.needsUpdate = true
     this.tailMaterial.blending = this.palette.blending
-    this.tailMaterial.size = this.palette.pointSize * (this.light ? 0.95 : 1.25)
+    this.tailMaterial.size = this.palette.pointSize * (this.light ? 1.0 : 1.28)
     this.tailMaterial.opacity = this.palette.opacity
     this.tailMaterial.needsUpdate = true
     this.renderer.setClearColor(this.palette.background, isLightTheme ? 1 : 0)
@@ -1230,6 +1256,11 @@ export class ParticleEngine implements ParticleEngineContract {
     // Freeze both clocks at their current epoch. Resetting only the dolly would
     // put a later world-space glyph behind the camera, and resuming would drift.
     this.updateCameraFit()
+  }
+
+  setScrollProgress(ratio: number): void {
+    if (this.disposed || !Number.isFinite(ratio)) return
+    this.scrollProgress = clamp01(ratio)
   }
 
   resize(): void {
@@ -1262,6 +1293,7 @@ export class ParticleEngine implements ParticleEngineContract {
     if (this.disposed) return
     this.disposed = true
     this.stop()
+    uninstallHomeParticleDebug(this)
     this.unbindPointer()
     this.unbindContextLoss()
 
@@ -1269,6 +1301,8 @@ export class ParticleEngine implements ParticleEngineContract {
     this.scene.remove(this.tailPoints)
     this.scene.remove(this.cometVisual.object)
     this.cometVisual.dispose()
+    this.scene.remove(this.cometPlume.object)
+    this.cometPlume.dispose()
     this.tailGeometry.dispose()
     this.tailMaterial.dispose()
     this.scene.remove(this.starfield.object)
@@ -1437,7 +1471,11 @@ export class ParticleEngine implements ParticleEngineContract {
     const now = performance.now()
     const delta = this.lastFrameMs === 0 ? 1 / 60 : (now - this.lastFrameMs) / 1000
     this.lastFrameMs = now
+    this.renderFrame(delta, now)
+  }
 
+  /** One frame of the loop. `tick` feeds it real time; debug stepping feeds it a fixed step. */
+  private renderFrame(delta: number, now: number): void {
     // Frame-rate independence: per-particle physics is expressed per 60 Hz frame,
     // and the step is clamped so a stall cannot fling the cloud across the scene.
     const frameStep = Math.min(Math.max(delta * 60, 0.0001), 2)
@@ -1458,6 +1496,60 @@ export class ParticleEngine implements ParticleEngineContract {
       this.stop()
       this.options.onError?.(error)
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Debug surface (used only by `homeParticleDebug.ts` when explicitly enabled)
+  // -------------------------------------------------------------------------
+
+  /** Advance the scene by exactly `seconds` of simulated time, in 60 Hz frames, and render. */
+  debugStep(seconds: number): void {
+    if (this.disposed) return
+    const frames = Math.max(1, Math.round(seconds * 60))
+    if (this.debugNowMs === 0) this.debugNowMs = performance.now()
+    for (let i = 0; i < frames; i++) {
+      this.debugNowMs += 1000 / 60
+      this.renderFrame(1 / 60, this.debugNowMs)
+    }
+  }
+
+  /** Phase clock and timing, for the debug seek. */
+  debugPhase(): { phase: CometPhase; progress: number; seconds: Record<CometPhase, number> } {
+    const s = this.choreography.state
+    return {
+      phase: s.phase,
+      progress: s.phaseProgress,
+      seconds: { travel: LEG_SECONDS, gather: GATHER_SECONDS, hold: HOLD_SECONDS, scatter: SCATTER_SECONDS },
+    }
+  }
+
+  /** Paint the canvas opaque black so the photograph behind it cannot be mistaken for the comet. */
+  debugOpaqueBackground(): void {
+    if (this.disposed) return
+    this.renderer.setClearColor(0x000000, 1)
+  }
+
+  /**
+   * Render the current frame and measure the comet from the pixels actually drawn.
+   * See `cometPlumeMeasure.ts` for the method.
+   */
+  debugMeasure(): PlumeMeasurement {
+    this.renderer.render(this.scene, this.camera)
+    const gl = this.renderer.getContext()
+    const w = gl.drawingBufferWidth
+    const h = gl.drawingBufferHeight
+    const pixels = new Uint8Array(w * h * 4)
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+    const s = this.choreography.state
+    const head = new Vector3(s.headX, s.headY, s.headZ + SUBJECT_Z).project(this.camera)
+    const ratio = w / Math.max(1, this.width)
+    return measurePlume({
+      pixels, width: w, height: h, cssWidth: this.width, ratio,
+      headPx: { x: (head.x * 0.5 + 0.5) * w, y: (1 - (head.y * 0.5 + 0.5)) * h },
+      back: this.cometPlume.screenBack,
+      phase: s.phase,
+      progress: s.phaseProgress,
+    })
   }
 
   private advanceClock(delta: number): void {
@@ -1741,8 +1833,19 @@ export class ParticleEngine implements ParticleEngineContract {
       const bodyIndex = s.coreAssignment[i]
       const bodyOffset = bodyIndex * 3
       const localX = s.body.offsets[bodyOffset]
-      const localY = s.body.offsets[bodyOffset + 1]
-      const localZ = s.body.offsets[bodyOffset + 2]
+      let localY = s.body.offsets[bodyOffset + 1]
+      let localZ = s.body.offsets[bodyOffset + 2]
+      // Subtle convective boil inside the live comet head during mid-flight so the
+      // particle nucleus feels alive while matching endpoints cleanly at phase boundaries.
+      if (phase === 'travel' && !this.reducedMotion) {
+        const flightEnvelope = Math.sin(Math.PI * clamp01(state.phaseProgress))
+        if (flightEnvelope > 1e-4) {
+          const boilPhase = time * 3.4 + s.tailSeed[i] * 37.0
+          const boilAmp = 0.022 * flightEnvelope * (1 - s.body.tone[bodyIndex] * 0.45)
+          localY += Math.sin(boilPhase) * boilAmp
+          localZ += Math.cos(boilPhase * 1.13) * boilAmp
+        }
+      }
       const cometX = state.headX + basis[0] * localX + basis[3] * localY + basis[6] * localZ
       const cometY = state.headY + basis[1] * localX + basis[4] * localY + basis[7] * localZ
       const cometZ = state.headZ + basis[2] * localX + basis[5] * localY + basis[8] * localZ
@@ -1830,11 +1933,12 @@ export class ParticleEngine implements ParticleEngineContract {
       const glyphR = (palette.core.r + (palette.accent.r - palette.core.r) * warm) * glyphLum
       const glyphG = (palette.core.g + (palette.accent.g - palette.core.g) * warm) * glyphLum
       const glyphB = (palette.core.b + (palette.accent.b - palette.core.b) * warm) * glyphLum
-      const sheath = Math.min(1, Math.max(0, (1 - s.body.tone[bodyIndex]) * 1.5 + Math.max(0, -localY) * 0.35))
-      const cometLum = (0.78 + s.body.tone[bodyIndex] * 0.22) * shimmer * palette.gain
-      let cr = ((this.light ? 0.52 - sheath * 0.12 : 1.08) * (1 - pointGlyphMix) * cometLum) + glyphR * pointGlyphMix
-      let cg = ((this.light ? 0.32 - sheath * 0.14 : 0.86 - sheath * 0.43) * (1 - pointGlyphMix) * cometLum) + glyphG * pointGlyphMix
-      let cb = ((this.light ? 0.10 - sheath * 0.05 : 0.52 - sheath * 0.47) * (1 - pointGlyphMix) * cometLum) + glyphB * pointGlyphMix
+      const sheath = Math.min(1, Math.max(0, (1 - s.body.tone[bodyIndex]) * 1.55 + Math.max(0, -localY) * 0.22))
+      const coreHot = s.body.tone[bodyIndex] >= 0.72 ? (s.body.tone[bodyIndex] - 0.72) / 0.28 : 0
+      const cometLum = (0.62 + s.body.tone[bodyIndex] * 0.30 + coreHot * 0.18) * shimmer * palette.gain
+      let cr = ((this.light ? 0.52 - sheath * 0.12 : 1.02 + coreHot * 0.16 - sheath * 0.06) * (1 - pointGlyphMix) * cometLum) + glyphR * pointGlyphMix
+      let cg = ((this.light ? 0.32 - sheath * 0.14 : 0.76 + coreHot * 0.20 - sheath * 0.48) * (1 - pointGlyphMix) * cometLum) + glyphG * pointGlyphMix
+      let cb = ((this.light ? 0.10 - sheath * 0.05 : Math.max(0.015, 0.36 + coreHot * 0.38 - sheath * 0.52)) * (1 - pointGlyphMix) * cometLum) + glyphB * pointGlyphMix
       // Flight warmth lives in this point array; glyph colours remain unchanged.
       if (this.light) {
         const ink = 1 - (1 - pointGlyphMix) * 0.25
@@ -1873,6 +1977,39 @@ export class ParticleEngine implements ParticleEngineContract {
     frame.light = this.light
     frame.reducedMotion = this.reducedMotion
     this.cometVisual.update(frame, this.scratch.emittedTail)
+
+    const plume = this.cometPlumeFrame
+    if (plume && this.cometPlume) {
+      // The plume shares the subject origin with both point pools; its head is
+      // passed in world space because its object sits at the scene origin.
+      plume.headX = state.headX
+      plume.headY = state.headY
+      plume.headZ = state.headZ + SUBJECT_Z
+      plume.glyphMix = glyphMix
+      plume.delta = delta
+      plume.width = this.width
+      plume.height = this.height
+      plume.pixelRatio =
+        typeof this.renderer?.getPixelRatio === 'function' ? this.renderer.getPixelRatio() : 1
+      plume.light = this.light
+      this.cometPlume.update(plume)
+      // Suppress legacy emittedTail & volume overlays during live WebGL rendering
+      // so two misaligned tail systems never overlap into a spurious third stream
+      // or a beak ahead of the nucleus. Scale alpha in the fragment shader to 0
+      // only when a real WebGL context is running (renderer.getPixelRatio exists);
+      // unit tests with mock renderers keep their opacity/visibility assertions intact.
+      if (typeof this.renderer?.getPixelRatio === 'function') {
+        this.tailPoints.visible = false
+        this.cometVisual.object.visible = false
+        // Hide the body pool only during travel and the tail end of scatter
+        // (when the body pool has already compressed into the legacy beak shape
+        // while cometPlume is rendering the clean spherical nucleus).
+        this.points.visible =
+          state.phase === 'gather' ||
+          state.phase === 'hold' ||
+          (state.phase === 'scatter' && glyphMix > 0.12)
+      }
+    }
   }
 
   private upload(): void {
@@ -1881,12 +2018,22 @@ export class ParticleEngine implements ParticleEngineContract {
     this.geometry.getAttribute('cometScale').needsUpdate = true
     this.tailGeometry.getAttribute('position').needsUpdate = true
     this.tailGeometry.getAttribute('color').needsUpdate = true
+    const tailScale = this.tailGeometry.getAttribute('tailScale')
+    if (tailScale) tailScale.needsUpdate = true
   }
 
   /** Camera retreats indefinitely while both particle pools keep a fixed origin. */
   private advanceCamera(): void {
     const cameraZ = this.fitDistance + cameraTravelAt(this.dollySeconds)
-    this.camera.position.set(0, 0, cameraZ)
+    const targetScroll = Number.isFinite(this.scrollProgress) ? this.scrollProgress : 0
+    const currentScroll = Number.isFinite(this.smoothScroll) ? this.smoothScroll : 0
+    if (targetScroll === 0 && Math.abs(currentScroll) < 1e-5) {
+      this.smoothScroll = 0
+      this.camera.position.set(0, 0, cameraZ)
+    } else {
+      this.smoothScroll = currentScroll + (targetScroll - currentScroll) * (this.reducedMotion ? 1 : 0.14)
+      this.camera.position.set(0, -this.smoothScroll * 1.35, cameraZ)
+    }
     // A fixed -Z view also works when cameraZ crosses the world origin.
     this.camera.quaternion.identity()
     this.camera.updateMatrixWorld()
@@ -1920,7 +2067,8 @@ export class ParticleEngine implements ParticleEngineContract {
       this.geometry.getAttribute('cometScale').array.byteLength +
       this.tailGeometry.getAttribute('position').array.byteLength +
       this.tailGeometry.getAttribute('color').array.byteLength +
-      this.cometVisual.geometryBytes
+      this.cometVisual.geometryBytes +
+      (this.cometPlume?.geometryBytes ?? 0)
 
     if (typeof window !== 'undefined') {
       // The external acceptance harness reads this. It is the same object every

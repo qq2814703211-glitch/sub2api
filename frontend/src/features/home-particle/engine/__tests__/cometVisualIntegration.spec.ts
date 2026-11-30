@@ -113,7 +113,7 @@ describe('required comet model integration (real production graph)', () => {
     expect(h.engine.tailPoints.geometry.getAttribute('position').itemSize).toBe(3)
     expect(h.engine.tailPoints.geometry.getAttribute('color').itemSize).toBe(4)
     const bytes = h.s.positions.byteLength + h.s.colors.byteLength + h.s.body.spriteScale.byteLength + h.s.emittedTail.positions.byteLength + h.s.emittedTail.colors.byteLength
-    expect(h.engine.getStats().geometryBytes).toBe(bytes + h.engine.cometVisual.geometryBytes)
+    expect(h.engine.getStats().geometryBytes).toBe(bytes + h.engine.cometVisual.geometryBytes + h.engine.cometPlume.geometryBytes)
     const firstTime = frame.time
     h.render('scatter', 0.62)
     expect(h.access.cometVisualFrame).toBe(frame)

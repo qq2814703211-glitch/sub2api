@@ -1,0 +1,362 @@
+/* Creative Plaza visual design unification with host Sub2API / GloryCode
+ * Cosmos Dark + Sunset Orange (#ff6708 / #c24a00) border-first minimalist design system.
+ */
+
+html:root {
+  --studio-font-sans: 'Inter Tight', 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+    'Helvetica Neue', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --studio-font-mono: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --el-font-family: var(--studio-font-sans);
+  --td-font-family: var(--studio-font-sans);
+  --el-color-primary: #ff6708;
+  --el-color-primary-light-3: #ff8447;
+  --el-color-primary-light-5: #ffa87a;
+  --el-color-primary-light-7: #ffc9aa;
+  --el-color-primary-light-8: #ffe6d5;
+  --el-color-primary-light-9: rgba(255, 103, 8, 0.14);
+  --el-color-primary-dark-2: #c24a00;
+
+  --studio-surface: #ffffff;
+  --studio-surface-elevated: #ffffff;
+  --studio-surface-subtle: #f8f9fa;
+  --studio-border: #e3e5e8;
+  --studio-border-strong: #cbd0d6;
+  --studio-hover: #f1f2f4;
+  --studio-fg: #0f1113;
+  --studio-muted: #5c6068;
+  --studio-radius-sm: 8px;
+  --studio-radius-card: 12px;
+
+  font-family: var(--studio-font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body,
+button,
+input,
+textarea,
+select {
+  font-family: var(--studio-font-sans);
+}
+
+code,
+pre,
+kbd,
+samp {
+  font-family: var(--studio-font-mono);
+}
+
+/* Cosmos surface (default host dark starfield theme) & standard dark theme */
+html.dark,
+html[data-host-surface="cosmos"],
+html[data-host-surface="dark"] {
+  --studio-surface: rgba(15, 17, 19, 0.8);
+  --studio-surface-elevated: rgba(20, 23, 27, 0.94);
+  --studio-surface-subtle: rgba(15, 17, 19, 0.64);
+  --studio-border: rgba(148, 154, 163, 0.24);
+  --studio-border-strong: rgba(148, 154, 163, 0.44);
+  --studio-hover: rgba(148, 154, 163, 0.14);
+  --studio-fg: #f1f2f4;
+  --studio-muted: #a6adb8;
+
+  /* Element Plus dark token alignment with host Cosmos graphite palette */
+  --el-bg-color: #0f1113;
+  --el-bg-color-page: #0a0c0f;
+  --el-bg-color-overlay: #15181c;
+  --el-text-color-primary: #f1f2f4;
+  --el-text-color-regular: #d4d8df;
+  --el-text-color-secondary: #a6adb8;
+  --el-text-color-placeholder: #7a828f;
+  --el-text-color-disabled: #5c6370;
+  --el-border-color: rgba(148, 154, 163, 0.24);
+  --el-border-color-light: rgba(148, 154, 163, 0.2);
+  --el-border-color-lighter: rgba(148, 154, 163, 0.16);
+  --el-border-color-extra-light: rgba(148, 154, 163, 0.1);
+  --el-border-color-dark: rgba(148, 154, 163, 0.32);
+  --el-border-color-darker: rgba(148, 154, 163, 0.42);
+  --el-fill-color: rgba(148, 154, 163, 0.14);
+  --el-fill-color-light: rgba(148, 154, 163, 0.1);
+  --el-fill-color-lighter: rgba(148, 154, 163, 0.07);
+  --el-fill-color-extra-light: rgba(15, 17, 19, 0.68);
+  --el-fill-color-dark: rgba(148, 154, 163, 0.18);
+  --el-fill-color-darker: rgba(148, 154, 163, 0.24);
+  --el-fill-color-blank: rgba(15, 17, 19, 0.72);
+  --el-mask-color: rgba(3, 4, 10, 0.74);
+  --el-box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28), 0 1px 3px rgba(0, 0, 0, 0.18);
+  --el-box-shadow-light: 0 4px 12px rgba(0, 0, 0, 0.22), 0 1px 3px rgba(0, 0, 0, 0.14);
+  --el-box-shadow-lighter: none;
+  --el-box-shadow-dark: 0 8px 24px rgba(0, 0, 0, 0.36);
+
+  /* TDesign dark chat & control tokens */
+  --td-bg-color-page: #0a0c0f;
+  --td-bg-color-container: #15181c;
+  --td-bg-color-container-hover: #1d2127;
+  --td-bg-color-secondarycontainer: rgba(15, 17, 19, 0.8);
+  --td-text-color-primary: #f1f2f4;
+  --td-text-color-secondary: #a6adb8;
+  --td-border-level-1-color: rgba(148, 154, 163, 0.2);
+  --td-border-level-2-color: rgba(148, 154, 163, 0.28);
+
+  --canvasGridBackground: rgba(10, 12, 16, 0.9);
+}
+
+/* Transparent root under host Cosmos surface so the shared deep-space starfield shines through */
+html[data-host-surface="cosmos"] {
+  background-color: transparent !important;
+
+  body,
+  #app {
+    background-color: transparent !important;
+  }
+
+  .home {
+    background: transparent !important;
+  }
+
+  .home .homeSidebar {
+    background: var(--studio-surface) !important;
+    border-inline-end-color: var(--studio-border) !important;
+  }
+}
+
+/* WCAG AA Sunset Orange solid primary buttons matching host .btn-primary (#c24a00 -> #eb5a00) */
+html[data-accent-default="true"] {
+  .el-button--primary:not(.is-plain):not(.is-text):not(.is-link) {
+    --el-button-bg-color: #c24a00;
+    --el-button-border-color: #c24a00;
+    --el-button-text-color: #ffffff;
+    --el-button-hover-bg-color: #eb5a00;
+    --el-button-hover-border-color: #eb5a00;
+    --el-button-hover-text-color: #ffffff;
+    --el-button-active-bg-color: #9a3b00;
+    --el-button-active-border-color: #9a3b00;
+    --el-button-disabled-bg-color: rgba(194, 74, 0, 0.42);
+    --el-button-disabled-border-color: transparent;
+    --el-button-disabled-text-color: rgba(255, 255, 255, 0.65);
+  }
+
+  .el-button--primary.is-plain {
+    --el-button-bg-color: rgba(255, 103, 8, 0.12);
+    --el-button-border-color: rgba(255, 103, 8, 0.34);
+    --el-button-text-color: #ff8447;
+    --el-button-hover-bg-color: #c24a00;
+    --el-button-hover-border-color: #c24a00;
+    --el-button-hover-text-color: #ffffff;
+    --el-button-active-bg-color: #9a3b00;
+    --el-button-active-border-color: #9a3b00;
+  }
+
+  &[theme-mode="light"] .el-button--primary.is-plain {
+    --el-button-bg-color: #fff4ed;
+    --el-button-border-color: #ffc9aa;
+    --el-button-text-color: #c24a00;
+  }
+
+  .projectLaunchCard .launchIcon {
+    background: #c24a00 !important;
+    color: #ffffff !important;
+  }
+
+  .homePanel .previewSection .sectionHeader .moreButton {
+    border-radius: var(--studio-radius-sm) !important;
+    background: rgba(255, 103, 8, 0.14) !important;
+    color: #ff8447 !important;
+
+    &:hover {
+      background: rgba(255, 103, 8, 0.22) !important;
+    }
+  }
+
+  &[theme-mode="light"] .homePanel .previewSection .sectionHeader .moreButton {
+    background: #fff4ed !important;
+    color: #c24a00 !important;
+
+    &:hover {
+      background: #ffe6d5 !important;
+    }
+  }
+}
+
+/* Host border-first geometry unification: cap card radii to 12px, controls to 8px, no bloated shadows */
+.home {
+  .homeSidebar {
+    .sidebarItem,
+    .footerAction {
+      border-radius: var(--studio-radius-sm) !important;
+    }
+  }
+
+  .homePanel .creationPanel .promptArea .promptCard {
+    border-radius: var(--studio-radius-card) !important;
+    border-color: var(--studio-border) !important;
+    background: var(--studio-surface) !important;
+    box-shadow: none !important;
+
+    &:hover {
+      border-color: var(--studio-border-strong) !important;
+    }
+
+    &:focus-within,
+    &.draggingAttachments {
+      border-color: var(--el-color-primary) !important;
+      box-shadow: 0 0 0 2px rgba(255, 103, 8, 0.18) !important;
+    }
+
+    .workspaceButton,
+    .modelButton,
+    .sendButton:not(.is-circle) {
+      border-radius: var(--studio-radius-sm) !important;
+    }
+  }
+
+  .projectCard,
+  .projectLaunchCard {
+    border-radius: var(--studio-radius-card) !important;
+    border-color: var(--studio-border) !important;
+    background: var(--studio-surface) !important;
+    box-shadow: none !important;
+    transition: border-color 150ms ease, background-color 150ms ease !important;
+
+    &:hover {
+      border-color: var(--studio-border-strong) !important;
+    }
+
+    .projectEntry,
+    .projectLaunch {
+      border-radius: var(--studio-radius-card) !important;
+    }
+  }
+
+  .sceneComposer {
+    border-radius: var(--studio-radius-card) !important;
+    border-color: var(--studio-border) !important;
+    background: var(--studio-surface) !important;
+    box-shadow: none !important;
+
+    &:focus-within {
+      border-color: var(--el-color-primary) !important;
+      box-shadow: 0 0 0 2px rgba(255, 103, 8, 0.18) !important;
+    }
+  }
+}
+
+/* Flat border-first card, input, dialog, drawer, and table refinement matching host */
+html[data-host-surface="cosmos"],
+html.dark {
+  .el-card {
+    border-radius: var(--studio-radius-card);
+    border-color: var(--studio-border);
+    background-color: var(--studio-surface);
+    box-shadow: none;
+  }
+
+  .el-dialog,
+  .el-drawer {
+    border: 1px solid var(--studio-border);
+    background-color: var(--el-bg-color-overlay);
+    box-shadow: var(--el-box-shadow);
+  }
+
+  .el-dialog {
+    border-radius: var(--studio-radius-card);
+  }
+
+  .el-popper.is-light,
+  .el-popper.is-dark,
+  .el-dropdown__popper,
+  .el-select__popper,
+  .el-popover.el-popper {
+    border-color: var(--studio-border);
+    background-color: var(--el-bg-color-overlay);
+  }
+
+  .el-dropdown-menu {
+    background-color: var(--el-bg-color-overlay);
+  }
+
+  .el-input__wrapper,
+  .el-select__wrapper,
+  .el-textarea__inner {
+    border-radius: var(--studio-radius-sm);
+    background-color: rgba(15, 17, 19, 0.72);
+    box-shadow: 0 0 0 1px var(--studio-border) inset;
+    transition: box-shadow 0.15s ease, border-color 0.15s ease;
+
+    &:hover {
+      box-shadow: 0 0 0 1px var(--studio-border-strong) inset;
+    }
+
+    &.is-focus,
+    &.is-focused,
+    &:focus {
+      box-shadow: 0 0 0 1px var(--el-color-primary) inset;
+    }
+  }
+
+  .el-button {
+    border-radius: var(--studio-radius-sm);
+
+    &.is-circle {
+      border-radius: 50%;
+    }
+  }
+
+  .el-button--default:not(.is-text):not(.is-link) {
+    background-color: var(--studio-surface);
+    border-color: var(--studio-border);
+    color: var(--studio-fg);
+
+    &:hover:not(:disabled) {
+      background-color: var(--studio-hover);
+      border-color: var(--studio-border-strong);
+      color: var(--studio-fg);
+    }
+  }
+
+  .el-segmented {
+    --el-segmented-bg-color: rgba(15, 17, 19, 0.76);
+    --el-segmented-item-selected-bg-color: rgba(255, 103, 8, 0.16);
+    --el-segmented-item-selected-color: #ff8447;
+    border: 1px solid var(--studio-border);
+    border-radius: var(--studio-radius-sm);
+  }
+
+  .el-tag--primary {
+    --el-tag-bg-color: rgba(255, 103, 8, 0.14);
+    --el-tag-border-color: rgba(255, 103, 8, 0.3);
+    --el-tag-text-color: #ff8447;
+  }
+
+  .pluginCard {
+    border-radius: var(--studio-radius-card) !important;
+    border-color: var(--studio-border) !important;
+    background-color: var(--studio-surface) !important;
+    box-shadow: none !important;
+    transition: border-color 150ms ease;
+
+    &:hover {
+      border-color: var(--studio-border-strong) !important;
+    }
+
+    .pluginLabel {
+      border-radius: 6px;
+      font-weight: 500;
+    }
+  }
+
+  .el-table {
+    --el-table-bg-color: transparent;
+    --el-table-tr-bg-color: transparent;
+    --el-table-header-bg-color: rgba(15, 17, 19, 0.72);
+    --el-table-row-hover-bg-color: var(--studio-hover);
+    --el-table-border-color: var(--studio-border);
+  }
+}
+
+/* Clean custom selection highlight */
+::selection {
+  background: rgba(255, 103, 8, 0.24);
+  color: inherit;
+}

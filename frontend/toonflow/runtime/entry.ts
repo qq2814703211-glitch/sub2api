@@ -4,19 +4,59 @@ import { initPluginI18n } from "./pluginI18n";
 import { getHostContext, initSub2ApiBridge, subscribeHostContext, subscribeIncomingMedia } from "./sub2apiBridge";
 import { ASSETS_ROOT, ensureSeeded, joinPath, vfsWriteBytes } from "./vfs";
 
+// 0. Guard duplicate custom element registrations (e.g. tdesign-icons-web-components t-icon-*)
+// so re-evaluated bundles do not emit NotSupportedError console warnings.
+if (typeof window !== "undefined" && window.customElements && typeof window.customElements.define === "function") {
+  const registry = window.customElements as CustomElementRegistry & { __sub2apiDefineGuarded?: boolean };
+  if (!registry.__sub2apiDefineGuarded) {
+    const originalDefine = registry.define.bind(registry);
+    registry.define = (name: string, constructor: CustomElementConstructor, options?: ElementDefinitionOptions) => {
+      if (registry.get(name)) return;
+      try {
+        originalDefine(name, constructor, options);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "NotSupportedError") return;
+        throw err;
+      }
+    };
+    registry.__sub2apiDefineGuarded = true;
+  }
+}
+
 // 1. Install browser-native local API runtime BEFORE studio boots
 installBrowserRuntimeInterceptor();
 initSub2ApiBridge();
 initPluginI18n();
 
-// 2. Sync host theme, locale, title, model caches & incoming media
-function applyHostTheme(theme: "dark" | "light") {
+// 2. Sync host theme, surface, accent, locale, title, model caches & incoming media
+function applyHostTheme(
+  theme: "dark" | "light",
+  surface?: "cosmos" | "dark" | "light",
+  accentColor?: string,
+) {
+  const resolvedSurface: "cosmos" | "dark" | "light" =
+    surface === "cosmos" || surface === "dark" || surface === "light"
+      ? surface
+      : theme === "light"
+        ? "light"
+        : "cosmos";
+  const resolvedAccent = accentColor && /^#[\da-f]{6}$/i.test(accentColor) ? accentColor : "#ff6708";
   const hostWindow = window as Window & {
     __sub2apiHostTheme?: "dark" | "light";
+    __sub2apiHostSurface?: "cosmos" | "dark" | "light";
+    __sub2apiHostAccent?: string;
     __toonflowAppearanceReady?: boolean;
   };
   hostWindow.__sub2apiHostTheme = theme;
-  window.dispatchEvent(new CustomEvent("toonflow:host-theme-changed", { detail: theme }));
+  hostWindow.__sub2apiHostSurface = resolvedSurface;
+  hostWindow.__sub2apiHostAccent = resolvedAccent;
+  document.documentElement.setAttribute("data-host-surface", resolvedSurface);
+  document.documentElement.style.setProperty("--host-accent", resolvedAccent);
+  window.dispatchEvent(
+    new CustomEvent("toonflow:host-theme-changed", {
+      detail: { theme, surface: resolvedSurface, accentColor: resolvedAccent },
+    }),
+  );
   if (!hostWindow.__toonflowAppearanceReady) {
     document.documentElement.classList.toggle("dark", theme === "dark");
     document.documentElement.setAttribute("theme-mode", theme);
@@ -37,13 +77,14 @@ function syncStudioLocaleFromHost(hostLocale: string) {
   });
 }
 
-let lastHostLocale = getHostContext().locale;
+const initialCtx = getHostContext();
+let lastHostLocale = initialCtx.locale;
 let lastKeysSig = "";
-applyHostTheme(getHostContext().theme);
+applyHostTheme(initialCtx.theme, initialCtx.surface, initialCtx.accentColor);
 applyDocumentTitle(lastHostLocale);
 
 subscribeHostContext((ctx) => {
-  applyHostTheme(ctx.theme);
+  applyHostTheme(ctx.theme, ctx.surface, ctx.accentColor);
   if (ctx.locale !== lastHostLocale) {
     lastHostLocale = ctx.locale;
     syncStudioLocaleFromHost(ctx.locale);
@@ -91,6 +132,6 @@ subscribeIncomingMedia(async (payload) => {
 void ensureSeeded().then(async () => {
   await import("@toonflow-upstream/apps/web/src/main.ts");
   const ctx = getHostContext();
-  applyHostTheme(ctx.theme);
+  applyHostTheme(ctx.theme, ctx.surface, ctx.accentColor);
   syncStudioLocaleFromHost(ctx.locale);
 });

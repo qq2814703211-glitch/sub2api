@@ -39,12 +39,14 @@ const menuVisible = ref(false);
 <style lang="scss" scoped>
 .projectCard {
   position: relative;
-  border-radius: calc(var(--ui-radius) * 2.5);
-  border-color: var(--el-border-color-lighter);
-  background: color-mix(in srgb, var(--el-bg-color-overlay) 70%, transparent);
-  box-shadow: var(--el-box-shadow-lighter);
+  border-radius: calc(var(--ui-radius) * 1.5);
+  border-color: var(--studio-border, var(--el-border-color-lighter));
+  background: var(--studio-surface, color-mix(in srgb, var(--el-bg-color-overlay) 78%, transparent));
+  box-shadow: none;
+  transition: border-color 0.15s ease;
 
-  &:focus-within { border-color: var(--el-color-primary-light-5); }
+  &:hover { border-color: var(--studio-border-strong, var(--el-border-color)); }
+  &:focus-within { border-color: var(--el-color-primary); }
 
   .projectEntry {
     display: flex;
@@ -54,7 +56,7 @@ const menuVisible = ref(false);
     min-height: 240px;
     padding: 0;
     border: 0;
-    border-radius: calc(var(--ui-radius) * 2.5);
+    border-radius: calc(var(--ui-radius) * 1.5);
     background: transparent;
     color: inherit;
     font: inherit;

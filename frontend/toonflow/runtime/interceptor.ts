@@ -310,7 +310,7 @@ async function routeToonflowApi(
         },
         ui: {
           theme: "system",
-          primaryColor: "#409eff",
+          primaryColor: "#ff6708",
           fontScale: 100,
           mobileScale: 75,
           radius: 8,

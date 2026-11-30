@@ -294,7 +294,7 @@
               </div>
             </div>
           </div>
-          <el-empty v-else :description="translate('生成结果')" :imageSize="80" />
+          <el-empty v-else :description="translate('输入描述并点击「生成图片」开始创作')" :imageSize="80" />
         </div>
 
         <!-- Queue Stage -->
@@ -477,8 +477,10 @@ const SIZE_GROUPS = [
   },
 ];
 
+const STYLE_NONE = "none";
+
 const STYLE_OPTIONS = [
-  { value: "", label: "无" },
+  { value: STYLE_NONE, label: "无" },
   { value: "photorealistic, 8k, detailed", label: "写实" },
   { value: "anime style, vibrant colors", label: "动漫" },
   { value: "oil painting, artistic", label: "油画" },
@@ -488,6 +490,11 @@ const STYLE_OPTIONS = [
   { value: "minimalist, clean design", label: "极简" },
 ];
 
+function effectiveStyle(raw: string): string {
+  return raw === STYLE_NONE ? "" : raw;
+}
+
+const props = withDefaults(defineProps<{ active?: boolean }>(), { active: true });
 const openSettingsPanel = inject<(id: string) => void>("openSettingsPanel");
 const router = useRouter();
 const workspaceStore = useWorkspaceStore();
@@ -503,7 +510,7 @@ const customHeight = ref(1024);
 const quality = ref("auto");
 const count = ref(1);
 const format = ref("png");
-const style = ref("");
+const style = ref(STYLE_NONE);
 const background = ref("auto");
 const moderation = ref("auto");
 const compression = ref(80);
@@ -694,7 +701,7 @@ function resolvedSize(): string {
 }
 
 function buildPayload(rawPrompt: string): ImageRequestPayload {
-  const finalPrompt = buildPromptPayload(rawPrompt, style.value, retouchParams.value);
+  const finalPrompt = buildPromptPayload(rawPrompt, effectiveStyle(style.value), retouchParams.value);
   const resolvedModel = model.value.trim() || hostCtx.value.defaultImageModel?.trim() || modelOptions.value[0] || "";
   const payload: ImageRequestPayload = {
     model: resolvedModel,
@@ -723,7 +730,7 @@ async function persistHistoryEntry(rawPrompt: string, usedModel: string, usedSiz
     background: background.value,
     moderation: moderation.value,
     compression: compression.value,
-    style: style.value,
+    style: effectiveStyle(style.value),
     retouch: { ...retouchParams.value },
     images: urls,
     favorite: false,
@@ -818,7 +825,7 @@ function enqueue() {
     background: background.value,
     moderation: moderation.value,
     compression: compression.value,
-    style: style.value,
+    style: effectiveStyle(style.value),
     retouch: { ...retouchParams.value },
     state: "pending",
     error: "",
@@ -983,7 +990,7 @@ function saveTemplate() {
       background: background.value,
       moderation: moderation.value,
       compression: compression.value,
-      style: style.value,
+      style: effectiveStyle(style.value),
       retouch: { ...retouchParams.value },
     },
   };
@@ -999,7 +1006,7 @@ function onApplyTemplate(tpl: ImageTemplate, overridePrompt?: string) {
   if (tpl.params.quality) quality.value = tpl.params.quality;
   if (tpl.params.count) count.value = tpl.params.count;
   if (tpl.params.format) format.value = tpl.params.format;
-  if (tpl.params.style !== undefined) style.value = tpl.params.style;
+  if (tpl.params.style !== undefined) style.value = tpl.params.style || STYLE_NONE;
   if (tpl.params.retouch) {
     const norm = normalizeRetouchParams(tpl.params.retouch);
     retouchSelections.value = [...norm.selections];
@@ -1054,7 +1061,7 @@ function resetParams() {
   quality.value = "auto";
   count.value = 1;
   format.value = "png";
-  style.value = "";
+  style.value = STYLE_NONE;
   background.value = "auto";
   moderation.value = "auto";
   compression.value = 80;
@@ -1062,6 +1069,7 @@ function resetParams() {
 }
 
 function onPaste(event: ClipboardEvent) {
+  if (!props.active) return;
   const items = Array.from(event.clipboardData?.items ?? []);
   const files = items
     .filter((item) => item.type.startsWith("image/"))
@@ -1162,9 +1170,10 @@ onBeforeUnmount(() => {
   }
 
   .panelCard {
-    border: 1px solid var(--el-border-color-lighter);
-    border-radius: var(--ui-radius-large);
-    background: var(--el-bg-color-overlay);
+    border: 1px solid var(--studio-border, var(--el-border-color-lighter));
+    border-radius: calc(var(--ui-radius) * 1.5);
+    background: var(--studio-surface, var(--el-bg-color-overlay));
+    box-shadow: none;
 
     :deep(.el-card__body) {
       padding: 16px;
@@ -1370,9 +1379,9 @@ onBeforeUnmount(() => {
     gap: 16px;
     min-width: 0;
     padding: 16px;
-    border: 1px solid var(--el-border-color-lighter);
-    border-radius: var(--ui-radius-large);
-    background: var(--el-bg-color-overlay);
+    border: 1px solid var(--studio-border, var(--el-border-color-lighter));
+    border-radius: calc(var(--ui-radius) * 1.5);
+    background: var(--studio-surface, var(--el-bg-color-overlay));
 
     .stageHeader {
       display: flex;

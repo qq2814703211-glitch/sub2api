@@ -64,16 +64,15 @@ defineExpose({ selecting: computed(() => !!folderPicker.value?.selecting) });
   max-width: 800px;
   margin-inline: auto;
   padding: 16px 18px 12px;
-  border: 1px solid color-mix(in srgb, var(--el-text-color-primary) 12%, transparent);
-  border-radius: 22px;
-  background: color-mix(in srgb, var(--el-bg-color-overlay) 78%, transparent);
-  box-shadow: 0 30px 60px -30px rgb(0 0 0 / 45%), inset 0 1px 0 color-mix(in srgb, var(--el-text-color-primary) 6%, transparent);
-  backdrop-filter: blur(16px);
-  transition: border-color 0.2s, box-shadow 0.2s;
+  border: 1px solid var(--studio-border, color-mix(in srgb, var(--el-text-color-primary) 14%, transparent));
+  border-radius: calc(var(--ui-radius) * 2);
+  background: var(--studio-surface, color-mix(in srgb, var(--el-bg-color-overlay) 80%, transparent));
+  box-shadow: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
 
   &:focus-within {
-    border-color: color-mix(in srgb, var(--el-color-primary) 55%, transparent);
-    box-shadow: 0 30px 60px -30px rgb(0 0 0 / 45%), 0 0 0 4px color-mix(in srgb, var(--el-color-primary) 10%, transparent);
+    border-color: var(--el-color-primary);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--el-color-primary) 16%, transparent);
   }
 
   @media (prefers-reduced-motion: reduce) { transition: none; }
