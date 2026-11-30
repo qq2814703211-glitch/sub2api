@@ -1261,6 +1261,12 @@ func (s *PricingService) mergeOverrideOnlyModels(data map[string]*LiteLLMModelPr
 // catalog is not enough, because the fuzzy step would still resolve the name
 // through a dated sibling of the same base name. Only the withheld name is
 // refused; a sibling SKU queried under its own name keeps its own price.
+//
+// A namespaced key that has its own row in the layered catalog is a distinct
+// SKU, not a transport prefix: `openrouter/qwen-flash` is a resale route that
+// happens to share a base name with the native `qwen-flash`, so its last
+// segment must not bind it to the withheld native SKU. `models/qwen-flash` is
+// a transport prefix of the same SKU and keeps failing closed.
 // Caller holds s.mu.
 func (s *PricingService) withheldModelLocked(modelName string) bool {
 	if len(s.withheldCatalogRows) == 0 {
@@ -1273,12 +1279,28 @@ func (s *PricingService) withheldModelLocked(modelName string) bool {
 	if s.withheldCatalogRows[name] || s.withheldCatalogRows[strings.ToLower(name)] {
 		return true
 	}
-	for _, candidate := range s.buildModelLookupCandidates(strings.ToLower(name)) {
+	lower := strings.ToLower(name)
+	// A namespaced route with a row of its own is its own SKU. The `models/`
+	// spelling is a transport prefix of the same SKU and never qualifies.
+	if strings.Contains(lower, "/") && !strings.HasPrefix(lower, "models/") && s.hasOwnCatalogRowLocked(lower) {
+		return false
+	}
+	for _, candidate := range s.buildModelLookupCandidates(lower) {
 		if s.withheldCatalogRows[candidate] {
 			return true
 		}
 	}
 	return false
+}
+
+// hasOwnCatalogRowLocked reports whether a complete, namespaced model key has
+// its own row in the layered catalog. Such a row is the key's own identity (an
+// operator card for a resale route, or the route's own catalog row), so it must
+// not be read as a transport prefix of a same-named native SKU. Presence is
+// enough: a plain token row carries no explicit billing mode or managed tariff
+// but is still this key's own price. Caller holds s.mu.
+func (s *PricingService) hasOwnCatalogRowLocked(key string) bool {
+	return s.pricingData[key] != nil
 }
 
 // dropWithheldCatalogRows removes SKUs whose current revision proves the base
@@ -1513,22 +1535,25 @@ func (s *PricingService) modelPricingCandidate(modelName string) *LiteLLMModelPr
 	if modelName == "" {
 		return nil
 	}
-	// A withheld SKU is fail-closed for that name only: the exact row was
-	// dropped from the layered catalog, and the steps below must not lend it a
-	// sibling's price. The dated alias in the base catalog (qwen-flash-20250728
-	// for qwen-flash) normalises to the same base name, so the fuzzy step would
+	// A withheld SKU is fail-closed for that name: the exact row was dropped from
+	// the layered catalog, and the steps below must not lend it a sibling's
+	// price. The dated alias in the base catalog (qwen-flash-20250728 for
+	// qwen-flash) normalises to the same base name, so the fuzzy step would
 	// otherwise bill the managed SKU at a price the revision explicitly refused.
-	// Sibling SKUs are unaffected: they are queried under their own name.
-	if s.withheldModelLocked(modelName) {
+	// withheldModelLocked is keyed on the SKU's identity, so a namespaced resale
+	// route with a row of its own is not affected while the native name and its
+	// `models/` spelling are.
+	name := strings.TrimSpace(modelName)
+	lower := strings.ToLower(name)
+	if s.withheldModelLocked(name) {
 		return nil
 	}
 
-	if p := s.pricingData[strings.TrimSpace(modelName)]; p != nil && (p.explicitMode() || p.tariff != nil) {
+	if p := s.pricingData[name]; p != nil && (p.explicitMode() || p.tariff != nil) {
 		return p
 	}
 	// 标准化模型名称（同时兼容 "models/xxx"、VertexAI 资源名等前缀）
-	modelLower := strings.ToLower(strings.TrimSpace(modelName))
-	lookupCandidates := s.buildModelLookupCandidates(modelLower)
+	lookupCandidates := s.buildModelLookupCandidates(lower)
 
 	// Only the exact lookup above may consume a managed unit row. Its old token
 	// and scalar image fields can still be present in a layered catalog.
@@ -1634,12 +1659,14 @@ func (s *PricingService) GetIdentifiedModelPricing(modelName string) *LiteLLMMod
 	if modelLower == "" {
 		return nil
 	}
-	// Same rule as modelPricingCandidate: the deterministic lookup must not
-	// resolve a withheld SKU through a dated sibling row either.
-	if s.withheldModelLocked(modelName) {
+	name := strings.TrimSpace(modelName)
+	// Same rule as modelPricingCandidate: the identity check first, so a
+	// withheld native SKU (and its `models/` spelling) resolves to nothing while
+	// a namespaced resale route with its own row keeps pricing.
+	if s.withheldModelLocked(name) {
 		return nil
 	}
-	if p := s.pricingData[strings.TrimSpace(modelName)]; p != nil && (p.explicitMode() || p.tariff != nil) {
+	if p := s.pricingData[name]; p != nil && (p.explicitMode() || p.tariff != nil) {
 		return p
 	}
 	p := s.lookupIdentifiedModelPricingLocked(s.buildModelLookupCandidates(modelLower))

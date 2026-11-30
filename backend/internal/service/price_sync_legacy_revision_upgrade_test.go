@@ -27,7 +27,7 @@ func TestPriceSyncLegacyCardWithoutNativeFlagKeepsCatalogWithheld(t *testing.T) 
 	const (
 		sku        = "qwen-flash"
 		verified   = "qwen-long"
-		resale     = "qwen-hosted/foreign-route"
+		resale     = "openrouter/qwen-flash"
 		externally = "external-route"
 	)
 	// Same-named base catalog rows: the SKU under test (79/47/71 per million
@@ -36,9 +36,13 @@ func TestPriceSyncLegacyCardWithoutNativeFlagKeepsCatalogWithheld(t *testing.T) 
 	// policy may not fall back to. The dated row carries the SKU's base name, so
 	// the fuzzy lookup step would resolve "qwen-flash" through it once the exact
 	// row is withheld — that is the second half of the same hole.
+	//
+	// The resale route shares the SKU's last path segment on purpose: a full
+	// model key with its own row is a distinct identity (it carries its own
+	// operator card here), so deleting the native card must not take it down.
 	const catalogJSON = `{"qwen-flash":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000079,"output_cost_per_token":0.000047,"cache_read_input_token_cost":0.000071},` +
 		`"qwen-flash-20250728":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000017,"output_cost_per_token":0.000031,"cache_read_input_token_cost":0.000037},` +
-		`"qwen-hosted/foreign-route":{"input_cost_per_token":0.000011},` +
+		`"openrouter/qwen-flash":{"input_cost_per_token":0.000011},` +
 		`"ledger-control":{"input_cost_per_token":0.003}}`
 	newNode := func(store PriceSyncPublishStore) (*ModelPricingSyncService, *BillingService, *PricingService) {
 		t.Helper()
@@ -173,6 +177,17 @@ func TestPriceSyncLegacyCardWithoutNativeFlagKeepsCatalogWithheld(t *testing.T) 
 	}{"publisher": {billing, pricing}, "fresh": {peerBilling, peerPricing}} {
 		require.Nil(t, node.pricing.GetModelPricing(sku), name)
 		require.Nil(t, node.pricing.GetIdentifiedModelPricing(sku), name)
+		// The transport-prefixed form of the same SKU keeps failing closed: the
+		// prefix is not a different identity, only a `models/` spelling.
+		require.Nil(t, node.pricing.GetModelPricing("models/"+sku), name)
+		require.Nil(t, node.pricing.GetIdentifiedModelPricing("models/"+sku), name)
+		// A resale route that shares the base name but carries its own operator
+		// card is a separate SKU and must keep billing from that card.
+		require.NotNil(t, node.pricing.GetModelPricing(resale), name)
+		require.NotNil(t, node.pricing.GetIdentifiedModelPricing(resale), name)
+		resaleCost, resaleErr := node.billing.CalculateCost(resale, UsageTokens{InputTokens: 1_000_000}, 1)
+		require.NoError(t, resaleErr, "%s must keep the resale route's own operator card billable", name)
+		require.InDelta(t, 9.0, resaleCost.ActualCost, 1e-9, name)
 		for _, usage := range []UsageTokens{
 			{InputTokens: 1_000_000},
 			{OutputTokens: 1_000_000},
@@ -181,6 +196,9 @@ func TestPriceSyncLegacyCardWithoutNativeFlagKeepsCatalogWithheld(t *testing.T) 
 			cost, billErr := node.billing.CalculateCost(sku, usage, 1)
 			require.Error(t, billErr, "%s must fail closed for %+v", name, usage)
 			require.Nil(t, cost, name)
+			prefixedCost, prefixedErr := node.billing.CalculateCost("models/"+sku, usage, 1)
+			require.Error(t, prefixedErr, "%s must fail closed for models/%s %+v", name, sku, usage)
+			require.Nil(t, prefixedCost, name)
 		}
 	}
 
@@ -255,4 +273,51 @@ func TestPriceSyncWithheldModelRecognizesLegacyAutoRowWithoutNativeFlag(t *testi
 	require.False(t, withheld["qwen-long"], "a row with an effective price stays billable")
 	require.False(t, withheld["external-route"], "an external row keeps its own precedence")
 	require.False(t, withheld["legacy-qwen-route"], "a legacy-quarantined row keeps its import projection")
+}
+
+// The lookup side of the same identity rule. Withholding is keyed on the SKU's
+// own name, so a namespaced resale key that carries its own row must still
+// price, while the native name and its transport prefix stay fail-closed even
+// when a dated sibling row is installed.
+func TestPriceSyncWithheldLookupKeepsNamespacedResaleKey(t *testing.T) {
+	c := &config.Config{}
+	c.Pricing.DataDir = t.TempDir()
+	p := NewPricingService(c, nil)
+	t.Cleanup(p.Stop)
+	p.mu.Lock()
+	p.pricingData = map[string]*LiteLLMModelPricing{
+		"qwen-flash":            {InputCostPerToken: 0.000079, OutputCostPerToken: 0.000047, CacheReadInputTokenCost: 0.000071},
+		"qwen-flash-20250728":   {InputCostPerToken: 0.000017, OutputCostPerToken: 0.000031, CacheReadInputTokenCost: 0.000037},
+		"openrouter/qwen-flash": {InputCostPerToken: 0.000011},
+	}
+	p.withheldCatalogRows = map[string]bool{"qwen-flash": true}
+	p.mu.Unlock()
+
+	// The withheld native name and its transport prefix resolve to nothing: the
+	// dated sibling carries the same base name and must not be lent out.
+	require.Nil(t, p.GetModelPricing("qwen-flash"))
+	require.Nil(t, p.GetIdentifiedModelPricing("qwen-flash"))
+	require.Nil(t, p.GetModelPricing("models/qwen-flash"))
+	require.Nil(t, p.GetIdentifiedModelPricing("models/qwen-flash"))
+
+	// A distinct SKU that happens to share the base name keeps its own row.
+	resale := p.GetModelPricing("openrouter/qwen-flash")
+	require.NotNil(t, resale, "a namespaced resale key with its own row keeps pricing")
+	require.InDelta(t, 0.000011, resale.InputCostPerToken, 1e-12)
+	require.NotNil(t, p.GetIdentifiedModelPricing("openrouter/qwen-flash"))
+
+	// Without a row of its own the same namespaced key has no price to fall
+	// back to: its last segment is the withheld native SKU, so the lookup must
+	// not lend it the dated sibling's tariff.
+	p.mu.Lock()
+	delete(p.pricingData, "openrouter/qwen-flash")
+	p.mu.Unlock()
+	require.Nil(t, p.GetModelPricing("openrouter/qwen-flash"),
+		"a resale key without its own row must not borrow the withheld native SKU's sibling")
+	require.Nil(t, p.GetIdentifiedModelPricing("openrouter/qwen-flash"))
+
+	// An unrelated sibling keeps billing under its own name.
+	sibling := p.GetModelPricing("qwen-flash-20250728")
+	require.NotNil(t, sibling)
+	require.InDelta(t, 0.000017, sibling.InputCostPerToken, 1e-12)
 }
