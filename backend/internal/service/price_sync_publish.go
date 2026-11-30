@@ -204,7 +204,14 @@ func priceSyncWithheldModel(h *priceSyncRevision, k string, m *priceSyncModel) b
 	if h == nil || m == nil {
 		return false
 	}
-	if m.Mode != "auto" || m.External || !m.NativeCNY || m.Auto != nil || m.Effective != nil {
+	if m.Mode != "auto" || m.External || m.Auto != nil || m.Effective != nil {
+		return false
+	}
+	// A revision published before the native flag existed carries an operator
+	// card (or a collected row) without NativeCNY, so the absence of the flag
+	// is not evidence that the SKU is foreign. Fall back to the policy
+	// predicate, which recognizes Alibaba's own SKUs from the name alone.
+	if !m.NativeCNY && !priceSyncNativePolicySKU(k) {
 		return false
 	}
 	if m.LegacyQuarantine != nil || m.LegacyAuto {
@@ -534,7 +541,13 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 						continue
 					}
 					delete(h.Models, k)
-					if m.NativeCNY && !m.External && m.LegacyQuarantine == nil && !m.LegacyAuto {
+					// A revision written before the native flag existed stores a
+					// card without NativeCNY, so the flag alone would read that
+					// legacy row as foreign and let the base catalog bill it once
+					// the card is deleted. The SKU's identity is a property of the
+					// name, not of the collection that wrote the row.
+					native := m.NativeCNY || priceSyncNativePolicySKU(k)
+					if native && !m.External && m.LegacyQuarantine == nil && !m.LegacyAuto {
 						h.withhold(k)
 					}
 					continue

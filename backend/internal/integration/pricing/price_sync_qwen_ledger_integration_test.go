@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -648,4 +649,144 @@ func TestQwenPriceSyncLedgerManualBeforeFirstSyncPostgres(t *testing.T) {
 		require.NoError(t, controlErr, node.name)
 		require.InDelta(t, 3000.0, control.ActualCost, 1e-9, node.name)
 	}
+}
+
+// A revision committed by an older build stores the operator card without any
+// native marker: the flag did not exist yet. The first operation on the
+// upgraded node is an explicit deletion of that card — no re-save, no Sync —
+// so nothing has refreshed the row's identity. Reading only the stored
+// NativeCNY would call the SKU foreign, drop the model row without a
+// tombstone, and let the same-named base catalog row bill input, output and
+// cache hits again on the publishing node and on any node replaying the
+// committed revision. The identity has to come from the SKU name, which the
+// native policy already recognizes.
+func TestQwenPriceSyncLedgerLegacyCardUpgradePostgres(t *testing.T) {
+	db, dbConfig := openQwenLedgerPostgres(t)
+	t.Setenv("BACKGROUND_JOBS_ENABLED", "false")
+	// The revision the older build wrote: a manual card, its projection, and
+	// no native_cny / catalog_withheld anywhere.
+	legacy := []byte(`{"revision":"legacy-upgrade-revision","settings":{"enabled":true,` +
+		`"source_url":"https://raw.githubusercontent.com/basellm/llm-metadata/main/dist/api/all.json",` +
+		`"manual_overrides":{"qwen-flash":{"input":17,"output":41,"cache_read":2,"cache_write":3}}},` +
+		`"models":{"qwen-flash":{"mode":"manual","effective":{"model":"qwen-flash","provider":"operator",` +
+		`"currency":"SITE","billing_mode":"token","rates":{"cache_creation_input_token_cost":0.000003,` +
+		`"cache_read_input_token_cost":0.000002,"input_cost_per_token":0.000017,"output_cost_per_token":0.000041},` +
+		`"source_url":"settings:pricing.cny_official","evidence":"sha256:legacy-operator-card",` +
+		`"verified_at":"2026-11-30T01:55:33.581001Z"}}},` +
+		`"entries":{"qwen-flash":{"cache_creation_input_token_cost":0.000003,"cache_read_input_token_cost":0.000002,` +
+		`"glory_billing_mode":"token","glory_price_source":{"currency":"SITE","evidence":"sha256:legacy-operator-card",` +
+		`"provider":"operator","url":"settings:pricing.cny_official"},"input_cost_per_token":0.000017,` +
+		`"output_cost_per_token":0.000041}}}`)
+	_, err := db.ExecContext(t.Context(), `INSERT INTO price_sync_revisions(revision,snapshot) VALUES ($1,$2::jsonb)`,
+		"legacy-upgrade-revision", string(legacy))
+	require.NoError(t, err)
+
+	newNode := func() (*gin.Engine, *service.ModelPricingSyncService, *service.BillingService) {
+		t.Helper()
+		dir := t.TempDir()
+		cfg := &config.Config{Database: dbConfig}
+		cfg.Pricing.DataDir = dir
+		cfg.Pricing.OverrideFile = filepath.Join(dir, "legacy.json")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "model_pricing.json"), []byte(qwenLedgerCatalog), 0600))
+		catalog, err := service.ProvidePricingService(cfg, nil)
+		require.NoError(t, err)
+		t.Cleanup(catalog.Stop)
+		history := repository.NewModelPricingSyncHistoryRepository(db)
+		publisher, err := service.ProvideModelPricingSyncService(cfg, catalog, history, nil, nil, repository.ProvidePriceSyncPublishStore(db, cfg))
+		require.NoError(t, err)
+		h := admin.NewModelPricingSyncHandler(publisher, history)
+		router := gin.New()
+		router.GET(qwenLedgerRoute, h.GetCNYOfficialConfig)
+		router.PUT(qwenLedgerRoute, h.UpdateCNYOfficialConfig)
+		return router, publisher, service.NewBillingService(cfg, catalog)
+	}
+	call := func(router *gin.Engine, label, method, body string, status int) service.CNYOfficialPricingSettings {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), method, qwenLedgerRoute, bytes.NewBufferString(body))
+		if method == http.MethodPut {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		t.Logf("%s HTTP %d raw=%s", label, w.Code, w.Body.Bytes())
+		require.Equal(t, status, w.Code, w.Body.String())
+		var response struct {
+			Code    int                                `json:"code"`
+			Message string                             `json:"message"`
+			Data    service.CNYOfficialPricingSettings `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+		require.Zero(t, response.Code)
+		require.Equal(t, "success", response.Message)
+		return response.Data
+	}
+	head := func(label string) qwenLedgerSnapshot {
+		t.Helper()
+		var snapshot []byte
+		require.NoError(t, db.QueryRowContext(t.Context(),
+			`SELECT snapshot FROM price_sync_revisions ORDER BY seq DESC LIMIT 1`).Scan(&snapshot))
+		var got qwenLedgerSnapshot
+		require.NoError(t, json.Unmarshal(snapshot, &got))
+		t.Logf("%s revision=%s models=%v entries=%v catalog_withheld=%v manual_overrides=%v",
+			label, got.Revision, keysOf(got.Models), keysOf(got.Entries), got.CatalogWithheld, got.Settings.ManualOverrides)
+		if dir := os.Getenv("QWEN_LEDGER_EVIDENCE_DIR"); dir != "" {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, label+"-snapshot.json"), snapshot, 0600))
+		}
+		return got
+	}
+
+	router, _, billing := newNode()
+	read := call(router, "legacy upgrade GET", http.MethodGet, "", 200)
+	require.Equal(t, "legacy-upgrade-revision", read.ActiveRevision)
+	require.Contains(t, read.ManualOverrides, qwenLedgerManual)
+	stored := head("legacy-upgrade-read")
+	require.False(t, stored.Models[qwenLedgerManual].NativeCNY,
+		"the fixture must reproduce a stored row without the native marker")
+	require.Empty(t, stored.CatalogWithheld)
+	usage := service.UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000}
+	cardCost, err := billing.CalculateCost(qwenLedgerManual, usage, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 58.0, cardCost.ActualCost, 1e-9)
+
+	// The very first operation on the upgraded node is the deletion.
+	deleted := call(router, "legacy upgrade delete PUT", http.MethodPut,
+		fmt.Sprintf(`{"revision":%q,"enabled":true,"source_url":%q,"manual_overrides":{},"deleted_overrides":[%q]}`,
+			read.ActiveRevision, read.SourceURL, qwenLedgerManual), 200)
+	require.NotContains(t, deleted.ManualOverrides, qwenLedgerManual)
+	require.Equal(t, deleted, call(router, "legacy upgrade delete GET", http.MethodGet, "", 200))
+	deletedHead := head("legacy-upgrade-deleted")
+	require.NotContains(t, deletedHead.Models, qwenLedgerManual)
+	require.NotContains(t, deletedHead.Entries, qwenLedgerManual)
+	require.Contains(t, deletedHead.CatalogWithheld, qwenLedgerManual,
+		"a legacy card without the native marker must still withhold the catalog row on deletion")
+
+	freshRouter, _, freshBilling := newNode()
+	require.Equal(t, deleted, call(freshRouter, "legacy upgrade fresh GET", http.MethodGet, "", 200))
+	for _, node := range []struct {
+		name string
+		b    *service.BillingService
+	}{{"publisher", billing}, {"fresh", freshBilling}} {
+		for _, u := range []service.UsageTokens{
+			{InputTokens: 1_000_000},
+			{OutputTokens: 1_000_000},
+			{CacheReadTokens: 1_000_000},
+		} {
+			got, billErr := node.b.CalculateCost(qwenLedgerManual, u, 1)
+			t.Logf("%s legacy-upgrade %+v cost=%+v err=%v", node.name, u, got, billErr)
+			require.Error(t, billErr, "%s must fail closed for %+v after the legacy card deletion", node.name, u)
+			require.Nil(t, got)
+		}
+		control, controlErr := node.b.CalculateCost("ledger-control", service.UsageTokens{InputTokens: 1_000_000}, 1)
+		require.NoError(t, controlErr, node.name)
+		require.InDelta(t, 3000.0, control.ActualCost, 1e-9, node.name)
+	}
+}
+
+func keysOf[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }

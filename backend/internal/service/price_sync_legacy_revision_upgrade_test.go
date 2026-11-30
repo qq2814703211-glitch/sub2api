@@ -1,0 +1,229 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/stretchr/testify/require"
+)
+
+// A revision committed by an older build stores an operator card without the
+// native marker (the flag simply did not exist yet). Upgrading and then
+// deleting that card in one step is a normal operation — no re-save of the
+// card, no automatic sync — so the identity of the SKU cannot be read from the
+// flag alone: the same-named base catalog row (a foreign-currency price the
+// managed CNY policy must never settle) would bill input, output and cache hits
+// again with err=nil. The delete branch and the withholding predicate both fall
+// back to the SKU's own name, while resale routes and rows with a verified
+// automatic quote keep their own precedence.
+func TestPriceSyncLegacyCardWithoutNativeFlagKeepsCatalogWithheld(t *testing.T) {
+	ctx := context.Background()
+	const (
+		sku        = "qwen-flash"
+		verified   = "qwen-long"
+		resale     = "qwen-hosted/foreign-route"
+		externally = "external-route"
+	)
+	// Same-named base catalog rows: the SKU under test (79/47/71 per million
+	// are this fixture's identifying values, not prices), a resale route and an
+	// unrelated control. Every one of them is a foreign-currency row the CNY
+	// policy may not fall back to.
+	const catalogJSON = `{"qwen-flash":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000079,"output_cost_per_token":0.000047,"cache_read_input_token_cost":0.000071},` +
+		`"qwen-hosted/foreign-route":{"input_cost_per_token":0.000011},` +
+		`"ledger-control":{"input_cost_per_token":0.003}}`
+	newNode := func(store PriceSyncPublishStore) (*ModelPricingSyncService, *BillingService, *PricingService) {
+		t.Helper()
+		c := &config.Config{}
+		c.Pricing.DataDir = t.TempDir()
+		c.Pricing.OverrideFile = filepath.Join(c.Pricing.DataDir, "projection.json")
+		require.NoError(t, os.WriteFile(filepath.Join(c.Pricing.DataDir, "model_pricing.json"), []byte(catalogJSON), 0600))
+		p := NewPricingService(c, nil)
+		t.Cleanup(p.Stop)
+		svc := NewModelPricingSyncService(&ModelPricingSyncConfig{OverrideFile: c.Pricing.OverrideFile, LegacyOverrideFile: filepath.Join(c.Pricing.DataDir, "v1.json"), Store: store}, p, nil, nil)
+		return svc, NewBillingService(c, p), p
+	}
+
+	// The revision an older build wrote: manual cards only, no native_cny
+	// marker anywhere, and no catalog_withheld map.
+	rates := func(in, out, read, write float64) map[string]float64 {
+		return map[string]float64{
+			"input_cost_per_token":            in,
+			"output_cost_per_token":           out,
+			"cache_read_input_token_cost":     read,
+			"cache_creation_input_token_cost": write,
+		}
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	card := PriceSyncQuote{Provider: "operator", Currency: "SITE", BillingMode: "token", SourceURL: "settings:pricing.cny_official", VerifiedAt: func() time.Time {
+		v, err := time.Parse(time.RFC3339Nano, now)
+		require.NoError(t, err)
+		return v
+	}()}
+	quote := func(model string, in, out, read, write float64) PriceSyncQuote {
+		q := card
+		q.Model = model
+		q.Rates = rates(in, out, read, write)
+		q.Evidence = fmt.Sprintf("sha256:%064x", len(model))
+		return q
+	}
+	entry := func(q PriceSyncQuote) map[string]any {
+		row := map[string]any{"glory_billing_mode": q.BillingMode, "cny_official": true,
+			"glory_price_source": map[string]any{"currency": q.Currency, "provider": q.Provider, "url": q.SourceURL, "evidence": q.Evidence}}
+		for k, v := range q.Rates {
+			row[k] = v
+		}
+		return row
+	}
+	verifiedQuote := PriceSyncQuote{Model: verified, Provider: "vendor", Currency: "CNY", BillingMode: "token",
+		SourceURL: "https://vendor.invalid/cn", Evidence: "sha256:verified-legacy", VerifiedAt: card.VerifiedAt,
+		Rates: rates(26e-6, 120e-6, 1.3e-6, 26e-6)}
+	externalQuote := PriceSyncQuote{Model: externally, Provider: "external-file", Currency: "SITE", BillingMode: "token",
+		SourceURL: "file:pricing.json", Evidence: "sha256:external-legacy", VerifiedAt: card.VerifiedAt,
+		Rates: rates(9e-6, 19e-6, 9e-6, 9e-6)}
+	legacy := map[string]any{
+		"revision": "legacy-upgrade-revision",
+		"settings": map[string]any{
+			"enabled":    true,
+			"source_url": cnyOfficialDefaultSourceURL,
+			"manual_overrides": map[string]any{
+				sku:      map[string]any{"input": 17, "output": 41, "cache_read": 2, "cache_write": 3},
+				verified: map[string]any{"input": 17, "output": 41, "cache_read": 2, "cache_write": 3},
+				resale:   map[string]any{"input": 9, "output": 19},
+			},
+		},
+		"models": map[string]any{
+			sku:        map[string]any{"mode": "manual", "effective": quote(sku, 17e-6, 41e-6, 2e-6, 3e-6)},
+			verified:   map[string]any{"mode": "manual", "effective": quote(verified, 17e-6, 41e-6, 2e-6, 3e-6), "auto": verifiedQuote},
+			resale:     map[string]any{"mode": "manual", "effective": quote(resale, 9e-6, 19e-6, 0, 0)},
+			externally: map[string]any{"mode": "auto", "external": true, "effective": externalQuote},
+		},
+		"entries": map[string]any{
+			sku:        entry(quote(sku, 17e-6, 41e-6, 2e-6, 3e-6)),
+			verified:   entry(quote(verified, 17e-6, 41e-6, 2e-6, 3e-6)),
+			resale:     entry(quote(resale, 9e-6, 19e-6, 0, 0)),
+			externally: entry(externalQuote),
+		},
+	}
+	raw, err := json.Marshal(legacy)
+	require.NoError(t, err)
+	store := &publishTestStore{raw: raw}
+
+	s, billing, pricing := newNode(store)
+	require.NoError(t, json.Unmarshal(store.raw, new(priceSyncRevision)))
+	cfg := publishConfig(t, s)
+	require.False(t, s.active.Models[sku].NativeCNY, "the fixture must reproduce a revision without the native marker")
+	require.Nil(t, s.active.Models[sku].Auto)
+	require.Empty(t, s.active.CatalogWithheld)
+	before, err := billing.CalculateCost(sku, UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000}, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 58.0, before.ActualCost, 1e-9, "the legacy card bills while it is in force")
+
+	// Upgrade + delete in one step. Nothing else touches the revision first.
+	delete(cfg.ManualOverrides, sku)
+	deleted, err := s.SavePublishedSettingsWithDeletions(ctx, cfg, []string{sku})
+	require.NoError(t, err)
+	require.NotContains(t, deleted.ManualOverrides, sku)
+	require.NotContains(t, s.active.Models, sku)
+	require.NotContains(t, s.active.Entries, sku)
+	require.Equal(t, priceSyncCatalogWithheldReason, s.active.CatalogWithheld[sku],
+		"a legacy card without the native marker still withholds on deletion")
+	require.Nil(t, pricing.GetModelPricing(sku), "the same-named catalog row must not stay installed")
+
+	peer, peerBilling, peerPricing := newNode(store)
+	peerCfg, err := peer.PublishedSettings(ctx)
+	require.NoError(t, err)
+	require.Equal(t, deleted.Revision, peerCfg.Revision, "a fresh node replays the same revision")
+	for name, node := range map[string]*struct {
+		billing *BillingService
+		pricing *PricingService
+	}{"publisher": {billing, pricing}, "fresh": {peerBilling, peerPricing}} {
+		require.Nil(t, node.pricing.GetModelPricing(sku), name)
+		for _, usage := range []UsageTokens{
+			{InputTokens: 1_000_000},
+			{OutputTokens: 1_000_000},
+			{CacheReadTokens: 1_000_000},
+		} {
+			cost, billErr := node.billing.CalculateCost(sku, usage, 1)
+			require.Error(t, billErr, "%s must fail closed for %+v", name, usage)
+			require.Nil(t, cost, name)
+		}
+	}
+
+	// A legacy card whose SKU still has a verified automatic quote hands the
+	// SKU to that quote instead of withholding it.
+	cfg = publishConfig(t, s)
+	delete(cfg.ManualOverrides, verified)
+	_, err = s.SavePublishedSettingsWithDeletions(ctx, cfg, []string{verified})
+	require.NoError(t, err)
+	_, withheld := s.active.CatalogWithheld[verified]
+	require.False(t, withheld, "a verified automatic quote keeps the SKU billable")
+	require.NotNil(t, s.active.Models[verified].Auto)
+	fallback, err := billing.CalculateCost(verified, UsageTokens{InputTokens: 1_000_000}, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 26.0, fallback.ActualCost, 1e-9)
+
+	// A resale route is not Alibaba's own SKU: the delete branch must not bind
+	// it to the native policy, so its own catalog row keeps billing.
+	cfg = publishConfig(t, s)
+	delete(cfg.ManualOverrides, resale)
+	_, err = s.SavePublishedSettingsWithDeletions(ctx, cfg, []string{resale})
+	require.NoError(t, err)
+	_, withheld = s.active.CatalogWithheld[resale]
+	require.False(t, withheld, "a namespaced resale route is not a native CNY SKU")
+	resaleCost, err := billing.CalculateCost(resale, UsageTokens{InputTokens: 1_000_000}, 1)
+	require.NoError(t, err, "a resale route keeps its own catalog row billable")
+	require.InDelta(t, 11.0, resaleCost.ActualCost, 1e-9)
+
+	// Unrelated controls: the external row and the untouched catalog SKU.
+	external, err := billing.CalculateCost(externally, UsageTokens{InputTokens: 1_000_000}, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 9.0, external.ActualCost, 1e-9)
+	control, err := billing.CalculateCost("ledger-control", UsageTokens{InputTokens: 1_000_000}, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 3000.0, control.ActualCost, 1e-9)
+
+	// Only a new verified quote releases the tombstone.
+	publishSupply(s, publishQuote(sku, 41, 26, "verified-after-legacy-deletion"))
+	_, err = s.Sync(ctx)
+	require.NoError(t, err)
+	_, stillWithheld := s.active.CatalogWithheld[sku]
+	require.False(t, stillWithheld, "a verified quote clears the tombstone")
+	require.NotNil(t, s.active.Models[sku].Auto)
+	recovered, err := billing.CalculateCost(sku, UsageTokens{InputTokens: 1_000_000}, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 26.0, recovered.ActualCost, 1e-9)
+}
+
+// The withholding predicate reads the same identity. A revision written before
+// the native flag existed can store an automatic row (Mode=auto) with no quote
+// and no marker at all — the row a collected sync leaves when the document had
+// no exact tariff. Without the name fallback the predicate would call it
+// foreign and a catalog rebuild would bill the same-named row again.
+func TestPriceSyncWithheldModelRecognizesLegacyAutoRowWithoutNativeFlag(t *testing.T) {
+	h := &priceSyncRevision{Settings: CNYOfficialPricingSettings{ManualOverrides: map[string]CNYOfficialManualPrice{}},
+		Models: map[string]*priceSyncModel{
+			"qwen-flash":                {Mode: "auto"},
+			"qwen-doc-turbo":            {Mode: "auto"},
+			"qwen-hosted/foreign-route": {Mode: "auto"},
+			"unknown-vendor-model":      {Mode: "auto"},
+			"qwen-max":                  {Mode: "auto", NativeCNY: true},
+			"qwen-long":                 {Mode: "manual", Effective: &PriceSyncQuote{Model: "qwen-long"}},
+			"external-route":            {Mode: "auto", External: true},
+			"legacy-qwen-route":         {Mode: "auto", LegacyAuto: true},
+		}}
+	withheld := priceSyncWithheldCatalogRows(h)
+	require.True(t, withheld["qwen-flash"], "a documented Beijing SKU is native by name")
+	require.True(t, withheld["qwen-doc-turbo"], "an industry SKU in the captured catalogue is native by name")
+	require.True(t, withheld["qwen-max"], "an explicitly marked native row keeps its own decision")
+	require.False(t, withheld["qwen-hosted/foreign-route"], "a namespaced resale route is not native")
+	require.False(t, withheld["unknown-vendor-model"], "an unknown name is not bound to the native policy")
+	require.False(t, withheld["qwen-long"], "a row with an effective price stays billable")
+	require.False(t, withheld["external-route"], "an external row keeps its own precedence")
+	require.False(t, withheld["legacy-qwen-route"], "a legacy-quarantined row keeps its import projection")
+}
