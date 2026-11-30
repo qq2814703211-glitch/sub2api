@@ -28,6 +28,7 @@ func TestPriceSyncLegacyCardWithoutNativeFlagKeepsCatalogWithheld(t *testing.T) 
 		sku        = "qwen-flash"
 		verified   = "qwen-long"
 		resale     = "openrouter/qwen-flash"
+		partner    = "partner/Qwen-Flash"
 		externally = "external-route"
 	)
 	// Same-named base catalog rows: the SKU under test (79/47/71 per million
@@ -40,9 +41,14 @@ func TestPriceSyncLegacyCardWithoutNativeFlagKeepsCatalogWithheld(t *testing.T) 
 	// The resale route shares the SKU's last path segment on purpose: a full
 	// model key with its own row is a distinct identity (it carries its own
 	// operator card here), so deleting the native card must not take it down.
+	// The mixed-case route covers the same rule for a catalog key whose
+	// spelling the catalog stores verbatim: billing looks the request key up as
+	// given, so the withholding check must not fold it before deciding whether
+	// the key owns a row.
 	const catalogJSON = `{"qwen-flash":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000079,"output_cost_per_token":0.000047,"cache_read_input_token_cost":0.000071},` +
 		`"qwen-flash-20250728":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000017,"output_cost_per_token":0.000031,"cache_read_input_token_cost":0.000037},` +
 		`"openrouter/qwen-flash":{"input_cost_per_token":0.000011},` +
+		`"partner/Qwen-Flash":{"glory_billing_mode":"token","input_cost_per_token":0.000023},` +
 		`"ledger-control":{"input_cost_per_token":0.003}}`
 	newNode := func(store PriceSyncPublishStore) (*ModelPricingSyncService, *BillingService, *PricingService) {
 		t.Helper()
@@ -130,6 +136,11 @@ func TestPriceSyncLegacyCardWithoutNativeFlagKeepsCatalogWithheld(t *testing.T) 
 	before, err := billing.CalculateCost(sku, UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000}, 1)
 	require.NoError(t, err)
 	require.InDelta(t, 58.0, before.ActualCost, 1e-9, "the legacy card bills while it is in force")
+	// A mixed-case namespaced key with its own catalog row is its own SKU
+	// before the delete as well as after it.
+	beforePartner, err := billing.CalculateCost(partner, UsageTokens{InputTokens: 1_000_000}, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 23.0, beforePartner.ActualCost, 1e-9, "a mixed-case route bills its own row")
 
 	// Upgrade + delete in one step. Nothing else touches the revision first.
 	delete(cfg.ManualOverrides, sku)
@@ -188,6 +199,14 @@ func TestPriceSyncLegacyCardWithoutNativeFlagKeepsCatalogWithheld(t *testing.T) 
 		resaleCost, resaleErr := node.billing.CalculateCost(resale, UsageTokens{InputTokens: 1_000_000}, 1)
 		require.NoError(t, resaleErr, "%s must keep the resale route's own operator card billable", name)
 		require.InDelta(t, 9.0, resaleCost.ActualCost, 1e-9, name)
+		// The mixed-case route stores its own catalog row verbatim; folding the
+		// request key before checking ownership would refuse a SKU the catalog
+		// still sells.
+		require.NotNil(t, node.pricing.GetModelPricing(partner), name)
+		require.NotNil(t, node.pricing.GetIdentifiedModelPricing(partner), name)
+		partnerCost, partnerErr := node.billing.CalculateCost(partner, UsageTokens{InputTokens: 1_000_000}, 1)
+		require.NoError(t, partnerErr, "%s must keep the mixed-case route's own row billable", name)
+		require.InDelta(t, 23.0, partnerCost.ActualCost, 1e-9, name)
 		for _, usage := range []UsageTokens{
 			{InputTokens: 1_000_000},
 			{OutputTokens: 1_000_000},
@@ -289,6 +308,7 @@ func TestPriceSyncWithheldLookupKeepsNamespacedResaleKey(t *testing.T) {
 		"qwen-flash":            {InputCostPerToken: 0.000079, OutputCostPerToken: 0.000047, CacheReadInputTokenCost: 0.000071},
 		"qwen-flash-20250728":   {InputCostPerToken: 0.000017, OutputCostPerToken: 0.000031, CacheReadInputTokenCost: 0.000037},
 		"openrouter/qwen-flash": {InputCostPerToken: 0.000011},
+		"partner/Qwen-Flash":    {GloryBillingMode: BillingModeToken, InputCostPerToken: 0.000023},
 	}
 	p.withheldCatalogRows = map[string]bool{"qwen-flash": true}
 	p.mu.Unlock()
@@ -320,4 +340,37 @@ func TestPriceSyncWithheldLookupKeepsNamespacedResaleKey(t *testing.T) {
 	sibling := p.GetModelPricing("qwen-flash-20250728")
 	require.NotNil(t, sibling)
 	require.InDelta(t, 0.000017, sibling.InputCostPerToken, 1e-12)
+
+	// Ownership is decided on the request key as the catalog stores it. A row
+	// published under `partner/Qwen-Flash` is this key's own price; folding the
+	// name before the check would report "no own row" and withhold it.
+	mixed := p.GetModelPricing("partner/Qwen-Flash")
+	require.NotNil(t, mixed, "a mixed-case namespaced key with its own row keeps pricing")
+	require.InDelta(t, 0.000023, mixed.InputCostPerToken, 1e-12)
+	require.NotNil(t, p.GetIdentifiedModelPricing("partner/Qwen-Flash"))
+
+	// The `models/` spelling is still a transport prefix, not an identity, and
+	// mixed case does not change that.
+	require.Nil(t, p.GetModelPricing("models/partner/Qwen-Flash"))
+	require.Nil(t, p.GetIdentifiedModelPricing("models/partner/Qwen-Flash"))
+
+	// Ownership also accepts the folded spelling: a catalog that publishes the
+	// route in lower case must still answer a mixed-case request for it.
+	p.mu.Lock()
+	delete(p.pricingData, "partner/Qwen-Flash")
+	p.pricingData["partner/qwen-flash"] = &LiteLLMModelPricing{GloryBillingMode: BillingModeToken, InputCostPerToken: 0.000023}
+	p.mu.Unlock()
+	folded := p.GetModelPricing("partner/Qwen-Flash")
+	require.NotNil(t, folded, "a row stored in lower case still belongs to the mixed-case key")
+	require.InDelta(t, 0.000023, folded.InputCostPerToken, 1e-12)
+	require.NotNil(t, p.GetIdentifiedModelPricing("partner/Qwen-Flash"))
+
+	// Without a row under either spelling the mixed-case key binds to the
+	// withheld native SKU through its last segment and stays fail-closed.
+	p.mu.Lock()
+	delete(p.pricingData, "partner/qwen-flash")
+	p.mu.Unlock()
+	require.Nil(t, p.GetModelPricing("partner/Qwen-Flash"),
+		"a mixed-case key without its own row must not borrow the withheld sibling")
+	require.Nil(t, p.GetIdentifiedModelPricing("partner/Qwen-Flash"))
 }

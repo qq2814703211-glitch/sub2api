@@ -1280,9 +1280,13 @@ func (s *PricingService) withheldModelLocked(modelName string) bool {
 		return true
 	}
 	lower := strings.ToLower(name)
-	// A namespaced route with a row of its own is its own SKU. The `models/`
-	// spelling is a transport prefix of the same SKU and never qualifies.
-	if strings.Contains(lower, "/") && !strings.HasPrefix(lower, "models/") && s.hasOwnCatalogRowLocked(lower) {
+	// A namespaced route with a row of its own is its own SKU. The catalog key
+	// is matched in its original spelling first (`partner/Qwen-Flash` is stored
+	// with mixed case), so the request key must be passed through unfolded —
+	// folding it here would report "no own row" for a key the catalog does
+	// carry. The `models/` spelling is a transport prefix of the same SKU and
+	// never qualifies.
+	if strings.Contains(lower, "/") && !strings.HasPrefix(lower, "models/") && s.hasOwnCatalogRowLocked(name) {
 		return false
 	}
 	for _, candidate := range s.buildModelLookupCandidates(lower) {
@@ -1298,9 +1302,19 @@ func (s *PricingService) withheldModelLocked(modelName string) bool {
 // operator card for a resale route, or the route's own catalog row), so it must
 // not be read as a transport prefix of a same-named native SKU. Presence is
 // enough: a plain token row carries no explicit billing mode or managed tariff
-// but is still this key's own price. Caller holds s.mu.
+// but is still this key's own price. The catalog is keyed case-sensitively, so
+// the original spelling is tried first and the folded one second — an upstream
+// that publishes `partner/Qwen-Flash` must still match a request for it.
+// Caller holds s.mu.
 func (s *PricingService) hasOwnCatalogRowLocked(key string) bool {
-	return s.pricingData[key] != nil
+	if s.pricingData[key] != nil {
+		return true
+	}
+	lower := strings.ToLower(key)
+	if lower == key {
+		return false
+	}
+	return s.pricingData[lower] != nil
 }
 
 // dropWithheldCatalogRows removes SKUs whose current revision proves the base
