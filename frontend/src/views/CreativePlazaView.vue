@@ -3,7 +3,7 @@
     <div class="flex h-full w-full flex-col overflow-hidden" data-test="creative-plaza-view">
       <div
         v-if="!loadingKeys && ownKeys.length === 0"
-        class="flex shrink-0 items-center justify-between gap-2 border-b border-gray-200 bg-accent-950/80 px-3 py-1.5 dark:border-dark-800"
+        class="flex shrink-0 items-center justify-between gap-2 border-b border-gray-200 bg-white px-3 py-1.5 dark:border-dark-800 dark:bg-dark-950"
       >
         <button
           type="button"

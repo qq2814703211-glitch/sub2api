@@ -122,8 +122,8 @@ export class EmittedTail {
       const spread = (
         isSpark ? 0.088
         : skirt ? 0.072
-        : isIon ? 0.014
-        : 0.038
+        : isIon ? 0.013
+        : 0.039
       ) * Math.pow(noise(i, 197), 1.2)
 
       const angle = noise(i, 229) * Math.PI * 2
@@ -133,10 +133,10 @@ export class EmittedTail {
 
       // Varied cosmic spray diameters: silky fine mist + crisp luminous dust + sparkling embers.
       this.baseScale[i] = isSpark
-        ? 1.32 + 0.62 * grain
+        ? 1.24 + 0.58 * grain
         : isIon
-          ? 0.68 + 0.64 * grain
-          : 0.58 + 0.78 * Math.pow(grain, 0.88)
+          ? 0.64 + 0.56 * grain
+          : 0.54 + 0.72 * Math.pow(grain, 0.88)
       this.spriteScale[i] = this.baseScale[i]!
     }
   }
@@ -191,33 +191,34 @@ export class EmittedTail {
       const fade = Math.pow(1 - u, 0.86) * rise
 
       // Astrophotography dual-tail thermal progression:
-      // Newborn ejecta ignite white-hot at the coma -> split into electric cyan Type I ion
-      // plasma filaments and incandescent solar-gold / Sunset Orange Type II dust spray.
-      const hot = Math.exp(-age * 2.5)
-      const cool = this.ion[i]! * (1 - Math.exp(-age * 5.8))
+      // Newborn ejecta ignite white-hot at the coma nozzle, then split cleanly into
+      // electric sapphire-cyan Type I ion plasma filaments and fiery Sunset Orange /
+      // solar-gold Type II dust spray without additive white-out clipping.
+      const hot = Math.exp(-age * 6.5)
+      const cool = this.ion[i]! * (1 - Math.exp(-age * 7.2))
       const spark = this.spark[i]!
       const grain = this.grain[i]!
       const twinkle = spark > 0
-        ? 0.82 + 0.32 * Math.sin(age * 16.0 + grain * 53.0)
-        : 0.93 + 0.07 * Math.sin(age * 6.5 + grain * 31.0)
+        ? 0.80 + 0.34 * Math.sin(age * 16.0 + grain * 53.0)
+        : 0.92 + 0.08 * Math.sin(age * 6.5 + grain * 31.0)
 
-      const white = (grain > 0.90 ? 0.24 : 0) + spark * 0.28
-      const r = 1.08 + (0.10 - 1.08) * cool + hot * 0.16
-      const g = 0.54 + 0.44 * hot + (0.76 - 0.54) * cool + white * (1 - u)
-      const b = 0.07 + 0.74 * hot + (1.36 - 0.07) * cool + white * (1 - u)
+      const sparkLift = spark * (1 - u * 0.55)
+      const r = 1.04 + (0.04 - 1.04) * cool + hot * 0.14 + sparkLift * 0.14
+      const g = 0.35 + 0.54 * hot + (0.64 - 0.35) * cool + sparkLift * 0.24
+      const b = 0.018 + 0.54 * hot + (1.26 - 0.018) * cool + sparkLift * 0.09
 
-      const ink = light ? 0.54 : 2.15
+      const ink = light ? 0.54 : 0.96
       this.colors[c] = r * ink
       this.colors[c + 1] = g * ink
       this.colors[c + 2] = b * ink
 
       // High dynamic contrast between fine background spray dust and dazzling individual embers.
-      const grainVisibility = 0.10 + 0.90 * (0.22 * grain + 0.78 * grain * grain)
-      const sparkBoost = spark > 0 ? 1.32 : 1.0
+      const grainVisibility = 0.11 + 0.89 * (0.20 * grain + 0.80 * grain * grain)
+      const sparkBoost = spark > 0 ? 1.38 : 0.92
       this.colors[c + 3] = Math.min(1, fade * this.birthStrength[i]! * grainVisibility * twinkle * sparkBoost)
 
       // Sprayed particles stay crisp and luminous across the plume, gently tapering near extinction.
-      this.spriteScale[i] = this.baseScale[i]! * (0.86 + 0.42 * Math.exp(-age * 1.25)) * (1 - 0.30 * u * u)
+      this.spriteScale[i] = this.baseScale[i]! * (0.84 + 0.36 * Math.exp(-age * 1.4)) * (1 - 0.30 * u * u)
     }
 
     // Dynamic multi-frequency cryo-volcanic outgassing pulses create living spray waves
@@ -249,12 +250,12 @@ export class EmittedTail {
 
       // Multi-stranded filamentary spray: narrow braided ion streams + sweeping curved dust fan.
       const strand = phase + Math.floor(grain * 6) * 2.399963
-      const ribbon = isIon ? 0.14 : spark > 0 ? 0.54 : 0.36
+      const ribbon = isIon ? 0.13 : spark > 0 ? 0.56 : 0.38
       const side1 = this.ejection[k + 1]! + ribbon * Math.cos(strand)
       const side2 = this.ejection[k + 2]! + ribbon * Math.sin(strand)
-      // Gentle differential radiation-pressure curve separates warm dust gracefully from the ion spine.
-      const curveBias = isIon ? 0.03 : 0.18
-      const force1 = 0.13 * Math.cos(strand + 0.7) + curveBias * (grain - 0.32)
+      // Differential radiation-pressure curve separates warm golden-orange dust from the electric cyan ion spine.
+      const curveBias = isIon ? 0.02 : 0.19
+      const force1 = 0.13 * Math.cos(strand + 0.7) + curveBias * (grain - 0.30)
       const force2 = 0.13 * Math.sin(strand + 0.7)
 
       this.birthTime[i] = departure
