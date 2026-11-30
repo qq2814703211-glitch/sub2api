@@ -278,8 +278,12 @@ func TestChannelMonitorV2EmptyRestrictedScopeReturnsEmptyMatrixForEveryGrouping(
 
 func TestChannelMonitorV2ErrorAggregationCountsFinalUserErrorsOnly(t *testing.T) {
 	query := strings.ToLower(channelMonitorV2ErrorAggregationSQL)
-	require.Contains(t, query, "not current_error.is_count_tokens")
-	require.Contains(t, query, "error_type = 'cyber_policy'")
+	// Both UNION ALL branches filter count-token probes and non-user errors, so
+	// the assertion is on the per-branch form rather than a single predicate.
+	require.Equal(t, 2, strings.Count(query, "not candidate_error.is_count_tokens"),
+		"both dedup branches must exclude count-token probes")
+	require.Equal(t, 2, strings.Count(query, "candidate_error.error_type = 'cyber_policy'"),
+		"both dedup branches must keep cyber_policy rows")
 	require.Contains(t, query, "distinct on")
 	require.Contains(t, query, "candidate_ids")
 	require.Contains(t, query, "where bucket_start >= $1 and bucket_start < $2")
@@ -287,7 +291,21 @@ func TestChannelMonitorV2ErrorAggregationCountsFinalUserErrorsOnly(t *testing.T)
 	require.Contains(t, query, "jsonb_array_length(current_error.upstream_errors) > 0")
 	// request_id dedup must be time-bounded (no full-history scan).
 	require.Contains(t, query, "interval '90 minutes'")
-	require.Contains(t, query, "current_error.created_at >= $1 - interval '90 minutes'")
+	require.Contains(t, query, "candidate_error.created_at >= $1 - interval '90 minutes'")
+}
+
+// `request_id IN (SELECT ...)` nested in an OR cannot become a semi-join, so
+// PostgreSQL keeps it as a SubPlan filter that hashes the candidate list only
+// while it fits in work_mem; past that threshold the 7.5 day recompute window
+// degraded to a linear scan (cost 8.6e9, 47 minutes, 36GB temp files) at the
+// 32MB default. The candidate lookup must stay a join.
+func TestChannelMonitorV2ErrorAggregationJoinsCandidatesWithoutSubPlan(t *testing.T) {
+	query := strings.ToLower(channelMonitorV2ErrorAggregationSQL)
+	require.NotContains(t, query, "request_id in (select",
+		"an IN-subquery inside OR degrades to a work_mem-sensitive SubPlan; join instead")
+	require.Contains(t, query, "join ops_error_logs candidate_error on candidate_error.request_id = candidate.request_id")
+	require.Contains(t, query, "union all",
+		"the two disjoint request_id branches must be split so each stays a join")
 }
 
 func TestChannelMonitorV2ErrorAggregationResolvesCompositePlatform(t *testing.T) {

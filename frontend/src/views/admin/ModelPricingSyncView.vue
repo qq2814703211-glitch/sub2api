@@ -301,7 +301,10 @@
                     {{ t('admin.modelPricingSync.pricingSource.longContextBadge') }}
                   </span>
 
-                  <template v-if="row.persistedModel && config.revision !== undefined">
+                  <div
+                    v-if="row.persistedModel && config.revision !== undefined"
+                    class="inline-flex shrink-0 items-center gap-3"
+                  >
                     <button
                       type="button"
                       class="btn btn-secondary btn-sm"
@@ -323,7 +326,7 @@
                     >
                       <Icon name="trash" size="sm" />
                     </button>
-                  </template>
+                  </div>
                   <button
                     v-else
                     type="button"
