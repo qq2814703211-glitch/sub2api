@@ -1305,6 +1305,140 @@ describe('Pricing V2 contract', () => {
     wrapper.unmount()
   })
 
+  it('treats the platform filter as a hard constraint for free-typed models', async () => {
+    const qwenQuote = {
+      model: 'qwen3.6-plus', provider: 'alibaba', currency: 'CNY', billing_mode: 'token',
+      rates: { input_cost_per_token: 2e-6, output_cost_per_token: 12e-6 },
+      source_url: 'https://help.aliyun.com/zh/model-studio/model-pricing.md', evidence: 'sha256:qwen', verified_at: '2026-11-30T00:00:00Z'
+    }
+    const kimiQuote = {
+      model: 'kimi-k2.5', provider: 'moonshotai', currency: 'CNY', billing_mode: 'token',
+      rates: { input_cost_per_token: 4e-6, output_cost_per_token: 16e-6 },
+      source_url: 'https://platform.moonshot.cn/docs/pricing', evidence: 'sha256:kimi', verified_at: '2026-11-30T00:00:00Z'
+    }
+    getStatus.mockResolvedValue({ enabled: true, pricing_v2: { active_revision: 'r1', models: {
+      'qwen3.6-plus': { mode: 'auto', auto: qwenQuote, effective: qwenQuote },
+      'kimi-k2.5': { mode: 'auto', auto: kimiQuote, effective: kimiQuote }
+    } } })
+    const wrapper = await mountReady({
+      ...defaultConfig({
+        'qwen3.6-plus': { input: 2, output: 12, cache_read: 0.2 },
+        'kimi-k2.5': { input: 4, output: 16, cache_read: 0.4 }
+      }),
+      revision: 'r1',
+      active_revision: 'r1'
+    })
+
+    await wrapper.get(byId('pricing-platform-filter')).setValue('qwen')
+    await wrapper.get(byId('pricing-inspect-model')).setValue('kimi-k2.5')
+
+    // 筛选 Qwen 时手输 Kimi 模型：选不上、不出报价、编辑按钮禁用，并给出明确提示。
+    expect(wrapper.find(byId('pricing-quote-auto')).exists()).toBe(false)
+    expect(wrapper.get(byId('pricing-model-outside-platform')).text()).toContain('不属于当前平台')
+    const edit = wrapper.get<HTMLButtonElement>(byId('pricing-edit-selected'))
+    expect(edit.element.disabled).toBe(true)
+    // 即便事件被直接派发，也不能展开被筛掉的其它平台行，更不能据此新建行。
+    await edit.trigger('click')
+    expect(wrapper.findAll('[data-testid^="pricing-row-"][data-expanded="true"]')).toHaveLength(0)
+    expect(wrapper.findAll<HTMLInputElement>('input[data-testid^="pricing-row-model-"]').map((input) => input.element.value))
+      .toEqual(['qwen3.6-plus'])
+
+    // 切回「全部平台」：同一模型恢复可查看、可编辑，展开的是它自己的可见行。
+    await wrapper.get(byId('pricing-platform-filter')).setValue('')
+    expect(wrapper.get<HTMLInputElement>(byId('pricing-inspect-model')).element.value).toBe('kimi-k2.5')
+    expect(wrapper.get(byId('pricing-quote-auto')).text()).toContain('4 CNY / 百万 tokens')
+    expect(wrapper.get<HTMLButtonElement>(byId('pricing-edit-selected')).element.disabled).toBe(false)
+    await wrapper.get(byId('pricing-edit-selected')).trigger('click')
+    const expanded = wrapper.findAll('[data-testid^="pricing-row-"][data-expanded="true"]')
+    expect(expanded).toHaveLength(1)
+    expect(expanded[0].get<HTMLInputElement>('input[data-testid^="pricing-row-model-"]').element.value).toBe('kimi-k2.5')
+
+    // 反向切换：回到 Qwen 时清掉不属于新平台的输入，人工价表只留 Qwen 行。
+    await wrapper.get(byId('pricing-platform-filter')).setValue('qwen')
+    expect(wrapper.get<HTMLInputElement>(byId('pricing-inspect-model')).element.value).toBe('')
+    expect(wrapper.find(byId('pricing-model-outside-platform')).exists()).toBe(false)
+    expect(wrapper.findAll<HTMLInputElement>('input[data-testid^="pricing-row-model-"]').map((input) => input.element.value))
+      .toEqual(['qwen3.6-plus'])
+    wrapper.unmount()
+  })
+
+  it('recovers the platform filter and model input after a refresh drops the last model of that platform', async () => {
+    const qwenQuote = {
+      model: 'qwen3.6-plus', provider: 'alibaba', currency: 'CNY', billing_mode: 'token',
+      rates: { input_cost_per_token: 2e-6, output_cost_per_token: 12e-6 },
+      source_url: 'https://help.aliyun.com/zh/model-studio/model-pricing.md', evidence: 'sha256:qwen', verified_at: '2026-11-30T00:00:00Z'
+    }
+    const kimiQuote = {
+      model: 'kimi-k2.5', provider: 'moonshotai', currency: 'CNY', billing_mode: 'token',
+      rates: { input_cost_per_token: 4e-6, output_cost_per_token: 16e-6 },
+      source_url: 'https://platform.moonshot.cn/docs/pricing', evidence: 'sha256:kimi', verified_at: '2026-11-30T00:00:00Z'
+    }
+    getStatus.mockResolvedValue({ enabled: true, pricing_v2: { active_revision: 'r1', models: {
+      'qwen3.6-plus': { mode: 'auto', auto: qwenQuote, effective: qwenQuote },
+      'kimi-k2.5': { mode: 'auto', auto: kimiQuote, effective: kimiQuote }
+    } } })
+    const wrapper = await mountReady({
+      ...defaultConfig({
+        'qwen3.6-plus': { input: 2, output: 12, cache_read: 0.2 },
+        'kimi-k2.5': { input: 4, output: 16, cache_read: 0.4 }
+      }),
+      revision: 'r1',
+      active_revision: 'r1'
+    })
+
+    const select = wrapper.get<HTMLSelectElement>(byId('pricing-platform-filter'))
+    await select.setValue('qwen')
+    await wrapper.get(byId('pricing-inspect-model')).setValue('qwen3.6-plus')
+    expect(wrapper.findAll('input[data-testid^="pricing-row-model-"]')).toHaveLength(1)
+
+    // 刷新后新修订只剩 Kimi：Qwen 平台整体消失。
+    getCnyOfficialConfig.mockResolvedValue({
+      ...defaultConfig({ 'kimi-k2.5': { input: 4, output: 16, cache_read: 0.4 } }),
+      revision: 'r2',
+      active_revision: 'r2'
+    })
+    getStatus.mockResolvedValue({ enabled: true, pricing_v2: { active_revision: 'r2', models: {
+      'kimi-k2.5': { mode: 'auto', auto: kimiQuote, effective: kimiQuote }
+    } } })
+    await wrapper.get(`${byId('pricing-revisions')} button`).trigger('click')
+    await flushPromises()
+
+    // 筛选值、输入框和可见行一起回到真实数据：下拉不停在 selectedIndex=-1。
+    expect(Array.from(select.element.options).map((option) => option.text)).toEqual(['全部平台', 'Kimi'])
+    expect(select.element.selectedIndex).toBe(0)
+    expect(select.element.value).toBe('')
+    expect(wrapper.get<HTMLInputElement>(byId('pricing-inspect-model')).element.value).toBe('')
+    expect(wrapper.findAll<HTMLInputElement>('input[data-testid^="pricing-row-model-"]').map((input) => input.element.value))
+      .toEqual(['kimi-k2.5'])
+    expect(wrapper.find(byId('pricing-model-outside-platform')).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps a free-typed model under all platforms across a status refresh', async () => {
+    const kimiQuote = {
+      model: 'kimi-k2.5', provider: 'moonshotai', currency: 'CNY', billing_mode: 'token',
+      rates: { input_cost_per_token: 4e-6, output_cost_per_token: 16e-6 },
+      source_url: 'https://platform.moonshot.cn/docs/pricing', evidence: 'sha256:kimi', verified_at: '2026-11-30T00:00:00Z'
+    }
+    getStatus.mockResolvedValue({ enabled: true, pricing_v2: { active_revision: 'r1', models: {
+      'kimi-k2.5': { mode: 'auto', auto: kimiQuote, effective: kimiQuote }
+    } } })
+    const wrapper = await mountReady({
+      ...defaultConfig({ 'kimi-k2.5': { input: 4, output: 16, cache_read: 0.4 } }),
+      revision: 'r1',
+      active_revision: 'r1'
+    })
+
+    await wrapper.get(byId('pricing-inspect-model')).setValue('gpt-5')
+    await wrapper.get(`${byId('pricing-revisions')} button`).trigger('click')
+    await flushPromises()
+
+    // 「全部平台」下的自由输入是新增人工价的正常入口，刷新不得清空。
+    expect(wrapper.get<HTMLInputElement>(byId('pricing-inspect-model')).element.value).toBe('gpt-5')
+    expect(wrapper.get<HTMLButtonElement>(byId('pricing-edit-selected')).element.disabled).toBe(false)
+    wrapper.unmount()
+  })
+
   it('shows a dated original-currency quote with its absolute window conditions', async () => {
     const quote = {
       model, provider: 'fixture vendor', currency: 'CNY', billing_mode: 'token',

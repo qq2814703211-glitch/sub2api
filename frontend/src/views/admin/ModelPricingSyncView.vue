@@ -167,15 +167,18 @@
               </label>
               <label class="block min-w-0 grow sm:max-w-sm">
                 <span class="input-label">{{ text('inspectModel') }}</span>
-                <input v-model.trim="inspectedModel" list="pricing-v2-models" :placeholder="filteredInspectModels[0]" class="input w-full font-mono text-sm" data-testid="pricing-inspect-model" />
+                <input v-model.trim="inspectedModel" list="pricing-v2-models" :placeholder="filteredInspectModels[0]" class="input w-full font-mono text-sm" :aria-invalid="modelOutsidePlatform" data-testid="pricing-inspect-model" />
               </label>
               <datalist id="pricing-v2-models">
                 <option v-for="model in filteredInspectModels" :key="model" :value="model" />
               </datalist>
-              <button type="button" class="btn btn-secondary btn-sm" :disabled="saving || !selectedModel || selectedStatus?.external" @click="editSelectedModel">
+              <button type="button" class="btn btn-secondary btn-sm" :disabled="saving || !selectedModel || selectedStatus?.external" data-testid="pricing-edit-selected" @click="editSelectedModel">
                 {{ text('editSelected') }}
               </button>
             </div>
+            <p v-if="modelOutsidePlatform" class="mt-2 break-words text-xs text-amber-700 dark:text-amber-300" role="status" data-testid="pricing-model-outside-platform">
+              {{ text('modelOutsidePlatform') }}
+            </p>
             <div v-if="platformFilter" class="mt-2 flex flex-wrap items-center gap-1.5" data-testid="pricing-platform-models">
               <button
                 v-for="model in filteredInspectModels"
@@ -186,7 +189,7 @@
                   ? 'bg-primary-100 text-primary-800 dark:bg-primary-900/40 dark:text-primary-200'
                   : 'bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-dark-700 dark:text-gray-200 dark:hover:bg-dark-600'"
                 :data-testid="`pricing-platform-model-${model}`"
-                @click="inspectedModel = model"
+                @click="selectInspectModel(model)"
               >
                 {{ model }}
               </button>
@@ -1365,6 +1368,7 @@ const inspectModels = computed(() => [...new Set([
 /**
  * 平台筛选：选项只包含当前数据里真正出现的平台（自动行看报价 owner，人工行
  * 看白名单清单），选一个平台后模型下拉、模型芯片和人工价表一起收窄。
+ * 筛选是硬约束：不属于当前平台的模型不会被选中，也不能进入编辑器。
  */
 const platformFilter = ref('')
 const platformOptions = computed(() => [
@@ -1383,13 +1387,46 @@ const visibleOverrideRows = computed(() => {
     return platformForPricingModel(row.model.trim(), pricingStatus.value?.models) === platformFilter.value
   })
 })
+/** 当前筛选平台是否认领这个模型；「全部平台」不限制。 */
+function modelMatchesPlatformFilter(model: string): boolean {
+  if (!platformFilter.value) return true
+  return platformForPricingModel(model, pricingStatus.value?.models) === platformFilter.value
+}
+/** 自由输入了非当前平台的模型：保留输入内容，但不选中、不报价、不可编辑。 */
+const modelOutsidePlatform = computed(() => {
+  const current = inspectedModel.value.trim()
+  return Boolean(current && platformFilter.value && !modelMatchesPlatformFilter(current))
+})
+/** 芯片点击与「编辑手动覆盖」共用同一道平台校验，避免从其它入口绕过筛选。 */
+function selectInspectModel(model: string) {
+  if (!modelMatchesPlatformFilter(model)) return
+  inspectedModel.value = model
+}
 function onPlatformChange() {
   const current = inspectedModel.value.trim()
-  if (current && platformFilter.value && platformForPricingModel(current, pricingStatus.value?.models) !== platformFilter.value) {
+  if (current && !modelMatchesPlatformFilter(current)) inspectedModel.value = ''
+}
+/**
+ * 一次完整的数据刷新（配置或状态）之后校正筛选：平台整体消失时必须回到「全部平台」，
+ * 否则原生 select 会停在 selectedIndex=-1。此时输入框若仍指向该已消失平台的型号，
+ * 一并清空，避免停留在已消失的型号上；「全部平台」下的自由输入不受此影响。
+ */
+function reconcileInspectSelection() {
+  const platforms = pricingPlatformIds(inspectModels.value, pricingStatus.value?.models)
+  const removedPlatform = platformFilter.value && !platforms.includes(platformFilter.value) ? platformFilter.value : ''
+  if (!removedPlatform) return
+  platformFilter.value = ''
+  const current = inspectedModel.value.trim()
+  if (!current) return
+  const platform = platformForPricingModel(current, pricingStatus.value?.models)
+  if (platform === removedPlatform || (!platform && !inspectModels.value.includes(current))) {
     inspectedModel.value = ''
   }
 }
-const selectedModel = computed(() => inspectedModel.value || filteredInspectModels.value[0] || '')
+const selectedModel = computed(() => {
+  if (inspectedModel.value) return modelOutsidePlatform.value ? '' : inspectedModel.value
+  return filteredInspectModels.value[0] || ''
+})
 const selectedStatus = computed(() => {
   const models = pricingStatus.value?.models
   return models && Object.prototype.hasOwnProperty.call(models, selectedModel.value) ? models[selectedModel.value] : undefined
@@ -1420,6 +1457,8 @@ const quotePanels = computed(() => {
 
 function editSelectedModel() {
   if (saving.value || !selectedModel.value || selectedStatus.value?.external) return
+  // 平台筛选是硬约束：不属于当前平台的模型既不能编辑，也不能据此新建人工价行。
+  if (!modelMatchesPlatformFilter(selectedModel.value)) return
   const row = overrideRows.value.find((item) => item.model === selectedModel.value)
   if (row) {
     row.expanded = true
@@ -1441,6 +1480,7 @@ async function loadStatus() {
     if (request !== statusRequest) return
     status.value = next
     statusError.value = ''
+    reconcileInspectSelection()
   } catch (err) {
     if (request !== statusRequest) return
     statusError.value = extractApiErrorMessage(err, t('admin.modelPricingSync.statusLoadFailed'))

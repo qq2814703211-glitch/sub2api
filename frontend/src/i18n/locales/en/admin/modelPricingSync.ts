@@ -66,6 +66,7 @@ export default {
       excludeHolidays: 'Excludes Chinese public holidays',
       inspectModel: 'Inspect model prices (exact model name)', editSelected: 'Edit manual override',
       platformFilter: 'Filter by platform', allPlatforms: 'All platforms', platformEmpty: 'No models on this platform',
+      modelOutsidePlatform: 'This model is not on the selected platform and cannot be selected or edited.',
       missingReason: 'Quote diagnostics', noVerifiedQuote: 'No verified automatic quote for this model; the service supplied no further reason.',
       unknownRate: 'Unknown or not applicable', unsetRate: 'Not configured', manualPinned: 'Keep manual override',
       autoRestore: 'Restore automatically when a trusted price returns', autoRestoreHint: 'Removes the override only after validation of a newly verified quote for the same model.',

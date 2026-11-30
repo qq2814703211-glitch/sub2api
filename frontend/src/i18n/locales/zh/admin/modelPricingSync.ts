@@ -66,6 +66,7 @@ export default {
       excludeHolidays: '不含中国法定节假日',
       inspectModel: '查看模型价格（完整模型名）', editSelected: '编辑手动覆盖',
       platformFilter: '按平台筛选', allPlatforms: '全部平台', platformEmpty: '该平台暂无模型',
+      modelOutsidePlatform: '该模型不属于当前平台，不能选中或编辑。',
       missingReason: '报价诊断', noVerifiedQuote: '没有该模型的可信自动报价；服务未返回更具体的原因。',
       unknownRate: '未知或不适用', unsetRate: '未配置', manualPinned: '保留手动覆盖',
       autoRestore: '可信价恢复后自动撤销', autoRestoreHint: '只有新核实的同模型报价通过校验后才撤销。',
