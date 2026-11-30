@@ -18,10 +18,15 @@ export const PROVIDER_KIMI: Provider = 'kimi'
 export const PROVIDER_ZHIPU: Provider = 'zhipu'
 export const PROVIDER_DEEPSEEK: Provider = 'deepseek'
 export const PROVIDER_MINIMAX: Provider = 'minimax'
+export const PROVIDER_QWEN: Provider = 'qwen'
 export const PROVIDER_OPENCODE_GO: Provider = 'opencode_go'
 
 export const DEFAULT_GROK_ENDPOINT = 'https://api.x.ai'
 export const DEFAULT_GROK_MODEL = 'grok-4.5'
+
+/** Qwen（DashScope）OpenAI 兼容协议端点与示例模型。 */
+export const DEFAULT_QWEN_ENDPOINT = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+export const DEFAULT_QWEN_MODEL = 'qwen-plus'
 
 /** 国产 provider 的官方 endpoint（探活模式预填；配额模式可留空）。 */
 export const DEFAULT_KIMI_ENDPOINT = 'https://api.moonshot.cn'
@@ -47,6 +52,7 @@ export const PROVIDERS: readonly Provider[] = [
   PROVIDER_ZHIPU,
   PROVIDER_DEEPSEEK,
   PROVIDER_MINIMAX,
+  PROVIDER_QWEN,
   PROVIDER_OPENCODE_GO,
 ]
 

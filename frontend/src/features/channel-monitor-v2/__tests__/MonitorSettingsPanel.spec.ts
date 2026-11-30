@@ -153,4 +153,21 @@ describe('MonitorSettingsPanel platform configuration', () => {
     expect(button(wrapper, 'addPlatform')).toBeUndefined()
     wrapper.unmount()
   })
+
+  it('offers Qwen, labels it Qwen and saves it as platform qwen', async () => {
+    const wrapper = await panel()
+    expect(wrapper.findComponent(Select).props('options')).toContainEqual(
+      expect.objectContaining({ value: 'qwen', label: 'Qwen' })
+    )
+
+    await add(wrapper, 'qwen')
+    await button(wrapper, 'save').trigger('click')
+    await flushPromises()
+
+    expect(mocks.updateConfig.mock.calls[0][0].platforms).toContainEqual({
+      platform: 'qwen', enabled: true, models: [],
+    })
+    expect(wrapper.text()).toContain('Qwen')
+    wrapper.unmount()
+  })
 })

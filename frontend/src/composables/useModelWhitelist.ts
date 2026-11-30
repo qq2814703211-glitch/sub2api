@@ -150,15 +150,26 @@ const zhipuModels = [
   'cogview-3', 'cogvideo'
 ]
 
-// 阿里 通义千问
+// 阿里 通义千问（models.dev alibaba-cn 目录，DashScope 当前在售型号）
 const qwenModels = [
-  'qwen-turbo', 'qwen-plus', 'qwen-max', 'qwen-max-longcontext', 'qwen-long',
-  'qwen2-72b-instruct', 'qwen2-57b-a14b-instruct', 'qwen2-7b-instruct',
-  'qwen2.5-72b-instruct', 'qwen2.5-32b-instruct', 'qwen2.5-14b-instruct',
-  'qwen2.5-7b-instruct', 'qwen2.5-3b-instruct', 'qwen2.5-1.5b-instruct',
-  'qwen2.5-coder-32b-instruct', 'qwen2.5-coder-14b-instruct', 'qwen2.5-coder-7b-instruct',
-  'qwen3-235b-a22b',
-  'qwq-32b', 'qwq-32b-preview'
+  // Qwen3.8 / 3.7 / 3.6 / 3.5 系列
+  'qwen3.8-max', 'qwen3.8-flash', 'qwen3.8-max-preview', 'qwen3.8-omni-flash',
+  'qwen3.7-max', 'qwen3.7-plus', 'qwen3.7-flash',
+  'qwen3.6-plus', 'qwen3.6-flash', 'qwen3.6-max-preview',
+  'qwen3.5-plus', 'qwen3.5-flash', 'qwen3.5-397b-a17b',
+  // Qwen3 系列
+  'qwen3-max', 'qwen3-max-2026-01-23', 'qwen3-235b-a22b', 'qwen3-32b', 'qwen3-14b', 'qwen3-8b',
+  'qwen3-next-80b-a3b-instruct', 'qwen3-next-80b-a3b-thinking',
+  'qwen3-coder-plus', 'qwen3-coder-flash', 'qwen3-coder-next',
+  'qwen3-coder-480b-a35b-instruct', 'qwen3-coder-30b-a3b-instruct',
+  'qwen3-vl-plus', 'qwen3-vl-235b-a22b', 'qwen3-vl-30b-a3b',
+  'qwen3-omni-flash', 'qwen3-asr-flash',
+  // 经典机型
+  'qwen-max', 'qwen-plus', 'qwen-turbo', 'qwen-flash', 'qwen-long',
+  'qwen-vl-max', 'qwen-vl-plus', 'qwen-vl-ocr',
+  'qwen-mt-plus', 'qwen-mt-turbo', 'qwen-omni-turbo',
+  // QVQ / QwQ 推理
+  'qvq-max', 'qwq-plus'
 ]
 
 // DeepSeek
@@ -570,6 +581,9 @@ export function getPresetMappingsByPlatform(platform: string) {
   if (platform === 'grok' || platform === 'xai') return grokPresetMappings
   if (platform === 'antigravity') return antigravityPresetMappings
   if (platform === 'bedrock') return bedrockPresetMappings
+  // Qwen 账号直连 DashScope，模型 ID 即上游原生 ID，没有经过本站改名的别名需要预置；
+  // 空映射可以避免把 Claude 模型名硬套到通义千问账号上。
+  if (platform === 'qwen') return [] as typeof anthropicPresetMappings
   return anthropicPresetMappings
 }
 

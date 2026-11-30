@@ -321,4 +321,23 @@ describe('useModelWhitelist', () => {
       modelMappings: [{ from: 'gpt-latest', to: 'gpt-5.4' }]
     })
   })
+
+  it('Qwen 白名单使用 DashScope 当前在售型号', () => {
+    const models = getModelsByPlatform('qwen')
+    for (const model of [
+      'qwen3-max', 'qwen3.6-plus', 'qwen3.7-plus', 'qwen3.7-max',
+      'qwen3.8-flash', 'qwen3.8-max', 'qwen-flash', 'qwen-long', 'qvq-max'
+    ]) {
+      expect(models).toContain(model)
+    }
+    // 旧代机型不在当前 DashScope 目录中，不再作为预设白名单出现。
+    expect(models).not.toContain('qwen2.5-7b-instruct')
+    expect(models).not.toContain('qwen2-72b-instruct')
+    expect(models).not.toContain('qwen-max-longcontext')
+  })
+
+  it('Qwen 不继承 Anthropic 预设映射', () => {
+    expect(getPresetMappingsByPlatform('qwen')).toEqual([])
+    expect(getPresetMappingsByPlatform('anthropic').length).toBeGreaterThan(0)
+  })
 })

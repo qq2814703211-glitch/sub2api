@@ -432,6 +432,7 @@ function platformLabel(value: string) {
       zhipu: 'Zhipu GLM',
       deepseek: 'DeepSeek',
       minimax: 'MiniMax',
+      qwen: 'Qwen',
       composite: 'Composite',
     } as Record<string, string>
   )[value] || value
