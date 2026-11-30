@@ -410,9 +410,9 @@ const activeShot = 3;
         // 有比例的网格项默认不拉伸；宽高都拉满网格，与同行的场景卡片等高，单独一张时仍按比例定高。
         place-self: stretch;
         overflow: hidden;
-        border: 1px solid color-mix(in srgb, var(--el-text-color-primary) 10%, transparent);
-        border-radius: 18px;
-        background: color-mix(in srgb, var(--el-bg-color-overlay) 55%, transparent);
+        border: 1px solid var(--studio-border, color-mix(in srgb, var(--el-text-color-primary) 12%, transparent));
+        border-radius: calc(var(--ui-radius) * 1.5);
+        background: var(--studio-surface, color-mix(in srgb, var(--el-bg-color-overlay) 72%, transparent));
         color: var(--el-text-color-regular);
         font: inherit;
         cursor: pointer;

@@ -195,7 +195,7 @@ const CURATED_MARKET_PLUGINS: MarketPluginItem[] = [
     supplier: "内置",
     desc: "3D 白模片场预演，含建筑/自然/载具/道具白模库、多机位运镜、角色动画与 AI 搭景。",
     fileName: "trumanMap.esm.js",
-    tags: [{ text: "3D预演", color: "#409eff" }],
+    tags: [{ text: "3D预演", color: "#ff6708" }],
   },
   {
     id: 1002,
@@ -207,7 +207,7 @@ const CURATED_MARKET_PLUGINS: MarketPluginItem[] = [
     supplier: "内置",
     desc: "视频镜头切分、关键帧抽取与 AI 拉片报告生成。",
     fileName: "frameAnalysisNode.esm.js",
-    tags: [{ text: "拉片", color: "#e6a23c" }],
+    tags: [{ text: "拉片", color: "#d97706" }],
   },
   {
     id: 1003,
@@ -219,7 +219,7 @@ const CURATED_MARKET_PLUGINS: MarketPluginItem[] = [
     supplier: "内置",
     desc: "导演 + 编剧 + 审阅多角色协作 Agent 团队，自动产出连贯文字分镜方案。",
     fileName: "storyboardTeam.json",
-    tags: [{ text: "A2A", color: "#a78bfa" }, { text: "多Agent", color: "#409eff" }],
+    tags: [{ text: "A2A", color: "#94a3b8" }, { text: "多Agent", color: "#ff6708" }],
   },
   {
     id: 1004,
@@ -231,7 +231,7 @@ const CURATED_MARKET_PLUGINS: MarketPluginItem[] = [
     supplier: "创意广场",
     desc: "为 AI 助手注入专业电影焦段、景别、推拉摇移跟升降运镜词典与灯光构图规范。",
     fileName: "camera-director-skill.md",
-    tags: [{ text: "运镜", color: "#409eff" }, { text: "提示词", color: "#67c23a" }],
+    tags: [{ text: "运镜", color: "#ff6708" }, { text: "提示词", color: "#10b981" }],
     payload: {
       content: `---\nname: camera-director-skill\nmetadata:\n  displayName: 电影级运镜导演技能\n---\n\n# 电影级运镜导演技能\n\n编写分镜与生图/生视频提示词时，遵循：\n1. 明确焦段（24mm 广角 / 35mm 叙事 / 85mm 特写）与光圈景深。\n2. 明确摄影机运动（推轨 Dolly-in、横摇 Pan、低角度仰拍 Low-angle、手持跟随 Handheld）。\n3. 保持相邻镜头角色服装、主光源方向与色调连续性。\n`,
     },

@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { createI18n } from 'vue-i18n'
 import AppHeader from '../AppHeader.vue'
+import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 
 vi.mock('@/components/common/LocaleSwitcher.vue', () => ({
@@ -71,6 +72,8 @@ function createTestI18n(locale: 'zh' | 'en' = 'zh') {
 async function mountHeaderAt(path: string, locale: 'zh' | 'en' = 'zh') {
   const pinia = createPinia()
   setActivePinia(pinia)
+  const appStore = useAppStore()
+  appStore.cachedPublicSettings = { model_plaza_enabled: true } as never
   const authStore = useAuthStore()
   authStore.user = {
     id: 1,
@@ -136,40 +139,67 @@ function countExactLeafText(root: Element, expected: string): number {
   ).length
 }
 
-describe('AppHeader Creative Plaza brand deduplication', () => {
+describe('AppHeader Creative Plaza top-bar navigation', () => {
   beforeEach(() => {
     localStorage.clear()
   })
 
   it.each(['/creative-plaza', '/image-studio', '/imagegen'])(
-    'renders exactly one Creative Plaza brand in header and hides duplicate nav entry on %s',
+    'keeps the top-bar Creative Plaza button visible with active state on %s',
     async (path) => {
       const { wrapper } = await mountHeaderAt(path, 'zh')
-      const brand = wrapper.find('[data-test="header-creative-brand"]')
-      expect(brand.exists()).toBe(true)
-      expect(brand.classes()).toContain('flex')
-      expect(brand.classes()).not.toContain('hidden')
-      expect(wrapper.find('[data-test="header-creative-entry"]').exists()).toBe(false)
-      expect(countExactLeafText(wrapper.find('header').element, '创意广场')).toBe(1)
+      const entry = wrapper.find('[data-test="header-creative-entry"]')
+      expect(entry.exists()).toBe(true)
+      expect(entry.attributes('href')).toBe('/creative-plaza')
+      expect(entry.attributes('aria-current')).toBe('page')
+      expect(entry.classes()).toContain('text-primary-700')
+      expect(wrapper.find('h1').text().trim()).toBe('创意广场')
       wrapper.unmount()
     },
   )
 
-  it('keeps single English Creative Plaza title when host locale is en', async () => {
+  it('keeps the top-bar Creative Plaza button visible and active when host locale is en', async () => {
     const { wrapper } = await mountHeaderAt('/creative-plaza', 'en')
-    expect(wrapper.find('[data-test="header-creative-brand"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="header-creative-entry"]').exists()).toBe(false)
-    expect(countExactLeafText(wrapper.find('header').element, 'Creative Plaza')).toBe(1)
+    const entry = wrapper.find('[data-test="header-creative-entry"]')
+    expect(entry.exists()).toBe(true)
+    expect(entry.attributes('aria-current')).toBe('page')
+    expect(entry.text()).toContain('Creative Plaza')
+    expect(wrapper.find('h1').text().trim()).toBe('Creative Plaza')
     wrapper.unmount()
   })
 
-  it('keeps the right-side Creative Plaza entry on non-Creative Plaza routes', async () => {
+  it('dispatches sub2api:creative-plaza-home when clicking the active Creative Plaza entry', async () => {
+    const { wrapper } = await mountHeaderAt('/creative-plaza', 'zh')
+    const handler = vi.fn()
+    window.addEventListener('sub2api:creative-plaza-home', handler)
+    try {
+      await wrapper.find('[data-test="header-creative-entry"]').trigger('click')
+      expect(handler).toHaveBeenCalledTimes(1)
+    } finally {
+      window.removeEventListener('sub2api:creative-plaza-home', handler)
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps the top-bar Creative Plaza entry non-active on non-Creative Plaza routes', async () => {
     const { wrapper } = await mountHeaderAt('/dashboard', 'zh')
-    expect(wrapper.find('[data-test="header-creative-brand"]').exists()).toBe(false)
     const entry = wrapper.find('[data-test="header-creative-entry"]')
     expect(entry.exists()).toBe(true)
     expect(entry.attributes('href')).toBe('/creative-plaza')
+    expect(entry.attributes('aria-current')).toBeUndefined()
+    expect(entry.classes()).not.toContain('text-primary-700')
     expect(countExactLeafText(wrapper.find('header').element, '创意广场')).toBe(1)
+    wrapper.unmount()
+  })
+
+  it('highlights Model Plaza entry consistently when on /model-plaza', async () => {
+    const { wrapper } = await mountHeaderAt('/model-plaza', 'zh')
+    const modelEntry = wrapper.find('[data-test="header-model-plaza-entry"]')
+    const creativeEntry = wrapper.find('[data-test="header-creative-entry"]')
+    expect(modelEntry.exists()).toBe(true)
+    expect(modelEntry.attributes('aria-current')).toBe('page')
+    expect(creativeEntry.exists()).toBe(true)
+    expect(creativeEntry.attributes('aria-current')).toBeUndefined()
     wrapper.unmount()
   })
 })

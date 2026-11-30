@@ -32,7 +32,6 @@ import { useWorkspaceStore } from "@/stores/workspace";
 import { currentUser } from "@/stores/multiTenant";
 import loadingPage from "@/components/loadingPage.vue";
 import { useMcpControl } from "@/lib/mcpControl";
-import "element-plus/theme-chalk/dark/css-vars.css";
 
 if (currentUser.value?.role !== "user") useMcpControl();
 const workspaceStore = useWorkspaceStore();

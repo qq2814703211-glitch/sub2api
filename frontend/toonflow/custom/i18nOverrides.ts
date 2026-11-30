@@ -224,6 +224,10 @@ export const STUDIO_I18N_OVERRIDES: Partial<Record<Locale, Record<string, string
     "请先在「设置 → 密钥与模型」校验音频密钥并配置默认模型": "請先在「設定 → 密鑰與模型」校驗音訊密鑰並設定預設模型",
     "当前为纯浏览器本地运行模式，暂不支持桌面端 FFmpeg 音视频转码。": "目前為純瀏覽器本地執行模式，暫不支援桌面端 FFmpeg 音視訊轉碼。",
     "当前为纯浏览器本地运行模式，暂不支持桌面端 ONNX 本地模型推理。": "目前為純瀏覽器本地執行模式，暫不支援桌面端 ONNX 本地模型推理。",
+    日落橙: "日落橙",
+    选择本地工作目录: "選擇本地工作目錄",
+    本地工作区: "本地工作區",
+    "输入描述并点击「生成图片」开始创作": "輸入描述並點擊「生成圖片」開始創作",
   },
   en: {
     创意广场: "Creative Plaza",
@@ -374,6 +378,10 @@ export const STUDIO_I18N_OVERRIDES: Partial<Record<Locale, Record<string, string
     "请先在「设置 → 密钥与模型」校验音频密钥并配置默认模型": "Verify your audio key and configure a default model in Settings → API Keys & Models",
     "当前为纯浏览器本地运行模式，暂不支持桌面端 FFmpeg 音视频转码。": "Running in pure browser-local mode; desktop FFmpeg transcoding is unavailable.",
     "当前为纯浏览器本地运行模式，暂不支持桌面端 ONNX 本地模型推理。": "Running in pure browser-local mode; desktop ONNX local model inference is unavailable.",
+    日落橙: "Sunset Orange",
+    选择本地工作目录: "Choose Local Workspace Folder",
+    本地工作区: "Local Workspace",
+    "输入描述并点击「生成图片」开始创作": "Describe your image and click Generate to start",
   },
   ja: {
     创意广场: "クリエイティブ広場",
@@ -506,6 +514,10 @@ export const STUDIO_I18N_OVERRIDES: Partial<Record<Locale, Record<string, string
     "3D 渲染": "3D レンダー",
     赛博朋克: "サイバーパンク",
     极简: "ミニマル",
+    日落橙: "サンセットオレンジ",
+    选择本地工作目录: "ローカルワークスペースフォルダを選択",
+    本地工作区: "ローカルワークスペース",
+    "输入描述并点击「生成图片」开始创作": "プロンプトを入力して「画像を生成」をクリック",
   },
   ko: {
     创意广场: "크리에이티브 광장",
@@ -605,6 +617,10 @@ export const STUDIO_I18N_OVERRIDES: Partial<Record<Locale, Record<string, string
     "3D 渲染": "3D 렌더링",
     赛博朋克: "사이버펑크",
     极简: "미니멀",
+    日落橙: "선셋 오렌지",
+    选择本地工作目录: "로컬 워크스페이스 폴더 선택",
+    本地工作区: "로컬 워크스페이스",
+    "输入描述并点击「生成图片」开始创作": "프롬프트를 입력하고 '이미지 생성'을 클릭하세요",
   },
   ru: {
     创意广场: "Творческая студия",

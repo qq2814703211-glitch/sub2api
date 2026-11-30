@@ -21,13 +21,18 @@ const emit = defineEmits<{ create: [] }>();
 <style lang="scss" scoped>
 .projectLaunchCard {
   position: relative;
-  border-radius: calc(var(--ui-radius) * 2.5);
-  border-color: var(--el-border-color-lighter);
-  background: color-mix(in srgb, var(--el-bg-color-overlay) 70%, transparent);
-  box-shadow: var(--el-box-shadow-lighter);
+  border-radius: calc(var(--ui-radius) * 1.5);
+  border-color: var(--studio-border, var(--el-border-color-lighter));
+  background: var(--studio-surface, color-mix(in srgb, var(--el-bg-color-overlay) 78%, transparent));
+  box-shadow: none;
+  transition: border-color 0.15s ease;
+
+  &:hover {
+    border-color: color-mix(in srgb, var(--el-color-primary) 55%, var(--studio-border, transparent));
+  }
 
   &:focus-within {
-    border-color: var(--el-color-primary-light-5);
+    border-color: var(--el-color-primary);
   }
 
   .projectLaunch {
@@ -41,7 +46,7 @@ const emit = defineEmits<{ create: [] }>();
     min-height: 240px;
     padding: 20px;
     border: 0;
-    border-radius: calc(var(--ui-radius) * 2.5);
+    border-radius: calc(var(--ui-radius) * 1.5);
     background: transparent;
     color: inherit;
     font: inherit;
@@ -53,10 +58,10 @@ const emit = defineEmits<{ create: [] }>();
     .launchIcon {
       display: grid;
       place-items: center;
-      width: 36px;
-      height: 36px;
-      border-radius: 50%;
-      background: var(--el-color-primary);
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: var(--el-color-primary-dark-2, var(--el-color-primary));
       color: var(--el-color-white);
 
       .isLoading { animation: launchSpin 1.5s linear infinite; }

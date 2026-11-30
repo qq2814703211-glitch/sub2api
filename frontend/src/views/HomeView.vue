@@ -92,6 +92,7 @@
   <div
     v-else
     data-testid="home-particle"
+    :data-home-motion="homeMotionPaused ? 'reduced' : 'active'"
     class="dark relative flex min-h-screen flex-col bg-transparent text-white"
   >
     <!--
@@ -99,7 +100,7 @@
       (set by the shell) so it never swallows a click; every section sits above it
       at `z-10`. Decorative, so it is hidden from assistive tech.
     -->
-    <HomeParticleBackground v-if="particleBackgroundSupported" />
+    <HomeParticleBackground v-if="particleBackgroundSupported" :reduced-motion="homeMotionPaused" />
 
     <!-- Header -->
     <header class="relative z-20 px-6 py-4">
@@ -189,6 +190,15 @@
           &copy; {{ currentYear }} {{ siteName }}. {{ t('home.footer.allRightsReserved') }}
         </p>
         <div class="flex items-center gap-5">
+          <button
+            type="button"
+            data-testid="home-motion-toggle"
+            :aria-pressed="homeMotionPaused"
+            class="text-sm text-gray-500 transition-colors duration-150 hover:text-gray-800 dark:text-dark-400 dark:hover:text-white"
+            @click="toggleHomeMotionPaused"
+          >
+            {{ motionToggleLabel }}
+          </button>
           <a
             v-if="docUrl"
             :href="docUrl"
@@ -226,8 +236,9 @@ import CtaSection from './home/CtaSection.vue'
 import { sanitizeUrl } from '@/utils/url'
 import { HomeParticleBackground } from '@/features/home-particle'
 import { FeatureFlags, isFeatureFlagEnabled } from '@/utils/featureFlags'
+import { homeMotionPaused, toggleHomeMotionPaused } from './home/useHomeMotion'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 
 const authStore = useAuthStore()
 const appStore = useAppStore()
@@ -270,16 +281,19 @@ const userInitial = computed(() => {
 // Current year for footer
 const currentYear = computed(() => new Date().getFullYear())
 
+const motionToggleLabel = computed(() => {
+  const isEn = String(locale?.value || '').toLowerCase().startsWith('en')
+  if (homeMotionPaused.value) return isEn ? 'Resume motion' : '开启动效'
+  return isEn ? 'Pause motion' : '暂停动效'
+})
+
 /**
- * The particle shell subscribes to `MediaQueryList.addEventListener` on mount,
- * which jsdom's partial `matchMedia` double does not implement. Probe for it
- * here rather than assume: without the capability we simply skip the canvas,
- * since it is decoration and the page reads fine without it.
+ * Guard against non-browser / minimal test environments without rAF.
+ * Real browsers (including ones without `MediaQueryList.addEventListener`)
+ * mount the canvas directly; WebGL absence degrades gracefully inside the shell.
  */
 const particleBackgroundSupported = computed(() => {
-  if (typeof window.matchMedia !== 'function') return false
-  const query = window.matchMedia('(prefers-reduced-motion: reduce)')
-  return typeof query?.addEventListener === 'function'
+  return typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
 })
 
 // Initialize theme

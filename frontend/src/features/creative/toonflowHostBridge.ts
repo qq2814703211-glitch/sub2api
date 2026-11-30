@@ -61,6 +61,8 @@ export interface Sub2ApiToonflowContext {
   origin: string
   locale: 'zh-CN' | 'en'
   theme: 'dark' | 'light'
+  surface?: 'cosmos' | 'dark' | 'light'
+  accentColor?: string
   siteName?: string
   siteLogo?: string
   user: Sub2ApiToonflowUserInfo | null

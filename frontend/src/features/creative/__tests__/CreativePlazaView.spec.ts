@@ -225,19 +225,46 @@ describe('CreativePlazaView', () => {
   it('tracks both .dark class and data-universe-theme cosmos surface for host theme sync', async () => {
     document.documentElement.setAttribute('data-universe-theme', 'cosmos')
     const { wrapper } = await mountAt('/creative-plaza')
-    expect(JSON.parse(localStorage.getItem(TOONFLOW_BRIDGE_STORAGE_KEY) || '{}').theme).toBe('dark')
+    const cosmosCtx = JSON.parse(localStorage.getItem(TOONFLOW_BRIDGE_STORAGE_KEY) || '{}')
+    expect(cosmosCtx.theme).toBe('dark')
+    expect(cosmosCtx.surface).toBe('cosmos')
+    expect(cosmosCtx.accentColor).toBe('#ff6708')
+    expect(wrapper.find('[data-test="studio-iframe-container"]').classes()).toContain('bg-transparent')
 
     document.documentElement.removeAttribute('data-universe-theme')
     await flushPromises()
-    expect(JSON.parse(localStorage.getItem(TOONFLOW_BRIDGE_STORAGE_KEY) || '{}').theme).toBe('light')
+    const lightCtx = JSON.parse(localStorage.getItem(TOONFLOW_BRIDGE_STORAGE_KEY) || '{}')
+    expect(lightCtx.theme).toBe('light')
+    expect(lightCtx.surface).toBe('light')
 
     document.documentElement.classList.add('dark')
     await flushPromises()
-    expect(JSON.parse(localStorage.getItem(TOONFLOW_BRIDGE_STORAGE_KEY) || '{}').theme).toBe('dark')
+    const darkCtx = JSON.parse(localStorage.getItem(TOONFLOW_BRIDGE_STORAGE_KEY) || '{}')
+    expect(darkCtx.theme).toBe('dark')
+    expect(darkCtx.surface).toBe('dark')
 
     document.documentElement.classList.remove('dark')
     await flushPromises()
     expect(JSON.parse(localStorage.getItem(TOONFLOW_BRIDGE_STORAGE_KEY) || '{}').theme).toBe('light')
+    wrapper.unmount()
+  })
+
+  it('posts navigate #/home to the studio iframe on sub2api:creative-plaza-home event', async () => {
+    const { wrapper } = await mountAt('/creative-plaza')
+    const postMessage = vi.fn()
+    const iframeEl = wrapper.find('[data-test="studio-iframe"]').element as HTMLIFrameElement
+    Object.defineProperty(iframeEl, 'contentWindow', {
+      configurable: true,
+      value: { postMessage },
+    })
+
+    window.dispatchEvent(new CustomEvent('sub2api:creative-plaza-home'))
+    await flushPromises()
+
+    expect(postMessage).toHaveBeenCalledWith(
+      { source: 'sub2api-host', type: 'navigate', payload: '#/home' },
+      window.location.origin,
+    )
     wrapper.unmount()
   })
 

@@ -11,29 +11,7 @@
           <Icon name="menu" size="md" />
         </button>
 
-        <div
-          v-if="isCreativePlaza"
-          class="flex min-w-0 items-center gap-2 sm:gap-2.5"
-          data-test="header-creative-brand"
-        >
-          <img
-            v-if="creativeBrandLogo"
-            :src="creativeBrandLogo"
-            :alt="pageTitle"
-            class="h-[30px] w-[30px] shrink-0 rounded-lg object-contain"
-          />
-          <span
-            v-else
-            class="grid h-[30px] w-[30px] shrink-0 place-items-center rounded-lg bg-primary-500/15 text-primary-600 dark:bg-primary-400/15 dark:text-primary-400"
-            aria-hidden="true"
-          >
-            <Icon name="sparkles" size="sm" />
-          </span>
-          <h1 class="truncate text-base font-semibold tracking-tight text-gray-900 dark:text-white sm:text-lg">
-            {{ pageTitle }}
-          </h1>
-        </div>
-        <div v-else class="hidden lg:block">
+        <div class="hidden lg:block">
           <h1 class="text-lg font-semibold text-gray-900 dark:text-white">
             {{ pageTitle }}
           </h1>
@@ -66,20 +44,34 @@
           :to="{ path: '/model-plaza', query: { embedded: '1' } }"
           :title="t('nav.modelPlaza')"
           :aria-label="t('nav.modelPlaza')"
-          class="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium text-gray-600 transition-colors hover:bg-gray-100 hover:text-gray-900 dark:text-dark-400 dark:hover:bg-dark-800 dark:hover:text-white"
+          :aria-current="isModelPlaza ? 'page' : undefined"
+          data-test="header-model-plaza-entry"
+          :class="[
+            'flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors',
+            isModelPlaza
+              ? 'bg-primary-50 text-primary-700 dark:bg-primary-950/40 dark:text-primary-400'
+              : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-dark-400 dark:hover:bg-dark-800 dark:hover:text-white'
+          ]"
         >
           <Icon name="grid" size="sm" />
           <span class="hidden sm:inline">{{ t('nav.modelPlaza') }}</span>
         </router-link>
 
-        <!-- Creative Plaza Entry (icon only below sm; hidden on Creative Plaza itself) -->
+        <!-- Creative Plaza Entry (icon only below sm; stays visible with active state on Creative Plaza) -->
         <router-link
-          v-if="user && !isCreativePlaza"
+          v-if="user"
           to="/creative-plaza"
           :title="t('nav.creativePlaza')"
           :aria-label="t('nav.creativePlaza')"
+          :aria-current="isCreativePlaza ? 'page' : undefined"
           data-test="header-creative-entry"
-          class="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium text-gray-600 transition-colors hover:bg-gray-100 hover:text-gray-900 dark:text-dark-400 dark:hover:bg-dark-800 dark:hover:text-white"
+          :class="[
+            'flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors',
+            isCreativePlaza
+              ? 'bg-primary-50 text-primary-700 dark:bg-primary-950/40 dark:text-primary-400'
+              : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-dark-400 dark:hover:bg-dark-800 dark:hover:text-white'
+          ]"
+          @click="handleCreativePlazaClick"
         >
           <Icon name="sparkles" size="sm" />
           <span class="hidden sm:inline">{{ t('nav.creativePlaza') }}</span>
@@ -315,9 +307,12 @@ const dropdownRef = ref<HTMLElement | null>(null)
 const contactInfo = computed(() => appStore.contactInfo)
 const docUrl = computed(() => sanitizeUrl(appStore.docUrl))
 const isCreativePlaza = computed(() => route.name === 'CreativePlaza')
-const creativeBrandLogo = computed(() =>
-  sanitizeUrl(appStore.siteLogo || '', { allowRelative: true, allowDataUrl: true })
-)
+const isModelPlaza = computed(() => route.name === 'ModelPlaza')
+function handleCreativePlazaClick() {
+  if (isCreativePlaza.value && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('sub2api:creative-plaza-home'))
+  }
+}
 const modelPlazaEnabled = computed(() => isFeatureFlagEnabled(FeatureFlags.modelPlaza))
 const avatarUrl = computed(() => user.value?.avatar_url?.trim() || '')
 const availableBalance = computed(() => Number(user.value?.balance || 0))

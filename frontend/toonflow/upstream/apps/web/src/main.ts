@@ -6,6 +6,7 @@ import "element-plus/es/components/message-box/style/css";
 import "element-plus/es/components/button/style/css";
 import "element-plus/es/components/result/style/css";
 import "element-plus/theme-chalk/dark/css-vars.css";
+import "@custom/studioTheme.scss";
 
 import { initializeMultiTenant } from "@/bootstrap/multiTenant";
 import { createCreationApp } from "@/bootstrap/creation";
@@ -16,7 +17,11 @@ import { locale, setLocale, translate } from "@toonflow/i18n/vue";
 import { resolveHostLocale } from "@custom/useStudioBrand";
 
 setLocale(resolveHostLocale());
-document.documentElement.classList.toggle("dark", window.matchMedia("(prefers-color-scheme: dark)").matches);
+const initialHostTheme = (window as Window & { __sub2apiHostTheme?: "dark" | "light" }).__sub2apiHostTheme;
+document.documentElement.classList.toggle(
+  "dark",
+  initialHostTheme ? initialHostTheme === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches,
+);
 document.documentElement.lang = locale.value;
 document.documentElement.dir = isRtlLocale(locale.value) ? "rtl" : "ltr";
 let app: App<Element> | undefined;
