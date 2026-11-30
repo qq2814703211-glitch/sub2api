@@ -1439,6 +1439,115 @@ describe('Pricing V2 contract', () => {
     wrapper.unmount()
   })
 
+  it('rejects a cross-platform draft from the add entry without sending a PUT and keeps the full payload', async () => {
+    const qwenQuote = {
+      model: 'qwen3.6-plus', provider: 'alibaba', currency: 'CNY', billing_mode: 'token',
+      rates: { input_cost_per_token: 2e-6, output_cost_per_token: 12e-6 },
+      source_url: 'https://help.aliyun.com/zh/model-studio/model-pricing.md', evidence: 'sha256:qwen', verified_at: '2026-11-30T00:00:00Z'
+    }
+    const kimiQuote = {
+      model: 'kimi-k2.5', provider: 'moonshotai', currency: 'CNY', billing_mode: 'token',
+      rates: { input_cost_per_token: 4e-6, output_cost_per_token: 16e-6 },
+      source_url: 'https://platform.moonshot.cn/docs/pricing', evidence: 'sha256:kimi', verified_at: '2026-11-30T00:00:00Z'
+    }
+    getStatus.mockResolvedValue({ enabled: true, pricing_v2: { active_revision: 'r1', models: {
+      'qwen3.6-plus': { mode: 'auto', auto: qwenQuote, effective: qwenQuote },
+      'kimi-k2.5': { mode: 'auto', auto: kimiQuote, effective: kimiQuote }
+    } } })
+    updateCnyOfficialConfig.mockImplementation(async (payload) => normalizeCnyOfficialConfig({ ...payload, revision: 'r2', active_revision: 'r2' }))
+    const wrapper = await mountReady({
+      ...defaultConfig({
+        'qwen3.6-plus': { input: 2, output: 12, cache_read: 0.2 },
+        'kimi-k2.5': { input: 4, output: 16, cache_read: 0.4 }
+      }),
+      revision: 'r1',
+      active_revision: 'r1'
+    })
+
+    await wrapper.get(byId('pricing-platform-filter')).setValue('qwen')
+    await wrapper.get(byId('pricing-add-row')).trigger('click')
+    const draft = rowSuffix(wrapper, 1)
+    await wrapper.get(byId(`pricing-row-model-${draft}`)).setValue('kimi-k2.5')
+    await wrapper.get(byId(`pricing-row-input-${draft}`)).setValue('4')
+    await wrapper.get(byId(`pricing-row-output-${draft}`)).setValue('16')
+    await wrapper.get(byId('pricing-save')).trigger('click')
+    await flushPromises()
+
+    // 受限平台下的草稿不得为其它平台新增：一个请求都不发，行内明确报错。
+    expect(updateCnyOfficialConfig).not.toHaveBeenCalled()
+    expect(wrapper.get(byId(`pricing-row-model-error-${draft}`)).text()).toContain('不属于当前平台')
+    expect(showError).toHaveBeenCalled()
+
+    // 改成同平台型号后正常保存，隐藏的其它平台人工价按整份配置原样提交。
+    await wrapper.get(byId(`pricing-row-model-${draft}`)).setValue('qwen3.8-max')
+    await wrapper.get(byId('pricing-save')).trigger('click')
+    await flushPromises()
+    expect(updateCnyOfficialConfig).toHaveBeenCalledTimes(1)
+    expect(updateCnyOfficialConfig).toHaveBeenCalledWith({
+      ...defaultConfig(), revision: 'r1', manual_overrides: {
+        'kimi-k2.5': { input: 4, output: 16, cache_read: 0.4 },
+        'qwen3.6-plus': { input: 2, output: 12, cache_read: 0.2 },
+        'qwen3.8-max': { input: 4, output: 16 }
+      }
+    })
+
+    // 「全部平台」保留自由输入，跨平台新增仍是正控。
+    await wrapper.get(byId('pricing-platform-filter')).setValue('')
+    await wrapper.get(byId('pricing-add-row')).trigger('click')
+    const freeDraft = rowSuffix(wrapper, 3)
+    await wrapper.get(byId(`pricing-row-model-${freeDraft}`)).setValue('new-vendor/new-model')
+    await wrapper.get(byId(`pricing-row-input-${freeDraft}`)).setValue('1')
+    await wrapper.get(byId(`pricing-row-output-${freeDraft}`)).setValue('2')
+    await wrapper.get(byId('pricing-save')).trigger('click')
+    await flushPromises()
+    expect(updateCnyOfficialConfig).toHaveBeenCalledTimes(2)
+    const secondPayload = updateCnyOfficialConfig.mock.calls[1][0] as { manual_overrides: Record<string, unknown> }
+    expect(secondPayload.manual_overrides['new-vendor/new-model']).toEqual({ input: 1, output: 2 })
+    wrapper.unmount()
+  })
+
+  it('keeps the platform filter, input and manual rows consistent when the status refresh fails after a successful config read', async () => {
+    const kimiQuote = {
+      model: 'kimi-k2.5', provider: 'moonshotai', currency: 'CNY', billing_mode: 'token',
+      rates: { input_cost_per_token: 4e-6, output_cost_per_token: 16e-6 },
+      source_url: 'https://platform.moonshot.cn/docs/pricing', evidence: 'sha256:kimi', verified_at: '2026-11-30T00:00:00Z'
+    }
+    getStatus.mockResolvedValue({ enabled: true, pricing_v2: { active_revision: 'r1', models: {
+      'kimi-k2.5': { mode: 'auto', auto: kimiQuote, effective: kimiQuote }
+    } } })
+    const wrapper = await mountReady({
+      ...defaultConfig({ 'qwen-flash': { input: 1.7, output: 4.1, cache_read: 0.2 } }),
+      revision: 'r1',
+      active_revision: 'r1'
+    })
+
+    const select = wrapper.get<HTMLSelectElement>(byId('pricing-platform-filter'))
+    expect(Array.from(select.element.options).map((option) => option.text)).toEqual(['全部平台', 'Kimi', 'Qwen'])
+    await select.setValue('qwen')
+    await wrapper.get(byId('pricing-inspect-model')).setValue('qwen-flash')
+
+    // 刷新：配置读取成功且唯一的 Qwen 人工价已删除，紧随其后的状态读取回 503。
+    getCnyOfficialConfig.mockResolvedValue({
+      ...defaultConfig({ 'kimi-k2.5': { input: 4, output: 16, cache_read: 0.4 } }),
+      revision: 'r2',
+      active_revision: 'r2'
+    })
+    getStatus.mockRejectedValue(Object.assign(new Error('status unavailable'), { status: 503 }))
+    await wrapper.get(`${byId('pricing-revisions')} button`).trigger('click')
+    await flushPromises()
+
+    // 状态错误保留；筛选、输入和可见人工行与新配置一致，下拉不停在 selectedIndex=-1。
+    expect(wrapper.text()).toContain('status unavailable')
+    expect(Array.from(select.element.options).map((option) => option.text)).toEqual(['全部平台', 'Kimi'])
+    expect(select.element.selectedIndex).toBe(0)
+    expect(select.element.value).toBe('')
+    expect(wrapper.get<HTMLInputElement>(byId('pricing-inspect-model')).element.value).toBe('')
+    expect(wrapper.findAll<HTMLInputElement>('input[data-testid^="pricing-row-model-"]').map((input) => input.element.value))
+      .toEqual(['kimi-k2.5'])
+    expect(wrapper.find(byId('pricing-model-outside-platform')).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('shows a dated original-currency quote with its absolute window conditions', async () => {
     const quote = {
       model, provider: 'fixture vendor', currency: 'CNY', billing_mode: 'token',

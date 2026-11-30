@@ -1171,6 +1171,9 @@ function applyConfig(next: PricingCnyOfficialConfig) {
   conflictError.value = ''
   openExtraMenuId.value = null
   savedSnapshot.value = snapshot()
+  // 配置本身也可能改变平台集合（例如刷新后最后一个 Qwen 人工价被删掉）。
+  // 在这里同步收敛筛选，后续状态请求失败也不会把下拉留在 selectedIndex=-1。
+  reconcileInspectSelection()
 }
 
 function addRow(model = '', mode: PricingBillingMode = 'token') {
@@ -1277,6 +1280,14 @@ function collectErrors(): Record<number, RowErrors> {
       rowError.model = t('admin.modelPricingSync.pricingSource.errModelDuplicate')
     } else {
       seen.set(model, row.id)
+    }
+
+    // 平台筛选是硬约束：筛选状态下新增或改名的草稿必须属于当前平台，
+    // 否则拒绝保存、不发请求。已保存且模型名未变的其它平台人工价不从界面
+    // 展示，但会按整份配置原样提交 —— 不能因为筛选把它们剔出载荷。
+    const unchangedPersisted = row.persistedModel !== undefined && model === row.persistedModel
+    if (model !== '' && platformFilter.value && !unchangedPersisted && !modelMatchesPlatformFilter(model)) {
+      rowError.model = t('admin.modelPricingSync.pricingSource.errModelOutsidePlatform')
     }
 
     for (const field of priceFields(row.mode)) {

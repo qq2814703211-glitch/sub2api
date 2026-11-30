@@ -170,6 +170,7 @@ export default {
       errFixFirst: '请先修正标红的行',
       errModelRequired: '模型键不能为空',
       errModelDuplicate: '模型键重复',
+      errModelOutsidePlatform: '该模型不属于当前平台，不能新增或修改人工价',
       errPriceRequired: '必填',
       errPriceInvalid: '需为非负数',
       errThresholdInvalid: '需为不小于 0 的整数',

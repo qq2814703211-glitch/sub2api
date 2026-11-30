@@ -172,6 +172,7 @@ export default {
       errFixFirst: 'Fix the highlighted rows first',
       errModelRequired: 'Model key is required',
       errModelDuplicate: 'Duplicate model key',
+      errModelOutsidePlatform: 'This model is not on the selected platform and cannot be added or edited as a manual price',
       errPriceRequired: 'Required',
       errPriceInvalid: 'Must be a non-negative number',
       errThresholdInvalid: 'Must be an integer of 0 or more',
