@@ -534,3 +534,118 @@ func openQwenLedgerPostgres(t *testing.T) (*sql.DB, config.DatabaseConfig) {
 	t.Logf("isolated PostgreSQL version_num=%d unix_socket=%t db=%s data_directory=%s schema=%s", version, unixSocket, database, dataDir, schema)
 	return db, dbConfig
 }
+
+// An operator card can be created before the first automatic collection ever
+// runs. Nothing has marked the SKU as native CNY at that point — the row is
+// built from the card alone — so deleting the card used to drop the model row
+// without a withholding tombstone and the same-named base catalog row billed
+// input, output and cache hits again, on both the publishing node and any node
+// replaying the committed revision. The native policy is a property of the
+// documented SKU, so the card carries it from the first write.
+func TestQwenPriceSyncLedgerManualBeforeFirstSyncPostgres(t *testing.T) {
+	db, dbConfig := openQwenLedgerPostgres(t)
+	t.Setenv("BACKGROUND_JOBS_ENABLED", "false")
+	newNode := func() (*gin.Engine, *service.ModelPricingSyncService, *service.BillingService) {
+		t.Helper()
+		dir := t.TempDir()
+		cfg := &config.Config{Database: dbConfig}
+		cfg.Pricing.DataDir = dir
+		cfg.Pricing.OverrideFile = filepath.Join(dir, "legacy.json")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "model_pricing.json"), []byte(qwenLedgerCatalog), 0600))
+		catalog, err := service.ProvidePricingService(cfg, nil)
+		require.NoError(t, err)
+		t.Cleanup(catalog.Stop)
+		history := repository.NewModelPricingSyncHistoryRepository(db)
+		publisher, err := service.ProvideModelPricingSyncService(cfg, catalog, history, nil, nil, repository.ProvidePriceSyncPublishStore(db, cfg))
+		require.NoError(t, err)
+		h := admin.NewModelPricingSyncHandler(publisher, history)
+		router := gin.New()
+		router.GET(qwenLedgerRoute, h.GetCNYOfficialConfig)
+		router.PUT(qwenLedgerRoute, h.UpdateCNYOfficialConfig)
+		return router, publisher, service.NewBillingService(cfg, catalog)
+	}
+	call := func(router *gin.Engine, label, method, body string, status int) service.CNYOfficialPricingSettings {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), method, qwenLedgerRoute, bytes.NewBufferString(body))
+		if method == http.MethodPut {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		t.Logf("%s HTTP %d raw=%s", label, w.Code, w.Body.Bytes())
+		require.Equal(t, status, w.Code, w.Body.String())
+		var response struct {
+			Code    int                                `json:"code"`
+			Message string                             `json:"message"`
+			Data    service.CNYOfficialPricingSettings `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+		require.Zero(t, response.Code)
+		require.Equal(t, "success", response.Message)
+		return response.Data
+	}
+	head := func(label string) qwenLedgerSnapshot {
+		t.Helper()
+		var snapshot []byte
+		require.NoError(t, db.QueryRowContext(t.Context(),
+			`SELECT snapshot FROM price_sync_revisions ORDER BY seq DESC LIMIT 1`).Scan(&snapshot))
+		var got qwenLedgerSnapshot
+		require.NoError(t, json.Unmarshal(snapshot, &got))
+		if dir := os.Getenv("QWEN_LEDGER_EVIDENCE_DIR"); dir != "" {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, label+"-snapshot.json"), snapshot, 0600))
+		}
+		return got
+	}
+
+	router, publisher, billing := newNode()
+	initial := call(router, "manual-first initial GET", http.MethodGet, "", 200)
+	require.False(t, initial.Enabled)
+	// The only write before any Sync: an operator card for a documented
+	// Beijing SKU. Sync is never called in this test.
+	saved := call(router, "manual-first card PUT", http.MethodPut,
+		fmt.Sprintf(`{"revision":%q,"enabled":true,"source_url":%q,"manual_overrides":{%q:{"input":17,"output":41,"cache_read":2,"cache_write":3}}}`,
+			initial.Revision, qwenLedgerCNY, qwenLedgerManual), 200)
+	cardHead := head("manual-first-card")
+	require.Contains(t, cardHead.Models, qwenLedgerManual)
+	require.True(t, cardHead.Models[qwenLedgerManual].NativeCNY,
+		"a documented Beijing SKU is native CNY before any collection runs")
+	require.Equal(t, "manual", cardHead.Models[qwenLedgerManual].Mode)
+	usage := service.UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000}
+	cost, err := billing.CalculateCost(qwenLedgerManual, usage, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 58.0, cost.ActualCost, 1e-9)
+	t.Logf("manual card before first sync: native=%t cost=%g status=%s", cardHead.Models[qwenLedgerManual].NativeCNY, cost.ActualCost, publisher.Status()["active_revision"])
+
+	deleted := call(router, "manual-first delete PUT", http.MethodPut,
+		fmt.Sprintf(`{"revision":%q,"enabled":true,"source_url":%q,"manual_overrides":{},"deleted_overrides":[%q]}`,
+			saved.Revision, qwenLedgerCNY, qwenLedgerManual), 200)
+	require.NotContains(t, deleted.ManualOverrides, qwenLedgerManual)
+	require.Equal(t, deleted, call(router, "manual-first delete GET", http.MethodGet, "", 200))
+	deletedHead := head("manual-first-deleted")
+	require.NotContains(t, deletedHead.Models, qwenLedgerManual)
+	require.NotContains(t, deletedHead.Entries, qwenLedgerManual)
+	require.Contains(t, deletedHead.CatalogWithheld, qwenLedgerManual,
+		"deleting the only managed price must persist a withholding tombstone even without a prior sync")
+	t.Logf("manual-first deleted: revision=%s tombstone=%q", deleted.Revision, deletedHead.CatalogWithheld[qwenLedgerManual])
+
+	freshRouter, _, freshBilling := newNode()
+	require.Equal(t, deleted, call(freshRouter, "manual-first fresh GET", http.MethodGet, "", 200))
+	for _, node := range []struct {
+		name string
+		b    *service.BillingService
+	}{{"publisher", billing}, {"fresh", freshBilling}} {
+		for _, u := range []service.UsageTokens{
+			{InputTokens: 1_000_000},
+			{OutputTokens: 1_000_000},
+			{CacheReadTokens: 1_000_000},
+		} {
+			got, billErr := node.b.CalculateCost(qwenLedgerManual, u, 1)
+			t.Logf("%s manual-first %+v cost=%+v err=%v", node.name, u, got, billErr)
+			require.Error(t, billErr, "%s must fail closed for %+v after the card deletion", node.name, u)
+			require.Nil(t, got)
+		}
+		control, controlErr := node.b.CalculateCost("ledger-control", service.UsageTokens{InputTokens: 1_000_000}, 1)
+		require.NoError(t, controlErr, node.name)
+		require.InDelta(t, 3000.0, control.ActualCost, 1e-9, node.name)
+	}
+}

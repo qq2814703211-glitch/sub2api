@@ -102,19 +102,32 @@ func (s *ModelPricingSyncService) syncPublished(ctx context.Context) (applied in
 				}
 				// A first-party document that proves this exact SKU carries a
 				// meter the managed tariff cannot express contradicts the
-				// projection the previous revision billed from. Stop using it
-				// rather than keep settling cache hits at the stale rate. This
-				// holds for the first contradictory sync too, where no prior
-				// Auto exists: the same-named base catalog row must not bill
-				// either, so its projection is retired as well.
-				if m.Mode == "auto" && !m.External && officialContradictedTariff(issue) {
-					if _, manual := h.Settings.ManualOverrides[k]; !manual {
-						if m.Auto != nil || m.Effective != nil {
-							m.Auto = nil
+				// projection the previous revision billed from, and it refutes
+				// the automatic quote itself. Stop using it rather than keep
+				// settling cache hits at the stale rate. This holds for the
+				// first contradictory sync too, where no prior Auto exists: the
+				// same-named base catalog row must not bill either, so its
+				// projection is retired as well.
+				//
+				// It also holds while an operator card is selling the SKU. The
+				// card is an independent selling price and keeps billing, but
+				// leaving the disproved Auto in the revision let a later card
+				// deletion restore it: the row would fall back to a tariff a
+				// first-party document already disproved. Only a new verified
+				// quote may republish the automatic price.
+				if !m.External && m.LegacyQuarantine == nil && !m.LegacyAuto && officialContradictedTariff(issue) {
+					_, manual := h.Settings.ManualOverrides[k]
+					if m.Auto != nil {
+						m.Auto = nil
+						changed = true
+					}
+					m.PreserveRestoreProjection = false
+					if !manual {
+						if m.Effective != nil || m.Mode != "auto" {
 							m.Effective = nil
+							m.Mode = "auto"
 							changed = true
 						}
-						m.PreserveRestoreProjection = false
 					}
 				}
 				// Whatever the diagnosis says, a native CNY automatic SKU that

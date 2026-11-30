@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -113,14 +114,45 @@ func priceSyncWithheldCatalogRows(h *priceSyncRevision) map[string]bool {
 // change of decision.
 const priceSyncCatalogWithheldReason = "withheld: no verified managed CNY tariff for this native SKU"
 
+// priceSyncNativePolicySKU reports whether the SKU belongs to the native CNY
+// policy even before any automatic collection has run for it: Alibaba's own
+// model families plus the exact SKUs the Beijing text catalogue documents.
+// An operator card created before the first sync has no collected identity, so
+// nothing else would mark the row as native — and a later deletion of that card
+// would then let a same-named base catalog row (a foreign-currency price the CNY
+// policy must never fall back to) bill the SKU again.
+func priceSyncNativePolicySKU(model string) bool {
+	// A namespaced ID is a resale route, not Alibaba's own SKU: the same rule
+	// priceSyncV2Ownership applies, so never bind it to the native policy.
+	if strings.Contains(model, "/") {
+		return false
+	}
+	if priceSyncV2ReservedNativeOwner(model) == "alibaba" {
+		return true
+	}
+	return slices.Contains(officialAliyunTextModels, model)
+}
+
 // priceSyncBillable reports whether the revision itself carries a price for the
 // SKU that outranks the base catalog: a verified automatic quote, an effective
 // (manual or restored) quote, an operator card in settings, an external file
 // row, or a legacy row the tariff layer already refuses on its own terms. Such
 // a row keeps its own precedence, so a stored tombstone must not delete it.
+//
+// A quote carrying a diagnostic is not a price. A first-party document that
+// disproved the automatic tariff clears Auto/Effective, but a row can also be
+// left with a blocking Issue still attached (an operator card outranks the
+// retirement and keeps its own Effective), and calling that structural remnant
+// billable would un-withhold the SKU and reinstall the base catalog row.
 func priceSyncBillable(h *priceSyncRevision, k string, m *priceSyncModel) bool {
 	if m != nil {
-		if m.Auto != nil || m.Effective != nil || m.External || m.LegacyQuarantine != nil || m.LegacyAuto {
+		if m.External || m.LegacyQuarantine != nil || m.LegacyAuto {
+			return true
+		}
+		if m.Effective != nil {
+			return true
+		}
+		if m.Auto != nil && m.Issue == "" {
 			return true
 		}
 	}
@@ -225,7 +257,14 @@ func (s *ModelPricingSyncService) bootstrapPriceSync(ctx context.Context) (*pric
 		}
 		// V1 marked even foreign manual rows cny_official. This is a billing
 		// compatibility flag, not evidence of a SKU's currency policy.
-		h.Models[k] = &priceSyncModel{Mode: "manual", Effective: &q}
+		m := &priceSyncModel{Mode: "manual", Effective: &q}
+		// Same reasoning as a card created through the API before the first
+		// collection: a stored card carries no collected identity, so the
+		// documented native SKU has to be recognized from its name alone.
+		if priceSyncNativePolicySKU(k) {
+			m.NativeCNY = true
+		}
+		h.Models[k] = m
 		// Existing stored rows can inherit rates from the V1 catalog. Preserve
 		// the original projection until an explicit edit or a verified restore.
 		if raw, ok := entries[k]; ok {
@@ -460,19 +499,28 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 		for k, manual := range h.Settings.ManualOverrides {
 			if _, keep := cfg.ManualOverrides[k]; !keep {
 				if _, remove := deletedSet[k]; remove {
-					// An explicit deletion removes the card AND its projection.
+					// Explicit deletion: the card and its projection go.
 					// The model row must not simply vanish, though: the base
-					// catalog carries same-named rows, and "no model row at all"
-					// is not a decision that a later catalog rebuild can read
-					// back. Hand the SKU to its verified automatic quote when it
-					// still has one, and otherwise persist a withholding
-					// tombstone so the catalog row cannot bill in the meantime.
+					// catalog carries same-named rows, and "no model row at
+					// all" is not a decision that a later catalog rebuild can
+					// read back. Hand the SKU to its verified automatic quote
+					// when it still has one, and otherwise persist a
+					// withholding tombstone so the catalog row cannot bill in
+					// the meantime.
+					//
+					// A surviving Auto only counts while it carries no
+					// diagnostic. A first-party document that disproved this
+					// SKU's automatic tariff writes that diagnosis on the row;
+					// structurally valid rates are not evidence that the
+					// document was wrong, so the deletion must withhold rather
+					// than restore a refuted price.
 					delete(h.Entries, k)
 					m := h.Models[k]
 					if m == nil {
 						continue
 					}
-					if m.NativeCNY && !m.External && m.LegacyQuarantine == nil && !m.LegacyAuto && m.Auto != nil && priceSyncValid(k, m.Auto, nil, now) == nil {
+					verifiedAuto := m.Auto != nil && m.Issue == "" && !m.External && m.LegacyQuarantine == nil && !m.LegacyAuto && priceSyncValid(k, m.Auto, nil, now) == nil
+					if verifiedAuto {
 						m.Mode = "auto"
 						m.Effective = m.Auto
 						m.ManualEvidence = ""
@@ -520,6 +568,14 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 			}
 			m.Mode = "manual"
 			m.PreserveRestoreProjection = false
+			// A card created before the first automatic collection has no
+			// collected identity. Mark a documented native CNY SKU now, so the
+			// row is still governed by the currency policy when the card is
+			// later removed; otherwise the deletion would un-withhold the SKU
+			// and a same-named base catalog row would bill it.
+			if !m.NativeCNY && priceSyncNativePolicySKU(k) {
+				m.NativeCNY = true
+			}
 			m.Effective = &q
 			m.ManualEvidence = ""
 			// The card makes the row billable, but it is not a verified

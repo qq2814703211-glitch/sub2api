@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -176,4 +177,299 @@ func TestPriceSyncDeletedManualFallsBackToVerifiedAutoQuote(t *testing.T) {
 	require.NotEmpty(t, s.active.Entries[publishModel])
 	require.NotNil(t, s.pricing.GetModelPricing(publishModel))
 	publishMeasure(t, billing, publishModel, 120, 52)
+}
+
+// An operator card created before the first automatic collection has no
+// collected identity: the revision builds its model row from the card alone, so
+// nothing marked the SKU as native CNY. Removing that card then deleted the row
+// without a tombstone, and the same-named base catalog row (a foreign-currency
+// price a CNY policy must never settle) billed input, output and cache hits
+// again — with no sync involved, so waiting for the next round would not have
+// helped. The native policy is a property of the SKU, not of the collection.
+func TestPriceSyncManualCardBeforeFirstSyncKeepsCatalogWithheld(t *testing.T) {
+	ctx := context.Background()
+	const sku = "qwen-flash"
+	// The catalog row is what used to bill: input 79, output 47 and cache read
+	// 71 per million tokens are this fixture's identifying values, not prices.
+	const catalogJSON = `{"qwen-flash":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000079,"output_cost_per_token":0.000047,"cache_read_input_token_cost":0.000071},` +
+		`"qwen-hosted/foreign-route":{"input_cost_per_token":0.000011},` +
+		`"ledger-control":{"input_cost_per_token":0.003}}`
+	newNode := func(store PriceSyncPublishStore) (*ModelPricingSyncService, *BillingService, *PricingService) {
+		t.Helper()
+		c := &config.Config{}
+		c.Pricing.DataDir = t.TempDir()
+		c.Pricing.OverrideFile = filepath.Join(c.Pricing.DataDir, "projection.json")
+		require.NoError(t, os.WriteFile(filepath.Join(c.Pricing.DataDir, "model_pricing.json"), []byte(catalogJSON), 0600))
+		p := NewPricingService(c, nil)
+		t.Cleanup(p.Stop)
+		svc := NewModelPricingSyncService(&ModelPricingSyncConfig{OverrideFile: c.Pricing.OverrideFile, LegacyOverrideFile: filepath.Join(c.Pricing.DataDir, "v1.json"), Store: store}, p, nil, nil)
+		return svc, NewBillingService(c, p), p
+	}
+	store := &publishTestStore{}
+	s, billing, pricing := newNode(store)
+
+	// The card is the first thing this service ever sees; no Sync has run.
+	cfg := publishConfig(t, s)
+	cfg.Enabled = true
+	cfg.ManualOverrides[sku] = publishManual(t, `{"input":17,"output":41,"cache_read":2,"cache_write":3}`)
+	cfg.ManualOverrides["qwen-hosted/foreign-route"] = publishManual(t, `{"input":9,"output":19}`)
+	publishSet(t, s, cfg)
+	require.True(t, s.active.Models[sku].NativeCNY, "a documented Beijing SKU is native CNY before any collection")
+	require.False(t, s.active.Models["qwen-hosted/foreign-route"].NativeCNY, "a namespaced resale route is not Alibaba's own SKU")
+	manual, err := billing.CalculateCost(sku, UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000}, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 58.0, manual.ActualCost, 1e-9)
+
+	// Explicit deletion: no verified automatic quote exists, so the decision is
+	// the withholding tombstone, not a fallback to the catalog row.
+	cfg = publishConfig(t, s)
+	delete(cfg.ManualOverrides, sku)
+	deleted, err := s.SavePublishedSettingsWithDeletions(ctx, cfg, []string{sku})
+	require.NoError(t, err)
+	require.NotContains(t, deleted.ManualOverrides, sku)
+	require.NotContains(t, s.active.Models, sku)
+	require.NotContains(t, s.active.Entries, sku)
+	require.Equal(t, priceSyncCatalogWithheldReason, s.active.CatalogWithheld[sku])
+	require.Nil(t, pricing.GetModelPricing(sku), "the catalog row must not stay installed")
+	peer, peerBilling, peerPricing := newNode(store)
+	peerCfg, err := peer.PublishedSettings(ctx)
+	require.NoError(t, err)
+	require.Equal(t, deleted.Revision, peerCfg.Revision, "a fresh node must replay the same revision")
+
+	for name, node := range map[string]*struct {
+		billing *BillingService
+		pricing *PricingService
+	}{"publisher": {billing, pricing}, "fresh": {peerBilling, peerPricing}} {
+		require.Nil(t, node.pricing.GetModelPricing(sku), name)
+		for _, usage := range []UsageTokens{
+			{InputTokens: 1_000_000},
+			{OutputTokens: 1_000_000},
+			{CacheReadTokens: 1_000_000},
+		} {
+			cost, billErr := node.billing.CalculateCost(sku, usage, 1)
+			require.Error(t, billErr, "%s must fail closed for %+v", name, usage)
+			require.Nil(t, cost, name)
+		}
+	}
+
+	// Positive controls: the unrelated catalog SKU and a foreign resale card
+	// keep their own prices.
+	control, err := billing.CalculateCost("ledger-control", UsageTokens{InputTokens: 1_000_000}, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 3000.0, control.ActualCost, 1e-9)
+	foreign, err := billing.CalculateCost("qwen-hosted/foreign-route", UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000}, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 28.0, foreign.ActualCost, 1e-9)
+
+	// Only a verified automatic quote may release the tombstone.
+	publishSupply(s, publishQuote(sku, 41, 26, "verified-after-manual-before-sync"))
+	_, err = s.Sync(ctx)
+	require.NoError(t, err)
+	_, stillWithheld := s.active.CatalogWithheld[sku]
+	require.False(t, stillWithheld)
+	require.NotNil(t, s.active.Models[sku].Auto)
+	recovered, err := billing.CalculateCost(sku, UsageTokens{InputTokens: 1_000_000}, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 26.0, recovered.ActualCost, 1e-9)
+}
+
+// A first-party document that proves the managed single-rate tariff wrong also
+// refutes the automatic quote it was derived from. While an operator card was
+// selling the SKU that refutation only retired the projection, leaving Auto in
+// place; deleting the card then restored the disproved price and cache hits
+// settled at the stale rate again. The card keeps billing during the conflict,
+// the automatic quote loses its restoration right, and only a new verified
+// quote republishes it.
+func TestPriceSyncContradictionDuringManualCardRetiresAuto(t *testing.T) {
+	ctx := context.Background()
+	const sku, sibling = "qwen3.7-plus", "qwen-long"
+	original := string(officialFixture(t, "aliyun-context-cache.mdx"))
+	// Offline positive control: publish a single implicit-only hit rate first by
+	// removing this SKU from the explicit list.
+	initial := strings.Replace(original, "千问 Plus：qwen3.7-plus、qwen3.7-plus-2026-05-26", "千问 Plus：qwen3.7-plus-2026-05-26", 1)
+	require.NotEqual(t, original, initial)
+	f := &officialFixtureFetcher{count: map[string]int{}, bodies: map[string][]byte{
+		modelPricingSyncRegistryURL: officialFixture(t, "../price_sync_v2_models-dev.json"),
+		cnyOfficialDefaultSourceURL: officialFixture(t, "../llm-metadata-all.json"),
+		officialAliyunURL:           officialFixture(t, "aliyun-current.mdx"),
+		officialAliyunCacheURL:      []byte(initial),
+	}}
+	store := &publishTestStore{}
+	s, billing := publishFixture(t, store)
+	cfg := publishConfig(t, s)
+	cfg.Enabled = true
+	publishSet(t, s, cfg)
+	s.cfg.Collector, s.fetcher = collectPriceSyncV2, f
+	_, err := s.Sync(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, s.active.Models[sku].Auto)
+	usage := UsageTokens{InputTokens: 1024, CacheReadTokens: 10000}
+	before, err := billing.CalculateCost(sku, usage, 1)
+	require.NoError(t, err)
+	require.InDelta(t, .004, before.CacheReadCost, 1e-12)
+
+	// The operator card supersedes the automatic quote for selling...
+	cfg = publishConfig(t, s)
+	cfg.ManualOverrides[sku] = publishManual(t, `{"input":17,"output":41,"cache_read":2,"cache_write":3}`)
+	publishSet(t, s, cfg)
+	require.Equal(t, "manual", s.active.Models[sku].Mode)
+
+	// ...and the real document then disproves the automatic one underneath it.
+	f.bodies[officialAliyunCacheURL] = []byte(original)
+	_, err = s.Sync(ctx)
+	require.NoError(t, err)
+	m := s.active.Models[sku]
+	require.Contains(t, m.Issue, "explicit hit 10%")
+	require.Contains(t, m.Issue, "implicit hit 20%")
+	require.Equal(t, "manual", m.Mode)
+	require.Nil(t, m.Auto, "a disproved automatic quote may not wait for the card to be deleted")
+	card, err := billing.CalculateCost(sku, usage, 1)
+	require.NoError(t, err)
+	require.InDelta(t, .02, card.CacheReadCost, 1e-12)
+	require.NotEmpty(t, s.active.Entries[sibling], "an unrelated verified SKU keeps billing")
+
+	// Deleting the card must not resurrect the refuted price.
+	cfg = publishConfig(t, s)
+	delete(cfg.ManualOverrides, sku)
+	deleted, err := s.SavePublishedSettingsWithDeletions(ctx, cfg, []string{sku})
+	require.NoError(t, err)
+	require.NotContains(t, deleted.ManualOverrides, sku)
+	require.Equal(t, priceSyncCatalogWithheldReason, s.active.CatalogWithheld[sku])
+	peer, peerBilling := publishFixture(t, store)
+	peerCfg, err := peer.PublishedSettings(ctx)
+	require.NoError(t, err)
+	require.Equal(t, deleted.Revision, peerCfg.Revision)
+	for name, node := range map[string]*BillingService{"publisher": billing, "fresh": peerBilling} {
+		for _, u := range []UsageTokens{{InputTokens: 1_000_000}, {OutputTokens: 1_000_000}, {CacheReadTokens: 1_000_000}} {
+			cost, billErr := node.CalculateCost(sku, u, 1)
+			require.Error(t, billErr, "%s must fail closed for %+v", name, u)
+			require.Nil(t, cost, name)
+		}
+	}
+
+	// A new verified quote is the only way back.
+	publishSupply(s, publishQuote(sku, 41, 26, "verified-after-contradiction"))
+	_, err = s.Sync(ctx)
+	require.NoError(t, err)
+	_, withheld := s.active.CatalogWithheld[sku]
+	require.False(t, withheld, "a verified quote clears the tombstone")
+	require.NotNil(t, s.active.Models[sku].Auto)
+	recovered, err := billing.CalculateCost(sku, UsageTokens{InputTokens: 1_000_000}, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 26.0, recovered.ActualCost, 1e-9)
+}
+
+// The retirement above must not depend on which SKU carries the conflict. Both
+// the 千问 Flash family row and the 千问 Doc / 数据挖掘 row document an explicit
+// 10% hit and an implicit 20% hit, and an operator card can be in force for
+// either one. A surviving Auto is what let a card deletion restore a refuted
+// price, so each SKU has to lose it for the same reason.
+//
+// The list edits here are offline positive controls: dropping the SKU from the
+// explicit list leaves the implicit 20% clause as the only documented rate, so
+// the first sync publishes a quote. Restoring the untouched fixture reintroduces
+// the second rate and turns the row into a documented conflict.
+func TestPriceSyncContradictionDuringManualCardCoversDocumentedSKUs(t *testing.T) {
+	original := string(officialFixture(t, "aliyun-context-cache.mdx"))
+	for _, tc := range []struct {
+		sku, explicitLine, withoutSKU string
+	}{
+		{
+			sku:          "qwen-flash",
+			explicitLine: "千问 Flash：qwen3.8-flash、qwen3.7-flash、qwen3.7-flash-2026-07-15、qwen3.6-flash、qwen3.5-flash、qwen-flash",
+			withoutSKU:   "千问 Flash：qwen3.8-flash、qwen3.7-flash、qwen3.7-flash-2026-07-15、qwen3.6-flash、qwen3.5-flash",
+		},
+		{
+			// The industry row is listed on a line of its own, so the whole
+			// line goes: an empty 千问 Doc list is a malformed document.
+			sku:          "qwen-doc-turbo",
+			explicitLine: "    千问 Doc：qwen-doc-turbo\n",
+			withoutSKU:   "",
+		},
+	} {
+		t.Run(tc.sku, func(t *testing.T) {
+			ctx := context.Background()
+			initial := strings.Replace(original, tc.explicitLine, tc.withoutSKU, 1)
+			require.NotEqual(t, original, initial, "the offline control must actually change the document")
+			f := &officialFixtureFetcher{count: map[string]int{}, bodies: map[string][]byte{
+				modelPricingSyncRegistryURL: officialFixture(t, "../price_sync_v2_models-dev.json"),
+				cnyOfficialDefaultSourceURL: officialFixture(t, "../llm-metadata-all.json"),
+				officialAliyunURL:           officialFixture(t, "aliyun-current.mdx"),
+				officialAliyunCacheURL:      []byte(initial),
+			}}
+			store := &publishTestStore{}
+			s, billing := publishFixture(t, store)
+			cfg := publishConfig(t, s)
+			cfg.Enabled = true
+			publishSet(t, s, cfg)
+			s.cfg.Collector, s.fetcher = collectPriceSyncV2, f
+			_, err := s.Sync(ctx)
+			require.NoError(t, err)
+
+			// Precondition: the implicit-only document publishes one hit rate.
+			m := s.active.Models[tc.sku]
+			require.NotNil(t, m, "the control must publish an automatic quote for %s", tc.sku)
+			require.NotNil(t, m.Auto, "%s: %s", tc.sku, m.Issue)
+			require.Empty(t, m.Issue, tc.sku)
+			usage := UsageTokens{InputTokens: 1024, CacheReadTokens: 10000}
+			before, err := billing.CalculateCost(tc.sku, usage, 1)
+			require.NoError(t, err)
+			require.InDelta(t, m.Auto.Rates[officialCacheRead], before.CacheReadCost/10000, 1e-15, tc.sku)
+
+			cfg = publishConfig(t, s)
+			cfg.ManualOverrides[tc.sku] = publishManual(t, `{"input":17,"output":41,"cache_read":2,"cache_write":3}`)
+			publishSet(t, s, cfg)
+
+			// The untouched document contradicts the automatic quote while the
+			// card is selling the SKU.
+			f.bodies[officialAliyunCacheURL] = []byte(original)
+			_, err = s.Sync(ctx)
+			require.NoError(t, err)
+			m = s.active.Models[tc.sku]
+			require.Contains(t, m.Issue, "explicit hit 10%", tc.sku)
+			require.Contains(t, m.Issue, "implicit hit 20%", tc.sku)
+			require.Equal(t, "manual", m.Mode, "the card keeps selling")
+			// Structure and evidence are separate assertions: the field is
+			// gone, not merely stale, and nothing else prices the SKU.
+			require.Nil(t, m.Auto, "%s: a disproved automatic quote may not survive the card", tc.sku)
+			require.NotNil(t, m.Effective, "the card itself is the effective quote")
+			card, err := billing.CalculateCost(tc.sku, usage, 1)
+			require.NoError(t, err)
+			require.InDelta(t, .02, card.CacheReadCost, 1e-12, tc.sku)
+
+			// Deleting the card must withhold, not restore.
+			cfg = publishConfig(t, s)
+			delete(cfg.ManualOverrides, tc.sku)
+			deleted, err := s.SavePublishedSettingsWithDeletions(ctx, cfg, []string{tc.sku})
+			require.NoError(t, err)
+			require.NotContains(t, deleted.ManualOverrides, tc.sku)
+			require.Equal(t, priceSyncCatalogWithheldReason, s.active.CatalogWithheld[tc.sku], tc.sku)
+			peer, peerBilling := publishFixture(t, store)
+			peerCfg, err := peer.PublishedSettings(ctx)
+			require.NoError(t, err)
+			require.Equal(t, deleted.Revision, peerCfg.Revision)
+			for name, node := range map[string]*BillingService{"publisher": billing, "fresh": peerBilling} {
+				for _, u := range []UsageTokens{
+					{InputTokens: 1_000_000},
+					{OutputTokens: 1_000_000},
+					{CacheReadTokens: 1_000_000},
+				} {
+					cost, billErr := node.CalculateCost(tc.sku, u, 1)
+					require.Error(t, billErr, "%s/%s must fail closed for %+v", tc.sku, name, u)
+					require.Nil(t, cost, "%s/%s", tc.sku, name)
+				}
+			}
+
+			// A new verified quote republishes the row.
+			publishSupply(s, publishQuote(tc.sku, 41, 26, "verified-after-"+tc.sku))
+			_, err = s.Sync(ctx)
+			require.NoError(t, err)
+			_, withheld := s.active.CatalogWithheld[tc.sku]
+			require.False(t, withheld, tc.sku)
+			require.NotNil(t, s.active.Models[tc.sku].Auto, tc.sku)
+			recovered, err := billing.CalculateCost(tc.sku, UsageTokens{InputTokens: 1_000_000}, 1)
+			require.NoError(t, err)
+			require.InDelta(t, 26.0, recovered.ActualCost, 1e-9, tc.sku)
+		})
+	}
 }
