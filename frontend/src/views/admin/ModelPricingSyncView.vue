@@ -389,10 +389,10 @@
                         type="text"
                         inputmode="decimal"
                         class="input mt-1 w-full font-mono text-sm"
-                        :placeholder="text(row.original?.[field] === null ? 'unknownRate' : 'unsetRate')"
+                        :placeholder="text(row.original?.[field] === null && !row.clearedUnknowns.has(field) ? 'unknownRate' : 'unsetRate')"
                         :class="{ 'input-error': rowErrors[row.id]?.[field] }"
                         :data-testid="`pricing-row-${field}-${row.id}`"
-                        @input="clearUnknown(row, field)"
+                        @input="markUnknownCleared(row, field)"
                       />
                       <span
                         v-if="rowErrors[row.id]?.[field]"
@@ -507,9 +507,9 @@
                           class="input mt-1 w-full font-mono text-xs"
                           :class="{ 'input-error': rowErrors[row.id]?.[key] }"
                           :aria-label="t(`admin.modelPricingSync.pricingSource.extra.${key}`)"
-                          :placeholder="row.original?.[key] === null ? text('unknownRate') : extraUnitLabel(extraUnitOf(key))"
+                          :placeholder="row.original?.[key] === null && !row.clearedUnknowns.has(key) ? text('unknownRate') : extraUnitLabel(extraUnitOf(key))"
                           :data-testid="`pricing-row-extra-input-${key}-${row.id}`"
-                          @input="clearUnknown(row, key)"
+                          @input="markUnknownCleared(row, key)"
                         />
                         <span
                           v-if="rowErrors[row.id]?.[key]"
@@ -966,7 +966,16 @@ type OverrideRow = Record<PriceField | LongContextField, string> & Partial<Recor
   id: number
   model: string
   persistedModel?: string
+  /**
+   * 读取时的已保存快照，**只读**：任何输入交互都不得改写它。
+   * 它同时是载荷里显式 null 的来源，也是 `rowMatchesPersisted()` 的唯一比较基准。
+   */
   original?: PricingManualOverride
+  /**
+   * 用户动过显式 null 字段后记为「主动清除」：载荷以键缺席表达，而不是继续写 null。
+   * 独立状态，不碰 `original`，否则隐藏行会把「改过的草稿」误判成未修改。
+   */
+  clearedUnknowns: Set<PriceField | ExtraField>
   mode: PricingBillingMode
   autoRestore: boolean
   /** 已添加的可选计费项（目录键），决定展开态里渲染哪些输入框。 */
@@ -1052,7 +1061,8 @@ function makeRow(
     id: nextRowId++,
     model,
     persistedModel: price ? model : undefined,
-    original: price,
+    original: price ? { ...price } : undefined,
+    clearedUnknowns: new Set<PriceField | ExtraField>(),
     mode: price?.billing_mode ?? 'token',
     autoRestore: price?.auto_restore === true,
     input: optionalText(price?.input),
@@ -1139,7 +1149,7 @@ function addExtra(row: OverrideRow, key: ExtraField) {
 function removeExtra(row: OverrideRow, key: ExtraField) {
   row.extras = row.extras.filter((item) => item !== key)
   row[key] = ''
-  clearUnknown(row, key)
+  markUnknownCleared(row, key)
   const errors = { ...rowErrors.value }
   if (errors[row.id]) {
     const next = { ...errors[row.id] }
@@ -1158,8 +1168,15 @@ function toggleAllRows(expand: boolean) {
   for (const row of overrideRows.value) row.expanded = expand
 }
 
-function clearUnknown(row: OverrideRow, key: PriceField | ExtraField) {
-  if (row.original?.[key] === null) row.original = { ...row.original, [key]: undefined }
+/**
+ * 用户动过某个显式 null 字段：记住这是「主动清除」，载荷以键缺席表达。
+ *
+ * 状态记在行内独立的 `clearedUnknowns` 里，**绝不改写 `original`** ——
+ * `original` 是读取时的只读快照，一旦被输入事件抹掉 null，隐藏的其它平台
+ * 草稿就会被 `rowMatchesPersisted()` 误判成未修改、随当前平台保存提交。
+ */
+function markUnknownCleared(row: OverrideRow, key: PriceField | ExtraField) {
+  if (row.original?.[key] === null) row.clearedUnknowns.add(key)
 }
 
 function applyConfig(next: PricingCnyOfficialConfig) {
@@ -1337,7 +1354,7 @@ function rowToOverride(row: OverrideRow): PricingManualOverride {
   for (const field of fields) {
     const raw = row[field]?.trim()
     if (raw) override[field] = Number(raw)
-    else if (row.original?.[field] === null) override[field] = null
+    else if (row.original?.[field] === null && !row.clearedUnknowns.has(field)) override[field] = null
   }
   if (row.mode === 'token') {
     for (const field of LONG_CONTEXT_FIELDS) {
@@ -1366,8 +1383,9 @@ function stableOverride(value: PricingManualOverride): string {
 /**
  * 该行是否与已保存人工价逐字段一致：模型键、计费方式、价格、extras、长上下文全比。
  *
- * 平台筛选下，只有整行未改的其它平台行才允许原样随整份配置提交；只比模型键会把
- * 「改了隐藏行价格再切平台保存」当成未修改，从而把隐藏的新价一起写出去。
+ * 平台筛选下，只有整行未改的其它平台行才允许原样随整份配置提交。比较基准是
+ * 读取时的只读快照 `original`：用户清空显式 null 字段只会记进 `clearedUnknowns`，
+ * 从而让载荷变成键缺席 —— 与快照不同，隐藏草稿因此会被拦下，而不是伪装成未修改。
  */
 function rowMatchesPersisted(row: OverrideRow): boolean {
   if (row.persistedModel === undefined || row.original === undefined) return false
