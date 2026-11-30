@@ -527,7 +527,17 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 						continue
 					}
 					verifiedAuto := m.Auto != nil && m.Issue == "" && !m.External && m.LegacyQuarantine == nil && !m.LegacyAuto && priceSyncValid(k, m.Auto, nil, now) == nil
-					if verifiedAuto {
+					// Only a managed native CNY SKU may fall back to its verified
+					// automatic quote. A foreign model, and equally a native-looking
+					// name carrying a USD automatic price, keeps the baseline
+					// deletion semantics: the card and the row go, and neither the
+					// published node nor a fresh replay republishes the automatic
+					// price under a CNY policy revision. The managed identity is a
+					// property of the SKU name, so a legacy card that predates the
+					// native flag counts too.
+					native := m.NativeCNY || priceSyncNativePolicySKU(k)
+					cnfAuto := native && m.Auto != nil && m.Auto.Currency == "CNY"
+					if verifiedAuto && cnfAuto {
 						m.Mode = "auto"
 						m.Effective = m.Auto
 						m.ManualEvidence = ""
@@ -546,7 +556,6 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 					// legacy row as foreign and let the base catalog bill it once
 					// the card is deleted. The SKU's identity is a property of the
 					// name, not of the collection that wrote the row.
-					native := m.NativeCNY || priceSyncNativePolicySKU(k)
 					if native && !m.External && m.LegacyQuarantine == nil && !m.LegacyAuto {
 						h.withhold(k)
 					}

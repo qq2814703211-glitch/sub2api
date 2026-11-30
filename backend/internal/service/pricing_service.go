@@ -1253,6 +1253,34 @@ func (s *PricingService) mergeOverrideOnlyModels(data map[string]*LiteLLMModelPr
 	return data, nil
 }
 
+// withheldModelLocked reports whether the requested name belongs to a SKU the
+// current revision proved carries no usable managed CNY tariff. Withholding is
+// a decision about the SKU's identity, not about one catalog key, so it is
+// checked against every lookup candidate (the raw name, `models/…` prefix
+// forms, the last path segment): removing the exact row from the layered
+// catalog is not enough, because the fuzzy step would still resolve the name
+// through a dated sibling of the same base name. Only the withheld name is
+// refused; a sibling SKU queried under its own name keeps its own price.
+// Caller holds s.mu.
+func (s *PricingService) withheldModelLocked(modelName string) bool {
+	if len(s.withheldCatalogRows) == 0 {
+		return false
+	}
+	name := strings.TrimSpace(modelName)
+	if name == "" {
+		return false
+	}
+	if s.withheldCatalogRows[name] || s.withheldCatalogRows[strings.ToLower(name)] {
+		return true
+	}
+	for _, candidate := range s.buildModelLookupCandidates(strings.ToLower(name)) {
+		if s.withheldCatalogRows[candidate] {
+			return true
+		}
+	}
+	return false
+}
+
 // dropWithheldCatalogRows removes SKUs whose current revision proves the base
 // catalog row must not be billed. The catalog layers below are refreshed from
 // independent sources, so a contradicted row can reappear at any rebuild; this
@@ -1485,6 +1513,15 @@ func (s *PricingService) modelPricingCandidate(modelName string) *LiteLLMModelPr
 	if modelName == "" {
 		return nil
 	}
+	// A withheld SKU is fail-closed for that name only: the exact row was
+	// dropped from the layered catalog, and the steps below must not lend it a
+	// sibling's price. The dated alias in the base catalog (qwen-flash-20250728
+	// for qwen-flash) normalises to the same base name, so the fuzzy step would
+	// otherwise bill the managed SKU at a price the revision explicitly refused.
+	// Sibling SKUs are unaffected: they are queried under their own name.
+	if s.withheldModelLocked(modelName) {
+		return nil
+	}
 
 	if p := s.pricingData[strings.TrimSpace(modelName)]; p != nil && (p.explicitMode() || p.tariff != nil) {
 		return p
@@ -1595,6 +1632,11 @@ func (s *PricingService) GetIdentifiedModelPricing(modelName string) *LiteLLMMod
 
 	modelLower := strings.ToLower(strings.TrimSpace(modelName))
 	if modelLower == "" {
+		return nil
+	}
+	// Same rule as modelPricingCandidate: the deterministic lookup must not
+	// resolve a withheld SKU through a dated sibling row either.
+	if s.withheldModelLocked(modelName) {
 		return nil
 	}
 	if p := s.pricingData[strings.TrimSpace(modelName)]; p != nil && (p.explicitMode() || p.tariff != nil) {

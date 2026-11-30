@@ -33,8 +33,11 @@ func TestPriceSyncLegacyCardWithoutNativeFlagKeepsCatalogWithheld(t *testing.T) 
 	// Same-named base catalog rows: the SKU under test (79/47/71 per million
 	// are this fixture's identifying values, not prices), a resale route and an
 	// unrelated control. Every one of them is a foreign-currency row the CNY
-	// policy may not fall back to.
+	// policy may not fall back to. The dated row carries the SKU's base name, so
+	// the fuzzy lookup step would resolve "qwen-flash" through it once the exact
+	// row is withheld — that is the second half of the same hole.
 	const catalogJSON = `{"qwen-flash":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000079,"output_cost_per_token":0.000047,"cache_read_input_token_cost":0.000071},` +
+		`"qwen-flash-20250728":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000017,"output_cost_per_token":0.000031,"cache_read_input_token_cost":0.000037},` +
 		`"qwen-hosted/foreign-route":{"input_cost_per_token":0.000011},` +
 		`"ledger-control":{"input_cost_per_token":0.003}}`
 	newNode := func(store PriceSyncPublishStore) (*ModelPricingSyncService, *BillingService, *PricingService) {
@@ -134,6 +137,15 @@ func TestPriceSyncLegacyCardWithoutNativeFlagKeepsCatalogWithheld(t *testing.T) 
 	require.Equal(t, priceSyncCatalogWithheldReason, s.active.CatalogWithheld[sku],
 		"a legacy card without the native marker still withholds on deletion")
 	require.Nil(t, pricing.GetModelPricing(sku), "the same-named catalog row must not stay installed")
+	require.Nil(t, pricing.GetIdentifiedModelPricing(sku),
+		"the deterministic lookup must not resolve the withheld SKU through its dated sibling row")
+
+	// The sibling SKU is a different identity and keeps its own price: only the
+	// withheld request name is refused, not the whole base name's family.
+	sibling, siblingErr := billing.CalculateCost("qwen-flash-20250728",
+		UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000}, 1)
+	require.NoError(t, siblingErr, "a sibling row must keep billing under its own name")
+	require.InDelta(t, 85.0, sibling.ActualCost, 1e-9)
 
 	peer, peerBilling, peerPricing := newNode(store)
 	peerCfg, err := peer.PublishedSettings(ctx)
@@ -144,6 +156,7 @@ func TestPriceSyncLegacyCardWithoutNativeFlagKeepsCatalogWithheld(t *testing.T) 
 		pricing *PricingService
 	}{"publisher": {billing, pricing}, "fresh": {peerBilling, peerPricing}} {
 		require.Nil(t, node.pricing.GetModelPricing(sku), name)
+		require.Nil(t, node.pricing.GetIdentifiedModelPricing(sku), name)
 		for _, usage := range []UsageTokens{
 			{InputTokens: 1_000_000},
 			{OutputTokens: 1_000_000},
