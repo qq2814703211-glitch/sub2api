@@ -102,11 +102,13 @@ const fragmentShader = /* glsl */ `
       float d = density(p);
       float alpha = 1.0-exp(-d * stepLength * uOpacity * 1.45);
       float ion = noise(p*2.4+7.0);
-      vec3 tint = mix(vec3(0.8,0.35,0.075), vec3(0.15,0.36,0.62), smoothstep(0.32,0.78,ion));
+      vec3 tint = mix(vec3(0.96,0.46,0.10), vec3(0.22,0.58,0.92), smoothstep(0.30,0.74,ion));
       #if IS_COMA == 1
-        // Broad directional illumination, without a limb/Fresnel brightening term.
+        // Warm white-gold incandescent nucleus glow transitioning into soft outer coma.
         vec3 local = (p-uCenter) / uComaRadius;
-        float sunlight = 0.62+0.26*dot(local,normalize(uLightDirection));
+        float coreHot = exp(-dot(local, local) * 3.4);
+        tint = mix(tint, vec3(1.0, 0.92, 0.74), coreHot * 0.78);
+        float sunlight = 0.66+0.28*dot(local,normalize(uLightDirection));
         float scattering = 0.86+0.14*pow(max(dot(-ray,normalize(uLightDirection)),0.0),2.0);
         tint *= sunlight*scattering;
       #endif

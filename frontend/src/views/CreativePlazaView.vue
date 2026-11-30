@@ -3,7 +3,7 @@
     <div class="flex h-full w-full flex-col overflow-hidden" data-test="creative-plaza-view">
       <div
         v-if="!loadingKeys && ownKeys.length === 0"
-        class="flex shrink-0 items-center justify-between gap-2 border-b border-gray-200 bg-white px-3 py-1.5 dark:border-dark-800 dark:bg-gray-950"
+        class="flex shrink-0 items-center justify-between gap-2 border-b border-gray-200 bg-accent-950/80 px-3 py-1.5 dark:border-dark-800"
       >
         <button
           type="button"
@@ -17,14 +17,14 @@
       </div>
 
       <section
-        class="relative flex-1 min-h-0 w-full overflow-hidden bg-white dark:bg-gray-950"
+        class="relative flex-1 min-h-0 w-full overflow-hidden bg-transparent"
         data-test="studio-iframe-container"
       >
         <iframe
           ref="studioFrameRef"
           :src="studioInitialSrc"
           :title="t('creative.title')"
-          class="block h-full w-full border-0"
+          class="block h-full w-full border-0 bg-transparent"
           allow="clipboard-read; clipboard-write; microphone"
           data-test="studio-iframe"
           @load="onStudioFrameLoad"
@@ -90,6 +90,13 @@ function detectCurrentTheme(): 'dark' | 'light' {
   return isDarkSurface() ? 'dark' : 'light'
 }
 
+function detectCurrentSurface(): 'cosmos' | 'dark' | 'light' {
+  if (typeof document !== 'undefined' && document.documentElement.dataset.universeTheme === 'cosmos') {
+    return 'cosmos'
+  }
+  return isDarkSurface() ? 'dark' : 'light'
+}
+
 const sanitizedSiteLogo = computed(() =>
   sanitizeUrl(appStore.siteLogo || '', { allowRelative: true, allowDataUrl: true }),
 )
@@ -100,6 +107,8 @@ function buildHostContext(): Sub2ApiToonflowContext {
     origin: typeof window !== 'undefined' ? window.location.origin : '',
     locale: locale.value === 'en' ? 'en' : 'zh-CN',
     theme: detectCurrentTheme(),
+    surface: detectCurrentSurface(),
+    accentColor: '#ff6708',
     siteName: '',
     siteLogo: sanitizedSiteLogo.value,
     user: user
@@ -330,8 +339,13 @@ watch(
   },
 )
 
+function onCreativePlazaHomeEvent(): void {
+  postToonflowMessage(studioFrameRef.value, 'navigate', '#/home')
+}
+
 onMounted(() => {
   window.addEventListener('message', onWindowMessage)
+  window.addEventListener('sub2api:creative-plaza-home', onCreativePlazaHomeEvent)
   syncHostContextToStudio()
   void refreshKeysAndModels()
   if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
@@ -345,6 +359,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('message', onWindowMessage)
+  window.removeEventListener('sub2api:creative-plaza-home', onCreativePlazaHomeEvent)
   themeObserver?.disconnect()
   themeObserver = null
 })

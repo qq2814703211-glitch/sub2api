@@ -1,6 +1,6 @@
 <template>
   <div class="home" :class="{ sidebarCollapsed }" :inert="creating || opening || workspaceStore.projectLoadingVisible">
-    <bg class="pageBackground" :scrollTop="backgroundScrollTop" />
+    <bg v-if="!isCosmosSurface" class="pageBackground" :scrollTop="backgroundScrollTop" />
     <aside id="homeSidebar" class="homeSidebar" aria-label="首页侧栏">
       <div class="sidebarHeader">
         <button class="sidebarToggle" type="button" :aria-label="sidebarCollapsed ? '展开侧栏' : '收起侧栏'" :title="sidebarCollapsed ? '展开侧栏' : '收起侧栏'" :aria-expanded="!sidebarCollapsed" aria-controls="homeSidebar" @click="sidebarCollapsed = !sidebarCollapsed">
@@ -35,7 +35,7 @@
       <div class="pageBody">
         <el-main class="pageContent">
           <homePage v-show="activeSection === 'home'" :disabled="creating || opening" :loading="creating" @create="createProject" @open="openProject" @showSection="showSection" />
-          <quickImagePage v-if="quickImageMounted" v-show="activeSection === 'quickImage'" />
+          <quickImagePage v-if="quickImageMounted" v-show="activeSection === 'quickImage'" :active="activeSection === 'quickImage'" />
           <projectsPage v-show="activeSection === 'projects'" :disabled="creating || opening" :loading="creating || !!relocationPicker?.selecting" @create="createProject()" @open="openProject" />
           <section v-if="!publicWeb && activeSection === 'pluginMarket'" class="marketPage" aria-labelledby="marketTitle">
             <h2 id="marketTitle">插件市场</h2>
@@ -77,6 +77,10 @@ const settingsVisible = ref(false);
 const settingsDialog = ref<InstanceType<typeof settings>>();
 provide("openSettingsPanel", (id: string) => settingsDialog.value?.openPanel(id));
 const sidebarCollapsed = ref(false);
+const isCosmosSurface = ref(
+  typeof document !== "undefined" && document.documentElement.getAttribute("data-host-surface") === "cosmos",
+);
+let surfaceObserver: MutationObserver | undefined;
 const pageScroll = ref<ScrollbarInstance>();
 const backgroundScrollTop = ref(0);
 const activeSection = ref("home");
@@ -109,8 +113,35 @@ function syncSectionFromRoute() {
   }
 }
 
+function handleHostNavigate(event: Event) {
+  const target = (event as CustomEvent<string>).detail;
+  if (typeof target !== "string") return;
+  const queryIndex = target.indexOf("?");
+  if (queryIndex >= 0) {
+    const params = new URLSearchParams(target.slice(queryIndex + 1));
+    const section = params.get("section") || "";
+    if (section && validSections.has(section)) {
+      if (section === "pluginMarket" && publicWeb.value) return;
+      showSection(section);
+      return;
+    }
+  }
+  if (target === "#/home" || target.startsWith("#/home?")) {
+    showSection("home");
+  }
+}
+
 onMounted(() => {
   syncSectionFromRoute();
+  window.addEventListener("toonflow:host-navigate", handleHostNavigate);
+  if (typeof MutationObserver !== "undefined" && typeof document !== "undefined") {
+    const syncSurface = () => {
+      isCosmosSurface.value = document.documentElement.getAttribute("data-host-surface") === "cosmos";
+    };
+    syncSurface();
+    surfaceObserver = new MutationObserver(syncSurface);
+    surfaceObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-host-surface"] });
+  }
 });
 
 watch(
@@ -121,6 +152,9 @@ watch(
 );
 
 onUnmounted(() => {
+  window.removeEventListener("toonflow:host-navigate", handleHostNavigate);
+  surfaceObserver?.disconnect();
+  surfaceObserver = undefined;
   pageLifetime.abort();
   if (router.currentRoute.value.path !== "/workspace") workspaceStore.projectLoading = false;
 });
@@ -180,10 +214,29 @@ async function createProject(request?: NonNullable<typeof workspaceStore.pending
   if (!path || creating.value || opening.value || pageLifetime.signal.aborted) return;
   creating.value = true;
   try {
-    const { directory, empty } = await useWorkspaceFiles(path).list();
-    if (request && !empty) return ElMessage.warning("该文件夹不为空，请重新选择空文件夹；已有项目请使用“新建项目”入口或点击项目列表打开。");
-    if (empty) await useWorkspaceFiles(directory).writeJson("画布1.json", { toonflowCanvas: true, nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } }, true);
-    await workspaceStore.openProject(directory);
+    const { directory, empty, entries } = await useWorkspaceFiles(path).list();
+    let targetDirectory = directory;
+    if (request && !empty) {
+      const normalizedDir = directory.replaceAll("\\", "/").replace(/\/$/, "");
+      const isKnownProject = workspaceStore.projectList.some(
+        (item) => item.directory.replaceAll("\\", "/").replace(/\/$/, "") === normalizedDir,
+      );
+      const hasCanvasFile = entries.some((entry) => entry.type === "file" && entry.name.toLowerCase().endsWith(".json"));
+      if (isKnownProject || hasCanvasFile) {
+        targetDirectory = directory;
+      } else if (normalizedDir === "/workspaces") {
+        const rawTitle = request.prompt.trim().replace(/[<>:"/\\|?*\x00-\x1f]/g, "").slice(0, 18).trim();
+        const folderName = rawTitle ? `${rawTitle}-${Date.now().toString().slice(-4)}` : `创意项目-${Date.now().toString().slice(-4)}`;
+        await useWorkspaceFiles(directory).mkdir(folderName);
+        targetDirectory = `${normalizedDir}/${folderName}`;
+        await useWorkspaceFiles(targetDirectory).writeJson("画布1.json", { toonflowCanvas: true, nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } }, true);
+      } else {
+        return ElMessage.warning("该文件夹不为空，请重新选择空文件夹；已有项目请使用“新建项目”入口或点击项目列表打开。");
+      }
+    } else if (empty) {
+      await useWorkspaceFiles(targetDirectory).writeJson("画布1.json", { toonflowCanvas: true, nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } }, true);
+    }
+    await workspaceStore.openProject(targetDirectory);
     if (request && (request.prompt.trim() || request.attachments?.length)) {
       workspaceStore.pendingAgentMessage = { ...request, directory: workspaceStore.project!.directory };
     }
@@ -200,7 +253,7 @@ async function createProject(request?: NonNullable<typeof workspaceStore.pending
 
 <style lang="scss" scoped>
 .home {
-  --sidebarWidth: 240px;
+  --sidebarWidth: 212px;
   --sidebarMotion: 220ms;
   --sidebarFade: 140ms;
   position: relative;
@@ -228,7 +281,7 @@ async function createProject(request?: NonNullable<typeof workspaceStore.pending
   }
 
   &.sidebarCollapsed {
-    --sidebarWidth: 72px;
+    --sidebarWidth: 64px;
 
     .homeSidebar {
       .sidebarPromotion { display: none; }
@@ -324,7 +377,15 @@ async function createProject(request?: NonNullable<typeof workspaceStore.pending
       &:hover:not(:disabled) { background: var(--el-fill-color); color: var(--el-text-color-primary); }
       &:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
       &:disabled { cursor: wait; opacity: 0.6; }
-      &.active { background: var(--el-fill-color-darker); color: var(--el-text-color-primary); font-weight: 500; }
+      &.active {
+        background: color-mix(in srgb, var(--el-color-primary) 14%, transparent);
+        color: var(--el-color-primary-light-3);
+        font-weight: 500;
+
+        html[theme-mode="light"] & {
+          color: var(--el-color-primary-dark-2);
+        }
+      }
     }
 
     .sidebarNav, .sidebarFooter { display: flex; flex-direction: column; gap: 4px; }
@@ -379,7 +440,7 @@ async function createProject(request?: NonNullable<typeof workspaceStore.pending
   }
 
   @media (max-width: 900px) {
-    --sidebarWidth: 72px;
+    --sidebarWidth: 64px;
 
     .homeSidebar {
       .sidebarPromotion { display: none; }

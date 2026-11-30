@@ -970,6 +970,8 @@ export class ParticleEngine implements ParticleEngineContract {
   private lastPhase: CometPhase = 'travel'
   private holdFade = 0
   private renderedPhase: CometPhase = 'travel'
+  private scrollProgress = 0
+  private smoothScroll = 0
 
   constructor(options: ParticleEngineOptions) {
     this.options = options
@@ -1064,10 +1066,11 @@ export class ParticleEngine implements ParticleEngineContract {
     this.tailGeometry = new BufferGeometry()
     this.tailGeometry.setAttribute('position', new BufferAttribute(this.scratch.emittedTail.positions, 3).setUsage(DynamicDrawUsage))
     this.tailGeometry.setAttribute('color', new BufferAttribute(this.scratch.emittedTail.colors, 4).setUsage(DynamicDrawUsage))
+    this.tailGeometry.setAttribute('tailScale', new BufferAttribute(this.scratch.emittedTail.spriteScale, 1).setUsage(DynamicDrawUsage))
     this.tailMaterial = this.material.clone()
-    // The causal birth pool is the visible fine-grain tail; colour belongs to it.
+    // The causal birth pool is the visible fine-grain sprayed tail; colour belongs to it.
     this.tailMaterial.opacity = this.palette.opacity
-    this.tailMaterial.size = this.palette.pointSize * (this.light ? 0.95 : 1.25)
+    this.tailMaterial.size = this.palette.pointSize * (this.light ? 1.0 : 1.72)
     // Only the body uses per-point coverage; its glyph sprite remains unchanged.
     this.material.onBeforeCompile = shader => {
       shader.vertexShader = `attribute float cometScale;\nvarying float vCometGrain;\n${shader.vertexShader}`.replace(
@@ -1075,15 +1078,20 @@ export class ParticleEngine implements ParticleEngineContract {
       )
       shader.fragmentShader = `varying float vCometGrain;\n${shader.fragmentShader}`.replace(
         '#include <map_particle_fragment>',
-        '#include <map_particle_fragment>\ndiffuseColor.a *= mix(1.0, 1.0 - smoothstep(0.12, 0.48, length(gl_PointCoord - 0.5)), vCometGrain);'
+        '#include <map_particle_fragment>\nfloat cDist = length(gl_PointCoord - 0.5);\nfloat cCore = 1.0 + 0.65 * exp(-cDist * cDist * 18.0);\nfloat cMask = 1.0 - smoothstep(0.32, 0.50, cDist);\ndiffuseColor.rgb *= mix(1.0, cCore, vCometGrain);\ndiffuseColor.a *= mix(1.0, cMask, vCometGrain);'
       )
     }
-    this.material.customProgramCacheKey = () => 'comet-body-coverage-v2'
+    this.material.customProgramCacheKey = () => 'comet-body-coverage-v4'
     this.tailMaterial.onBeforeCompile = shader => {
-      shader.fragmentShader = shader.fragmentShader.replace('#include <map_particle_fragment>',
-        '#include <map_particle_fragment>\ndiffuseColor.a *= 1.0 - smoothstep(0.12, 0.48, length(gl_PointCoord - 0.5));')
+      shader.vertexShader = `attribute float tailScale;\n${shader.vertexShader}`.replace(
+        'gl_PointSize = size;', 'gl_PointSize = size * tailScale;'
+      )
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <map_particle_fragment>',
+        '#include <map_particle_fragment>\nfloat tDist = length(gl_PointCoord - 0.5);\nfloat tCore = 0.85 + 0.78 * exp(-tDist * tDist * 16.0);\nfloat tMask = 1.0 - smoothstep(0.30, 0.50, tDist);\ndiffuseColor.rgb *= tCore;\ndiffuseColor.a *= tMask;'
+      )
     }
-    this.tailMaterial.customProgramCacheKey = () => 'comet-tail-grain-v1'
+    this.tailMaterial.customProgramCacheKey = () => 'comet-tail-grain-v3'
     this.tailPoints = new Points(this.tailGeometry, this.tailMaterial)
     this.tailPoints.name = 'causal-emitted-tail'
     this.tailPoints.frustumCulled = false
@@ -1215,7 +1223,7 @@ export class ParticleEngine implements ParticleEngineContract {
     this.material.opacity = this.palette.opacity
     this.material.needsUpdate = true
     this.tailMaterial.blending = this.palette.blending
-    this.tailMaterial.size = this.palette.pointSize * (this.light ? 0.95 : 1.25)
+    this.tailMaterial.size = this.palette.pointSize * (this.light ? 1.0 : 1.72)
     this.tailMaterial.opacity = this.palette.opacity
     this.tailMaterial.needsUpdate = true
     this.renderer.setClearColor(this.palette.background, isLightTheme ? 1 : 0)
@@ -1230,6 +1238,11 @@ export class ParticleEngine implements ParticleEngineContract {
     // Freeze both clocks at their current epoch. Resetting only the dolly would
     // put a later world-space glyph behind the camera, and resuming would drift.
     this.updateCameraFit()
+  }
+
+  setScrollProgress(ratio: number): void {
+    if (this.disposed || !Number.isFinite(ratio)) return
+    this.scrollProgress = clamp01(ratio)
   }
 
   resize(): void {
@@ -1741,8 +1754,19 @@ export class ParticleEngine implements ParticleEngineContract {
       const bodyIndex = s.coreAssignment[i]
       const bodyOffset = bodyIndex * 3
       const localX = s.body.offsets[bodyOffset]
-      const localY = s.body.offsets[bodyOffset + 1]
-      const localZ = s.body.offsets[bodyOffset + 2]
+      let localY = s.body.offsets[bodyOffset + 1]
+      let localZ = s.body.offsets[bodyOffset + 2]
+      // Subtle convective boil inside the live comet head during mid-flight so the
+      // particle nucleus feels alive while matching endpoints cleanly at phase boundaries.
+      if (phase === 'travel' && !this.reducedMotion) {
+        const flightEnvelope = Math.sin(Math.PI * clamp01(state.phaseProgress))
+        if (flightEnvelope > 1e-4) {
+          const boilPhase = time * 3.4 + s.tailSeed[i] * 37.0
+          const boilAmp = 0.022 * flightEnvelope * (1 - s.body.tone[bodyIndex] * 0.45)
+          localY += Math.sin(boilPhase) * boilAmp
+          localZ += Math.cos(boilPhase * 1.13) * boilAmp
+        }
+      }
       const cometX = state.headX + basis[0] * localX + basis[3] * localY + basis[6] * localZ
       const cometY = state.headY + basis[1] * localX + basis[4] * localY + basis[7] * localZ
       const cometZ = state.headZ + basis[2] * localX + basis[5] * localY + basis[8] * localZ
@@ -1830,11 +1854,12 @@ export class ParticleEngine implements ParticleEngineContract {
       const glyphR = (palette.core.r + (palette.accent.r - palette.core.r) * warm) * glyphLum
       const glyphG = (palette.core.g + (palette.accent.g - palette.core.g) * warm) * glyphLum
       const glyphB = (palette.core.b + (palette.accent.b - palette.core.b) * warm) * glyphLum
-      const sheath = Math.min(1, Math.max(0, (1 - s.body.tone[bodyIndex]) * 1.5 + Math.max(0, -localY) * 0.35))
-      const cometLum = (0.78 + s.body.tone[bodyIndex] * 0.22) * shimmer * palette.gain
-      let cr = ((this.light ? 0.52 - sheath * 0.12 : 1.08) * (1 - pointGlyphMix) * cometLum) + glyphR * pointGlyphMix
-      let cg = ((this.light ? 0.32 - sheath * 0.14 : 0.86 - sheath * 0.43) * (1 - pointGlyphMix) * cometLum) + glyphG * pointGlyphMix
-      let cb = ((this.light ? 0.10 - sheath * 0.05 : 0.52 - sheath * 0.47) * (1 - pointGlyphMix) * cometLum) + glyphB * pointGlyphMix
+      const sheath = Math.min(1, Math.max(0, (1 - s.body.tone[bodyIndex]) * 1.45 + Math.max(0, -localY) * 0.25))
+      const coreHot = s.body.tone[bodyIndex] >= 0.72 ? (s.body.tone[bodyIndex] - 0.72) / 0.28 : 0
+      const cometLum = (1.02 + s.body.tone[bodyIndex] * 0.44 + coreHot * 0.34) * shimmer * palette.gain
+      let cr = ((this.light ? 0.52 - sheath * 0.12 : 1.24 + coreHot * 0.24) * (1 - pointGlyphMix) * cometLum) + glyphR * pointGlyphMix
+      let cg = ((this.light ? 0.32 - sheath * 0.14 : 0.96 + coreHot * 0.30 - sheath * 0.52) * (1 - pointGlyphMix) * cometLum) + glyphG * pointGlyphMix
+      let cb = ((this.light ? 0.10 - sheath * 0.05 : 0.64 + coreHot * 0.46 - sheath * 0.58) * (1 - pointGlyphMix) * cometLum) + glyphB * pointGlyphMix
       // Flight warmth lives in this point array; glyph colours remain unchanged.
       if (this.light) {
         const ink = 1 - (1 - pointGlyphMix) * 0.25
@@ -1843,7 +1868,7 @@ export class ParticleEngine implements ParticleEngineContract {
         cb *= ink
       }
 
-      const cap = this.light ? 0.82 : 1.4
+      const cap = this.light ? 0.82 : 1.4 + (1 - pointGlyphMix) * 0.65
       const colorIndex = i * 4
       colors[colorIndex] = cr > cap ? cap : cr
       colors[colorIndex + 1] = cg > cap ? cap : cg
@@ -1881,12 +1906,22 @@ export class ParticleEngine implements ParticleEngineContract {
     this.geometry.getAttribute('cometScale').needsUpdate = true
     this.tailGeometry.getAttribute('position').needsUpdate = true
     this.tailGeometry.getAttribute('color').needsUpdate = true
+    const tailScale = this.tailGeometry.getAttribute('tailScale')
+    if (tailScale) tailScale.needsUpdate = true
   }
 
   /** Camera retreats indefinitely while both particle pools keep a fixed origin. */
   private advanceCamera(): void {
     const cameraZ = this.fitDistance + cameraTravelAt(this.dollySeconds)
-    this.camera.position.set(0, 0, cameraZ)
+    const targetScroll = Number.isFinite(this.scrollProgress) ? this.scrollProgress : 0
+    const currentScroll = Number.isFinite(this.smoothScroll) ? this.smoothScroll : 0
+    if (targetScroll === 0 && Math.abs(currentScroll) < 1e-5) {
+      this.smoothScroll = 0
+      this.camera.position.set(0, 0, cameraZ)
+    } else {
+      this.smoothScroll = currentScroll + (targetScroll - currentScroll) * (this.reducedMotion ? 1 : 0.14)
+      this.camera.position.set(0, -this.smoothScroll * 1.35, cameraZ)
+    }
     // A fixed -Z view also works when cameraZ crosses the world origin.
     this.camera.quaternion.identity()
     this.camera.updateMatrixWorld()

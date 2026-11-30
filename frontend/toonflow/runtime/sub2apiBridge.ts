@@ -25,6 +25,8 @@ export interface Sub2ApiHostContext {
   origin: string;
   locale: "zh-CN" | "en";
   theme: "dark" | "light";
+  surface?: "cosmos" | "dark" | "light";
+  accentColor?: string;
   siteName?: string;
   siteLogo?: string;
   user: Sub2ApiUserInfo | null;
@@ -62,6 +64,8 @@ const DEFAULT_CONTEXT: Sub2ApiHostContext = {
   origin: typeof window !== "undefined" ? window.location.origin : "",
   locale: "zh-CN",
   theme: "dark",
+  surface: "cosmos",
+  accentColor: "#ff6708",
   siteName: "",
   siteLogo: "",
   user: null,
@@ -339,6 +343,7 @@ export function initSub2ApiBridge(): void {
       }
     } else if (msg.type === "navigate" && typeof msg.payload === "string") {
       window.location.hash = msg.payload;
+      window.dispatchEvent(new CustomEvent("toonflow:host-navigate", { detail: msg.payload }));
     }
   });
   postToSub2ApiHost("ready");

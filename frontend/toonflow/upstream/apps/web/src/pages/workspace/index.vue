@@ -481,8 +481,8 @@ function saveDocumentNode(directory: string, canvasPath: string, nodeId: string,
 
         &::before {
           z-index: -2;
-          background: radial-gradient(ellipse at 22% 15%, #adfff0, transparent 50%), radial-gradient(ellipse at 85% 85%, #b29aff, transparent 55%),
-            radial-gradient(ellipse at 85% 20%, #25dccc, transparent 50%), linear-gradient(150deg, #10aec1, #3765c6 60%, #765bd3);
+          background: radial-gradient(ellipse at 22% 15%, #ffe1c7, transparent 50%), radial-gradient(ellipse at 85% 85%, #ff8447, transparent 55%),
+            radial-gradient(ellipse at 85% 20%, #ff6708, transparent 50%), linear-gradient(150deg, #ff8447, #ff6708 55%, #9a3b00);
           animation: agentFlow 5.4s linear infinite;
           filter: saturate(1.05);
           transition: filter 180ms ease;
@@ -490,12 +490,12 @@ function saveDocumentNode(directory: string, canvasPath: string, nodeId: string,
 
         &::after {
           z-index: -1;
-          background: radial-gradient(ellipse 12% 18% at 50% 50%, #ffffffa6, #d3fff773 35%, transparent 80%),
-            radial-gradient(ellipse at 32% 18%, #ffffff99, transparent 42%), radial-gradient(ellipse at 65% 95%, #17246070, transparent 65%);
+          background: radial-gradient(ellipse 12% 18% at 50% 50%, #ffffffa6, #ffe4cc73 35%, transparent 80%),
+            radial-gradient(ellipse at 32% 18%, #ffffff99, transparent 42%), radial-gradient(ellipse at 65% 95%, #4a190070, transparent 65%);
           background-size: 160% 160%, 100% 100%, 100% 100%;
           background-position: 75% 85%, 0 0, 0 0;
           background-repeat: no-repeat;
-          box-shadow: inset 0 0 0 1px #ffffff52, inset 0 2px 3px #ffffff80, inset 0 -3px 6px #16305b73;
+          box-shadow: inset 0 0 0 1px #ffffff52, inset 0 2px 3px #ffffff80, inset 0 -3px 6px #4a190073;
           animation: agentShine 3.2s linear infinite;
         }
 
@@ -505,7 +505,7 @@ function saveDocumentNode(directory: string, canvasPath: string, nodeId: string,
 
         &:hover {
           transform: translateY(-1px);
-          border-color: #87f2eb99;
+          border-color: #ffa87a99;
           box-shadow: inset 0 1px 0 #ffffff70;
         }
 

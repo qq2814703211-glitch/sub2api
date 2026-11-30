@@ -1,13 +1,55 @@
 /** Scroll-position reveals and one-shot counters; no animation dependency. */
-import { computed, onBeforeUnmount, onMounted, ref, toValue } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, toValue, watch } from 'vue'
 import type { MaybeRefOrGetter, Ref } from 'vue'
 
 /** One-shot value reveal. Long enough to read as counting, short enough to stay out of the way. */
-const COUNT_UP_MS = 800
+const COUNT_UP_MS = 900
+const HOME_MOTION_STORAGE_KEY = 'home_motion_paused'
+
+function readStoredMotionPaused(): boolean {
+  if (typeof window === 'undefined') return false
+  try {
+    return window.localStorage?.getItem(HOME_MOTION_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
 
 /**
- * True when the visitor asked for reduced motion — including when the platform
- * cannot tell us, in which case we err on the side of showing the final state.
+ * Explicit user-controlled motion pause for the particle homepage.
+ *
+ * Defaults to `false` so OS-level "Reduce motion" toggles (commonly enabled on
+ * macOS/Windows/VNC for window transitions) never silently turn the homepage
+ * into a frozen static screen. Visitors can pause/resume motion explicitly.
+ */
+export const homeMotionPaused = ref<boolean>(readStoredMotionPaused())
+
+export function isHomeMotionReduced(): boolean {
+  return homeMotionPaused.value
+}
+
+export function setHomeMotionPaused(paused: boolean): void {
+  const next = Boolean(paused)
+  homeMotionPaused.value = next
+  if (typeof window !== 'undefined') {
+    try {
+      if (next) window.localStorage?.setItem(HOME_MOTION_STORAGE_KEY, '1')
+      else window.localStorage?.removeItem(HOME_MOTION_STORAGE_KEY)
+    } catch {
+      // Ignore private-mode / sandboxed storage errors.
+    }
+  }
+  onRevealMotionPreferenceChange()
+}
+
+export function toggleHomeMotionPaused(): boolean {
+  setHomeMotionPaused(!homeMotionPaused.value)
+  return homeMotionPaused.value
+}
+
+/**
+ * Raw OS media-query probe retained for callers that want to inspect it directly.
+ * Homepage reveals and counters use {@link isHomeMotionReduced} instead.
  */
 export function prefersReducedMotion(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return true
@@ -15,7 +57,8 @@ export function prefersReducedMotion(): boolean {
 }
 
 function easeOutCubic(progress: number): number {
-  return 1 - Math.pow(1 - progress, 3)
+  const t = Math.min(1, Math.max(0, progress))
+  return 1 - Math.pow(1 - t, 3)
 }
 
 export interface RevealHandle<T extends HTMLElement> {
@@ -35,8 +78,6 @@ interface RevealEntry {
 // Each frame finishes every layout read before publishing any style/ref changes.
 const reveals = new Set<RevealEntry>()
 let revealFrame: number | null = null
-let revealMedia: MediaQueryList | null = null
-let removeMediaListener: (() => void) | null = null
 
 function cancelRevealFrame(): void {
   if (revealFrame !== null) {
@@ -52,35 +93,25 @@ function updateReveals(): void {
 }
 
 function scheduleReveals(): void {
-  if (!revealMedia?.matches && reveals.size && revealFrame === null) {
+  if (!homeMotionPaused.value && reveals.size && revealFrame === null) {
     revealFrame = window.requestAnimationFrame(updateReveals)
   }
 }
 
-function onRevealMediaChange(): void {
+function onRevealMotionPreferenceChange(): void {
+  if (typeof window === 'undefined') return
   cancelRevealFrame()
-  if (revealMedia?.matches) reveals.forEach((entry) => entry.apply(1))
+  if (homeMotionPaused.value) reveals.forEach((entry) => entry.apply(1))
   else scheduleReveals()
 }
 
 function startRevealEvents(): boolean {
   if (
-    typeof window.matchMedia !== 'function' ||
+    typeof window === 'undefined' ||
     typeof window.requestAnimationFrame !== 'function' ||
     typeof window.cancelAnimationFrame !== 'function'
   ) return false
 
-  const media = window.matchMedia('(prefers-reduced-motion: reduce)')
-  // Without a change subscription we cannot honor a live accessibility change.
-  if (typeof media.addEventListener === 'function' && typeof media.removeEventListener === 'function') {
-    media.addEventListener('change', onRevealMediaChange)
-    removeMediaListener = () => media.removeEventListener('change', onRevealMediaChange)
-  } else if (typeof media.addListener === 'function' && typeof media.removeListener === 'function') {
-    media.addListener(onRevealMediaChange)
-    removeMediaListener = () => media.removeListener(onRevealMediaChange)
-  } else return false
-
-  revealMedia = media
   window.addEventListener('scroll', scheduleReveals, { passive: true })
   window.addEventListener('resize', scheduleReveals)
   window.addEventListener('pageshow', scheduleReveals)
@@ -92,9 +123,6 @@ function stopRevealEvents(): void {
   window.removeEventListener('scroll', scheduleReveals)
   window.removeEventListener('resize', scheduleReveals)
   window.removeEventListener('pageshow', scheduleReveals)
-  removeMediaListener?.()
-  removeMediaListener = null
-  revealMedia = null
 }
 
 /** Layout top ignores this wrapper's translate/scale, avoiding transform feedback. */
@@ -111,16 +139,16 @@ function layoutViewportTop(element: HTMLElement): number {
 }
 
 /**
- * Reversible position mapping: top 92% -> 70% of the viewport gives 0 -> 1.
+ * Reversible scroll-driven reveal mapping: top 94% -> 66% of the viewport gives 0 -> 1.
  * No elapsed time, direction state, IO, transition, or timer participates.
- * Legacy delay milliseconds become 0.1px each, capped at 24px of later entrance.
+ * Legacy delay milliseconds become 0.14px each, capped at 32px of later entrance.
  */
 export function useReveal<T extends HTMLElement>(delayMs = 0): RevealHandle<T> {
   const target = ref<T | null>(null) as Ref<T | null>
   // SSR, pre-mount and missing capabilities all start readable.
   const progress = ref(1)
   const revealed = computed(() => progress.value === 1)
-  const stagger = Number.isFinite(delayMs) ? Math.min(Math.max(delayMs, 0) * 0.1, 24) : 0
+  const stagger = Number.isFinite(delayMs) ? Math.min(Math.max(delayMs, 0) * 0.14, 32) : 0
   let entry: RevealEntry | null = null
   let element: T | null = null
   let initialEndRatio: number | null = null
@@ -129,16 +157,16 @@ export function useReveal<T extends HTMLElement>(delayMs = 0): RevealHandle<T> {
   const focusIn = (): void => { apply(1) }
 
   function measure(): number {
-    if (!element || revealMedia?.matches || element.contains(document.activeElement)) return 1
+    if (!element || homeMotionPaused.value || element.contains(document.activeElement)) return 1
     const viewport = window.innerHeight
     if (!(viewport > 0) || element.offsetHeight === 0) return 1
     const top = layoutViewportTop(element)
-    const start = viewport * 0.92 - stagger
-    const end = initialEndRatio === null ? viewport * 0.7 - stagger : viewport * initialEndRatio
+    const start = viewport * 0.94 - stagger
+    const end = initialEndRatio === null ? viewport * 0.66 - stagger : viewport * initialEndRatio
     // A mount-visible target gets a stable, shifted entrance band so restoring a
     // scroll position never hides content already being read. Keep this band on
     // reversal too: the same position must always yield the same result.
-    const entrance = Math.max(start, end + viewport * 0.22)
+    const entrance = Math.max(start, end + viewport * 0.28)
     return Math.min(1, Math.max(0, (entrance - top) / (entrance - end)))
   }
 
@@ -148,7 +176,7 @@ export function useReveal<T extends HTMLElement>(delayMs = 0): RevealHandle<T> {
     const viewport = window.innerHeight
     const top = layoutViewportTop(element)
     if (viewport > 0 && top < viewport && top + element.offsetHeight > 0) {
-      initialEndRatio = Math.max(0.7 - stagger / viewport, top / viewport)
+      initialEndRatio = Math.max(0.66 - stagger / viewport, top / viewport)
     }
     entry = { measure, apply }
     reveals.add(entry)
@@ -176,8 +204,8 @@ export interface CountUpHandle {
 
 /**
  * Counts from zero to `end` the first time the element scrolls into view.
- * With reduced motion (or no IntersectionObserver) the final value is rendered
- * immediately and no animation frame is ever scheduled.
+ * When homepage motion is explicitly paused (or no IntersectionObserver exists)
+ * the final value is rendered immediately and no animation frame is scheduled.
  */
 export function useCountUp(
   end: MaybeRefOrGetter<number>,
@@ -191,10 +219,11 @@ export function useCountUp(
 
   const finalValue = toValue(end)
   const target = ref<HTMLElement | null>(null)
-  const display = ref(format(prefersReducedMotion() ? finalValue : 0))
+  const display = ref(format(isHomeMotionReduced() ? finalValue : 0))
 
   let observer: IntersectionObserver | null = null
   let frame: number | null = null
+  let completed = isHomeMotionReduced()
 
   function stop(): void {
     observer?.disconnect()
@@ -206,6 +235,7 @@ export function useCountUp(
   }
 
   function run(): void {
+    if (completed) return
     const total = toValue(end)
     let elapsed = 0
     let previous = performance.now()
@@ -224,6 +254,7 @@ export function useCountUp(
       else {
         // Land exactly on the target so rounding never leaves e.g. "12.9".
         frame = null
+        completed = true
         display.value = format(total)
       }
     }
@@ -231,14 +262,24 @@ export function useCountUp(
     frame = requestAnimationFrame(step)
   }
 
+  watch(homeMotionPaused, (paused) => {
+    if (paused) {
+      stop()
+      completed = true
+      display.value = format(toValue(end))
+    }
+  })
+
   onMounted(() => {
-    if (prefersReducedMotion()) {
+    if (isHomeMotionReduced()) {
+      completed = true
       display.value = format(toValue(end))
       return
     }
 
     const element = target.value
     if (typeof IntersectionObserver === 'undefined' || !element) {
+      completed = true
       display.value = format(toValue(end))
       return
     }
@@ -249,7 +290,7 @@ export function useCountUp(
         stop()
         run()
       },
-      { rootMargin: '0px 0px -10% 0px' },
+      { rootMargin: '0px 0px -6% 0px' },
     )
     observer.observe(element)
   })

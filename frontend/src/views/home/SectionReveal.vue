@@ -5,21 +5,32 @@ import { useReveal } from './useHomeMotion'
 
 const props = withDefaults(
   defineProps<{
-    /** Legacy ms value: now 0.1px/ms of spatial stagger, capped at 24px. */
+    /** Legacy ms value: mapped to spatial stagger capped at 32px. */
     delay?: number
   }>(),
   { delay: 0 },
 )
 
 const { target, progress } = useReveal<HTMLDivElement>(props.delay)
+
+function easeOutCubic(t: number): number {
+  const c = Math.min(1, Math.max(0, t))
+  return 1 - Math.pow(1 - c, 3)
+}
+
 const motionStyle = computed(() => {
-  const remaining = 1 - progress.value
+  const raw = progress.value
+  const eased = easeOutCubic(raw)
+  const remaining = 1 - eased
   return {
-    opacity: String(progress.value),
+    opacity: String(Number(eased.toFixed(4))),
     // Clear the transform at rest so card backdrop/compositing is unaffected.
-    transform: remaining === 0 ? 'none' : `translateY(${24 * remaining}px) scale(${1 - 0.01 * remaining})`,
-    willChange: progress.value > 0 && progress.value < 1 ? 'opacity, transform' : '',
-    pointerEvents: progress.value === 0 ? 'none' as const : undefined,
+    transform:
+      remaining === 0
+        ? 'none'
+        : `translateY(${Number((36 * remaining).toFixed(2))}px) scale(${Number((1 - 0.03 * remaining).toFixed(4))})`,
+    willChange: raw > 0 && raw < 1 ? 'opacity, transform' : '',
+    pointerEvents: raw === 0 ? ('none' as const) : undefined,
   }
 })
 

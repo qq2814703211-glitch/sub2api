@@ -71,11 +71,11 @@
 }
 
 @layer base {
-  /* 尊重系统降低动效偏好 */
+  /* 尊重系统降低动效偏好（官网动效首页在用户未手动暂停时保持完整动画与过渡） */
   @media (prefers-reduced-motion: reduce) {
-    *,
-    *::before,
-    *::after {
+    *:not([data-home-motion='active']):not([data-home-motion='active'] *),
+    *:not([data-home-motion='active']):not([data-home-motion='active'] *)::before,
+    *:not([data-home-motion='active']):not([data-home-motion='active'] *)::after {
       animation-duration: 0.01ms !important;
       animation-iteration-count: 1 !important;
       transition-duration: 0.01ms !important;
