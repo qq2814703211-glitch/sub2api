@@ -892,3 +892,21 @@
     padding-bottom: env(safe-area-inset-bottom);
   }
 }
+
+/*
+ * Homepage particle debug mode (`?homeParticleDebug=1`, see
+ * features/home-particle/engine/homeParticleDebug.ts): hide the Milky Way photograph
+ * so screenshots show only what the WebGL canvas draws. The class is only ever set
+ * by that opt-in module.
+ */
+html.home-particle-debug .home-space-sky {
+  display: none !important;
+}
+
+/* The canvas is painted opaque black in debug mode; lift it over the page so the
+ * hero copy and cards cannot be read as part of the comet either. */
+html.home-particle-debug [data-testid='home-particle-background'] {
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 2147483000 !important;
+}

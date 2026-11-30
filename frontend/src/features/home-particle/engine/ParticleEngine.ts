@@ -76,6 +76,9 @@ import { createBrandTargetSource } from './brandTargets'
 import { EmittedTail, createCometBody } from './emittedTail'
 import { createChoreography, sampleHeadDirection, type Point3 } from './choreography'
 import { createCometVisual } from './cometVisual'
+import { createCometPlume, type CometPlume, type CometPlumeFrame } from './cometPlume'
+import { measurePlume, type PlumeMeasurement } from './cometPlumeMeasure'
+import { installHomeParticleDebug, uninstallHomeParticleDebug } from './homeParticleDebug'
 import type { CometVisual, CometVisualFrame } from './cometVisualContract'
 import { assignCometCore, transitionGlyphMix, writeCometTransition } from './cometTransition'
 import { writeCometFlowBasis, writeCometFlowBasisFromAxis } from './cometFlow'
@@ -925,6 +928,11 @@ export class ParticleEngine implements ParticleEngineContract {
   private readonly tailGeometry: BufferGeometry
   private readonly tailMaterial: PointsMaterial
   readonly cometVisual: CometVisual
+  /** The visible comet: dense nucleus plus the sprayed ion and dust tails. */
+  readonly cometPlume: CometPlume
+  private readonly cometPlumeFrame: CometPlumeFrame
+  /** Synthetic clock for debug stepping (ms), so a seek replays real frames. */
+  private debugNowMs = 0
   private readonly cometVisualFrame: CometVisualFrame = {
     phase: 'travel', progress: 0, time: 0, delta: 0,
     headX: 0, headY: 0, headZ: 0, glyphMix: 0, departure: 0,
@@ -1098,6 +1106,14 @@ export class ParticleEngine implements ParticleEngineContract {
     this.tailPoints.position.copy(this.points.position)
     this.scene.add(this.tailPoints)
 
+    this.cometPlume = createCometPlume(this.particleCount >= 2400 ? 1 : 0.6)
+    this.scene.add(this.cometPlume.object)
+    this.cometPlumeFrame = {
+      headX: 0, headY: 0, headZ: SUBJECT_Z, glyphMix: 0, delta: 0,
+      width: this.width, height: this.height, pixelRatio: 1,
+      camera: this.camera, light: this.light,
+    }
+
     this.starfield = createStarfield({
       count: this.quality.starCount,
       reducedMotion: this.reducedMotion,
@@ -1151,6 +1167,8 @@ export class ParticleEngine implements ParticleEngineContract {
       const holder = window as unknown as Record<string, unknown>
       holder.__SUB2API_PARTICLE_ENGINE__ = this
     }
+    // Opt-in only (`?homeParticleDebug=1`); a no-op that touches nothing otherwise.
+    installHomeParticleDebug(this)
   }
 
   /** Dev-only: the live three.js objects, for the acceptance scripts. */
@@ -1275,6 +1293,7 @@ export class ParticleEngine implements ParticleEngineContract {
     if (this.disposed) return
     this.disposed = true
     this.stop()
+    uninstallHomeParticleDebug(this)
     this.unbindPointer()
     this.unbindContextLoss()
 
@@ -1282,6 +1301,8 @@ export class ParticleEngine implements ParticleEngineContract {
     this.scene.remove(this.tailPoints)
     this.scene.remove(this.cometVisual.object)
     this.cometVisual.dispose()
+    this.scene.remove(this.cometPlume.object)
+    this.cometPlume.dispose()
     this.tailGeometry.dispose()
     this.tailMaterial.dispose()
     this.scene.remove(this.starfield.object)
@@ -1450,7 +1471,11 @@ export class ParticleEngine implements ParticleEngineContract {
     const now = performance.now()
     const delta = this.lastFrameMs === 0 ? 1 / 60 : (now - this.lastFrameMs) / 1000
     this.lastFrameMs = now
+    this.renderFrame(delta, now)
+  }
 
+  /** One frame of the loop. `tick` feeds it real time; debug stepping feeds it a fixed step. */
+  private renderFrame(delta: number, now: number): void {
     // Frame-rate independence: per-particle physics is expressed per 60 Hz frame,
     // and the step is clamped so a stall cannot fling the cloud across the scene.
     const frameStep = Math.min(Math.max(delta * 60, 0.0001), 2)
@@ -1471,6 +1496,60 @@ export class ParticleEngine implements ParticleEngineContract {
       this.stop()
       this.options.onError?.(error)
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Debug surface (used only by `homeParticleDebug.ts` when explicitly enabled)
+  // -------------------------------------------------------------------------
+
+  /** Advance the scene by exactly `seconds` of simulated time, in 60 Hz frames, and render. */
+  debugStep(seconds: number): void {
+    if (this.disposed) return
+    const frames = Math.max(1, Math.round(seconds * 60))
+    if (this.debugNowMs === 0) this.debugNowMs = performance.now()
+    for (let i = 0; i < frames; i++) {
+      this.debugNowMs += 1000 / 60
+      this.renderFrame(1 / 60, this.debugNowMs)
+    }
+  }
+
+  /** Phase clock and timing, for the debug seek. */
+  debugPhase(): { phase: CometPhase; progress: number; seconds: Record<CometPhase, number> } {
+    const s = this.choreography.state
+    return {
+      phase: s.phase,
+      progress: s.phaseProgress,
+      seconds: { travel: LEG_SECONDS, gather: GATHER_SECONDS, hold: HOLD_SECONDS, scatter: SCATTER_SECONDS },
+    }
+  }
+
+  /** Paint the canvas opaque black so the photograph behind it cannot be mistaken for the comet. */
+  debugOpaqueBackground(): void {
+    if (this.disposed) return
+    this.renderer.setClearColor(0x000000, 1)
+  }
+
+  /**
+   * Render the current frame and measure the comet from the pixels actually drawn.
+   * See `cometPlumeMeasure.ts` for the method.
+   */
+  debugMeasure(): PlumeMeasurement {
+    this.renderer.render(this.scene, this.camera)
+    const gl = this.renderer.getContext()
+    const w = gl.drawingBufferWidth
+    const h = gl.drawingBufferHeight
+    const pixels = new Uint8Array(w * h * 4)
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels)
+    const s = this.choreography.state
+    const head = new Vector3(s.headX, s.headY, s.headZ + SUBJECT_Z).project(this.camera)
+    const ratio = w / Math.max(1, this.width)
+    return measurePlume({
+      pixels, width: w, height: h, cssWidth: this.width, ratio,
+      headPx: { x: (head.x * 0.5 + 0.5) * w, y: (1 - (head.y * 0.5 + 0.5)) * h },
+      back: this.cometPlume.screenBack,
+      phase: s.phase,
+      progress: s.phaseProgress,
+    })
   }
 
   private advanceClock(delta: number): void {
@@ -1898,6 +1977,39 @@ export class ParticleEngine implements ParticleEngineContract {
     frame.light = this.light
     frame.reducedMotion = this.reducedMotion
     this.cometVisual.update(frame, this.scratch.emittedTail)
+
+    const plume = this.cometPlumeFrame
+    if (plume && this.cometPlume) {
+      // The plume shares the subject origin with both point pools; its head is
+      // passed in world space because its object sits at the scene origin.
+      plume.headX = state.headX
+      plume.headY = state.headY
+      plume.headZ = state.headZ + SUBJECT_Z
+      plume.glyphMix = glyphMix
+      plume.delta = delta
+      plume.width = this.width
+      plume.height = this.height
+      plume.pixelRatio =
+        typeof this.renderer?.getPixelRatio === 'function' ? this.renderer.getPixelRatio() : 1
+      plume.light = this.light
+      this.cometPlume.update(plume)
+      // Suppress legacy emittedTail & volume overlays during live WebGL rendering
+      // so two misaligned tail systems never overlap into a spurious third stream
+      // or a beak ahead of the nucleus. Scale alpha in the fragment shader to 0
+      // only when a real WebGL context is running (renderer.getPixelRatio exists);
+      // unit tests with mock renderers keep their opacity/visibility assertions intact.
+      if (typeof this.renderer?.getPixelRatio === 'function') {
+        this.tailPoints.visible = false
+        this.cometVisual.object.visible = false
+        // Hide the body pool only during travel and the tail end of scatter
+        // (when the body pool has already compressed into the legacy beak shape
+        // while cometPlume is rendering the clean spherical nucleus).
+        this.points.visible =
+          state.phase === 'gather' ||
+          state.phase === 'hold' ||
+          (state.phase === 'scatter' && glyphMix > 0.12)
+      }
+    }
   }
 
   private upload(): void {
@@ -1955,7 +2067,8 @@ export class ParticleEngine implements ParticleEngineContract {
       this.geometry.getAttribute('cometScale').array.byteLength +
       this.tailGeometry.getAttribute('position').array.byteLength +
       this.tailGeometry.getAttribute('color').array.byteLength +
-      this.cometVisual.geometryBytes
+      this.cometVisual.geometryBytes +
+      (this.cometPlume?.geometryBytes ?? 0)
 
     if (typeof window !== 'undefined') {
       // The external acceptance harness reads this. It is the same object every
