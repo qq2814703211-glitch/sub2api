@@ -375,6 +375,31 @@ func (s *OpenAIGatewayService) ResolveGrokMediaVideoRequestAccount(
 	return s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), cacheKey)
 }
 
+// GrokMediaVideoRequestPlatform reports which account platform owns an async
+// video task. Status polls carry no model, so a composite group's
+// composite_model_routes cannot re-resolve their target platform; the account
+// bound at create time is both the authoritative answer and the only upstream
+// that can serve the poll. Returns "" when the owner is unknown.
+func (s *OpenAIGatewayService) GrokMediaVideoRequestPlatform(ctx context.Context, accountID int64) string {
+	if s == nil || accountID <= 0 {
+		return ""
+	}
+	var (
+		account *Account
+		err     error
+	)
+	switch {
+	case s.schedulerSnapshot != nil:
+		account, err = s.schedulerSnapshot.GetAccount(ctx, accountID)
+	case s.accountRepo != nil:
+		account, err = s.accountRepo.GetByID(ctx, accountID)
+	}
+	if err != nil || account == nil {
+		return ""
+	}
+	return strings.TrimSpace(account.Platform)
+}
+
 // SelectGrokMediaVideoRequestAccount only admits the already authenticated
 // task owner. Generic sticky fallback can query another account and overwrite
 // the ownership key; video lookups must neither escape nor refresh that key.

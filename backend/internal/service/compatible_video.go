@@ -17,13 +17,113 @@ const (
 	CompatibleVideoEndpointCreate           GrokMediaEndpoint        = "compatible_video_create"
 	CompatibleVideoEndpointStatus           GrokMediaEndpoint        = "compatible_video_status"
 	OpenAIEndpointCapabilityCompatibleVideo OpenAIEndpointCapability = "video_generations"
+
+	// compatibleVideoTaskKeyPrefix namespaces the singular protocol's task ids so
+	// an OpenAI relay task can never collide with a native Grok task in the shared
+	// owner-binding / pending-billing cache.
+	compatibleVideoTaskKeyPrefix = "compat-video:"
+
+	// compatibleVideoReferenceImagesField is the singular protocol's reference
+	// image array. The native Grok video endpoint takes a single image
+	// reference, so the first usable entry becomes image_url.
+	compatibleVideoReferenceImagesField = "referenceImages"
 )
 
 func (e GrokMediaEndpoint) IsCompatibleVideo() bool {
 	return e == CompatibleVideoEndpointCreate || e == CompatibleVideoEndpointStatus
 }
 func (e GrokMediaEndpoint) IsOpenAIAsyncVideo() bool { return e.IsSeedance() || e.IsCompatibleVideo() }
-func CompatibleVideoTaskKey(id string) string        { return "compat-video:" + strings.TrimSpace(id) }
+func CompatibleVideoTaskKey(id string) string {
+	return compatibleVideoTaskKeyPrefix + strings.TrimSpace(id)
+}
+
+// CompatibleVideoNativeTaskID returns the upstream task id behind a compatible
+// video task key. Grok-routed tasks are stored and claimed under the bare
+// upstream id, which is also what the plural /v1/videos/{id}[/content] routes
+// address, so both observation paths share one billing claim.
+func CompatibleVideoNativeTaskID(taskID string) string {
+	return strings.TrimPrefix(strings.TrimSpace(taskID), compatibleVideoTaskKeyPrefix)
+}
+
+// compatibleVideoGrokMediaEndpoint maps the documented singular compatible-video
+// protocol onto the native xAI video endpoints. Anything else returns "" so the
+// caller fails loudly instead of guessing a vendor URL.
+func compatibleVideoGrokMediaEndpoint(endpoint GrokMediaEndpoint) GrokMediaEndpoint {
+	switch endpoint {
+	case CompatibleVideoEndpointCreate:
+		return GrokMediaEndpointVideosGenerations
+	case CompatibleVideoEndpointStatus:
+		return GrokMediaEndpointVideoStatus
+	default:
+		return ""
+	}
+}
+
+// promoteCompatibleVideoReferenceImage folds referenceImages[0] into the single
+// image_url field the native Grok video endpoint accepts, then drops the
+// protocol-specific array. An explicit image or image_url always wins: nothing
+// is rewritten when the request already carries one. The promoted body keeps
+// flowing through normalizeGrokMediaForwardBody, i.e. through
+// canonicalizeGrokMediaImageURLFields / flattenGrokMediaVideoImageFields.
+func promoteCompatibleVideoReferenceImage(body []byte) []byte {
+	if len(body) == 0 || !gjson.ValidBytes(body) {
+		return body
+	}
+	for _, field := range []string{"image", "image_url"} {
+		if extractGrokMediaImageURL(gjson.GetBytes(body, field)) != "" {
+			return body
+		}
+	}
+	references := gjson.GetBytes(body, compatibleVideoReferenceImagesField)
+	if !references.IsArray() {
+		return body
+	}
+	for _, item := range references.Array() {
+		imageURL := extractGrokMediaImageURL(item)
+		if imageURL == "" {
+			continue
+		}
+		promoted, err := sjson.SetBytes(body, "image_url", imageURL)
+		if err != nil {
+			return body
+		}
+		promoted, err = sjson.DeleteBytes(promoted, compatibleVideoReferenceImagesField)
+		if err != nil {
+			return body
+		}
+		return promoted
+	}
+	return body
+}
+
+// ForwardCompatibleVideoAsGrokMedia serves the singular compatible-video protocol
+// from the native Grok video upstream, for composite groups whose
+// composite_model_routes resolve the requested model to grok.
+//
+// It only translates the profile envelope — endpoint, task-id namespace and the
+// reference-image field — and then hands the request to ForwardGrokMedia, so
+// forwarding, error handling and billing observation stay on the native path.
+// The bare upstream task id is kept as result.ResponseID: the native billing
+// claim and the plural /v1/videos/{id}/content route must share one claim key.
+func (s *OpenAIGatewayService) ForwardCompatibleVideoAsGrokMedia(ctx context.Context, c *gin.Context, account *Account, endpoint GrokMediaEndpoint, taskID string, body []byte, contentType string) (*OpenAIForwardResult, error) {
+	native := compatibleVideoGrokMediaEndpoint(endpoint)
+	if native == "" {
+		return nil, fmt.Errorf("compatible video endpoint %q has no grok media equivalent", string(endpoint))
+	}
+	nativeTaskID := ""
+	if endpoint == CompatibleVideoEndpointStatus {
+		// The singular route addresses the task as compat-video:<id>; the upstream
+		// video URL needs the bare id or every status poll 404s.
+		nativeTaskID = CompatibleVideoNativeTaskID(taskID)
+		if err := validateUpstreamPathSegment("video task ID", nativeTaskID); err != nil || nativeTaskID == "" {
+			return nil, fmt.Errorf("invalid video task ID")
+		}
+	}
+	if endpoint == CompatibleVideoEndpointCreate {
+		body = promoteCompatibleVideoReferenceImage(body)
+	}
+	return s.ForwardGrokMedia(ctx, c, account, native, nativeTaskID, body, contentType)
+}
 
 // CompatibleVideo uses the documented singular /video/generations protocol
 // (WhatsTokenAI doc0007), not the xAI plural /videos API or a guessed vendor URL.
