@@ -10,7 +10,7 @@ import (
 // 渠道监控参数校验与归一化辅助函数。
 // 校验失败一律返回 channel_monitor_const.go 中预定义的 Err* 错误，错误信息不含具体 IP/hostname，避免泄露内网拓扑。
 
-// monitorProviders 渠道监控支持的全部 provider（与迁移 226 的 CHECK 约束一致）。
+// monitorProviders 渠道监控支持的全部 provider（与迁移 925 的 CHECK 约束一致）。
 // 不再以 adapter 表为唯一来源：antigravity 没有探活 adapter，但支持配额模式。
 //
 //nolint:gochecknoglobals // 静态查表，初始化后不变。
@@ -25,6 +25,7 @@ var monitorProviders = map[string]struct{}{
 	MonitorProviderDeepseek:    {},
 	MonitorProviderMiniMax:     {},
 	MonitorProviderQwen:        {},
+	MonitorProviderOpenCodeGo:  {},
 }
 
 // probeCapableProviders 支持探活（probe / quota_probe）的 provider。
@@ -32,15 +33,16 @@ var monitorProviders = map[string]struct{}{
 //
 //nolint:gochecknoglobals // 静态查表，初始化后不变。
 var probeCapableProviders = map[string]struct{}{
-	MonitorProviderOpenAI:    {},
-	MonitorProviderAnthropic: {},
-	MonitorProviderGemini:    {},
-	MonitorProviderGrok:      {},
-	MonitorProviderKimi:      {},
-	MonitorProviderZhipu:     {},
-	MonitorProviderDeepseek:  {},
-	MonitorProviderMiniMax:   {},
-	MonitorProviderQwen:      {},
+	MonitorProviderOpenAI:     {},
+	MonitorProviderAnthropic:  {},
+	MonitorProviderGemini:     {},
+	MonitorProviderGrok:       {},
+	MonitorProviderKimi:       {},
+	MonitorProviderZhipu:      {},
+	MonitorProviderDeepseek:   {},
+	MonitorProviderMiniMax:    {},
+	MonitorProviderQwen:       {},
+	MonitorProviderOpenCodeGo: {},
 }
 
 // validateProvider 校验 provider 字符串。
