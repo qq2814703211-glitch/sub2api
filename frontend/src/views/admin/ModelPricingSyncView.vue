@@ -339,7 +339,7 @@
                 </div>
 
                 <!-- 展开态：完整字段。 -->
-                <fieldset v-show="row.expanded" :disabled="saving" class="mt-2 min-w-0">
+                <fieldset v-show="row.expanded" :disabled="saving || rowLockedByPlatformFilter(row)" class="mt-2 min-w-0">
                   <div class="grid gap-3 sm:grid-cols-12">
                     <label class="block sm:col-span-4">
                       <span class="text-[11px] font-medium text-gray-600 dark:text-dark-300">
@@ -990,6 +990,8 @@ const overrideRows = ref<OverrideRow[]>([])
 const rowErrors = ref<Record<number, RowErrors>>({})
 const saving = ref(false)
 const saveError = ref('')
+/** 上一次保存是否被「隐藏的其它平台草稿」挡住；切平台后据此收起提示。 */
+const hiddenDraftBlocked = ref(false)
 const conflictError = ref('')
 const statusError = ref('')
 const statusLoading = ref(false)
@@ -1171,9 +1173,8 @@ function applyConfig(next: PricingCnyOfficialConfig) {
   conflictError.value = ''
   openExtraMenuId.value = null
   savedSnapshot.value = snapshot()
-  // 配置本身也可能改变平台集合（例如刷新后最后一个 Qwen 人工价被删掉）。
-  // 在这里同步收敛筛选，后续状态请求失败也不会把下拉留在 selectedIndex=-1。
-  reconcileInspectSelection()
+  // 这里不收敛筛选：配置和状态是两次读取，只看配置会把「人工价转自动价」的
+  // 仍存在型号误判为消失。调用方在两次读取都落地后统一调用 reconcileInspectSelection()。
 }
 
 function addRow(model = '', mode: PricingBillingMode = 'token') {
@@ -1282,10 +1283,10 @@ function collectErrors(): Record<number, RowErrors> {
       seen.set(model, row.id)
     }
 
-    // 平台筛选是硬约束：筛选状态下新增或改名的草稿必须属于当前平台，
-    // 否则拒绝保存、不发请求。已保存且模型名未变的其它平台人工价不从界面
-    // 展示，但会按整份配置原样提交 —— 不能因为筛选把它们剔出载荷。
-    const unchangedPersisted = row.persistedModel !== undefined && model === row.persistedModel
+    // 平台筛选是硬约束：只有与已保存快照逐字段一致的行才允许「原样提交」。
+    // 模型名没改不代表整行没改 —— 其它平台的隐藏行若改过价格，也必须拦下，
+    // 不能借当前平台的保存把它偷偷写进整份配置。
+    const unchangedPersisted = rowMatchesPersisted(row)
     if (model !== '' && platformFilter.value && !unchangedPersisted && !modelMatchesPlatformFilter(model)) {
       rowError.model = t('admin.modelPricingSync.pricingSource.errModelOutsidePlatform')
     }
@@ -1344,6 +1345,40 @@ function rowToOverride(row: OverrideRow): PricingManualOverride {
     }
   }
   return override
+}
+
+/** 键排序后的稳定序列化：后端返回的已保存快照键顺序不保证与本地构造一致。 */
+function stableOverride(value: PricingManualOverride): string {
+  const normalize = (input: unknown): unknown => {
+    if (Array.isArray(input)) return input.map(normalize)
+    if (input && typeof input === 'object') {
+      return Object.fromEntries(
+        Object.keys(input as Record<string, unknown>)
+          .sort()
+          .map((key) => [key, normalize((input as Record<string, unknown>)[key])])
+      )
+    }
+    return input
+  }
+  return JSON.stringify(normalize(value))
+}
+
+/**
+ * 该行是否与已保存人工价逐字段一致：模型键、计费方式、价格、extras、长上下文全比。
+ *
+ * 平台筛选下，只有整行未改的其它平台行才允许原样随整份配置提交；只比模型键会把
+ * 「改了隐藏行价格再切平台保存」当成未修改，从而把隐藏的新价一起写出去。
+ */
+function rowMatchesPersisted(row: OverrideRow): boolean {
+  if (row.persistedModel === undefined || row.original === undefined) return false
+  if (row.model.trim() !== row.persistedModel) return false
+  return stableOverride(rowToOverride(row)) === stableOverride(row.original)
+}
+
+/** 筛选生效时，已知属于其它平台的已保存行只读；新增草稿仍可改名后保存。 */
+function rowLockedByPlatformFilter(row: OverrideRow): boolean {
+  if (!platformFilter.value || row.persistedModel === undefined) return false
+  return !modelMatchesPlatformFilter(row.persistedModel)
 }
 
 /** 稳定的载荷快照，字段顺序固定，供 dirty 比较与测试断言。 */
@@ -1416,21 +1451,33 @@ function selectInspectModel(model: string) {
 function onPlatformChange() {
   const current = inspectedModel.value.trim()
   if (current && !modelMatchesPlatformFilter(current)) inspectedModel.value = ''
+  // 平台筛选参与校验：切到新平台后重新判定，别把上一个平台留下的行内错误挂在
+  // 已经合法的行上。被隐藏草稿挡住保存的提示同理，条件不再成立就收起。
+  if (Object.keys(rowErrors.value).length > 0) validate()
+  if (hiddenDraftBlocked.value) {
+    hiddenDraftBlocked.value = false
+    saveError.value = ''
+  }
 }
 /**
- * 一次完整的数据刷新（配置或状态）之后校正筛选：平台整体消失时必须回到「全部平台」，
- * 否则原生 select 会停在 selectedIndex=-1。此时输入框若仍指向该已消失平台的型号，
- * 一并清空，避免停留在已消失的型号上；「全部平台」下的自由输入不受此影响。
+ * 一次完整的数据刷新（配置或状态）之后校正筛选：只有当平台在「本次刷新最终拿到的
+ * 数据」里确实不存在时才回到「全部平台」，否则原生 select 会停在 selectedIndex=-1。
+ *
+ * statusFresh=false 表示本次状态读取失败：只能以新配置判断平台是否还在（旧 status
+ * 里可能还残留刚被撤下的型号），此时输入框指向已消失平台的一并清空；
+ * 「全部平台」下的自由输入不受此影响。
  */
-function reconcileInspectSelection() {
-  const platforms = pricingPlatformIds(inspectModels.value, pricingStatus.value?.models)
+function reconcileInspectSelection(statusFresh = true) {
+  const models = statusFresh ? inspectModels.value : Object.keys(config.value?.manual_overrides ?? {})
+  const statusModels = statusFresh ? pricingStatus.value?.models : undefined
+  const platforms = pricingPlatformIds(models, statusModels)
   const removedPlatform = platformFilter.value && !platforms.includes(platformFilter.value) ? platformFilter.value : ''
   if (!removedPlatform) return
   platformFilter.value = ''
   const current = inspectedModel.value.trim()
   if (!current) return
-  const platform = platformForPricingModel(current, pricingStatus.value?.models)
-  if (platform === removedPlatform || (!platform && !inspectModels.value.includes(current))) {
+  const platform = platformForPricingModel(current, statusModels)
+  if (platform === removedPlatform || (!platform && !models.includes(current))) {
     inspectedModel.value = ''
   }
 }
@@ -1480,21 +1527,31 @@ function editSelectedModel() {
 }
 
 function discardDraft() {
-  if (config.value && !saving.value) applyConfig({ ...config.value, enabled: savedEnabled.value })
+  if (config.value && !saving.value) {
+    applyConfig({ ...config.value, enabled: savedEnabled.value })
+    reconcileInspectSelection()
+  }
 }
 
-async function loadStatus() {
+/**
+ * 读取价格状态。返回本次读取是否拿到了新状态：调用方据此决定拿什么数据收敛筛选
+ * （状态读取失败时旧 status 不能当作「平台仍存在」的证据）。
+ */
+async function loadStatus(options: { reconcile?: boolean } = {}): Promise<boolean> {
   const request = ++statusRequest
   statusLoading.value = true
   try {
     const next = await adminAPI.modelPricingSync.getStatus()
-    if (request !== statusRequest) return
+    // 更晚的请求已接管：最终状态由那一次读取负责收敛。
+    if (request !== statusRequest) return true
     status.value = next
     statusError.value = ''
-    reconcileInspectSelection()
+    if (options.reconcile !== false) reconcileInspectSelection(true)
+    return true
   } catch (err) {
-    if (request !== statusRequest) return
+    if (request !== statusRequest) return true
     statusError.value = extractApiErrorMessage(err, t('admin.modelPricingSync.statusLoadFailed'))
+    return false
   } finally {
     if (request === statusRequest) statusLoading.value = false
   }
@@ -1515,6 +1572,7 @@ async function loadConfig() {
   try {
     const next = await adminAPI.modelPricingSync.getCnyOfficialConfig()
     applyConfig(next)
+    reconcileInspectSelection()
   } catch (err) {
     routeMissing.value = isRouteMissing(err)
     configError.value = routeMissing.value
@@ -1534,7 +1592,10 @@ async function reloadConfig() {
   saving.value = true
   try {
     applyConfig(await adminAPI.modelPricingSync.getCnyOfficialConfig())
-    await loadStatus()
+    // 配置和状态都落地后再收敛筛选：人工价转自动价时型号仍存在于新状态里，
+    // 不能因为新配置撤下了人工价就把平台/型号选择清掉。
+    const statusFresh = await loadStatus({ reconcile: false })
+    reconcileInspectSelection(statusFresh)
   } catch (err) {
     saveError.value = extractApiErrorMessage(err, t('admin.modelPricingSync.pricingSource.loadFailed'))
   } finally {
@@ -1581,10 +1642,19 @@ async function deleteOverride(model: string) {
 async function save() {
   if (!config.value || saving.value || conflictError.value) return
   saveError.value = ''
+  hiddenDraftBlocked.value = false
 
   const errors = validate()
   if (Object.keys(errors).length > 0) {
     for (const row of overrideRows.value) if (errors[row.id]) row.expanded = true
+    // 被隐藏的其它平台行出错时，行列错误不可见：把原因直接放在保存按钮旁。
+    const visibleRows = visibleOverrideRows.value
+    const hiddenRowBlocked = Boolean(platformFilter.value)
+      && overrideRows.value.some((row) => errors[row.id] && !visibleRows.includes(row))
+    if (hiddenRowBlocked) {
+      saveError.value = text('hiddenDraftBlocked')
+      hiddenDraftBlocked.value = true
+    }
     appStore.showError(t('admin.modelPricingSync.pricingSource.errFixFirst'))
     return
   }
@@ -1603,7 +1673,8 @@ async function submit(payload: PricingCnyOfficialUpdate, restoring: boolean) {
     }
     applyConfig(next)
     appStore.showSuccess(activationPending.value ? text('activationPending') : t('admin.modelPricingSync.pricingSource.saved'))
-    await loadStatus()
+    const statusFresh = await loadStatus({ reconcile: false })
+    reconcileInspectSelection(statusFresh)
   } catch (err) {
     const message = extractApiErrorMessage(err, restoring ? text('restoreFailed') : t('admin.modelPricingSync.pricingSource.saveFailed'))
     const code = extractApiErrorCode(err)
