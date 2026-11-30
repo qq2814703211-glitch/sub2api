@@ -142,6 +142,11 @@ func (s *ModelPricingSyncService) syncPublished(ctx context.Context) (applied in
 				m.Issue = ""
 				changed = true
 			}
+			// A verified quote republishes the row, so the durable withholding
+			// tombstone for this SKU no longer describes the revision.
+			if h.releaseWithheld(k) {
+				changed = true
+			}
 			keepRestoreProjection := m.Mode == "auto" && m.PreserveRestoreProjection && samePriceSyncTariff(m.Auto, &q)
 			if !priceSyncEqual(m.Auto, q) {
 				m.Auto = &q

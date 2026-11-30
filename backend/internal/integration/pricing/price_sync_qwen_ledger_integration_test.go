@@ -39,12 +39,13 @@ const (
 	qwenLedgerPrice  = "https://help.aliyun.com/zh/model-studio/model-pricing.md?mode=pure"
 	qwenLedgerCache  = "https://help.aliyun.com/zh/model-studio/context-cache.md?mode=pure"
 	qwenLedgerCNY    = "https://raw.githubusercontent.com/basellm/llm-metadata/main/dist/api/all.json"
-	// The base catalog carries the same-named rows qwen-doc-turbo and
-	// qwen3-max. The official document contradicts qwen-doc-turbo's single
-	// cache_read rate, and never publishes a qwen3-max row at all, so the
-	// published revision must keep both out of the installed catalog
-	// entirely: dropping only the override projection left those rows billing.
-	qwenLedgerCatalog = `{"ledger-control":{"input_cost_per_token":0.003},"qwen3-max":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000083},"qwen-doc-turbo":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000081,"output_cost_per_token":0.000091,"cache_read_input_token_cost":0.000071}}`
+	// The base catalog carries the same-named rows qwen-flash, qwen-doc-turbo
+	// and qwen3-max. qwen-flash documents two conflicting cache hit rates,
+	// qwen-doc-turbo contradicts its single cache_read rate and qwen3-max never
+	// appears in the Beijing tables, so the published revision must keep all
+	// three out of the installed catalog entirely — including after an explicit
+	// manual deletion removes qwen-flash's card and model row.
+	qwenLedgerCatalog = `{"qwen-flash":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000079},"ledger-control":{"input_cost_per_token":0.003},"qwen3-max":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000083},"qwen-doc-turbo":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000081,"output_cost_per_token":0.000091,"cache_read_input_token_cost":0.000071}}`
 )
 
 type qwenLedgerSources struct {
@@ -73,12 +74,13 @@ type qwenLedgerModel struct {
 }
 
 type qwenLedgerSnapshot struct {
-	Revision     string                             `json:"revision"`
-	Parent       string                             `json:"parent"`
-	Settings     service.CNYOfficialPricingSettings `json:"settings"`
-	Models       map[string]qwenLedgerModel         `json:"models"`
-	Entries      map[string]json.RawMessage         `json:"entries"`
-	SourceErrors map[string]string                  `json:"source_errors"`
+	Revision        string                             `json:"revision"`
+	Parent          string                             `json:"parent"`
+	Settings        service.CNYOfficialPricingSettings `json:"settings"`
+	Models          map[string]qwenLedgerModel         `json:"models"`
+	Entries         map[string]json.RawMessage         `json:"entries"`
+	SourceErrors    map[string]string                  `json:"source_errors"`
+	CatalogWithheld map[string]string                  `json:"catalog_withheld"`
 }
 
 func TestQwenPriceSyncLedgerPostgres(t *testing.T) {
@@ -363,6 +365,21 @@ func TestQwenPriceSyncLedgerPostgres(t *testing.T) {
 	require.Nil(t, gap.Auto)
 	require.Nil(t, gap.Effective)
 	require.NotContains(t, autoHead.Entries, qwenLedgerManual)
+	// The base catalog ships a same-named qwen-flash row at 0.000079/token.
+	// This SKU has no managed CNY quote at all (two conflicting hit rates), so
+	// the catalog row must never bill — not on the first sync, not after a
+	// manual card is added, and not after that card is deleted.
+	require.Contains(t, qwenLedgerCatalog, `"qwen-flash"`)
+	for _, usage := range []service.UsageTokens{
+		{InputTokens: 1_000_000},
+		{OutputTokens: 1_000_000},
+		{CacheReadTokens: 1_000_000},
+	} {
+		cost, err := billing.CalculateCost(qwenLedgerManual, usage, 1)
+		t.Logf("%s before manual %+v cost=%+v err=%v", qwenLedgerManual, usage, cost, err)
+		require.Error(t, err, "the catalog row must not bill %+v", usage)
+		require.Nil(t, cost)
+	}
 
 	fetches := sources.calls.Load()
 	const manualJSON = `{"input":17,"output":41,"cache_read":2,"cache_write":3}`
@@ -407,6 +424,10 @@ func TestQwenPriceSyncLedgerPostgres(t *testing.T) {
 	peerCacheCost, peerCacheErr := peerBilling.CalculateCost("qwen-doc-turbo", service.UsageTokens{CacheReadTokens: 1_000_000}, 1)
 	require.Error(t, peerCacheErr, "a fresh node must not bill the contradicted catalog row")
 	require.Nil(t, peerCacheCost)
+	// qwen-flash is still billed by its operator card at this point.
+	peerManualCost, peerManualErr := peerBilling.CalculateCost(qwenLedgerManual, usage, 1)
+	require.NoError(t, peerManualErr)
+	require.InDelta(t, 58.0, peerManualCost.ActualCost, 1e-9)
 	t.Logf("qwen-flash fixture cost: publisher=%g fresh-node=%g", cost.ActualCost, peerCost.ActualCost)
 
 	call(router, "unsafe restore PUT", http.MethodPut, fmt.Sprintf(`{"revision":%q,"enabled":true,"source_url":%q,"manual_overrides":{}}`, saved.Revision, saved.SourceURL), 409)
@@ -419,6 +440,37 @@ func TestQwenPriceSyncLedgerPostgres(t *testing.T) {
 	require.NotContains(t, deletedHead.Models, qwenLedgerManual)
 	require.NotContains(t, deletedHead.Entries, qwenLedgerManual)
 	require.JSONEq(t, string(autoHead.Entries[qwenLedgerAuto]), string(deletedHead.Entries[qwenLedgerAuto]))
+	// The deletion itself must stop the same-named catalog row: the model row
+	// is gone, so the decision is carried by the revision's catalog_withheld
+	// set, which a fresh node reads back from PG without any refetch.
+	require.Contains(t, deletedHead.CatalogWithheld, qwenLedgerManual,
+		"an explicit deletion of the only managed price must persist a withholding tombstone")
+	deleteRouter, _, deleteBilling, _ := newNode()
+	require.Equal(t, deleted, call(deleteRouter, "after-delete fresh GET", http.MethodGet, "", 200))
+	for _, node := range []struct {
+		name string
+		b    *service.BillingService
+	}{{"publisher", billing}, {"fresh", deleteBilling}} {
+		for _, u := range []service.UsageTokens{
+			{InputTokens: 1_000_000},
+			{OutputTokens: 1_000_000},
+			{CacheReadTokens: 1_000_000},
+		} {
+			cost, billErr := node.b.CalculateCost(qwenLedgerManual, u, 1)
+			t.Logf("%s after-delete %+v cost=%+v err=%v", node.name, u, cost, billErr)
+			require.Error(t, billErr, "%s must fail closed for %+v once the card is deleted", node.name, u)
+			require.Nil(t, cost)
+		}
+		// Positive controls survive the tombstone.
+		control, controlErr := node.b.CalculateCost("ledger-control", service.UsageTokens{InputTokens: 1_000_000}, 1)
+		require.NoError(t, controlErr, node.name)
+		require.InDelta(t, 3000.0, control.ActualCost, 1e-9, node.name)
+		// The independently verified tiered quote still bills.
+		autoCost, autoErr := node.b.CalculateCost(qwenLedgerAuto, service.UsageTokens{InputTokens: 1_000_000}, 1)
+		require.NoError(t, autoErr, node.name)
+		require.NotNil(t, autoCost, node.name)
+		t.Logf("%s %s tiered input cost=%g", node.name, qwenLedgerAuto, autoCost.ActualCost)
+	}
 	require.Equal(t, fetches, sources.calls.Load(), "admin writes and reads must not fetch upstream documents")
 }
 

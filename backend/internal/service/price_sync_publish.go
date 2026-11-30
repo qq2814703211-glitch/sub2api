@@ -48,6 +48,13 @@ type priceSyncRevision struct {
 	Models       map[string]*priceSyncModel `json:"models"`
 	Entries      map[string]json.RawMessage `json:"entries"`
 	SourceErrors map[string]string          `json:"source_errors,omitempty"`
+	// CatalogWithheld records the SKUs this revision proved carry no usable
+	// managed CNY tariff, keyed by SKU with the reason the decision was taken.
+	// It lives outside Models because an explicit manual deletion removes the
+	// model row itself: the withholding has to outlive that removal, every
+	// later catalog rebuild and any fresh node replaying the revision. Only a
+	// verified automatic quote or an operator card clears an entry.
+	CatalogWithheld map[string]string `json:"catalog_withheld,omitempty"`
 }
 
 // priceSyncWithheldCatalogRows lists the SKUs this revision proves carry no
@@ -67,17 +74,92 @@ type priceSyncRevision struct {
 // row diagnosis instead of the original contradiction, and that rewrite must
 // not resurrect the catalog row. Only a verified quote that republishes
 // Auto/Effective, or an operator card, clears the withholding.
+//
+// The revision's own CatalogWithheld map is the durable carrier. A model row
+// can disappear entirely (an explicit manual deletion removes it), and a
+// decision that only existed as "row absent" would silently un-withhold the
+// SKU, so the tombstone is stored beside Models instead of inside it.
 func priceSyncWithheldCatalogRows(h *priceSyncRevision) map[string]bool {
-	if h == nil || len(h.Models) == 0 {
+	if h == nil || (len(h.Models) == 0 && len(h.CatalogWithheld) == 0) {
 		return nil
 	}
 	out := map[string]bool{}
+	for k := range h.CatalogWithheld {
+		out[k] = true
+	}
 	for k, m := range h.Models {
 		if priceSyncWithheldModel(h, k, m) {
 			out[k] = true
 		}
 	}
+	// A row the revision now prices — a verified automatic quote or an
+	// operator card, both of which carry their own precedence — is billable
+	// again even while its tombstone stays recorded, so deleting that card
+	// re-arms the withholding without a second sync.
+	for k := range out {
+		if priceSyncBillable(h, k, h.Models[k]) {
+			delete(out, k)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
 	return out
+}
+
+// priceSyncCatalogWithheldReason is the stable, quotable reason stored with a
+// tombstone. It is deliberately not the round's Issue text: that text changes
+// with every outage or diagnosis rewrite and would churn revisions without any
+// change of decision.
+const priceSyncCatalogWithheldReason = "withheld: no verified managed CNY tariff for this native SKU"
+
+// priceSyncBillable reports whether the revision itself carries a price for the
+// SKU that outranks the base catalog: a verified automatic quote, an effective
+// (manual or restored) quote, an operator card in settings, an external file
+// row, or a legacy row the tariff layer already refuses on its own terms. Such
+// a row keeps its own precedence, so a stored tombstone must not delete it.
+func priceSyncBillable(h *priceSyncRevision, k string, m *priceSyncModel) bool {
+	if m != nil {
+		if m.Auto != nil || m.Effective != nil || m.External || m.LegacyQuarantine != nil || m.LegacyAuto {
+			return true
+		}
+	}
+	if h != nil && h.Settings.ManualOverrides != nil {
+		if _, ok := h.Settings.ManualOverrides[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// withhold records the SKU in the revision's durable withholding set.
+func (h *priceSyncRevision) withhold(k string) bool {
+	if h == nil {
+		return false
+	}
+	if h.CatalogWithheld == nil {
+		h.CatalogWithheld = map[string]string{}
+	}
+	if prev, ok := h.CatalogWithheld[k]; ok && prev == priceSyncCatalogWithheldReason {
+		return false
+	}
+	h.CatalogWithheld[k] = priceSyncCatalogWithheldReason
+	return true
+}
+
+// releaseWithheld clears the SKU from the durable withholding set.
+func (h *priceSyncRevision) releaseWithheld(k string) bool {
+	if h == nil {
+		return false
+	}
+	if _, ok := h.CatalogWithheld[k]; !ok {
+		return false
+	}
+	delete(h.CatalogWithheld, k)
+	if len(h.CatalogWithheld) == 0 {
+		h.CatalogWithheld = nil
+	}
+	return true
 }
 
 // priceSyncWithheldModel is the single predicate behind withholding: a native
@@ -106,7 +188,11 @@ func priceSyncStatus(h *priceSyncRevision) map[string]any {
 	if h == nil {
 		return map[string]any{"active_revision": "", "models": map[string]any{}}
 	}
-	return map[string]any{"active_revision": h.Revision, "models": h.Models, "source_errors": h.SourceErrors}
+	status := map[string]any{"active_revision": h.Revision, "models": h.Models, "source_errors": h.SourceErrors}
+	if len(h.CatalogWithheld) != 0 {
+		status["catalog_withheld"] = h.CatalogWithheld
+	}
+	return status
 }
 
 func (s *ModelPricingSyncService) bootstrapPriceSync(ctx context.Context) (*priceSyncRevision, error) {
@@ -374,8 +460,35 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 		for k, manual := range h.Settings.ManualOverrides {
 			if _, keep := cfg.ManualOverrides[k]; !keep {
 				if _, remove := deletedSet[k]; remove {
-					delete(h.Models, k)
+					// An explicit deletion removes the card AND its projection.
+					// The model row must not simply vanish, though: the base
+					// catalog carries same-named rows, and "no model row at all"
+					// is not a decision that a later catalog rebuild can read
+					// back. Hand the SKU to its verified automatic quote when it
+					// still has one, and otherwise persist a withholding
+					// tombstone so the catalog row cannot bill in the meantime.
 					delete(h.Entries, k)
+					m := h.Models[k]
+					if m == nil {
+						continue
+					}
+					if m.NativeCNY && !m.External && m.LegacyQuarantine == nil && !m.LegacyAuto && m.Auto != nil && priceSyncValid(k, m.Auto, nil, now) == nil {
+						m.Mode = "auto"
+						m.Effective = m.Auto
+						m.ManualEvidence = ""
+						m.PreserveRestoreProjection = false
+						h.releaseWithheld(k)
+						row, renderErr := priceSyncRender(h.Entries[k], m.Effective, nil, m.NativeCNY)
+						if renderErr != nil {
+							return false, renderErr
+						}
+						h.Entries[k] = row
+						continue
+					}
+					delete(h.Models, k)
+					if m.NativeCNY && !m.External && m.LegacyQuarantine == nil && !m.LegacyAuto {
+						h.withhold(k)
+					}
 					continue
 				}
 				if err := restorePriceSync(k, h.Models[k], now, h.Entries[k], manual); err != nil {
@@ -409,6 +522,9 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 			m.PreserveRestoreProjection = false
 			m.Effective = &q
 			m.ManualEvidence = ""
+			// The card makes the row billable, but it is not a verified
+			// managed tariff: a stored withholding tombstone stays recorded so
+			// that removing this card re-arms it without waiting for a sync.
 			if m.Auto != nil {
 				m.ManualEvidence = m.Auto.Evidence
 			}
