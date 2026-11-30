@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -80,6 +81,102 @@ func TestOpenCodeGoAdapterMatchesAccountSidePath(t *testing.T) {
 		monitorURL := joinURL(base, monitorRequestPath(MonitorProviderOpenCodeGo, base, adapter, "glm-5.3"))
 		accountURL := buildOpenAIChatCompletionsURL(base)
 		require.Equal(t, accountURL, monitorURL, "monitor probe URL must equal the account-side URL for base %q", base)
+	}
+}
+
+// TestOpenCodeGoPathParityOnValidatedEndpoints 覆盖验收打回的两个输入：
+// 两者都能通过 validateEndpoint（https + 公网域名），因此 probe 与 TTFT 必须
+// 与账号侧 buildOpenAIChatCompletionsURL 算出同一个 URL。
+//
+//   - endpoint 已带完整 Chat 路径：不能再追加，否则 /chat/completions/v1/chat/completions
+//   - endpoint 末段是非 v1 版本段（/v2）：只追加 /chat/completions，不能追加 /v1/chat/completions
+//
+// /v2 是拼接函数的输入形态，不代表厂商提供该版本。
+func TestOpenCodeGoPathParityOnValidatedEndpoints(t *testing.T) {
+	adapter := providerAdapters[MonitorProviderOpenCodeGo]
+	cases := []struct {
+		name     string
+		endpoint string
+		want     string
+	}{
+		{
+			name:     "endpoint 已是完整 Chat endpoint",
+			endpoint: "https://opencode.ai/zen/go/v1/chat/completions",
+			want:     "https://opencode.ai/zen/go/v1/chat/completions",
+		},
+		{
+			name:     "endpoint 末段是非 v1 版本段",
+			endpoint: "https://opencode.ai/zen/go/v2",
+			want:     "https://opencode.ai/zen/go/v2/chat/completions",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, validateEndpoint(tc.endpoint), "input must be a legal endpoint")
+
+			ep := normalizeEndpoint(tc.endpoint)
+			got := joinURL(ep, monitorRequestPath(MonitorProviderOpenCodeGo, ep, adapter, "glm-5.3"))
+			require.Equal(t, tc.want, got)
+			require.Equal(t, buildOpenAIChatCompletionsURL(tc.endpoint), got,
+				"monitor path must equal the account-side buildOpenAIChatCompletionsURL")
+			// 关键反例：任何形态都不许出现重复的 /v1/。
+			require.NotContains(t, got, "/v1/v1/")
+			require.NotContains(t, got, "/chat/completions/chat/completions")
+			require.NotContains(t, got, "/chat/completions/v1/")
+		})
+	}
+}
+
+// TestOpenCodeGoTTFTProbeUsesAccountSidePath 覆盖 TTFT 流式探针的路径：
+// measureFirstToken 与 challenge 共用 monitorRequestPath，因此必须与账号侧
+// buildOpenAIChatCompletionsURL 算出同一个 URL（尤其是完整 Chat endpoint 与
+// 非 v1 版本段两种 endpoint 形态）。
+func TestOpenCodeGoTTFTProbeUsesAccountSidePath(t *testing.T) {
+	cases := []struct {
+		name     string
+		basePath string
+		want     string
+	}{
+		{
+			name:     "默认 /zen/go/v1",
+			basePath: "/zen/go/v1",
+			want:     "/zen/go/v1/chat/completions",
+		},
+		{
+			name:     "endpoint 已是完整 Chat endpoint",
+			basePath: "/zen/go/v1/chat/completions",
+			want:     "/zen/go/v1/chat/completions",
+		},
+		{
+			name:     "endpoint 末段是非 v1 版本段",
+			basePath: "/zen/go/v2",
+			want:     "/zen/go/v2/chat/completions",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotPath string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.Path
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"1\"}}]}\n\n"))
+				_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			}))
+			t.Cleanup(srv.Close)
+			swapMonitorHTTPClient(t)
+
+			endpoint := srv.URL + tc.basePath
+			ttft, err := measureFirstToken(context.Background(), MonitorProviderOpenCodeGo,
+				endpoint, "«redacted:sk-…»", "glm-5.3", nil)
+			require.NoError(t, err, "TTFT probe must succeed; message=%v", err)
+			require.NotNil(t, ttft, "TTFT probe should produce a sample")
+			require.Equal(t, tc.want, gotPath, "TTFT probe path must match the account-side path")
+			require.NotContains(t, gotPath, "/v1/v1/")
+			require.NotContains(t, gotPath, "/chat/completions/v1/")
+		})
 	}
 }
 

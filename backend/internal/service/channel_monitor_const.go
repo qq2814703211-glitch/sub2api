@@ -57,12 +57,18 @@ const (
 	// 取值与 providerOpenAIPath 相同，但刻意分成独立常量：OpenCode Go 的
 	// endpoint（前端 DEFAULT_OPENCODE_GO_ENDPOINT、账号侧
 	// DefaultOpenCodeGoBaseURL）本身已带 /v1，即 https://opencode.ai/zen/go/v1，
-	// 是唯一「base 自带版本段」的 provider。拼法由 joinURL 去重处理（按完整
-	// 路径段匹配 basePath，base 以 /v1 结尾时只补 /chat/completions），与账号侧
-	// buildOpenAIChatCompletionsURL 的语义一致。拆出常量是为了让这段差异有
-	// 单测锁点：改动任一侧（常量值或 joinURL 语义）都会有测试失败，而不是靠
-	// 「看起来和 OpenAI 一样」蒙混过去。
+	// 是唯一「base 自带版本段」的 provider。
+	//
+	// 注意：endpoint 还允许是「已带完整 Chat 路径」或「非 v1 版本段」（例如用户把
+	// endpoint 填成 .../zen/go/v1/chat/completions 或 .../zen/go/v2），这两形态不能
+	// 直接追加本常量，否则会拼出 .../chat/completions/v1/chat/completions 或
+	// .../v2/v1/chat/completions，与账号侧 buildOpenAIChatCompletionsURL 分歧。
+	// 因此探活路径统一由 openCodeGoRequestPath 按 endpoint 形态决定，本常量是它的
+	// 「追加完整段」分支返回值。
 	providerOpenCodeGoPath = "/v1/chat/completions"
+	// providerChatCompletionsSuffix base 已带版本段（或已是完整 Chat endpoint）时
+	// 只需追加的路径段。与账号侧 buildOpenAIEndpointURL 的 relative 段同值。
+	providerChatCompletionsSuffix = "/chat/completions"
 	// providerOpenAIResponsesPath OpenAI Responses API 路径。
 	providerOpenAIResponsesPath = "/v1/responses"
 	// providerAnthropicPath Anthropic Messages 路径。
