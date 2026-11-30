@@ -311,8 +311,9 @@ func TestCompatibleVideoTasksCompositeGrokRouteCreate(t *testing.T) {
 	require.False(t, gjson.GetBytes(sent, "referenceImages").Exists())
 	require.Equal(t, "grok-imagine-video", gjson.GetBytes(sent, "model").String())
 
-	// The client receives the native create envelope unchanged.
-	require.JSONEq(t, `{"request_id":"video-task-1","status":"pending"}`, w.Body.String())
+	// The client receives the compatible-video create shape: the protocol's id
+	// field is added next to the native request_id, which stays in place.
+	require.JSONEq(t, `{"request_id":"video-task-1","status":"pending","id":"video-task-1"}`, w.Body.String())
 
 	// Owner binding: the bare upstream id (native billing + plural content route)
 	// and the singular compat-video:<id> alias both resolve to the same account.
@@ -324,6 +325,132 @@ func TestCompatibleVideoTasksCompositeGrokRouteCreate(t *testing.T) {
 	require.Len(t, pendingKeys, 1)
 	require.True(t, strings.HasSuffix(pendingKeys[0], "video-task-1"), pendingKeys[0])
 	require.NotContains(t, pendingKeys[0], "compat-video")
+}
+
+// A group with no composite_model_routes entry for the model must keep the relay
+// behaviour: the resolver's built-in model-name detector (grok-* → grok) is not
+// the group's configured routing and may not move the request.
+func TestCompatibleVideoTasksCompositeNoGrokRouteKeepsRelayBehaviour(t *testing.T) {
+	h, cache, upstream := newCompatibleVideoRoutingHandler(t, compatibleRoutingAccounts(), nil)
+	upstream.responds(`{"id":"sora-task-9","status":"queued"}`)
+
+	body := `{"model":"grok-imagine-video","prompt":"waves"}`
+	c, w := compatibleRoutingGinContext(t, http.MethodPost, "/v1/video/generations", body, service.PlatformComposite)
+	h.CompatibleVideoTasks(c)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, []int64{compatibleRoutingOpenAIAccount}, upstream.accountIDsSeen(), "no route means the relay account serves the request")
+	require.Equal(t, "https://relay.test/v1/video/generations", upstream.request(t).URL.String())
+	require.JSONEq(t, body, string(upstream.requestBody(t)))
+	require.Equal(t, `{"id":"sora-task-9","status":"queued"}`, w.Body.String(), "the relay envelope must not be adapted")
+	pendingKeys := cache.keysFor("pending")
+	require.Len(t, pendingKeys, 1)
+	require.Contains(t, pendingKeys[0], "compat-video:sora-task-9")
+}
+
+// Same rule through the middleware path: compositeTargetPlatformMiddleware stores
+// detector and account-ownership matches in the same context keys as routes, so
+// the platform alone is not enough — the decision source decides.
+func TestCompatibleVideoTasksCompositeNonRouteDecisionKeepsRelayBehaviour(t *testing.T) {
+	body := `{"model":"grok-imagine-video","prompt":"waves"}`
+
+	for _, source := range []string{service.CompositeRouteSourceDetector, ""} {
+		source := source
+		t.Run("source="+source, func(t *testing.T) {
+			h, _, upstream := newCompatibleVideoRoutingHandler(t, compatibleRoutingAccounts(), nil)
+			upstream.responds(`{"id":"sora-task-8","status":"queued"}`)
+
+			c, w := compatibleRoutingGinContext(t, http.MethodPost, "/v1/video/generations", body, service.PlatformComposite)
+			c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), service.CompositeRouteDecision{
+				Matched: true, Source: source, GroupID: compatibleRoutingGroupID,
+				PublicModel: "grok-imagine-video", UpstreamModel: "grok-imagine-video",
+				TargetPlatform: service.PlatformGrok, Endpoint: service.CompositeRouteEndpointAny,
+			}))
+			h.CompatibleVideoTasks(c)
+
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Equal(t, []int64{compatibleRoutingOpenAIAccount}, upstream.accountIDsSeen())
+			require.Equal(t, "https://relay.test/v1/video/generations", upstream.request(t).URL.String())
+			require.Equal(t, `{"id":"sora-task-8","status":"queued"}`, w.Body.String())
+		})
+	}
+
+	// Account ownership: the group's account explicitly claims the model, so the
+	// scheduler accepts it and the decision is a legitimate one — it still may not
+	// move the request onto the native grok upstream, only an explicit route may.
+	t.Run("account_model", func(t *testing.T) {
+		accounts := compatibleRoutingAccounts()
+		for i := range accounts {
+			if accounts[i].ID == compatibleRoutingOpenAIAccount {
+				accounts[i].Credentials["model_mapping"] = map[string]string{"grok-imagine-video": "grok-imagine-video"}
+			}
+		}
+		h, _, upstream := newCompatibleVideoRoutingHandler(t, accounts, nil)
+		upstream.responds(`{"id":"sora-task-8","status":"queued"}`)
+
+		c, w := compatibleRoutingGinContext(t, http.MethodPost, "/v1/video/generations", body, service.PlatformComposite)
+		c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), service.CompositeRouteDecision{
+			Matched: true, Source: service.CompositeRouteSourceAccount, GroupID: compatibleRoutingGroupID,
+			PublicModel: "grok-imagine-video", UpstreamModel: "grok-imagine-video",
+			TargetPlatform: service.PlatformGrok, Endpoint: service.CompositeRouteEndpointAny,
+		}))
+		h.CompatibleVideoTasks(c)
+
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Equal(t, []int64{compatibleRoutingOpenAIAccount}, upstream.accountIDsSeen())
+		require.Equal(t, "https://relay.test/v1/video/generations", upstream.request(t).URL.String())
+		require.Equal(t, `{"id":"sora-task-8","status":"queued"}`, w.Body.String())
+	})
+}
+
+// An explicit route may rename the model. The native path must schedule and
+// forward with the route's upstream model instead of 503-ing on the public alias.
+func TestCompatibleVideoTasksCompositeRouteUpstreamModelAliasRoutesGrok(t *testing.T) {
+	route := service.CompositeModelRoute{
+		GroupID: compatibleRoutingGroupID, PublicModel: "my-video", MatchType: service.CompositeRouteMatchExact,
+		TargetPlatform: service.PlatformGrok, UpstreamModel: "grok-imagine-video",
+		Endpoint: service.CompositeRouteEndpointAny, Priority: 100, Enabled: true,
+	}
+	h, cache, upstream := newCompatibleVideoRoutingHandler(t, compatibleRoutingAccounts(), []service.CompositeModelRoute{route})
+	upstream.responds(`{"request_id":"video-task-5","status":"pending"}`)
+
+	body := `{"model":"my-video","prompt":"waves"}`
+	c, w := compatibleRoutingGinContext(t, http.MethodPost, "/v1/video/generations", body, service.PlatformComposite)
+	h.CompatibleVideoTasks(c)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, []int64{compatibleRoutingGrokAccountID}, upstream.accountIDsSeen(), "the alias route must reach the grok account")
+	require.Equal(t, "https://xai.test/v1/videos/generations", upstream.request(t).URL.String())
+	sent := upstream.requestBody(t)
+	require.Equal(t, "grok-imagine-video", gjson.GetBytes(sent, "model").String(), "the forwarded body must carry the route's upstream model")
+	require.Equal(t, "waves", gjson.GetBytes(sent, "prompt").String())
+	require.JSONEq(t, `{"request_id":"video-task-5","status":"pending","id":"video-task-5"}`, w.Body.String())
+
+	// The billing snapshot records the upstream model, not the public alias.
+	pendingKeys := cache.keysFor("pending")
+	require.Len(t, pendingKeys, 1)
+	require.True(t, strings.HasSuffix(pendingKeys[0], "video-task-5"), pendingKeys[0])
+}
+
+// The same alias through the middleware path (context decision instead of a
+// direct resolve) must behave identically.
+func TestCompatibleVideoTasksCompositeExplicitDecisionInContextRoutesGrok(t *testing.T) {
+	h, _, upstream := newCompatibleVideoRoutingHandler(t, compatibleRoutingAccounts(), nil)
+	upstream.responds(`{"request_id":"video-task-6","status":"pending"}`)
+
+	c, w := compatibleRoutingGinContext(t, http.MethodPost, "/v1/video/generations", `{"model":"my-video","prompt":"waves"}`, service.PlatformComposite)
+	c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), service.CompositeRouteDecision{
+		Matched: true, Source: service.CompositeRouteSourceExplicit, GroupID: compatibleRoutingGroupID,
+		PublicModel: "my-video", UpstreamModel: "grok-imagine-video",
+		TargetPlatform: service.PlatformGrok, Endpoint: service.CompositeRouteEndpointAny,
+	}))
+	h.CompatibleVideoTasks(c)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, []int64{compatibleRoutingGrokAccountID}, upstream.accountIDsSeen())
+	require.Equal(t, "https://xai.test/v1/videos/generations", upstream.request(t).URL.String())
+	require.Equal(t, "grok-imagine-video", gjson.GetBytes(upstream.requestBody(t), "model").String())
+	require.JSONEq(t, `{"request_id":"video-task-6","status":"pending","id":"video-task-6"}`, w.Body.String())
 }
 
 // Composite group + openai route: the relay behaviour must stay byte-identical.
@@ -339,8 +466,8 @@ func TestCompatibleVideoTasksCompositeOpenAIRouteKeepsRelayBehaviour(t *testing.
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	require.Equal(t, []int64{compatibleRoutingOpenAIAccount}, upstream.accountIDsSeen(), "the openai relay account must serve this route")
 	require.Equal(t, "https://relay.test/v1/video/generations", upstream.request(t).URL.String())
-	require.JSONEq(t, body, string(upstream.requestBody(t)), "the relay body must not be touched")
-	require.JSONEq(t, `{"id":"sora-task-7","status":"queued"}`, w.Body.String())
+	require.Equal(t, body, string(upstream.requestBody(t)), "the relay body must not be touched, byte for byte")
+	require.Equal(t, `{"id":"sora-task-7","status":"queued"}`, w.Body.String(), "the relay response must not be adapted, byte for byte")
 
 	// Only the compat-video namespace is bound; no native alias is created.
 	require.Equal(t, []int64{compatibleRoutingOpenAIAccount}, cache.sessionOwners(t))
@@ -362,7 +489,7 @@ func TestCompatibleVideoTasksOpenAIGroupKeepsRelayBehaviour(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	require.Equal(t, []int64{compatibleRoutingOpenAIAccount}, upstream.accountIDsSeen())
 	require.Equal(t, "https://relay.test/v1/video/generations", upstream.request(t).URL.String())
-	require.JSONEq(t, body, string(upstream.requestBody(t)))
+	require.Equal(t, body, string(upstream.requestBody(t)))
 	pendingKeys := cache.keysFor("pending")
 	require.Len(t, pendingKeys, 1)
 	require.Contains(t, pendingKeys[0], "compat-video:relay-task-3")
@@ -411,6 +538,15 @@ func TestCompatibleVideoTasksCompositeGrokRouteStatusUsesBareTaskID(t *testing.T
 	require.Equal(t, []int64{compatibleRoutingGrokAccountID}, upstream.accountIDsSeen())
 	require.Equal(t, "https://xai.test/v1/videos/video-task-1", upstream.request(t).URL.String())
 	require.NotContains(t, upstream.request(t).URL.Path, "compat-video")
+
+	// The client gets the compatible-video status shape: done projects onto
+	// completed, the proxied artifact is mirrored into data[0].url, and the
+	// native video object stays in place.
+	sentStatus := w.Body.Bytes()
+	require.Equal(t, "completed", gjson.GetBytes(sentStatus, "status").String())
+	require.Equal(t, "/v1/videos/video-task-1/content", gjson.GetBytes(sentStatus, "data.0.url").String())
+	require.Equal(t, "/v1/videos/video-task-1/content", gjson.GetBytes(sentStatus, "video.url").String())
+	require.False(t, gjson.GetBytes(sentStatus, "id").Exists(), "status carries no id and none is invented")
 
 	// One claim, keyed by the bare upstream task id: the plural content route
 	// claims the same key, so a second observation cannot double charge.

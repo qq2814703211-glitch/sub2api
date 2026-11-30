@@ -131,15 +131,32 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 	setOpsEndpointContext(c, "", int16(service.RequestTypeSync))
 
 	// The singular compatible-video protocol is served by OpenAI relay accounts by
-	// default. A composite group decides instead: when composite_model_routes
-	// resolve the requested model to grok, keep the native Grok video upstream so
-	// the request reaches the grok accounts the group actually has. Any other
-	// resolution keeps the existing relay behaviour untouched.
+	// default. A composite group decides instead: only an explicit
+	// composite_model_routes decision that resolves the requested model to grok
+	// moves the request onto the native Grok video upstream, so it reaches the
+	// grok accounts the group actually has. Every other resolution — no route, a
+	// route to another platform, the built-in model-name detector, account
+	// ownership — keeps the existing relay behaviour untouched.
 	compatibleVideoOnGrok := false
 	if endpoint.IsCompatibleVideo() && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
-		if h.compositeCompatibleVideoPlatform(reqLog, c, apiKey.Group.ID, requestModel) == service.PlatformGrok {
+		if upstreamModel, onGrok := h.compositeCompatibleVideoGrokUpstreamModel(reqLog, c, apiKey.Group.ID, requestModel); onGrok {
 			platform = service.PlatformGrok
 			compatibleVideoOnGrok = true
+			// A route may rename the model (public my-video → upstream
+			// grok-imagine-video). The native path must schedule and forward with
+			// the route's upstream model; the relay branch below keeps the public
+			// model in the body byte for byte.
+			if upstreamModel != "" && upstreamModel != requestModel {
+				reqLog = reqLog.With(zap.String("upstream_model", upstreamModel))
+				reqLog.Info("grok_media.composite_route_upstream_model",
+					zap.String("public_model", requestModel),
+					zap.String("upstream_model", upstreamModel),
+				)
+				body = service.RewriteCompatibleVideoRequestModel(body, upstreamModel)
+				requestInfo = service.ParseGrokMediaRequest(contentType, body)
+				requestModel = upstreamModel
+				routingModel = service.NormalizeGrokMediaModelForEndpoint(endpoint, requestModel, requestInfo.HasInputImage())
+			}
 		}
 	}
 
@@ -722,41 +739,54 @@ func (h *OpenAIGatewayHandler) ensureGrokMediaAccountEligibility(ctx context.Con
 	return h.grokMediaEligibilityProber.ProbeMediaEligibility(ctx, account.ID)
 }
 
-// compositeCompatibleVideoPlatform resolves which account platform must serve a
-// compatible-video create request inside a composite group. The create request
-// carries a model, so the composite_model_routes decision that
-// compositeTargetPlatformMiddleware already applied to it is reused first, and
-// a direct resolve is the fallback for callers that arrive without that
-// middleware. Anything that is not a grok route keeps the relay behaviour.
-func (h *OpenAIGatewayHandler) compositeCompatibleVideoPlatform(reqLog *zap.Logger, c *gin.Context, groupID int64, requestModel string) string {
+// compositeCompatibleVideoGrokUpstreamModel decides whether a compatible-video
+// request in a composite group must be served by the native Grok video upstream
+// and, when it must, which upstream model it has to be sent as.
+//
+// Only an explicit composite_model_routes decision may move a request off the
+// relay path. CompositeRouteResolver.Resolve falls back to the built-in
+// model-name detector (grok-* → grok) and to account ownership when the group
+// has no route for the model, and neither of those is the group's configured
+// routing: a model without a grok route keeps the compatible-video relay
+// behaviour exactly as it was.
+func (h *OpenAIGatewayHandler) compositeCompatibleVideoGrokUpstreamModel(reqLog *zap.Logger, c *gin.Context, groupID int64, requestModel string) (string, bool) {
 	if c == nil || c.Request == nil || groupID <= 0 {
-		return service.PlatformOpenAI
+		return "", false
 	}
 	ctx := c.Request.Context()
-	if platform, ok := service.ResolvedTargetPlatformFromContext(ctx); ok {
-		if platform == service.PlatformGrok {
-			return service.PlatformGrok
-		}
-		return service.PlatformOpenAI
-	}
 	model := strings.TrimSpace(requestModel)
 	if publicModel, ok := service.RequestedPublicModelFromContext(ctx); ok && strings.TrimSpace(publicModel) != "" {
 		model = strings.TrimSpace(publicModel)
 	}
+	// compositeTargetPlatformMiddleware already resolved this request, so reuse
+	// its decision instead of resolving again — but check where it came from:
+	// the middleware stores detector and account-ownership matches the same way.
+	if platform, ok := service.ResolvedTargetPlatformFromContext(ctx); ok {
+		if source, _ := service.CompositeRouteSourceFromContext(ctx); platform != service.PlatformGrok || source != service.CompositeRouteSourceExplicit {
+			return "", false
+		}
+		if upstreamModel, ok := service.ResolvedUpstreamModelFromContext(ctx); ok {
+			return upstreamModel, true
+		}
+		return model, true
+	}
 	if model == "" {
-		return service.PlatformOpenAI
+		return "", false
 	}
 	decision, err := h.compositeResolver.Resolve(ctx, groupID, model, service.CompositeRouteEndpointAny)
 	if err != nil {
 		if reqLog != nil {
 			reqLog.Warn("grok_media.composite_route_resolve_failed", zap.String("model", model), zap.Error(err))
 		}
-		return service.PlatformOpenAI
+		return "", false
 	}
-	if decision.Matched && decision.TargetPlatform == service.PlatformGrok {
-		return service.PlatformGrok
+	if !decision.Matched || decision.Source != service.CompositeRouteSourceExplicit || decision.TargetPlatform != service.PlatformGrok {
+		return "", false
 	}
-	return service.PlatformOpenAI
+	if upstreamModel := strings.TrimSpace(decision.UpstreamModel); upstreamModel != "" {
+		return upstreamModel, true
+	}
+	return model, true
 }
 
 func grokMediaRequiredCapability(endpoint service.GrokMediaEndpoint) service.OpenAIEndpointCapability {

@@ -910,14 +910,17 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 	}
 	if isGrokVideoCreateEndpoint(endpoint) {
 		result.DeferredHTTPStatus = resp.StatusCode
-		result.DeferredHTTPBody = append([]byte(nil), respBody...)
+		// Publish-time envelope projection. applyCompatibleVideoResponseAdapter is
+		// a no-op unless the singular compatible-video path installed an adapter,
+		// so the native /v1/videos create response is unchanged.
+		result.DeferredHTTPBody = append([]byte(nil), applyCompatibleVideoResponseAdapter(ctx, respBody)...)
 		result.DeferredHTTPHeaders = resp.Header.Clone()
 		if err := runVideoBeforePublish(ctx, result); err != nil {
 			return nil, err
 		}
 		return result, nil
 	}
-	writeGrokMediaResponse(c, resp, respBody, s.responseHeaderFilter)
+	writeGrokMediaResponse(c, resp, applyCompatibleVideoResponseAdapter(ctx, respBody), s.responseHeaderFilter)
 	return result, nil
 }
 

@@ -62,16 +62,18 @@ func compatibleVideoGrokMediaEndpoint(endpoint GrokMediaEndpoint) GrokMediaEndpo
 // promoteCompatibleVideoReferenceImage folds referenceImages[0] into the single
 // image_url field the native Grok video endpoint accepts, then drops the
 // protocol-specific array. An explicit image or image_url always wins: nothing
-// is rewritten when the request already carries one. The promoted body keeps
-// flowing through normalizeGrokMediaForwardBody, i.e. through
-// canonicalizeGrokMediaImageURLFields / flattenGrokMediaVideoImageFields.
+// is rewritten when the request already carries one, but the array is dropped
+// anyway — the native endpoint does not document that field, and forwarding an
+// unknown one beside the image that was actually chosen buys no compatibility.
+// The promoted body keeps flowing through normalizeGrokMediaForwardBody, i.e.
+// through canonicalizeGrokMediaImageURLFields / flattenGrokMediaVideoImageFields.
 func promoteCompatibleVideoReferenceImage(body []byte) []byte {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return body
 	}
 	for _, field := range []string{"image", "image_url"} {
 		if extractGrokMediaImageURL(gjson.GetBytes(body, field)) != "" {
-			return body
+			return dropCompatibleVideoReferenceImages(body)
 		}
 	}
 	references := gjson.GetBytes(body, compatibleVideoReferenceImagesField)
@@ -87,13 +89,43 @@ func promoteCompatibleVideoReferenceImage(body []byte) []byte {
 		if err != nil {
 			return body
 		}
-		promoted, err = sjson.DeleteBytes(promoted, compatibleVideoReferenceImagesField)
-		if err != nil {
-			return body
-		}
-		return promoted
+		return dropCompatibleVideoReferenceImages(promoted)
 	}
 	return body
+}
+
+// dropCompatibleVideoReferenceImages removes the singular protocol's reference
+// image array when the body carries it. Only the grok-routed path calls this:
+// on the relay path referenceImages is a protocol field the upstream expects.
+func dropCompatibleVideoReferenceImages(body []byte) []byte {
+	if len(body) == 0 || !gjson.ValidBytes(body) || !gjson.GetBytes(body, compatibleVideoReferenceImagesField).Exists() {
+		return body
+	}
+	dropped, err := sjson.DeleteBytes(body, compatibleVideoReferenceImagesField)
+	if err != nil {
+		return body
+	}
+	return dropped
+}
+
+// RewriteCompatibleVideoRequestModel replaces the request model with the
+// upstream model a composite route resolved (public my-video → upstream
+// grok-imagine-video). The relay branch must forward the client's public model
+// untouched, so only the grok-routed path calls this. The body is returned
+// unchanged when it cannot be rewritten.
+func RewriteCompatibleVideoRequestModel(body []byte, upstreamModel string) []byte {
+	upstreamModel = strings.TrimSpace(upstreamModel)
+	if upstreamModel == "" || len(body) == 0 || !gjson.ValidBytes(body) {
+		return body
+	}
+	if strings.TrimSpace(gjson.GetBytes(body, "model").String()) == upstreamModel {
+		return body
+	}
+	rewritten, err := sjson.SetBytes(body, "model", upstreamModel)
+	if err != nil {
+		return body
+	}
+	return rewritten
 }
 
 // ForwardCompatibleVideoAsGrokMedia serves the singular compatible-video protocol
@@ -118,11 +150,116 @@ func (s *OpenAIGatewayService) ForwardCompatibleVideoAsGrokMedia(ctx context.Con
 		if err := validateUpstreamPathSegment("video task ID", nativeTaskID); err != nil || nativeTaskID == "" {
 			return nil, fmt.Errorf("invalid video task ID")
 		}
+		// The native status write happens inside ForwardGrokMedia, so the
+		// envelope adapter has to travel on the context to land before the body
+		// is published. Only this singular path installs one.
+		ctx = ContextWithCompatibleVideoResponseAdapter(ctx, adaptCompatibleVideoStatusResponse)
 	}
 	if endpoint == CompatibleVideoEndpointCreate {
 		body = promoteCompatibleVideoReferenceImage(body)
+		ctx = ContextWithCompatibleVideoResponseAdapter(ctx, adaptCompatibleVideoCreateResponse)
 	}
 	return s.ForwardGrokMedia(ctx, c, account, native, nativeTaskID, body, contentType)
+}
+
+// compatibleVideoResponseAdapter rewrites the native Grok envelope into the one
+// the singular compatible-video protocol documents, so the same public endpoint
+// answers with the same shape whichever upstream served it.
+type compatibleVideoResponseAdapter func(body []byte) []byte
+
+type compatibleVideoResponseAdapterKey struct{}
+
+// ContextWithCompatibleVideoResponseAdapter installs the envelope adapter for the
+// current request. The plural /v1/videos* routes, the relay compatible-video
+// branch and the native Grok endpoints never install one, so their responses
+// keep passing through untouched.
+func ContextWithCompatibleVideoResponseAdapter(ctx context.Context, adapter compatibleVideoResponseAdapter) context.Context {
+	if ctx == nil || adapter == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, compatibleVideoResponseAdapterKey{}, adapter)
+}
+
+// applyCompatibleVideoResponseAdapter adapts an upstream body right before it is
+// published. Upstream failures return earlier, so 4xx/5xx stay verbatim.
+func applyCompatibleVideoResponseAdapter(ctx context.Context, body []byte) []byte {
+	if ctx == nil || len(body) == 0 {
+		return body
+	}
+	adapter, ok := ctx.Value(compatibleVideoResponseAdapterKey{}).(compatibleVideoResponseAdapter)
+	if !ok || adapter == nil {
+		return body
+	}
+	return adapter(body)
+}
+
+// adaptCompatibleVideoCreateResponse gives the native Grok create envelope the
+// task id field the compatible-video protocol documents: xAI answers with
+// request_id only, and clients of the singular endpoint read id. request_id is
+// kept for diagnostics, and an id the upstream already sent is never
+// overwritten. The value is the id the gateway itself bound the task and the
+// billing snapshot to, so a later poll of the returned id resolves to it.
+func adaptCompatibleVideoCreateResponse(body []byte) []byte {
+	if len(body) == 0 || !gjson.ValidBytes(body) || !gjson.ParseBytes(body).IsObject() {
+		return body
+	}
+	if strings.TrimSpace(gjson.GetBytes(body, "id").String()) != "" {
+		return body
+	}
+	taskID := extractGrokMediaVideoRequestID(body)
+	if taskID == "" {
+		return body
+	}
+	adapted, err := sjson.SetBytes(body, "id", taskID)
+	if err != nil {
+		return body
+	}
+	return adapted
+}
+
+// compatibleVideoStatusWords projects the native Grok status vocabulary onto the
+// one the singular endpoint's clients already handle. Values in: xAI's official
+// enum pending | done | expired | failed (docs.x.ai, model-capabilities/video/
+// generation) plus completed / succeeded observed from relay upstreams on this
+// same endpoint (see IsGrokVideoStatusBillable and ForwardCompatibleVideo's
+// native-task branch). Values out: the compatible-video protocol's words
+// queued | pending | processing | completed | failed. Anything not listed here
+// is passed through unchanged rather than guessed.
+var compatibleVideoStatusWords = map[string]string{
+	"done":      "completed",
+	"succeeded": "completed",
+	"expired":   "failed",
+	"failed":    "failed",
+}
+
+// adaptCompatibleVideoStatusResponse projects a native Grok status envelope onto
+// the compatible-video shape: the status word is normalized and the finished
+// artifact is mirrored into data[0].url, which is where the protocol's clients
+// read it. video stays in place, an existing data field is never overwritten,
+// and video.url is already the gateway's own /v1/videos/{id}/content URL by the
+// time this runs.
+func adaptCompatibleVideoStatusResponse(body []byte) []byte {
+	if len(body) == 0 || !gjson.ValidBytes(body) || !gjson.ParseBytes(body).IsObject() {
+		return body
+	}
+	adapted := body
+	if status := strings.TrimSpace(gjson.GetBytes(adapted, "status").String()); status != "" {
+		if mapped, ok := compatibleVideoStatusWords[strings.ToLower(status)]; ok && mapped != status {
+			if rewritten, err := sjson.SetBytes(adapted, "status", mapped); err == nil {
+				adapted = rewritten
+			}
+		}
+	}
+	if !gjson.GetBytes(adapted, "data").Exists() {
+		// grokVideoStatusURL keeps the documented lookup order: official
+		// video.url first, then the top-level shapes relay upstreams use.
+		if videoURL := grokVideoStatusURL(adapted); videoURL != "" {
+			if withData, err := sjson.SetBytes(adapted, "data", []map[string]string{{"url": videoURL}}); err == nil {
+				adapted = withData
+			}
+		}
+	}
+	return adapted
 }
 
 // CompatibleVideo uses the documented singular /video/generations protocol

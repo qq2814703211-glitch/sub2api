@@ -61,14 +61,21 @@ func TestPromoteCompatibleVideoReferenceImage(t *testing.T) {
 			want: `{"model":"grok-imagine-video","image_url":"https://ref.test/b.png"}`,
 		},
 		{
-			name: "explicit image wins",
+			// The explicit field wins, but the array is still not part of the
+			// native xAI video schema: it is dropped next to the chosen image.
+			name: "explicit image wins and the array is dropped",
 			body: `{"model":"grok-imagine-video","image":{"url":"https://ref.test/keep.png","type":"image_url"},"referenceImages":["https://ref.test/a.png"]}`,
-			want: `{"model":"grok-imagine-video","image":{"url":"https://ref.test/keep.png","type":"image_url"},"referenceImages":["https://ref.test/a.png"]}`,
+			want: `{"model":"grok-imagine-video","image":{"url":"https://ref.test/keep.png","type":"image_url"}}`,
 		},
 		{
-			name: "explicit image_url wins",
+			name: "explicit image_url wins and the array is dropped",
 			body: `{"model":"grok-imagine-video","image_url":"https://ref.test/keep.png","referenceImages":["https://ref.test/a.png"]}`,
-			want: `{"model":"grok-imagine-video","image_url":"https://ref.test/keep.png","referenceImages":["https://ref.test/a.png"]}`,
+			want: `{"model":"grok-imagine-video","image_url":"https://ref.test/keep.png"}`,
+		},
+		{
+			name: "explicit image with an empty array keeps the image",
+			body: `{"image_url":"https://ref.test/keep.png","referenceImages":[]}`,
+			want: `{"image_url":"https://ref.test/keep.png"}`,
 		},
 		{
 			name: "no reference images leaves the body untouched",
@@ -103,6 +110,126 @@ func TestPromoteCompatibleVideoReferenceImage(t *testing.T) {
 	t.Run("empty body is returned unchanged", func(t *testing.T) {
 		require.Empty(t, promoteCompatibleVideoReferenceImage(nil))
 	})
+}
+
+func TestRewriteCompatibleVideoRequestModel(t *testing.T) {
+	body := `{"model":"my-video","prompt":"waves","referenceImages":["https://ref.test/a.png"]}`
+	rewritten := string(RewriteCompatibleVideoRequestModel([]byte(body), " grok-imagine-video "))
+	require.Equal(t, "grok-imagine-video", gjson.Get(rewritten, "model").String())
+	// Everything else in the body survives the rewrite.
+	require.Equal(t, "waves", gjson.Get(rewritten, "prompt").String())
+	require.Len(t, gjson.Get(rewritten, "referenceImages").Array(), 1)
+
+	// Nothing to do: identical model, empty upstream model, invalid json.
+	same := `{"model":"grok-imagine-video"}`
+	require.Equal(t, same, string(RewriteCompatibleVideoRequestModel([]byte(same), "grok-imagine-video")))
+	require.Equal(t, same, string(RewriteCompatibleVideoRequestModel([]byte(same), "  ")))
+	require.Equal(t, `{"model":`, string(RewriteCompatibleVideoRequestModel([]byte(`{"model":`), "grok-imagine-video")))
+}
+
+func TestAdaptCompatibleVideoCreateResponse(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "request_id is mirrored into id and kept",
+			body: `{"request_id":"video-task-1","status":"pending"}`,
+			want: `{"request_id":"video-task-1","status":"pending","id":"video-task-1"}`,
+		},
+		{
+			name: "an upstream id is never overwritten",
+			body: `{"id":"upstream-id","request_id":"video-task-1"}`,
+			want: `{"id":"upstream-id","request_id":"video-task-1"}`,
+		},
+		{
+			name: "no task id at all leaves the body untouched",
+			body: `{"status":"pending"}`,
+			want: `{"status":"pending"}`,
+		},
+		{
+			name: "other envelope fields survive",
+			body: `{"request_id":"video-task-1","status":"pending","model":"grok-imagine-video"}`,
+			want: `{"request_id":"video-task-1","status":"pending","model":"grok-imagine-video","id":"video-task-1"}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.JSONEq(t, tt.want, string(adaptCompatibleVideoCreateResponse([]byte(tt.body))))
+		})
+	}
+
+	require.Equal(t, `{"request_id":`, string(adaptCompatibleVideoCreateResponse([]byte(`{"request_id":`))))
+	require.Equal(t, `[1,2]`, string(adaptCompatibleVideoCreateResponse([]byte(`[1,2]`))))
+	require.Empty(t, adaptCompatibleVideoCreateResponse(nil))
+}
+
+func TestAdaptCompatibleVideoStatusResponse(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			// Official xAI success: done + video.url, projected onto the protocol's
+			// completed + data[0].url, keeping video in place.
+			name: "done becomes completed and the artifact is mirrored into data",
+			body: `{"status":"done","video":{"url":"/v1/videos/video-task-1/content","duration":8},"model":"grok-imagine-video"}`,
+			want: `{"status":"completed","video":{"url":"/v1/videos/video-task-1/content","duration":8},"model":"grok-imagine-video","data":[{"url":"/v1/videos/video-task-1/content"}]}`,
+		},
+		{
+			name: "succeeded becomes completed",
+			body: `{"status":"succeeded","video":{"url":"/v1/videos/video-task-1/content"}}`,
+			want: `{"status":"completed","video":{"url":"/v1/videos/video-task-1/content"},"data":[{"url":"/v1/videos/video-task-1/content"}]}`,
+		},
+		{
+			name: "pending is already a protocol word and stays",
+			body: `{"status":"pending"}`,
+			want: `{"status":"pending"}`,
+		},
+		{
+			name: "failed stays failed",
+			body: `{"status":"failed","error":{"code":"invalid_argument"}}`,
+			want: `{"status":"failed","error":{"code":"invalid_argument"}}`,
+		},
+		{
+			name: "expired projects onto failed",
+			body: `{"status":"expired"}`,
+			want: `{"status":"failed"}`,
+		},
+		{
+			name: "an unmapped status word is passed through rather than guessed",
+			body: `{"status":"queued"}`,
+			want: `{"status":"queued"}`,
+		},
+		{
+			name: "an existing data field is never overwritten",
+			body: `{"status":"done","video":{"url":"/v1/videos/video-task-1/content"},"data":[{"url":"/v1/videos/external.mp4"}]}`,
+			want: `{"status":"completed","video":{"url":"/v1/videos/video-task-1/content"},"data":[{"url":"/v1/videos/external.mp4"}]}`,
+		},
+		{
+			name: "no artifact means no data field",
+			body: `{"status":"done"}`,
+			want: `{"status":"completed"}`,
+		},
+		{
+			// Documented relay shape: success word completed with the artifact at
+			// the top level. The status word is already protocol and data is added.
+			name: "top level artifact fallback is mirrored too",
+			body: `{"status":"completed","video_url":"https://cdn.test/out.mp4"}`,
+			want: `{"status":"completed","video_url":"https://cdn.test/out.mp4","data":[{"url":"https://cdn.test/out.mp4"}]}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.JSONEq(t, tt.want, string(adaptCompatibleVideoStatusResponse([]byte(tt.body))))
+		})
+	}
+
+	require.Equal(t, `{"status":`, string(adaptCompatibleVideoStatusResponse([]byte(`{"status":`))))
+	require.Equal(t, `[]`, string(adaptCompatibleVideoStatusResponse([]byte(`[]`))))
+	require.Empty(t, adaptCompatibleVideoStatusResponse(nil))
 }
 
 func compatibleVideoGrokTestAccount() *Account {
@@ -155,7 +282,9 @@ func TestForwardCompatibleVideoAsGrokMediaCreate(t *testing.T) {
 	require.Equal(t, "grok-imagine-video", result.BillingModel)
 	// Create is deferred so the handler can persist the billing snapshot first.
 	require.Equal(t, http.StatusOK, result.DeferredHTTPStatus)
-	require.JSONEq(t, `{"request_id":"video-task-701","status":"pending"}`, string(result.DeferredHTTPBody))
+	// The published envelope carries the protocol's id field, keeps request_id,
+	// and nothing is written to the client yet.
+	require.JSONEq(t, `{"request_id":"video-task-701","status":"pending","id":"video-task-701"}`, string(result.DeferredHTTPBody))
 	require.Zero(t, recorder.Body.Len())
 }
 
@@ -187,13 +316,99 @@ func TestForwardCompatibleVideoAsGrokMediaStatusStripsTaskKeyPrefix(t *testing.T
 	// Native done+url observation is billable.
 	require.Equal(t, 1, result.VideoCount)
 	require.Equal(t, "done", result.VideoStatus)
-	// The returned content URL keeps the bare task id too: a prefixed id here
-	// would hand the client a /v1/videos/compat-video:<id>/content 404.
-	require.Equal(t, "/v1/videos/video-task-701/content", gjson.GetBytes(recorder.Body.Bytes(), "video.url").String())
-	// Status responses are written straight through.
+	// Status responses are written straight through, with the protocol shape.
 	require.Equal(t, http.StatusOK, recorder.Code)
 	require.True(t, gjson.ValidBytes(recorder.Body.Bytes()))
-	require.Equal(t, "done", gjson.GetBytes(recorder.Body.Bytes(), "status").String())
+	sent := recorder.Body.Bytes()
+	require.Equal(t, "completed", gjson.GetBytes(sent, "status").String())
+	require.Equal(t, "/v1/videos/video-task-701/content", gjson.GetBytes(sent, "video.url").String())
+	require.Equal(t, "/v1/videos/video-task-701/content", gjson.GetBytes(sent, "data.0.url").String())
+	require.Equal(t, gjson.Number, gjson.GetBytes(sent, "video.duration").Type)
+}
+
+// The plural /v1/videos endpoints are a different public contract: the envelope
+// adapter is never installed there, so their responses must stay byte-identical.
+func TestForwardGrokMediaPluralKeepsNativeEnvelope(t *testing.T) {
+	t.Setenv(xai.EnvAllowUnsafeURLOverrides, "true")
+	gin.SetMode(gin.TestMode)
+	account := compatibleVideoGrokTestAccount()
+
+	t.Run("native create keeps request_id only", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos/generations", bytes.NewReader([]byte(`{"model":"grok-imagine-video","prompt":"waves"}`)))
+		c.Request.Header.Set("Content-Type", "application/json")
+		upstream := &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"request_id":"video-task-1","status":"pending"}`)),
+		}}
+		svc := &OpenAIGatewayService{httpUpstream: upstream}
+
+		result, err := svc.ForwardGrokMedia(context.Background(), c, account, GrokMediaEndpointVideosGenerations, "", []byte(`{"model":"grok-imagine-video","prompt":"waves"}`), "application/json")
+		require.NoError(t, err)
+		require.JSONEq(t, `{"request_id":"video-task-1","status":"pending"}`, string(result.DeferredHTTPBody))
+		require.False(t, gjson.GetBytes(result.DeferredHTTPBody, "id").Exists())
+	})
+
+	t.Run("native status keeps done and has no data field", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/videos/video-task-1", nil)
+		upstream := &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"status":"done","video":{"url":"https://xai.test/v1/videos/video-task-1/content","duration":8}}`)),
+		}}
+		svc := &OpenAIGatewayService{httpUpstream: upstream}
+
+		_, err := svc.ForwardGrokMedia(context.Background(), c, account, GrokMediaEndpointVideoStatus, "video-task-1", nil, "")
+		require.NoError(t, err)
+		require.JSONEq(t,
+			`{"status":"done","video":{"url":"/v1/videos/video-task-1/content","duration":8}}`,
+			recorder.Body.String())
+		require.False(t, gjson.GetBytes(recorder.Body.Bytes(), "data").Exists())
+	})
+}
+
+// Upstream failures are reported by the shared error path, which the envelope
+// adapter never touches: the singular grok path must answer exactly like the
+// plural one for the same upstream error.
+func TestForwardCompatibleVideoAsGrokMediaErrorResponseUnchanged(t *testing.T) {
+	t.Setenv(xai.EnvAllowUnsafeURLOverrides, "true")
+	gin.SetMode(gin.TestMode)
+	account := compatibleVideoGrokTestAccount()
+	errorBody := `{"error":{"message":"prompt rejected","code":"invalid_argument"}}`
+	newErrorUpstream := func() *httpUpstreamRecorder {
+		return &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(errorBody)),
+		}}
+	}
+
+	pluralRecorder := httptest.NewRecorder()
+	pluralCtx, _ := gin.CreateTestContext(pluralRecorder)
+	pluralCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/videos/generations", bytes.NewReader([]byte(`{"model":"grok-imagine-video","prompt":"waves"}`)))
+	pluralCtx.Request.Header.Set("Content-Type", "application/json")
+	pluralSvc := &OpenAIGatewayService{httpUpstream: newErrorUpstream()}
+	_, pluralErr := pluralSvc.ForwardGrokMedia(context.Background(), pluralCtx, account, GrokMediaEndpointVideosGenerations, "", []byte(`{"model":"grok-imagine-video","prompt":"waves"}`), "application/json")
+	require.Error(t, pluralErr)
+
+	singularRecorder := httptest.NewRecorder()
+	singularCtx, _ := gin.CreateTestContext(singularRecorder)
+	singularCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/video/generations", bytes.NewReader([]byte(`{"model":"grok-imagine-video","prompt":"waves"}`)))
+	singularCtx.Request.Header.Set("Content-Type", "application/json")
+	singularSvc := &OpenAIGatewayService{httpUpstream: newErrorUpstream()}
+	_, singularErr := singularSvc.ForwardCompatibleVideoAsGrokMedia(context.Background(), singularCtx, account, CompatibleVideoEndpointCreate, "", []byte(`{"model":"grok-imagine-video","prompt":"waves"}`), "application/json")
+	require.Error(t, singularErr)
+
+	require.Equal(t, pluralRecorder.Code, singularRecorder.Code)
+	require.Equal(t, pluralRecorder.Body.String(), singularRecorder.Body.String())
+	// The upstream message reaches the client; no compatible-video fields are added.
+	require.Contains(t, singularRecorder.Body.String(), "prompt rejected")
+	require.False(t, gjson.GetBytes(singularRecorder.Body.Bytes(), "id").Exists())
+	require.False(t, gjson.GetBytes(singularRecorder.Body.Bytes(), "data").Exists())
 }
 
 func TestForwardCompatibleVideoAsGrokMediaRejections(t *testing.T) {
