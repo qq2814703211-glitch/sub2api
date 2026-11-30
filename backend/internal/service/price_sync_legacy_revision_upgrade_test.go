@@ -147,6 +147,22 @@ func TestPriceSyncLegacyCardWithoutNativeFlagKeepsCatalogWithheld(t *testing.T) 
 	require.NoError(t, siblingErr, "a sibling row must keep billing under its own name")
 	require.InDelta(t, 85.0, sibling.ActualCost, 1e-9)
 
+	// An explicit group card is an operator price, not a catalog row: the
+	// withholding only refuses the managed catalog lookup, so the group card
+	// keeps selling the SKU.
+	groupIn, groupOut := 0.00005, 0.00007
+	group := &Group{ID: 7, Name: "qwen-flash-group", Platform: "qwen", RateMultiplier: 1,
+		ModelPricing: []ChannelModelPricing{{Models: []string{sku}, InputPrice: &groupIn, OutputPrice: &groupOut}}}
+	resolver := NewModelPricingResolver(nil, billing)
+	resolved := resolver.Resolve(ctx, PricingInput{Model: sku, Group: group})
+	require.Equal(t, PricingSourceGroup, resolved.Source)
+	groupCost, err := billing.CalculateCostUnified(CostInput{
+		Ctx: ctx, Model: sku, Group: group, Tokens: UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000},
+		RequestCount: 1, RateMultiplier: 1, Resolver: resolver, Resolved: resolved,
+	})
+	require.NoError(t, err, "an explicit group card is not a catalog row and keeps pricing")
+	require.InDelta(t, 120.0, groupCost.ActualCost, 1e-9)
+
 	peer, peerBilling, peerPricing := newNode(store)
 	peerCfg, err := peer.PublishedSettings(ctx)
 	require.NoError(t, err)
