@@ -52,6 +52,23 @@ const (
 	providerGrokPath = "/v1/chat/completions"
 	// providerZhipuPath 智谱 OpenAI 兼容 Chat Completions 路径（前缀与官方不同）。
 	providerZhipuPath = "/api/paas/v4/chat/completions"
+	// providerOpenCodeGoPath OpenCode Go 的 OpenAI 兼容 Chat Completions 路径。
+	//
+	// 取值与 providerOpenAIPath 相同，但刻意分成独立常量：OpenCode Go 的
+	// endpoint（前端 DEFAULT_OPENCODE_GO_ENDPOINT、账号侧
+	// DefaultOpenCodeGoBaseURL）本身已带 /v1，即 https://opencode.ai/zen/go/v1，
+	// 是唯一「base 自带版本段」的 provider。
+	//
+	// 注意：endpoint 还允许是「已带完整 Chat 路径」或「非 v1 版本段」（例如用户把
+	// endpoint 填成 .../zen/go/v1/chat/completions 或 .../zen/go/v2），这两形态不能
+	// 直接追加本常量，否则会拼出 .../chat/completions/v1/chat/completions 或
+	// .../v2/v1/chat/completions，与账号侧 buildOpenAIChatCompletionsURL 分歧。
+	// 因此探活路径统一由 openCodeGoRequestPath 按 endpoint 形态决定，本常量是它的
+	// 「追加完整段」分支返回值。
+	providerOpenCodeGoPath = "/v1/chat/completions"
+	// providerChatCompletionsSuffix base 已带版本段（或已是完整 Chat endpoint）时
+	// 只需追加的路径段。与账号侧 buildOpenAIEndpointURL 的 relative 段同值。
+	providerChatCompletionsSuffix = "/chat/completions"
 	// providerOpenAIResponsesPath OpenAI Responses API 路径。
 	providerOpenAIResponsesPath = "/v1/responses"
 	// providerAnthropicPath Anthropic Messages 路径。
@@ -62,6 +79,8 @@ const (
 	// MonitorProviderOpenAI 等 provider 字符串常量（也是 ent enum 的实际值）。
 	// 后 4 个 provider（antigravity/kimi/zhipu/deepseek）为配额模式引入：
 	// antigravity 无探活 adapter（仅配额），其余 3 个复用 OpenAI 兼容探活。
+	// opencode_go 复用 OpenAI 兼容探活：其 /zen/go 网关的 Chat Completions
+	// 请求形状与 OpenAI 一致（只差 base 自带 /v1，见 providerOpenCodeGoPath）。
 	MonitorProviderOpenAI      = "openai"
 	MonitorProviderAnthropic   = "anthropic"
 	MonitorProviderGemini      = "gemini"
@@ -72,6 +91,7 @@ const (
 	MonitorProviderDeepseek    = "deepseek"
 	MonitorProviderMiniMax     = "minimax"
 	MonitorProviderQwen        = "qwen"
+	MonitorProviderOpenCodeGo  = "opencode_go"
 
 	// MonitorCheckMode 检测模式（channel_monitors.check_mode）。
 	//   probe       - LLM 探活（默认，原有行为）
@@ -154,7 +174,7 @@ var (
 		"CHANNEL_MONITOR_NOT_FOUND", "channel monitor not found",
 	)
 	ErrChannelMonitorInvalidProvider = infraerrors.BadRequest(
-		"CHANNEL_MONITOR_INVALID_PROVIDER", "provider must be one of openai/anthropic/gemini/grok/antigravity/kimi/zhipu/deepseek/minimax/qwen",
+		"CHANNEL_MONITOR_INVALID_PROVIDER", "provider must be one of openai/anthropic/gemini/grok/antigravity/kimi/zhipu/deepseek/minimax/qwen/opencode_go",
 	)
 	ErrChannelMonitorInvalidCheckMode = infraerrors.BadRequest(
 		"CHANNEL_MONITOR_INVALID_CHECK_MODE", "check_mode must be one of probe/quota/quota_probe; antigravity only supports quota",

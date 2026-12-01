@@ -218,6 +218,9 @@ var providerAdapters = map[string]providerAdapter{
 	MonitorProviderZhipu:    providerZhipuChatAdapter,
 	MonitorProviderDeepseek: providerDeepseekChatAdapter,
 	MonitorProviderMiniMax:  providerMiniMaxChatAdapter,
+	// OpenCode Go（zen/go）同样是 OpenAI 兼容 Chat Completions；base 自带 /v1，
+	// 路径见 providerOpenCodeGoPath（adapter 为 providerOpenCodeGoChatAdapter）。
+	MonitorProviderOpenCodeGo: providerOpenCodeGoChatAdapter,
 	MonitorProviderAnthropic: {
 		buildPath: func(string) string { return providerAnthropicPath },
 		buildBody: func(model, prompt string) ([]byte, error) {
@@ -271,6 +274,9 @@ var providerDeepseekChatAdapter = newOpenAICompatibleChatAdapter(providerOpenAIP
 
 //nolint:gochecknoglobals // 适配器表是只读静态数据，初始化后不变更。
 var providerMiniMaxChatAdapter = newOpenAICompatibleChatAdapter(providerOpenAIPath)
+
+//nolint:gochecknoglobals // 适配器表是只读静态数据，初始化后不变更。
+var providerOpenCodeGoChatAdapter = newOpenAICompatibleChatAdapter(providerOpenCodeGoPath)
 
 func newOpenAICompatibleChatAdapter(path string) providerAdapter {
 	return providerAdapter{
@@ -539,6 +545,8 @@ var bodyMergeKeyDenyList = map[string]map[string]bool{
 	MonitorProviderDeepseek: {"model": true, "messages": true, "stream": true},
 	MonitorProviderMiniMax:  {"model": true, "messages": true, "stream": true},
 	MonitorProviderQwen:     {"model": true, "messages": true, "stream": true},
+	// OpenCode Go 与 OpenAI Chat Completions 同构（base 自带 /v1）。
+	MonitorProviderOpenCodeGo: {"model": true, "messages": true, "stream": true},
 }
 
 func checkAPIMode(opts *CheckOptions) string {
@@ -560,7 +568,8 @@ func bodyMergeDenyKey(provider, apiMode string) string {
 func isOpenAICompatibleChatProvider(provider string) bool {
 	switch provider {
 	case MonitorProviderOpenAI, MonitorProviderGrok,
-		MonitorProviderKimi, MonitorProviderZhipu, MonitorProviderDeepseek, MonitorProviderMiniMax, MonitorProviderQwen:
+		MonitorProviderKimi, MonitorProviderZhipu, MonitorProviderDeepseek, MonitorProviderMiniMax, MonitorProviderQwen,
+		MonitorProviderOpenCodeGo:
 		return true
 	default:
 		return false
@@ -638,7 +647,13 @@ func postRawJSON(ctx context.Context, fullURL string, payload []byte, headers ma
 //   - 已带 /paas/v4（含 Coding Plan 的 /api/coding/paas/v4）：只追加 /chat/completions
 //   - 官方域名根地址：/api/paas/v4/chat/completions
 //   - 中转站 / 本站网关：只暴露 OpenAI 兼容的 /v1/chat/completions，与 Kimi / DeepSeek 一致
+//
+// opencode_go 单独处理，见 openCodeGoRequestPath：它的 endpoint 允许已带完整
+// Chat 路径或非 v1 版本段，直接追加会与账号侧拼法分歧。
 func monitorRequestPath(provider, endpoint string, adapter providerAdapter, model string) string {
+	if provider == MonitorProviderOpenCodeGo {
+		return openCodeGoRequestPath(endpoint, adapter, model)
+	}
 	if provider != MonitorProviderZhipu {
 		return adapter.buildPath(model)
 	}
@@ -655,6 +670,35 @@ func monitorRequestPath(provider, endpoint string, adapter providerAdapter, mode
 	return providerOpenAIPath
 }
 
+// openCodeGoRequestPath 让 opencode_go 的 challenge / TTFT 请求 URL 与账号侧
+// buildOpenAIChatCompletionsURL（→ buildOpenAIEndpointURL(base, "/v1/chat/completions")）
+// 完全一致。
+//
+// 其它 provider 的 endpoint 基本是「根地址或 base+/v1」形态，joinURL 的路径段去重
+// 就够；opencode_go 的 endpoint 可以是三种形态，与账号侧 buildOpenAIEndpointURL 的
+// 三条分支一一对应：
+//   - base 已是完整 Chat endpoint（.../chat/completions）：不能再追加，否则得到
+//     .../chat/completions/v1/chat/completions（joinURL 见 path 整段已含时原样返回 base）
+//   - base 末段是版本段（/v1、/v2、/v1beta…）：只追加 /chat/completions
+//   - 其它（如账号侧 Anthropic base https://opencode.ai/zen/go）：追加完整 /v1/chat/completions
+//
+// 版本段判定直接复用账号侧的 isOpenAIAPIVersionSegment，避免另写一份会漂移的规则。
+func openCodeGoRequestPath(endpoint string, adapter providerAdapter, model string) string {
+	u, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil {
+		return adapter.buildPath(model)
+	}
+	path := strings.TrimRight(u.EscapedPath(), "/")
+	if strings.HasSuffix(path, providerChatCompletionsSuffix) {
+		// base 已是完整 Chat endpoint：返回该段，由 joinURL 的整段去重原样返回 base。
+		return providerChatCompletionsSuffix
+	}
+	if idx := strings.LastIndex(path, "/"); isOpenAIAPIVersionSegment(path[idx+1:]) {
+		return providerChatCompletionsSuffix
+	}
+	return adapter.buildPath(model)
+}
+
 func isZhipuOfficialHost(u *url.URL) bool {
 	host := strings.ToLower(u.Hostname())
 	for _, official := range []string{"bigmodel.cn", "z.ai"} {
@@ -665,8 +709,16 @@ func isZhipuOfficialHost(u *url.URL) bool {
 	return false
 }
 
-// joinURL 保留 base 的上游路径前缀，并避免重复追加已有的 API 路径前缀。
+// joinURL 保留 base 的上游路径前缀，并避免重复追加已有的 API 路径。
 // 使用 EscapedPath 匹配完整路径段，避免把 hostname 或编码斜杠当作路径。
+//
+// 两种去重：
+//  1. base 的路径已完整包含 path（例如用户把 endpoint 直接填成
+//     https://opencode.ai/zen/go/v1/chat/completions）：原样返回 base。
+//     账号侧 buildOpenAIEndpointURL 同样用 HasSuffix 处理这一形态。
+//  2. base 以 path 的某个 "/" 前缀结尾（例如 base .../zen/go/v1、path
+//     /v1/chat/completions）：只追加剩余部分。按完整路径段匹配，故
+//     joinURL("https://v1", "/v1/messages") 仍拼成 https://v1/v1/messages。
 func joinURL(base, path string) string {
 	base = strings.TrimRight(base, "/")
 	if !strings.HasPrefix(path, "/") {
@@ -674,6 +726,9 @@ func joinURL(base, path string) string {
 	}
 	if u, err := url.Parse(base); err == nil {
 		basePath := u.EscapedPath()
+		if basePath != "" && strings.HasSuffix(basePath, path) {
+			return base
+		}
 		for end := strings.LastIndex(path, "/"); end > 0; end = strings.LastIndex(path[:end], "/") {
 			if strings.HasSuffix(basePath, path[:end]) {
 				return base + path[end:]

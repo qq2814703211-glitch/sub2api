@@ -68,15 +68,15 @@ func TestChannelMonitorTemplateProviderOneofKeepsEveryTemplateProvider(t *testin
 		service.MonitorProviderOpenAI, service.MonitorProviderAnthropic, service.MonitorProviderGemini,
 		service.MonitorProviderGrok, service.MonitorProviderAntigravity, service.MonitorProviderKimi,
 		service.MonitorProviderZhipu, service.MonitorProviderDeepseek, service.MonitorProviderMiniMax,
-		service.MonitorProviderQwen,
+		service.MonitorProviderQwen, service.MonitorProviderOpenCodeGo,
 	} {
 		require.Contains(t, allowed, provider, "template provider oneof should allow %q", provider)
 	}
 
-	// opencode_go 是本卡明确的显式差异：它不在 service monitorProviders 内，
-	// 模板侧同样不得放行（启用它属于新增功能）。
-	require.NotContains(t, allowed, "opencode_go",
-		"template provider oneof must not allow opencode_go while service has no MonitorProviderOpenCodeGo")
+	// opencode_go 曾经是两侧集合的显式差异（模板侧刻意拒绝）。它加入 monitorProviders
+	// 之后必须两侧同步放行，否则为它播种的默认模板走不到建模板/编辑路径。
+	require.Contains(t, allowed, service.MonitorProviderOpenCodeGo,
+		"template provider oneof must allow opencode_go once service.monitorProviders has it")
 }
 
 // TestChannelMonitorTemplateProviderBinding 走 gin 的真实绑定路径，确认白名单里的
@@ -99,8 +99,8 @@ func TestChannelMonitorTemplateProviderBinding(t *testing.T) {
 		})
 	}
 
-	// opencode_go 与拼写/大小写变体都必须继续被拒。
-	for _, provider := range []string{"opencode_go", "qwen2", "Kimi", "openai ", "glm", "moonshot"} {
+	// 拼写/大小写变体与未实现的 provider 必须继续被拒。
+	for _, provider := range []string{"qwen2", "Kimi", "openai ", "glm", "moonshot", "opencode"} {
 		t.Run("reject_"+strings.TrimSpace(provider), func(t *testing.T) {
 			body := fmt.Sprintf(`{"name":"tpl-bad","provider":%q}`, provider)
 			require.Error(t, bind(body), "provider %q should be rejected by template binding", provider)

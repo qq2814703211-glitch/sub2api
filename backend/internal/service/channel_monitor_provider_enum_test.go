@@ -23,15 +23,14 @@ import (
 // ent 枚举拒绝，最终 POST 返回 HTTP 500 且 total 为 0。本测试钉住 service 侧集合，
 // 任何一层漏加都会在这里失败。
 //
-// 注意：opencode_go 出现在 handler oneof、ent enum 与 DB CHECK（242907854 平台批量
-// 扫库带入），但渠道监控侧没有 MonitorProviderOpenCodeGo 常量、没有探活 adapter，
-// quota_fetcher / monitorAccountQuotaCapability 的 PlatformOpenCodeGo 分支只覆盖
-// "账号平台"而非"监控 provider"。启用它属于新增功能而非补枚举，不在本集合内。
+// opencode_go 的组织方式与 qwen 相同：账号侧早已完整（PlatformOpenCodeGo、quota
+// fetcher 的 fetchCNQuota 分支、monitorAccountQuotaCapability 放行），本卡把它补进
+// 渠道监控的 provider 身份与探活 adapter 后，四处约束必须同时接受它。
 var monitorProviderEnumValues = []string{
 	MonitorProviderOpenAI, MonitorProviderAnthropic, MonitorProviderGemini,
 	MonitorProviderGrok, MonitorProviderAntigravity, MonitorProviderKimi,
 	MonitorProviderZhipu, MonitorProviderDeepseek, MonitorProviderMiniMax,
-	MonitorProviderQwen,
+	MonitorProviderQwen, MonitorProviderOpenCodeGo,
 }
 
 func TestMonitorProvidersAllowlistComplete(t *testing.T) {
