@@ -193,6 +193,10 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 	}
 	// modelIdx[groupID][platform+modelName] = index into byGroup[groupID].Models
 	modelIdx := make(map[int64]map[modelKey]int, len(groups))
+	// channelBound 记录「该分组确实绑定了 active 渠道」。第四层兜底只认来源配置，
+	// 而「绑定过渠道」本身就是一种来源配置：哪怕渠道枚举出来的模型被平台过滤到空，
+	// 也不该拿账号映射去补 —— 那会把本平台以外的模型硬塞进这个分组。
+	channelBound := make(map[int64]bool, len(order))
 	for i := range channels {
 		ch := &channels[i]
 		if ch.Status != StatusActive {
@@ -207,6 +211,7 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 			if !ok {
 				continue
 			}
+			channelBound[gid] = true
 			idx := modelIdx[gid]
 			if idx == nil {
 				idx = make(map[modelKey]int, len(supported))
@@ -287,17 +292,22 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 		if g.Platform == PlatformDeepseek {
 			appendPlazaDeepSeekTools(pg)
 		}
-		// 第四层模型来源（兜底）：分组自身价卡、白名单、渠道绑定三层都没有给出
-		// 任何模型时，从该分组绑定的 active 账号的 credentials.model_mapping
-		// 键名推导展示模型。
+		// 第四层模型来源（兜底）：分组自身价卡、已启用的白名单、渠道绑定这三层
+		// 「来源配置」一个都不存在时，从该分组绑定的 active 账号的
+		// credentials.model_mapping 键名推导展示模型。
 		//
 		// 只影响展示：不写库、不参与计费与路由解析（Pricing 仍由 fillDisplayPricing
 		// 按原有链路给出，查不到就为空，由官方参考价兜底）。错误静默跳过：
 		// 展示层降级，不能让广场接口因此变成 5xx。
 		//
-		// 只在模型集为空时进入 —— 已有模型的分组（价卡 / 白名单 / 渠道枚举任一
-		// 给出模型的）行为与改动前逐字一致。
-		if len(pg.Models) == 0 {
+		// 判据是「来源是否配置」，不是「结果是否为空」。这两者不等价：
+		// 价卡 / 白名单 / 渠道枚举都可能给出非空来源、却被原有规则过滤成空
+		// （白名单勾了但渠道没有、价卡模型被平台过滤、渠道只有别平台的模型），
+		// 此时必须保留原有的空结果让分组隐藏，否则会把名单外 / 价卡外的模型
+		// 泄漏到广场上。注意白名单只看 Enabled：生产 145 就是 Enabled=false
+		// 却残留 16 条 claude-* 条目，若按「条目非空」判断，它永远走不到兜底。
+		hasSourceConfig := countGroupCardModels(g) > 0 || g.ModelAllowlist.Enabled || channelBound[gid]
+		if len(pg.Models) == 0 && !hasSourceConfig {
 			if lister, ok := s.groupRepo.(accountMappingLister); ok {
 				if names, err := lister.ListAccountMappingModelsByGroup(ctx, gid); err == nil {
 					seen := make(map[string]struct{}, len(names))
