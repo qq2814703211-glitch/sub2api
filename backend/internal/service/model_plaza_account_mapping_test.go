@@ -174,3 +174,37 @@ func TestListPlazaGroupsAccountMappingDoesNotLeakIntoAllowlistedGroup(t *testing
 
 // 编译期断言放在 repository 包（见 group_account_mapping_repo_test.go）：
 // 那里才能对真实 *groupRepository 断言可选能力接口，方法被删/改名时直接编译失败。
+
+// 对照分组不回归：只要三层来源中任一层给出了模型，新分支就不得介入。
+// 生产上 5/14/17/85/129/136/137/138/140 这些分组属于「渠道枚举给出模型」的类型，
+// 这里用渠道绑定的分组构造，断言账号映射的调用计数为 0、模型集与改动前一致。
+func TestListPlazaGroupsAccountMappingSkippedWhenChannelsProvideModels(t *testing.T) {
+	repo := &accountMappingGroupRepo{
+		stubGroupRepoForAvailable: stubGroupRepoForAvailable{activeGroups: []Group{
+			{ID: 5, Name: "国产之光", Platform: "openai", RateMultiplier: 1},
+			{ID: 14, Name: "Claude 官转", Platform: "anthropic", RateMultiplier: 1},
+		}},
+		mappingModels: []string{"must-not-appear"},
+	}
+	channels := []Channel{
+		plazaPricedChannel(1, "chA", []int64{5}, "openai", "gpt-5"),
+		plazaPricedChannel(2, "chB", []int64{14}, "anthropic", "claude-sonnet"),
+	}
+	svc := NewModelPlazaService(
+		&mockChannelRepository{listAllFn: func(ctx context.Context) ([]Channel, error) { return channels, nil }},
+		repo, nil, nil, nil,
+	)
+	out, err := svc.ListGroups(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 0, repo.mappingCalls, "渠道已给出模型时不得访问账号映射")
+
+	require.Len(t, out, 2)
+	byName := map[string][]PlazaModel{}
+	for _, g := range out {
+		byName[g.Name] = g.Models
+	}
+	require.Len(t, byName["国产之光"], 1)
+	require.Equal(t, "gpt-5", byName["国产之光"][0].Name)
+	require.Len(t, byName["Claude 官转"], 1)
+	require.Equal(t, "claude-sonnet", byName["Claude 官转"][0].Name)
+}
