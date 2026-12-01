@@ -1305,3 +1305,89 @@ func (s *GroupRepoSuite) TestDelete_SoftDeletedGroup_lockForUpdate() {
 	s.Require().Error(err, "should fail to get soft-deleted group")
 	s.Require().ErrorIs(err, service.ErrGroupNotFound)
 }
+
+// ListAccountMappingModelsByGroup 的端到端验证：SQL 在真实迁移后的 schema 上执行，
+// 覆盖 active / soft-deleted / model_mapping 缺失 / 非 object / 空 object 五种账号，
+// 并断言跨分组隔离与去重排序。mock 只能证明 SQL 形状，这里证明它在真 PG 上能跑。
+func (s *GroupRepoSuite) TestListAccountMappingModelsByGroup() {
+	target := &service.Group{
+		Name: "plaza-account-mapping", Platform: "qwen", RateMultiplier: 1,
+		Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard,
+	}
+	other := &service.Group{
+		Name: "plaza-account-mapping-other", Platform: "qwen", RateMultiplier: 1,
+		Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard,
+	}
+	s.Require().NoError(s.repo.Create(s.ctx, target))
+	s.Require().NoError(s.repo.Create(s.ctx, other))
+
+	insertAccount := func(name, status string, deleted bool, credentials string) int64 {
+		var id int64
+		deletedAt := any(nil)
+		if deleted {
+			deletedAt = "2026-07-16T00:00:00Z"
+		}
+		s.Require().NoError(scanSingleRow(
+			s.ctx, s.tx,
+			`INSERT INTO accounts (name, platform, type, status, credentials, deleted_at)
+			 VALUES ($1, 'qwen', 'apikey', $2, $3::jsonb, $4) RETURNING id`,
+			[]any{name, status, credentials, deletedAt}, &id,
+		))
+		return id
+	}
+	bind := func(accountID, groupID int64) {
+		_, err := s.tx.ExecContext(
+			s.ctx,
+			"INSERT INTO account_groups (account_id, group_id, priority, created_at) VALUES ($1, $2, 50, NOW())",
+			accountID, groupID,
+		)
+		s.Require().NoError(err)
+	}
+
+	// 同一分组两个 active 账号：映射有交集（qwen4-max 出现两次）用于验证去重。
+	a1 := insertAccount("map-active-1", service.StatusActive, false,
+		`{"api_key":"k1","model_mapping":{"qwen3.8-flash":"up-a","qwen4-max":"up-b"}}`)
+	a2 := insertAccount("map-active-2", service.StatusActive, false,
+		`{"api_key":"k2","model_mapping":{"qwen4-max":"up-c","qwen3.8-27b":"up-d"}}`)
+	// 非 active 账号：必须被跳过。
+	a3 := insertAccount("map-inactive", "inactive", false,
+		`{"api_key":"k3","model_mapping":{"must-not-show":"up-e"}}`)
+	// 软删账号：必须被跳过。
+	a4 := insertAccount("map-deleted", service.StatusActive, true,
+		`{"api_key":"k4","model_mapping":{"must-not-show-either":"up-f"}}`)
+	// credentials 里没有 model_mapping：必须被跳过且不报错。
+	a5 := insertAccount("map-no-mapping", service.StatusActive, false, `{"api_key":"k5"}`)
+	// model_mapping 不是 object（脏数据）：必须被跳过且不报错——这正是不加
+	// jsonb_typeof 守卫时 jsonb_object_keys 会直接抛错的地方。
+	a6 := insertAccount("map-mapping-not-object", service.StatusActive, false,
+		`{"api_key":"k6","model_mapping":"not-an-object"}`)
+	// model_mapping 是空 object：不产生任何键，但不影响其他账号。
+	a7 := insertAccount("map-empty-mapping", service.StatusActive, false,
+		`{"api_key":"k7","model_mapping":{}}`)
+	for _, id := range []int64{a1, a2, a3, a4, a5, a6, a7} {
+		bind(id, target.ID)
+	}
+	// 别的分组绑定的账号不得串进来。
+	a8 := insertAccount("map-other-group", service.StatusActive, false,
+		`{"api_key":"k8","model_mapping":{"other-group-model":"up-g"}}`)
+	bind(a8, other.ID)
+
+	got, err := s.repo.ListAccountMappingModelsByGroup(s.ctx, target.ID)
+	s.Require().NoError(err)
+	s.Require().Equal([]string{"qwen3.8-27b", "qwen3.8-flash", "qwen4-max"}, got,
+		"应取 active 且未软删账号的映射键名，去重后升序，且不跨分组")
+
+	gotOther, err := s.repo.ListAccountMappingModelsByGroup(s.ctx, other.ID)
+	s.Require().NoError(err)
+	s.Require().Equal([]string{"other-group-model"}, gotOther)
+
+	// 没有任何账号的分组返回空而不是错误。
+	empty := &service.Group{
+		Name: "plaza-account-mapping-empty", Platform: "qwen", RateMultiplier: 1,
+		Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard,
+	}
+	s.Require().NoError(s.repo.Create(s.ctx, empty))
+	gotEmpty, err := s.repo.ListAccountMappingModelsByGroup(s.ctx, empty.ID)
+	s.Require().NoError(err)
+	s.Require().Empty(gotEmpty)
+}
