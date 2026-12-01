@@ -59,7 +59,7 @@ func measureFirstToken(ctx context.Context, provider, endpoint, apiKey, model st
 		return nil, err
 	}
 	headers := mergeHeaders(adapter.buildHeaders(apiKey), opts)
-	full := joinURL(endpoint, monitorRequestPath(provider, endpoint, adapter, model))
+	full := monitorFullURL(provider, endpoint, adapter, model)
 
 	probeCtx, cancel := context.WithTimeout(ctx, probeFirstTokenTimeout)
 	defer cancel()

@@ -374,7 +374,7 @@ func callProvider(ctx context.Context, provider, endpoint, apiKey, model, prompt
 		return "", "", 0, err
 	}
 	headers := mergeHeaders(adapter.buildHeaders(apiKey), opts)
-	full := joinURL(endpoint, monitorRequestPath(wireProvider, endpoint, adapter, model))
+	full := monitorFullURL(wireProvider, endpoint, adapter, model)
 	respBytes, status, err := postRawJSON(ctx, full, body, headers)
 	if err != nil {
 		return "", "", status, err
@@ -643,17 +643,29 @@ func postRawJSON(ctx context.Context, fullURL string, payload []byte, headers ma
 	return respBody, resp.StatusCode, nil
 }
 
+// monitorFullURL 返回一次探活请求的完整 URL。
+//
+// opencode_go 直接调用账号侧的 buildOpenAIChatCompletionsURL 取完整 URL——
+// 与账号侧是同一个函数，不是同一份规则的副本，等价性由构造保证。它不参与
+// joinURL / monitorRequestPath 的路径拼接，所以任何 endpoint 形态（已带
+// /chat/completions、末段是 /v2 之类的版本段、或带别的路径后缀）都不会再和
+// 账号侧分叉。
+//
+// 其它 provider 保持原有行为：joinURL(endpoint, monitorRequestPath(...))。
+func monitorFullURL(provider, endpoint string, adapter providerAdapter, model string) string {
+	if provider == MonitorProviderOpenCodeGo {
+		return buildOpenAIChatCompletionsURL(endpoint)
+	}
+	return joinURL(endpoint, monitorRequestPath(provider, endpoint, adapter, model))
+}
+
 // monitorRequestPath 返回探测请求路径。智谱按 endpoint 区分：
 //   - 已带 /paas/v4（含 Coding Plan 的 /api/coding/paas/v4）：只追加 /chat/completions
 //   - 官方域名根地址：/api/paas/v4/chat/completions
 //   - 中转站 / 本站网关：只暴露 OpenAI 兼容的 /v1/chat/completions，与 Kimi / DeepSeek 一致
 //
-// opencode_go 单独处理，见 openCodeGoRequestPath：它的 endpoint 允许已带完整
-// Chat 路径或非 v1 版本段，直接追加会与账号侧拼法分歧。
+// opencode_go 不走这里：它在 monitorFullURL 里直接取账号侧的完整 URL。
 func monitorRequestPath(provider, endpoint string, adapter providerAdapter, model string) string {
-	if provider == MonitorProviderOpenCodeGo {
-		return openCodeGoRequestPath(endpoint, adapter, model)
-	}
 	if provider != MonitorProviderZhipu {
 		return adapter.buildPath(model)
 	}
@@ -668,35 +680,6 @@ func monitorRequestPath(provider, endpoint string, adapter providerAdapter, mode
 		return adapter.buildPath(model)
 	}
 	return providerOpenAIPath
-}
-
-// openCodeGoRequestPath 让 opencode_go 的 challenge / TTFT 请求 URL 与账号侧
-// buildOpenAIChatCompletionsURL（→ buildOpenAIEndpointURL(base, "/v1/chat/completions")）
-// 完全一致。
-//
-// 其它 provider 的 endpoint 基本是「根地址或 base+/v1」形态，joinURL 的路径段去重
-// 就够；opencode_go 的 endpoint 可以是三种形态，与账号侧 buildOpenAIEndpointURL 的
-// 三条分支一一对应：
-//   - base 已是完整 Chat endpoint（.../chat/completions）：不能再追加，否则得到
-//     .../chat/completions/v1/chat/completions（joinURL 见 path 整段已含时原样返回 base）
-//   - base 末段是版本段（/v1、/v2、/v1beta…）：只追加 /chat/completions
-//   - 其它（如账号侧 Anthropic base https://opencode.ai/zen/go）：追加完整 /v1/chat/completions
-//
-// 版本段判定直接复用账号侧的 isOpenAIAPIVersionSegment，避免另写一份会漂移的规则。
-func openCodeGoRequestPath(endpoint string, adapter providerAdapter, model string) string {
-	u, err := url.Parse(strings.TrimSpace(endpoint))
-	if err != nil {
-		return adapter.buildPath(model)
-	}
-	path := strings.TrimRight(u.EscapedPath(), "/")
-	if strings.HasSuffix(path, providerChatCompletionsSuffix) {
-		// base 已是完整 Chat endpoint：返回该段，由 joinURL 的整段去重原样返回 base。
-		return providerChatCompletionsSuffix
-	}
-	if idx := strings.LastIndex(path, "/"); isOpenAIAPIVersionSegment(path[idx+1:]) {
-		return providerChatCompletionsSuffix
-	}
-	return adapter.buildPath(model)
 }
 
 func isZhipuOfficialHost(u *url.URL) bool {
