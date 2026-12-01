@@ -6,7 +6,21 @@ import type { EmissionTable } from './ParticleEngine'
  * No camera, retained orientation, table mutation or per-call allocation.
  */
 export function writeCometFlowBasis(out: Float64Array, table: EmissionTable): void {
-  writeCometFlowBasisFromAxis(out, table.xyz[0], table.xyz[2], table.axis[0], table.axis[1], table.axis[2])
+  let ax = table.axis[0]
+  let ay = table.axis[1]
+  let az = table.axis[2]
+  if (Math.hypot(ax, ay, az) <= 1e-9) {
+    if (Math.hypot(table.vel[0], table.vel[1], table.vel[2]) > 1e-9) {
+      ax = table.vel[0]
+      ay = table.vel[1]
+      az = table.vel[2]
+    } else if (Math.hypot(table.side1[0], table.side1[1], table.side1[2]) > 1e-9) {
+      ax = table.side1[0]
+      ay = table.side1[1]
+      az = table.side1[2]
+    }
+  }
+  writeCometFlowBasisFromAxis(out, table.xyz[0], table.xyz[2], ax, ay, az)
 }
 
 /** Same wind/roll frame for an exact path tangent, independent of actual speed. */
@@ -35,9 +49,15 @@ export function writeCometFlowBasisFromAxis(
     ay = y / rawLen
     az = z / rawLen
   } else {
-    ax = -1
-    ay = 0
-    az = 0
+    // Deterministic phase-derived fallback from (headX, headZ); never a fixed constant axis.
+    const theta = phase + 0.73
+    const fx = Math.cos(theta * 1.7)
+    const fy = 0.35 * Math.sin(theta * 1.1)
+    const fz = Math.sin(theta * 1.7)
+    const fLen = Math.hypot(fx, fy, fz)
+    ax = fx / fLen
+    ay = fy / fLen
+    az = fz / fLen
   }
   // Construct orthonormal transverse basis via cross(worldUp, axis).
   // When axis is nearly parallel to +/-worldUp, switch to a backup reference axis (1, 0, 0).

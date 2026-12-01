@@ -171,8 +171,8 @@ describe('required comet model integration (real production graph)', () => {
     expect(frame.reducedMotion).toBe(true)
     expect(frame.light).toBe(!light)
     expect(h.engine.cometVisual.object.position.z).toBe(SUBJECT_Z)
-    const material = h.engine.tailPoints.material
-    expect('opacity' in material && material.opacity).toBeGreaterThan(0)
+    const bodyMaterial = h.engine.debugScene.points.material
+    expect('opacity' in bodyMaterial && bodyMaterial.opacity).toBeGreaterThan(0)
     h.engine.setReducedMotion(false)
     h.render('gather', 0.25)
     expect(h.s.positions).not.toEqual(before.positions)
@@ -350,14 +350,15 @@ describe('required comet model integration (real production graph)', () => {
   it('fades body pool smoothly into gather without an elliptical disc jump on frame 1', () => {
     const h = harness()
     const bodyPoints = h.engine.debugScene.points
+    const bodyMat = bodyPoints.material as { opacity: number }
+    const paletteOpacity = (h.engine as unknown as { palette: { opacity: number } }).palette.opacity
     // Enable live WebGL plume path on the mock renderer
     ;(h.engine as unknown as { renderer: { getPixelRatio: () => number } }).renderer.getPixelRatio = () => 1
-    h.render('travel', 0.99, 1 / 60)
-    expect(bodyPoints.visible).toBe(false)
 
-    // Frame 1 of gather (q = 0): body pool must stay invisible (no sudden pop)
+    // 1. Exact seam: travel(1) -> gather(0) keeps body pool invisible with opacity === 0
+    h.render('travel', 1, 1 / 60)
+    expect(bodyPoints.visible).toBe(false)
     h.render('gather', 0, 1 / 60)
-    const bodyMat = bodyPoints.material as { opacity: number }
     expect(bodyPoints.visible).toBe(false)
     expect(bodyMat.opacity).toBe(0)
 
@@ -375,13 +376,24 @@ describe('required comet model integration (real production graph)', () => {
     const aspect = (maxX - minX) / Math.max(1e-6, maxY - minY)
     expect(aspect).toBeLessThan(1.25)
 
-    // Opacity ramps smoothly and monotonically over early gather
-    let prevOpacity = 0
-    for (const q of [0.05, 0.12, 0.2, 0.28]) {
-      h.render('gather', q, 1 / 60)
-      expect(bodyMat.opacity).toBeGreaterThan(prevOpacity)
-      prevOpacity = bodyMat.opacity
-    }
+    // 2. Early gather cap: q=0.05 must stay < 0.05 (cubic ease-in: (0.05/0.28)^3 ~= 0.005693)
+    h.render('gather', 0.05, 1 / 60)
+    const opacityAt005 = bodyMat.opacity
     expect(bodyPoints.visible).toBe(true)
+    expect(opacityAt005).toBeGreaterThan(0)
+    expect(opacityAt005).toBeLessThan(0.05)
+
+    // Mid-ramp visibility check: q=0.15 is visible and strictly above q=0.05
+    h.render('gather', 0.15, 1 / 60)
+    const opacityAt015 = bodyMat.opacity
+    expect(opacityAt015).toBeGreaterThan(opacityAt005)
+    expect(opacityAt015).toBeCloseTo(paletteOpacity * Math.pow(0.15 / 0.28, 3), 6)
+
+    // 3. Plateau: q=0.3 reaches full palette.opacity (and q=1 stays at palette.opacity)
+    h.render('gather', 0.3, 1 / 60)
+    expect(bodyPoints.visible).toBe(true)
+    expect(Math.abs(bodyMat.opacity - paletteOpacity)).toBeLessThan(1e-6)
+    h.render('gather', 1, 1 / 60)
+    expect(Math.abs(bodyMat.opacity - paletteOpacity)).toBeLessThan(1e-6)
   })
 })

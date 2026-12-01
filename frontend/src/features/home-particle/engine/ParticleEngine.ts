@@ -2046,7 +2046,7 @@ export class ParticleEngine implements ParticleEngineContract {
         const bodyMaterial = this.points.material as PointsMaterial
         if (state.phase === 'gather') {
           const fadeIn = Math.min(1, Math.max(0, state.phaseProgress / 0.28))
-          const smoothFade = fadeIn * fadeIn * (3 - 2 * fadeIn)
+          const smoothFade = fadeIn * fadeIn * fadeIn
           this.points.visible = smoothFade > 0.001
           bodyMaterial.opacity = this.palette.opacity * smoothFade
         } else if (state.phase === 'hold') {
