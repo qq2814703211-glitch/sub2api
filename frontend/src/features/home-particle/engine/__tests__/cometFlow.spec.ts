@@ -53,4 +53,39 @@ describe('world birth flow', () => {
     writeCometFlowBasis(a, table)
     expect(Math.hypot(...a.map((v, j) => v - before[j]!))).toBeGreaterThan(0.001)
   })
+
+  it('flips tail flow direction >= 120 deg between opposite legs without fixed y/z bias and handles +/-up degeneracy', () => {
+    const a = new Float64Array(9), b = new Float64Array(9)
+    const tableA = createEmissionTable(2), tableB = createEmissionTable(2)
+    // Opposite horizontal directions (+x vs -x) with zero y
+    tableA.axis.set([-0.8, 0, -0.6]); tableA.xyz.set([0, 0, 10])
+    tableB.axis.set([0.8, 0, -0.6]); tableB.xyz.set([0, 0, 10])
+    writeCometFlowBasis(a, tableA)
+    writeCometFlowBasis(b, tableB)
+    // No constant y bias when axisY === 0
+    expect(Math.abs(a[1]!)).toBeLessThan(1e-9)
+    expect(Math.abs(b[1]!)).toBeLessThan(1e-9)
+    // 2D screen-plane angle between opposite legs is 180 deg (>= 120 deg)
+    const angleDeg = Math.acos(Math.max(-1, Math.min(1, a[0]! * b[0]! + a[1]! * b[1]!))) * 180 / Math.PI
+    expect(angleDeg).toBeGreaterThanOrEqual(120)
+
+    // Degenerate axis parallel to +/- world up still produces an orthonormal right-handed basis
+    for (const ySign of [1, -1]) {
+      const upTable = createEmissionTable(2)
+      upTable.axis.set([0, ySign, 0]); upTable.xyz.set([1, 2, 3])
+      const out = new Float64Array(9)
+      writeCometFlowBasis(out, upTable)
+      const axis = new Vector3().fromArray(out)
+      const side1 = new Vector3().fromArray(out, 3)
+      const side2 = new Vector3().fromArray(out, 6)
+      expect(axis.y).toBeCloseTo(ySign, 12)
+      expect(axis.length()).toBeCloseTo(1, 12)
+      expect(side1.length()).toBeCloseTo(1, 12)
+      expect(side2.length()).toBeCloseTo(1, 12)
+      expect(axis.dot(side1)).toBeCloseTo(0, 12)
+      expect(axis.dot(side2)).toBeCloseTo(0, 12)
+      expect(side1.dot(side2)).toBeCloseTo(0, 12)
+      expect(axis.clone().cross(side1).distanceTo(side2)).toBeLessThan(1e-12)
+    }
+  })
 })

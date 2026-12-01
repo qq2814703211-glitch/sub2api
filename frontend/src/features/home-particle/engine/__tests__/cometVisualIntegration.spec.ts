@@ -320,4 +320,68 @@ describe('required comet model integration (real production graph)', () => {
     expect(received?.positions).toBe(h.engine.tailPoints.geometry.getAttribute('position').array)
     expect(received?.colors).toBe(h.engine.tailPoints.geometry.getAttribute('color').array)
   })
+
+  it('flips cometPlume screenBack >= 120 deg when flight direction reverses 180 deg across legs', () => {
+    const h = harness()
+    const plume = h.engine.cometPlume
+    // Leg 0: moving left -> right (+X)
+    h.state.legIndex = 0
+    h.state.headX = -1
+    h.render('travel', 0.3, 1 / 60)
+    h.state.headX = -0.5
+    h.render('travel', 0.4, 1 / 60)
+    const backEven = { x: plume.screenBack.x, y: plume.screenBack.y }
+    expect(backEven.x).toBeLessThan(-0.9)
+
+    // Leg 1: moving right -> left (-X), even while emitting stays true (180 deg reversal)
+    h.state.legIndex = 1
+    h.state.headX = 1.0
+    h.render('travel', 0.3, 1 / 60)
+    h.state.headX = 0.5
+    h.render('travel', 0.4, 1 / 60)
+    const backOdd = { x: plume.screenBack.x, y: plume.screenBack.y }
+    expect(backOdd.x).toBeGreaterThan(0.9)
+
+    const dot = Math.max(-1, Math.min(1, backEven.x * backOdd.x + backEven.y * backOdd.y))
+    const flipDeg = (Math.acos(dot) * 180) / Math.PI
+    expect(flipDeg).toBeGreaterThanOrEqual(120)
+  })
+
+  it('fades body pool smoothly into gather without an elliptical disc jump on frame 1', () => {
+    const h = harness()
+    const bodyPoints = h.engine.debugScene.points
+    // Enable live WebGL plume path on the mock renderer
+    ;(h.engine as unknown as { renderer: { getPixelRatio: () => number } }).renderer.getPixelRatio = () => 1
+    h.render('travel', 0.99, 1 / 60)
+    expect(bodyPoints.visible).toBe(false)
+
+    // Frame 1 of gather (q = 0): body pool must stay invisible (no sudden pop)
+    h.render('gather', 0, 1 / 60)
+    const bodyMat = bodyPoints.material as { opacity: number }
+    expect(bodyPoints.visible).toBe(false)
+    expect(bodyMat.opacity).toBe(0)
+
+    // Check shapeFrom bounding box aspect ratio in XY: isotropic sphere (ratio <= 1.25, never > 2.0 flat disc)
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
+    for (let i = 0; i < h.s.body.alpha.length; i++) {
+      const k = i * 3
+      const x = h.s.shapeFrom[k]
+      const y = h.s.shapeFrom[k + 1]
+      if (x < minX) minX = x
+      if (x > maxX) maxX = x
+      if (y < minY) minY = y
+      if (y > maxY) maxY = y
+    }
+    const aspect = (maxX - minX) / Math.max(1e-6, maxY - minY)
+    expect(aspect).toBeLessThan(1.25)
+
+    // Opacity ramps smoothly and monotonically over early gather
+    let prevOpacity = 0
+    for (const q of [0.05, 0.12, 0.2, 0.28]) {
+      h.render('gather', q, 1 / 60)
+      expect(bodyMat.opacity).toBeGreaterThan(prevOpacity)
+      prevOpacity = bodyMat.opacity
+    }
+    expect(bodyPoints.visible).toBe(true)
+  })
 })

@@ -1673,13 +1673,39 @@ export class ParticleEngine implements ParticleEngineContract {
         s.shapeFrom.set(positions)
         if (phase === 'gather') {
           s.departureFrameReady = false
-          // The prior upload was still in flight. Move its internal shape onto
-          // the exact stop anchor before morphing, so the centre stops in X/Z
-          // together even when the frame crosses the arrival boundary.
-          for (let i = 0; i < count; i++) {
-            s.shapeFrom[i * 3] += state.headX - this.renderedHead.x
-            s.shapeFrom[i * 3 + 1] += state.headY - this.renderedHead.y
-            s.shapeFrom[i * 3 + 2] += state.headZ - this.renderedHead.z
+          const isLivePlume = typeof this.renderer?.getPixelRatio === 'function' && Boolean(this.cometPlume)
+          if (isLivePlume) {
+            // Live WebGL uses cometPlume's spherical nucleus during travel; starting gather
+            // from the elongated legacy body wedge flashes an elliptical disc as the body pool
+            // fades in. Re-seed shapeFrom into a compact isotropic sphere matching the plume
+            // nucleus so every gather frame stays free of an elliptical intermediate disc.
+            const fovRad = (this.camera.fov * Math.PI) / 180
+            const depth = Math.max(0.1, this.camera.position.z - (state.headZ + SUBJECT_Z))
+            const worldHeight = 2 * depth * Math.tan(fovRad * 0.5)
+            const aspect = Math.max(0.2, this.width / Math.max(1, this.height))
+            const nucleusRadius = Math.max(0.22, Math.min(0.65, worldHeight * aspect * 0.018))
+            for (let i = 0; i < count; i++) {
+              const seed = s.tailSeed[i]
+              // Uniform 3D spherical distribution using Fibonacci-sphere directions + per-particle radius.
+              const u = (i + 0.5) / count
+              const cosTheta = 1 - 2 * u
+              const sinTheta = Math.sqrt(Math.max(0, 1 - cosTheta * cosTheta))
+              const phi = i * 2.399963229728653
+              const radial = Math.pow(seed, 0.42) * nucleusRadius
+              const k = i * 3
+              s.shapeFrom[k] = state.headX + Math.cos(phi) * sinTheta * radial
+              s.shapeFrom[k + 1] = state.headY + Math.sin(phi) * sinTheta * radial
+              s.shapeFrom[k + 2] = state.headZ + cosTheta * radial
+            }
+          } else {
+            // The prior upload was still in flight. Move its internal shape onto
+            // the exact stop anchor before morphing, so the centre stops in X/Z
+            // together even when the frame crosses the arrival boundary.
+            for (let i = 0; i < count; i++) {
+              s.shapeFrom[i * 3] += state.headX - this.renderedHead.x
+              s.shapeFrom[i * 3 + 1] += state.headY - this.renderedHead.y
+              s.shapeFrom[i * 3 + 2] += state.headZ - this.renderedHead.z
+            }
           }
         }
         for (let i = 0; i < count; i++) s.shapeAlpha[i] = colors[i * 4 + 3]
@@ -1982,9 +2008,19 @@ export class ParticleEngine implements ParticleEngineContract {
     if (plume && this.cometPlume) {
       // The plume shares the subject origin with both point pools; its head is
       // passed in world space because its object sits at the scene origin.
+      const dir = sampleHeadDirection(
+        state.legIndex,
+        state.phase,
+        state.phaseProgress,
+        this.scratch.flowMotionOptions,
+        this.scratch.probePoint
+      )
       plume.headX = state.headX
       plume.headY = state.headY
       plume.headZ = state.headZ + SUBJECT_Z
+      plume.dirX = dir.x
+      plume.dirY = dir.y
+      plume.dirZ = dir.z
       plume.glyphMix = glyphMix
       plume.delta = delta
       plume.width = this.width
@@ -2004,10 +2040,27 @@ export class ParticleEngine implements ParticleEngineContract {
         // Hide the body pool only during travel and the tail end of scatter
         // (when the body pool has already compressed into the legacy beak shape
         // while cometPlume is rendering the clean spherical nucleus).
-        this.points.visible =
-          state.phase === 'gather' ||
-          state.phase === 'hold' ||
-          (state.phase === 'scatter' && glyphMix > 0.12)
+        // During gather, fade the body pool opacity in smoothly over the first
+        // ~0.25s (q in [0, 0.25]) and start from the plume's compact spherical
+        // footprint instead of popping the elongated legacy wedge on frame 1.
+        const bodyMaterial = this.points.material as PointsMaterial
+        if (state.phase === 'gather') {
+          const fadeIn = Math.min(1, Math.max(0, state.phaseProgress / 0.28))
+          const smoothFade = fadeIn * fadeIn * (3 - 2 * fadeIn)
+          this.points.visible = smoothFade > 0.001
+          bodyMaterial.opacity = this.palette.opacity * smoothFade
+        } else if (state.phase === 'hold') {
+          this.points.visible = true
+          bodyMaterial.opacity = this.palette.opacity
+        } else if (state.phase === 'scatter') {
+          const fadeOut = Math.min(1, Math.max(0, (glyphMix - 0.12) / 0.25))
+          const smoothOut = fadeOut * fadeOut * (3 - 2 * fadeOut)
+          this.points.visible = smoothOut > 0.001
+          bodyMaterial.opacity = this.palette.opacity * smoothOut
+        } else {
+          this.points.visible = false
+          bodyMaterial.opacity = this.palette.opacity
+        }
       }
     }
   }

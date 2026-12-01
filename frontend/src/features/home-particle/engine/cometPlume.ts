@@ -229,6 +229,10 @@ export interface CometPlumeFrame {
   pixelRatio: number
   camera: PerspectiveCamera
   light: boolean
+  /** Analytic forward direction in world space (optional; breaks 180° antipodal stall on leg reversal). */
+  dirX?: number
+  dirY?: number
+  dirZ?: number
 }
 
 export interface CometPlume {
@@ -341,6 +345,11 @@ export function createCometPlume(scale = 1): CometPlume {
       forward.set(-e[8], -e[9], -e[10]).normalize()
 
       // Heading from the head's own motion, projected into the screen plane.
+      // When the head reverses 180° across legs, linear blending (target - current) * f
+      // crosses through (0, 0) where normalization stalls or flips back; rotate via
+      // signed angle or snap immediately on >90° reversals instead.
+      let targetR = NaN
+      let targetU = NaN
       if (Number.isFinite(prevX) && dt > 0) {
         const vx = (frame.headX - prevX) / dt
         const vy = (frame.headY - prevY) / dt
@@ -349,14 +358,36 @@ export function createCometPlume(scale = 1): CometPlume {
         const u = vx * up.x + vy * up.y + vz * up.z
         const speed = Math.hypot(r, u)
         if (speed > 1e-3) {
-          // While the tail is gone (glyph on screen) the heading snaps to the new leg,
-          // so the regrown tail is born pointing the right way instead of swinging.
-          const follow = emitting ? 1 - Math.exp(-PLUME.headingFollow * dt) : 1
-          headR += (r / speed - headR) * follow
-          headU += (u / speed - headU) * follow
-          const len = Math.hypot(headR, headU) || 1
-          headR /= len
-          headU /= len
+          targetR = r / speed
+          targetU = u / speed
+        }
+      }
+      if (!Number.isFinite(targetR) && Number.isFinite(frame.dirX) && Number.isFinite(frame.dirY) && Number.isFinite(frame.dirZ)) {
+        const r = frame.dirX! * right.x + frame.dirY! * right.y + frame.dirZ! * right.z
+        const u = frame.dirX! * up.x + frame.dirY! * up.y + frame.dirZ! * up.z
+        const speed = Math.hypot(r, u)
+        if (speed > 1e-4) {
+          targetR = r / speed
+          targetU = u / speed
+        }
+      }
+      if (Number.isFinite(targetR)) {
+        const dot = headR * targetR + headU * targetU
+        // Snap immediately while the tail is not emitting, on first frame, or on >90° reversal
+        // so antipodal linear interpolation can never stall at (0, 0) and stay stuck on the old direction.
+        if (!emitting || !Number.isFinite(prevX) || dot < 0) {
+          headR = targetR
+          headU = targetU
+        } else {
+          const follow = 1 - Math.exp(-PLUME.headingFollow * dt)
+          const curAngle = Math.atan2(headU, headR)
+          const tgtAngle = Math.atan2(targetU, targetR)
+          let diff = tgtAngle - curAngle
+          if (diff > Math.PI) diff -= Math.PI * 2
+          else if (diff < -Math.PI) diff += Math.PI * 2
+          const nextAngle = curAngle + diff * follow
+          headR = Math.cos(nextAngle)
+          headU = Math.sin(nextAngle)
         }
       }
       prevX = frame.headX
