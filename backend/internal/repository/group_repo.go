@@ -1127,6 +1127,51 @@ func (r *groupRepository) GetAccountIDsByGroupIDs(ctx context.Context, groupIDs 
 	return accountIDs, nil
 }
 
+// ListAccountMappingModelsByGroup 枚举分组绑定账号在 credentials.model_mapping
+// 里声明的上游模型名（键名，去重升序）。
+//
+// 仅用于模型广场的展示兜底：明文只读投影，不解密、不写库、不参与路由。
+// accounts.credentials 是明文 JSONB（ent/schema/account.go 的 field.JSON +
+// SchemaType jsonb，写入路径 normalizeJSONMap 不做加解密），因此直接用
+// jsonb_object_keys 取键名。model_mapping 缺失或不是 object 的账号被过滤掉，
+// 避免对非对象值调用 jsonb_object_keys 报错。
+//
+// 账号口径：active + 未软删。与 GetAccountCount 的 total 口径一致，不看
+// schedulable / 限流窗口——展示层要的是「这个分组声明了哪些模型」，
+// 账号临时不可调度不代表模型不存在。
+func (r *groupRepository) ListAccountMappingModelsByGroup(ctx context.Context, groupID int64) ([]string, error) {
+	if r == nil || r.sql == nil {
+		return nil, nil
+	}
+	rows, err := r.sql.QueryContext(ctx, `
+		SELECT DISTINCT jsonb_object_keys(a.credentials::jsonb -> 'model_mapping')
+		FROM accounts a
+		JOIN account_groups ag ON ag.account_id = a.id
+		WHERE ag.group_id = $1
+		  AND a.status = $2
+		  AND a.deleted_at IS NULL
+		  AND a.credentials ? 'model_mapping'
+		  AND jsonb_typeof(a.credentials::jsonb -> 'model_mapping') = 'object'
+		ORDER BY 1`, groupID, service.StatusActive)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return names, nil
+}
+
 // BindAccountsToGroup 将多个账号绑定到指定分组（批量插入，忽略已存在的绑定）
 func (r *groupRepository) BindAccountsToGroup(ctx context.Context, groupID int64, accountIDs []int64) error {
 	if len(accountIDs) == 0 {

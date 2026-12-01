@@ -91,6 +91,16 @@ type PlazaGroup struct {
 	Models                    []PlazaModel
 }
 
+// accountMappingLister 是 GroupRepository 的可选能力：按分组枚举其绑定账号
+// 声明的上游模型名。实现方返回 nil,nil 表示该分组没有可用账号映射。
+//
+// 刻意定义为私有可选接口而不是往 GroupRepository 里加方法：现有 GroupRepository
+// 有大量测试替身，加方法会波及所有 mock；而这条能力只有模型广场的展示兜底用得上，
+// 用类型断言探测即可，没有实现的仓储自动退回三层来源的既有行为。
+type accountMappingLister interface {
+	ListAccountMappingModelsByGroup(ctx context.Context, groupID int64) ([]string, error)
+}
+
 // ModelPlazaService 聚合模型广场数据。
 //
 // 模型枚举来自渠道配置；token 模型的展示单价与阶梯由 BillingService 的阶梯表
@@ -276,6 +286,34 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 		// the tool SKUs need not appear on those models' price cards or allowlist.
 		if g.Platform == PlatformDeepseek {
 			appendPlazaDeepSeekTools(pg)
+		}
+		// 第四层模型来源（兜底）：分组自身价卡、白名单、渠道绑定三层都没有给出
+		// 任何模型时，从该分组绑定的 active 账号的 credentials.model_mapping
+		// 键名推导展示模型。
+		//
+		// 只影响展示：不写库、不参与计费与路由解析（Pricing 仍由 fillDisplayPricing
+		// 按原有链路给出，查不到就为空，由官方参考价兜底）。错误静默跳过：
+		// 展示层降级，不能让广场接口因此变成 5xx。
+		//
+		// 只在模型集为空时进入 —— 已有模型的分组（价卡 / 白名单 / 渠道枚举任一
+		// 给出模型的）行为与改动前逐字一致。
+		if len(pg.Models) == 0 {
+			if lister, ok := s.groupRepo.(accountMappingLister); ok {
+				if names, err := lister.ListAccountMappingModelsByGroup(ctx, gid); err == nil {
+					seen := make(map[string]struct{}, len(names))
+					for _, name := range names {
+						name = strings.TrimSpace(name)
+						if name == "" {
+							continue
+						}
+						if _, dup := seen[name]; dup {
+							continue
+						}
+						seen[name] = struct{}{}
+						pg.Models = append(pg.Models, PlazaModel{Name: name, Platform: g.Platform})
+					}
+				}
+			}
 		}
 		if len(pg.Models) == 0 {
 			continue
