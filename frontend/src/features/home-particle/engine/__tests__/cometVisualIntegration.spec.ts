@@ -171,8 +171,8 @@ describe('required comet model integration (real production graph)', () => {
     expect(frame.reducedMotion).toBe(true)
     expect(frame.light).toBe(!light)
     expect(h.engine.cometVisual.object.position.z).toBe(SUBJECT_Z)
-    const material = h.engine.tailPoints.material
-    expect('opacity' in material && material.opacity).toBeGreaterThan(0)
+    const bodyMaterial = h.engine.debugScene.points.material
+    expect('opacity' in bodyMaterial && bodyMaterial.opacity).toBeGreaterThan(0)
     h.engine.setReducedMotion(false)
     h.render('gather', 0.25)
     expect(h.s.positions).not.toEqual(before.positions)
@@ -319,5 +319,81 @@ describe('required comet model integration (real production graph)', () => {
     expect(received).toBe(h.s.emittedTail)
     expect(received?.positions).toBe(h.engine.tailPoints.geometry.getAttribute('position').array)
     expect(received?.colors).toBe(h.engine.tailPoints.geometry.getAttribute('color').array)
+  })
+
+  it('flips cometPlume screenBack >= 120 deg when flight direction reverses 180 deg across legs', () => {
+    const h = harness()
+    const plume = h.engine.cometPlume
+    // Leg 0: moving left -> right (+X)
+    h.state.legIndex = 0
+    h.state.headX = -1
+    h.render('travel', 0.3, 1 / 60)
+    h.state.headX = -0.5
+    h.render('travel', 0.4, 1 / 60)
+    const backEven = { x: plume.screenBack.x, y: plume.screenBack.y }
+    expect(backEven.x).toBeLessThan(-0.9)
+
+    // Leg 1: moving right -> left (-X), even while emitting stays true (180 deg reversal)
+    h.state.legIndex = 1
+    h.state.headX = 1.0
+    h.render('travel', 0.3, 1 / 60)
+    h.state.headX = 0.5
+    h.render('travel', 0.4, 1 / 60)
+    const backOdd = { x: plume.screenBack.x, y: plume.screenBack.y }
+    expect(backOdd.x).toBeGreaterThan(0.9)
+
+    const dot = Math.max(-1, Math.min(1, backEven.x * backOdd.x + backEven.y * backOdd.y))
+    const flipDeg = (Math.acos(dot) * 180) / Math.PI
+    expect(flipDeg).toBeGreaterThanOrEqual(120)
+  })
+
+  it('fades body pool smoothly into gather without an elliptical disc jump on frame 1', () => {
+    const h = harness()
+    const bodyPoints = h.engine.debugScene.points
+    const bodyMat = bodyPoints.material as { opacity: number }
+    const paletteOpacity = (h.engine as unknown as { palette: { opacity: number } }).palette.opacity
+    // Enable live WebGL plume path on the mock renderer
+    ;(h.engine as unknown as { renderer: { getPixelRatio: () => number } }).renderer.getPixelRatio = () => 1
+
+    // 1. Exact seam: travel(1) -> gather(0) keeps body pool invisible with opacity === 0
+    h.render('travel', 1, 1 / 60)
+    expect(bodyPoints.visible).toBe(false)
+    h.render('gather', 0, 1 / 60)
+    expect(bodyPoints.visible).toBe(false)
+    expect(bodyMat.opacity).toBe(0)
+
+    // Check shapeFrom bounding box aspect ratio in XY: isotropic sphere (ratio <= 1.25, never > 2.0 flat disc)
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
+    for (let i = 0; i < h.s.body.alpha.length; i++) {
+      const k = i * 3
+      const x = h.s.shapeFrom[k]
+      const y = h.s.shapeFrom[k + 1]
+      if (x < minX) minX = x
+      if (x > maxX) maxX = x
+      if (y < minY) minY = y
+      if (y > maxY) maxY = y
+    }
+    const aspect = (maxX - minX) / Math.max(1e-6, maxY - minY)
+    expect(aspect).toBeLessThan(1.25)
+
+    // 2. Early gather cap: q=0.05 must stay < 0.05 (cubic ease-in: (0.05/0.28)^3 ~= 0.005693)
+    h.render('gather', 0.05, 1 / 60)
+    const opacityAt005 = bodyMat.opacity
+    expect(bodyPoints.visible).toBe(true)
+    expect(opacityAt005).toBeGreaterThan(0)
+    expect(opacityAt005).toBeLessThan(0.05)
+
+    // Mid-ramp visibility check: q=0.15 is visible and strictly above q=0.05
+    h.render('gather', 0.15, 1 / 60)
+    const opacityAt015 = bodyMat.opacity
+    expect(opacityAt015).toBeGreaterThan(opacityAt005)
+    expect(opacityAt015).toBeCloseTo(paletteOpacity * Math.pow(0.15 / 0.28, 3), 6)
+
+    // 3. Plateau: q=0.3 reaches full palette.opacity (and q=1 stays at palette.opacity)
+    h.render('gather', 0.3, 1 / 60)
+    expect(bodyPoints.visible).toBe(true)
+    expect(Math.abs(bodyMat.opacity - paletteOpacity)).toBeLessThan(1e-6)
+    h.render('gather', 1, 1 / 60)
+    expect(Math.abs(bodyMat.opacity - paletteOpacity)).toBeLessThan(1e-6)
   })
 })
