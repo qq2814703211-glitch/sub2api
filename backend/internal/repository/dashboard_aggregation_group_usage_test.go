@@ -26,10 +26,22 @@ const (
 	groupRollupRegisterExec  = `(?s)UPDATE usage_group_rollup_state.*building_until = \$4::date`
 	groupRollupPublishExec   = `(?s)UPDATE usage_group_rollup_state.*SET closed_before = \$1::date,\s+building_until = NULL`
 	groupRollupExpireExec    = `(?s)UPDATE usage_group_rollup_state.*expired_before = GREATEST\(expired_before, \$1\)`
+	keyRollupPresentSQL      = `SELECT to_regclass\('usage_key_daily_state'\) IS NOT NULL`
+	keyRollupModelPresentSQL = `SELECT to_regclass\('usage_key_model_daily_state'\) IS NOT NULL`
+	keyRollupExpireExec      = `SELECT expire_key_usage_rollups_before\(\$1::timestamptz\)`
+	keyRollupInvalidateSQL   = `SELECT invalidate_key_usage_rollups_at\(\$1::timestamptz\)`
 	groupRollupInvalidateSQL = `SELECT invalidate_group_usage_rollups_at\(\$1, \$2\)`
 )
 
 var groupRollupEpoch = time.Unix(0, 0).UTC()
+
+// expectKeyRollupPresent 让 sqlmock 认为键汇总表已经建好（生产/完整迁移库的常态）。
+func expectKeyRollupPresent(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery(keyRollupPresentSQL).
+		WillReturnRows(sqlmock.NewRows([]string{"present"}).AddRow(true))
+	mock.ExpectQuery(keyRollupModelPresentSQL).
+		WillReturnRows(sqlmock.NewRows([]string{"present"}).AddRow(true))
+}
 
 func expectGroupRollupPrecheck(mock sqlmock.Sqlmock, closedBefore, timezoneName string, idle bool) {
 	mock.ExpectQuery(groupRollupPrecheckQuery).
@@ -481,6 +493,10 @@ func TestDashboardAggregationRepositoryCleanupUsageLogsExpiresWholeDaysBeforeDel
 	mock.ExpectExec(groupRollupExpireExec).
 		WithArgs(alignedCutoff).
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	expectKeyRollupPresent(mock)
+	mock.ExpectExec(keyRollupExpireExec).
+		WithArgs(alignedCutoff).
+		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(`SELECT EXISTS`).
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec(`(?s)SELECT tableoid, ctid.*ORDER BY created_at ASC, id ASC.*DELETE FROM usage_logs`).
@@ -506,6 +522,10 @@ func TestDashboardAggregationRepositoryCleanupUsageLogsPartitionedInvalidatesRet
 	retainedInJunePartition := time.Date(2026, 7, 1, 3, 0, 0, 0, time.UTC)
 
 	mock.ExpectExec(groupRollupExpireExec).
+		WithArgs(cutoff).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	expectKeyRollupPresent(mock)
+	mock.ExpectExec(keyRollupExpireExec).
 		WithArgs(cutoff).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(`SELECT EXISTS`).
@@ -537,6 +557,11 @@ func TestDashboardAggregationRepositoryCleanupUsageLogsPartitionedInvalidatesRet
 		WithArgs(cutoff).
 		WillReturnRows(sqlmock.NewRows([]string{"min"}).AddRow(retainedInJunePartition))
 	mock.ExpectExec(`DROP TABLE IF EXISTS "usage_logs_202606"`).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	// 两张键表与分组表在 DROP 之后各自失效：分区删除是 DDL，929 的 DML 触发器不触发。
+	expectKeyRollupPresent(mock)
+	mock.ExpectExec(keyRollupInvalidateSQL).
+		WithArgs(retainedInJunePartition).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec(groupRollupInvalidateSQL).
 		WithArgs(retainedInJunePartition, "UTC").
@@ -576,6 +601,10 @@ func TestDashboardAggregationRepositoryCleanupUsageLogsBatchFailureStopsWithoutS
 	mock.ExpectExec(groupRollupExpireExec).
 		WithArgs(cutoff).
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	expectKeyRollupPresent(mock)
+	mock.ExpectExec(keyRollupExpireExec).
+		WithArgs(cutoff).
+		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(`SELECT EXISTS`).
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec(`(?s)SELECT tableoid, ctid.*DELETE FROM usage_logs`).
@@ -596,6 +625,10 @@ func TestDashboardAggregationRepositoryCleanupUsageLogsSkipsPartitionWhenDropLoc
 	repo.clock = func() time.Time { return fixedNow }
 
 	mock.ExpectExec(groupRollupExpireExec).
+		WithArgs(cutoff).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	expectKeyRollupPresent(mock)
+	mock.ExpectExec(keyRollupExpireExec).
 		WithArgs(cutoff).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(`SELECT EXISTS`).
@@ -629,6 +662,10 @@ func TestDashboardAggregationRepositoryCleanupUsageLogsPartitionFailureRollsBack
 	dropErr := errors.New("drop partition failed")
 
 	mock.ExpectExec(groupRollupExpireExec).
+		WithArgs(cutoff).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	expectKeyRollupPresent(mock)
+	mock.ExpectExec(keyRollupExpireExec).
 		WithArgs(cutoff).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(`SELECT EXISTS`).

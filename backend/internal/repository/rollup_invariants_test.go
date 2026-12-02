@@ -19,20 +19,31 @@ import (
 // 表现为「预聚表永远是空的、查询还是慢」，极难定位。
 // 这个 bug 真实发生过，两个维度各一次。
 func TestRollupReadStateUsesBoolAnd(t *testing.T) {
-	cases := map[string]string{
-		"键日": "internal/repository/key_usage_daily_rollup_repo.go",
-		"分组": "internal/repository/group_usage_daily_rollup_repo.go",
+	// readState 的物理位置：分组在 group_usage_daily_rollup_repo.go，键日侧在
+	// key_usage_daily_read_repo.go（读路径与水位判定同文件）。两侧都扫，
+	// 否则「readState 换了个文件」这种纯搬运就会让这条不变量静默失效。
+	cases := map[string][]string{
+		"键日": {
+			"internal/repository/key_usage_daily_rollup_repo.go",
+			"internal/repository/key_usage_daily_read_repo.go",
+		},
+		"键模型": {"internal/repository/key_model_daily_rollup_repo.go"},
+		"分组":  {"internal/repository/group_usage_daily_rollup_repo.go"},
 	}
 	banned := regexp.MustCompile(`(?i)MAX\s*\(\s*enabled\s*\)`)
 
-	for name, file := range cases {
+	for name, files := range cases {
 		t.Run(name, func(t *testing.T) {
-			src := readRepoSource(t, file)
+			var combined strings.Builder
+			for _, file := range files {
+				combined.WriteString(readRepoSource(t, file))
+			}
+			src := combined.String()
 			if banned.MatchString(src) {
-				t.Fatalf("%s 用了 MAX(enabled)：PostgreSQL 没有 boolean 的 max 聚合，同步会整体失败", file)
+				t.Fatalf("%v 用了 MAX(enabled)：PostgreSQL 没有 boolean 的 max 聚合，同步会整体失败", files)
 			}
 			if !strings.Contains(src, "BOOL_AND(enabled)") {
-				t.Fatalf("%s 的 readState 缺少 BOOL_AND(enabled)", file)
+				t.Fatalf("%v 的 readState 缺少 BOOL_AND(enabled)", files)
 			}
 		})
 	}

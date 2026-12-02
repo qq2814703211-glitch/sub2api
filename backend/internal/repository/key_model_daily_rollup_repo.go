@@ -163,6 +163,9 @@ ON CONFLICT (api_key_id, day, model) DO UPDATE SET
 // 每次只重算 [closedBefore, todayStart) 这一段，水位前进到今日零点，因此稳态下
 // 每次只处理昨天一天，成本与历史深度无关。源表变更把水位退回之后（迁移 929），
 // 这一段会覆盖被退回的每一天。
+//
+// 与 usage_key_daily 同样三步：登记 → 重算 → 发布。发布只推进到
+// LEAST(今天, build_dirty_from)，否则重算期间别的会话回退的日会被这次发布盖掉。
 func (r *usageKeyModelDailyRollupRepository) Sync(ctx context.Context, now time.Time) error {
 	if r == nil || r.sql == nil {
 		return nil
@@ -192,20 +195,25 @@ func (r *usageKeyModelDailyRollupRepository) Sync(ctx context.Context, now time.
 		return nil
 	}
 
-	if state.closedBefore == todayDate {
+	startDate, err := r.registerBuild(ctx, todayDate, timezoneName)
+	if err != nil {
+		return err
+	}
+	if startDate == "" {
 		return nil
 	}
 
-	rebuildStart, err := service.ParseGroupUsageDate(state.closedBefore)
+	rebuildStart, err := service.ParseGroupUsageDate(startDate)
 	if err != nil {
-		return fmt.Errorf("解析键 model 日汇总水位 %q: %w", state.closedBefore, err)
+		return fmt.Errorf("解析键 model 日汇总重建起点 %q: %w", startDate, err)
 	}
 
 	// 该日之后的桶全部作废重算，避免迟到日志造成的重复计数。
+	// 清掉的都是 >= closed_before 的日，读者本来就不信任它们，所以没有中间态。
 	if _, err := r.sql.ExecContext(ctx, `
 		DELETE FROM usage_key_model_daily
 		WHERE day >= $1::date AND day < $2::date
-	`, state.closedBefore, todayDate); err != nil {
+	`, startDate, todayDate); err != nil {
 		return fmt.Errorf("清理键 model 日汇总日桶: %w", err)
 	}
 
@@ -214,19 +222,59 @@ func (r *usageKeyModelDailyRollupRepository) Sync(ctx context.Context, now time.
 		return fmt.Errorf("重建键 model 日汇总日桶: %w", err)
 	}
 
-	if _, err := r.sql.ExecContext(ctx, `
-		UPDATE usage_key_model_daily_state
-		SET closed_before = $1::date,
-		    backfilled_from = LEAST(backfilled_from, $1::date),
-		    timezone_name = $2, updated_at = now()
-		WHERE id = 1
-	`, todayDate, timezoneName); err != nil {
+	if _, err := r.sql.ExecContext(ctx, keyModelDailyPublishSQL, todayDate, timezoneName); err != nil {
 		return fmt.Errorf("更新键 model 日汇总水位: %w", err)
 	}
 	return nil
 }
 
+// registerBuild 登记本轮重建并返回起始本地日；返回空串表示今天以前都已发布。
+func (r *usageKeyModelDailyRollupRepository) registerBuild(ctx context.Context, todayDate, timezoneName string) (string, error) {
+	var startDate sql.NullString
+	if err := scanSingleRow(ctx, r.sql,
+		`SELECT register_key_usage_model_daily_rollup_build($1::date, $2)::text`,
+		[]any{todayDate, timezoneName}, &startDate); err != nil {
+		return "", fmt.Errorf("登记键 model 日汇总重建: %w", err)
+	}
+	if !startDate.Valid {
+		return "", nil
+	}
+	return startDate.String, nil
+}
+
+// registerBuildForced 是 BackfillAll 用的登记入口：无论水位是否已到目标都登记一次。
+func (r *usageKeyModelDailyRollupRepository) registerBuildForced(ctx context.Context, todayDate string) error {
+	if _, err := r.sql.ExecContext(ctx, `
+		UPDATE usage_key_model_daily_state
+		SET building_until = $1::date, build_dirty_from = NULL, updated_at = now()
+		WHERE id = 1
+	`, todayDate); err != nil {
+		return fmt.Errorf("登记键 model 日汇总全量回填: %w", err)
+	}
+	return nil
+}
+
+// keyModelDailyPublishSQL 是唯一一处推进 model 水位的地方。
+//
+// closed_before 只能推进到 LEAST(本轮目标, build_dirty_from)，理由与
+// keyUsageDailyPublishSQL 相同：重算期间被别的会话改脏的日这一轮快照不可信。
+// backfilled_from 只往回扩，不随发布前进。
+const keyModelDailyPublishSQL = `
+UPDATE usage_key_model_daily_state
+SET closed_before = LEAST($1::date, COALESCE(build_dirty_from, $1::date)),
+    backfilled_from = LEAST(backfilled_from, $1::date),
+    building_until = NULL,
+    build_dirty_from = NULL,
+    timezone_name = $2,
+    updated_at = now()
+WHERE id = 1
+`
+
 // BackfillAll 一次性重建全部历史（分批，可重入）。
+//
+// 语义是「以 usage_logs 为准重建这个区间」：区间内的旧桶先删掉再写，否则每天都被
+// 删空的模型分组会把旧桶永远留在表里（复审反例：删掉 yesterday 的唯一日志后回填，
+// model_stats.yesterday 又出现）。
 func (r *usageKeyModelDailyRollupRepository) BackfillAll(ctx context.Context, chunkDays int) (int, error) {
 	if r == nil || r.sql == nil {
 		return 0, nil
@@ -236,6 +284,11 @@ func (r *usageKeyModelDailyRollupRepository) BackfillAll(ctx context.Context, ch
 	}
 	timezoneName := service.GroupUsageTimezoneName()
 
+	// 强制登记：回填重建的是整段历史，期间任何一天被改脏都不能被这次发布盖掉。
+	if err := r.registerBuildForced(ctx, service.GroupUsageDate(service.GroupUsageTodayStart(time.Now()))); err != nil {
+		return 0, err
+	}
+
 	var earliest, latest sql.NullTime
 	if err := scanSingleRow(ctx, r.sql,
 		`SELECT MIN(created_at), MAX(created_at) FROM usage_logs`, nil,
@@ -243,6 +296,10 @@ func (r *usageKeyModelDailyRollupRepository) BackfillAll(ctx context.Context, ch
 		return 0, fmt.Errorf("读取用量时间范围: %w", err)
 	}
 	if !earliest.Valid || !latest.Valid {
+		if _, err := r.sql.ExecContext(ctx, `UPDATE usage_key_model_daily_state
+			SET building_until = NULL, build_dirty_from = NULL WHERE id = 1`); err != nil {
+			return 0, fmt.Errorf("清除键 model 日汇总登记: %w", err)
+		}
 		return 0, nil
 	}
 
@@ -253,9 +310,28 @@ func (r *usageKeyModelDailyRollupRepository) BackfillAll(ctx context.Context, ch
 	// 今天还没过完，水位越过今天会让 readState 的 `closedBefore > todayDate`
 	// 防御判定成立、整个汇总表被判为无效 —— 回填反而把快路径关掉了。
 	// 生产库的 MAX(created_at) 就是「今天」，这条分支每次都会走到。
-	if todayStart := service.GroupUsageTodayStart(time.Now()); end.After(todayStart) {
+	todayStart := service.GroupUsageTodayStart(time.Now())
+	if end.After(todayStart) {
 		end = todayStart
 	}
+
+	// 可读窗口内的旧桶全部作废，再按源表重建。
+	//
+	// 为什么不是「只删这次要重算的区间」：那个区间的下界来自源表 MIN(created_at)，
+	// 而「某一天的全部源行被清理掉」时，那天的旧桶落在区间之外，会永久留着 ——
+	// 快路径从此把已被删除的模型、费用继续算进去（复审反例：删掉 yesterday 的唯一
+	// 日志后回填，model_stats.yesterday 又出现）。
+	//
+	// 下界取 retained_from 的本地日：更早的桶对应的 raw 已被保留期删除，既不参与
+	// 任何可读窗口，也不该被这次回填抹掉。
+	if _, err := r.sql.ExecContext(ctx, `
+		DELETE FROM usage_key_model_daily
+		WHERE day >= (SELECT (retained_from AT TIME ZONE $1::text)::date
+		                FROM usage_key_model_daily_state WHERE id = 1)
+	`, timezoneName); err != nil {
+		return 0, fmt.Errorf("清理键 model 日汇总日桶: %w", err)
+	}
+
 	chunks := 0
 	for cursor.Before(end) {
 		next := cursor.AddDate(0, 0, chunkDays)
@@ -273,11 +349,16 @@ func (r *usageKeyModelDailyRollupRepository) BackfillAll(ctx context.Context, ch
 		}
 	}
 
+	// backfilled_from 记「这一轮实际发布了哪一段」，所以用 fromDate（源表最早的本地日），
+	// 不是 end —— 用 end 会让读侧以为汇总表只覆盖最后一天，head 段白白回扫全部历史。
 	if _, err := r.sql.ExecContext(ctx, `
 		UPDATE usage_key_model_daily_state
-		SET closed_before = $1::date,
+		SET closed_before = LEAST($1::date, COALESCE(build_dirty_from, $1::date)),
 		    backfilled_from = LEAST(backfilled_from, $2::date),
-		    timezone_name = $3, updated_at = now()
+		    building_until = NULL,
+		    build_dirty_from = NULL,
+		    timezone_name = $3,
+		    updated_at = now()
 		WHERE id = 1
 	`, service.GroupUsageDate(end), fromDate, timezoneName); err != nil {
 		return chunks, fmt.Errorf("更新键 model 日汇总水位: %w", err)

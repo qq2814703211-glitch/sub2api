@@ -549,3 +549,78 @@ func invalidateGroupUsageRollupsAt(ctx context.Context, q sqlExecutor, affectedA
 	)
 	return err
 }
+
+// invalidateKeyUsageRollupsAt 使 affectedAt 所在自然日及之后的两张 key 汇总日桶失效。
+//
+// 时区不在这里传：迁移 929 的函数从 usage_key_daily_state / usage_key_model_daily_state
+// 各自读 timezone_name，那正是日桶实际使用的口径。写会话的 TimeZone 与它是两件事
+// —— 同一个事务完全可能 SET LOCAL TIME ZONE 成别的时区（清理脚本、运维会话、
+// 批量导入），拿它判日会让失效落到错误的日期上（复审反例：桶 UTC、写事务
+// Pacific/Kiritimati，改桶时区昨天 23:00 的一行，写前 10/10、写后 10/17.75）。
+func invalidateKeyUsageRollupsAt(ctx context.Context, q sqlExecutor, affectedAt time.Time) error {
+	ok, err := keyUsageRollupObjectsPresent(ctx, q)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	if _, err := q.ExecContext(ctx,
+		"SELECT invalidate_key_usage_rollups_at($1::timestamptz)", affectedAt.UTC(),
+	); err != nil {
+		return fmt.Errorf("失效键用量汇总日桶: %w", err)
+	}
+	return nil
+}
+
+// keyUsageRollupObjectsPresent 判断键汇总（迁移 918/928/929）在本连接可见的
+// search_path 里是否已经建好。
+//
+// 为什么需要它：保留期清理与分区删除是核心路径，键汇总只是加速器。在只装了
+// 分组汇总的 schema（集成测试的隔离 schema、迁移尚未跑完的库）里，键汇总函数
+// 根本不存在 —— 此时「没有键日桶，也就没有陈旧日桶」是可证明的，跳过即可；
+// 若硬失败，会让清理整体报错，退化成「usage_logs 永远不清理」。
+func keyUsageRollupObjectsPresent(ctx context.Context, q sqlExecutor) (bool, error) {
+	var dailyState bool
+	if err := scanSingleRow(ctx, q,
+		`SELECT to_regclass('usage_key_daily_state') IS NOT NULL`, nil, &dailyState,
+	); err != nil {
+		return false, fmt.Errorf("检查键用量汇总表是否存在: %w", err)
+	}
+	if !dailyState {
+		return false, nil
+	}
+	var modelState bool
+	if err := scanSingleRow(ctx, q,
+		`SELECT to_regclass('usage_key_model_daily_state') IS NOT NULL`, nil, &modelState,
+	); err != nil {
+		return false, fmt.Errorf("检查键 model 汇总表是否存在: %w", err)
+	}
+	return modelState, nil
+}
+
+// expireKeyUsageRollupsBefore 把两张 key 汇总表的保留下界推进到 cutoff。
+//
+// 早于 cutoff 的 usage_logs 即将被删除（按行批量删或整月分区 DROP），它们不属于
+// 任何可读日桶。推进必须发生在删除之前：分区走 DDL，触发器不触发，事后无法补记。
+//
+// 只动 retained_from，不动 closed_before：日桶本身仍是连续的，只是更早的那一段
+// raw 没了，读侧必须以 retained_from 为下界（rollupWindow / ModelPoints 都这么做）。
+//
+// 不推 grouped 那张表的 expired_before —— 那是分组维度的独立水位，由
+// expireGroupUsageRollupsBefore 负责，两个维度各管各的。
+func expireKeyUsageRollupsBefore(ctx context.Context, q sqlExecutor, cutoff time.Time) error {
+	ok, err := keyUsageRollupObjectsPresent(ctx, q)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	// 参数必须显式声明类型：Go 的 time.Time 以 unknown 类型下发，PG 无法在
+	// 重载候选里解析出 TEXT/TIMESTAMPTZ，会报 "function ... does not exist"。
+	if _, err := q.ExecContext(ctx, `SELECT expire_key_usage_rollups_before($1::timestamptz)`, cutoff.UTC()); err != nil {
+		return fmt.Errorf("推进键用量汇总保留下界: %w", err)
+	}
+	return nil
+}
