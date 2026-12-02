@@ -75,7 +75,7 @@ func TestPriceSyncDeletedManualKeepsCatalogWithheld(t *testing.T) {
 	// withholding: it bills 17/41 per million while the tombstone stays.
 	cfg = publishConfig(t, s)
 	cfg.ManualOverrides[sku] = publishManual(t, `{"input":17,"output":41,"cache_read":2,"cache_write":3}`)
-	cfg = publishSet(t, s, cfg)
+	publishSet(t, s, cfg)
 	require.NotContains(t, s.active.CatalogWithheld, sku, "a card is not a withholding, so no tombstone is written")
 	manual, manualErr := billing.CalculateCost(sku, UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000}, 1)
 	require.NoError(t, manualErr)

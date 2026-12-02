@@ -16,14 +16,14 @@ func officialAliyunOmniQuote(doc string, sections []string, policy aliyunCachePo
 		return PriceSyncQuote{}, fmt.Errorf("missing or duplicate Beijing %s price section", aliyunOmniSKU)
 	}
 	if policy.implicit.err != nil || !policy.implicit.models[aliyunOmniSKU] || policy.explicit.models == nil {
-		return PriceSyncQuote{}, fmt.Errorf("Beijing %s lacks verified implicit/explicit cache support lists or billing terms", aliyunOmniSKU)
+		return PriceSyncQuote{}, fmt.Errorf("beijing %s lacks verified implicit/explicit cache support lists or billing terms", aliyunOmniSKU)
 	}
 	if policy.explicit.models[aliyunOmniSKU] {
 		return PriceSyncQuote{}, fmt.Errorf("expected gap: Beijing %s also requires explicit write and hit prices", aliyunOmniSKU)
 	}
 	anchor := policy.implicit.rates(aliyunOmniSKU).fixedHitAnchor
 	if anchor == "" || !strings.Contains(doc, "\n### 千问Omni <span id=\""+anchor+"\" />\n") {
-		return PriceSyncQuote{}, fmt.Errorf("Beijing %s implicit hit has no verified link to this price section", aliyunOmniSKU)
+		return PriceSyncQuote{}, fmt.Errorf("beijing %s implicit hit has no verified link to this price section", aliyunOmniSKU)
 	}
 	beijing, err := officialAliyunBeijingTab(sections[0])
 	if err != nil {

@@ -71,6 +71,18 @@ type priceFollowNode struct {
 
 func newPriceFollowNode(t *testing.T, db *sql.DB, socket string, source *priceFollowSource, name string, listener bool, backstop time.Duration) *priceFollowNode {
 	t.Helper()
+	return newPriceFollowNodeWithStore(t, db, socket, source, name, backstop, func(store service.PriceSyncPublishStore) service.PriceSyncPublishStore {
+		if !listener {
+			return pricePollOnlyStore{store}
+		}
+		return store
+	})
+}
+
+// newPriceFollowNodeWithStore lets a test replace the publication store, so a
+// follower can be built with a deliberately late subscription.
+func newPriceFollowNodeWithStore(t *testing.T, db *sql.DB, socket string, source *priceFollowSource, name string, backstop time.Duration, wrap func(service.PriceSyncPublishStore) service.PriceSyncPublishStore) *priceFollowNode {
+	t.Helper()
 	dir := t.TempDir()
 	cfg := &config.Config{}
 	cfg.Pricing.DataDir = dir
@@ -83,10 +95,7 @@ func newPriceFollowNode(t *testing.T, db *sql.DB, socket string, source *priceFo
 	pricing, err := service.ProvidePricingService(cfg, nil)
 	require.NoError(t, err)
 	history := repository.NewModelPricingSyncHistoryRepository(db)
-	store := repository.ProvidePriceSyncPublishStore(db, cfg)
-	if !listener {
-		store = pricePollOnlyStore{store}
-	}
+	store := wrap(repository.ProvidePriceSyncPublishStore(db, cfg))
 	sync, err := service.ProvideModelPricingSyncService(cfg, pricing, history, source, nil, store)
 	require.NoError(t, err)
 	n := &priceFollowNode{name: name, cfg: cfg, pricing: pricing, sync: sync, billing: service.NewBillingService(cfg, pricing), saves: &atomic.Int64{}}
@@ -355,6 +364,64 @@ func TestPricePublishTwoNodeFollowPostgres(t *testing.T) {
 	}
 	require.Equal(t, want, requireJSONValue[map[string]any](t, status["follow"])["mode"])
 	require.Empty(t, slow)
+}
+
+// A commit that lands while the follower is still subscribing must not be lost.
+// LISTEN only takes effect when the server finishes the query, so registering a
+// follower and committing on another node is a real race: without a catch-up on
+// the first successful subscribe the follower only notices on its own backstop,
+// and a request in between bills the previous price.
+func TestPricePublishCommitDuringSubscribePostgres(t *testing.T) {
+	socket := os.Getenv("PRICE_PUBLISH_TEST_SOCKET")
+	if socket == "" {
+		t.Skip("set PRICE_PUBLISH_TEST_SOCKET to an isolated PostgreSQL Unix socket")
+	}
+	db := priceFollowSchema(t, socket)
+	source := &priceFollowSource{}
+	a := newPriceFollowNode(t, db, socket, source, "commit", true, 30*time.Second)
+	defer a.stop()
+	seedPriceFollowAuto(t, a, source)
+	// The follower's LISTEN is held back, so the save below provably commits
+	// before this process is subscribed to the notification channel.
+	b := newPriceFollowNodeWithStore(t, db, socket, source, "follower", 30*time.Second,
+		func(store service.PriceSyncPublishStore) service.PriceSyncPublishStore {
+			return priceLateSubscribeStore{PriceSyncPublishStore: store, delay: 50 * time.Millisecond}
+		})
+	defer b.stop()
+	cur := a.settings(t)
+	overrides := map[string]any{}
+	for k, v := range requireJSONValue[map[string]any](t, cur["manual_overrides"]) {
+		overrides[k] = v
+	}
+	overrides["tok"] = map[string]any{"input": 1, "output": 68}
+	saved := a.save(t, cur, overrides)
+	rev := requireJSONValue[string](t, saved["revision"])
+	// The backstop is 30s: converging inside the limit can only come from the
+	// subscription catch-up, never from a poll.
+	waited := b.observeRevision(t, rev, 12*time.Second)
+	require.Less(t, waited, 12*time.Second, "a commit that raced the subscription must still wake the follower")
+	require.InDelta(t, 68.0, b.billToken(t, b.resolveAt("tok"), "tok"), 1e-9, "the next request bills the new price")
+	t.Logf("commit during subscribe applied in %v", waited)
+}
+
+// priceLateSubscribeStore subscribes to the head channel only after a delay, so
+// a test can commit inside the subscribe window deterministically.
+type priceLateSubscribeStore struct {
+	service.PriceSyncPublishStore
+	delay time.Duration
+}
+
+func (s priceLateSubscribeStore) FollowPriceSyncHead(ctx context.Context, wake func(reconnected bool)) error {
+	follower, ok := s.PriceSyncPublishStore.(service.PriceSyncHeadFollower)
+	if !ok {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-time.After(s.delay):
+	}
+	return follower.FollowPriceSyncHead(ctx, wake)
 }
 
 // A follower whose notification channel is gone must still converge, and must
