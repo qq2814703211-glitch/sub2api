@@ -31,6 +31,9 @@ const (
 
 	dashboardAggregationKeyUsageDailyBackfillLeaderLockKey = "dashboard:aggregation:key-usage-daily-backfill:leader"
 	dashboardAggregationKeyUsageDailyBackfillLeaderLockTTL = defaultDashboardAggregationBackfillTimeout + time.Minute
+
+	dashboardAggregationKeyModelDailyBackfillLeaderLockKey = "dashboard:aggregation:key-model-daily-backfill:leader"
+	dashboardAggregationKeyModelDailyBackfillLeaderLockTTL = defaultDashboardAggregationBackfillTimeout + time.Minute
 	// 分组日汇总用独立锁：一个维度的同步失败不该拖住另一个。
 	dashboardAggregationGroupDailyBackfillLeaderLockKey = "dashboard:aggregation:group-daily-backfill:leader"
 	dashboardAggregationGroupDailyBackfillLeaderLockTTL = defaultDashboardAggregationBackfillTimeout + time.Minute
@@ -110,6 +113,7 @@ func (s *DashboardAggregationService) Start() {
 	}
 	go s.runStartupGroupUsageSync()
 	go s.runStartupKeyUsageDailySync()
+	go s.runStartupKeyModelDailySync()
 
 	interval := time.Duration(s.cfg.IntervalSeconds) * time.Second
 	if interval <= 0 {
@@ -128,6 +132,10 @@ func (s *DashboardAggregationService) Start() {
 	// 聚合失败而停更。间隔跟聚合间隔取同一个值，语义上都是「数据新鲜度」。
 	s.timingWheel.ScheduleRecurring("dashboard:key-usage-daily", interval, func() {
 		s.runScheduledKeyUsageDailySync()
+	})
+	// 键 model 日汇总与键日汇总同一套语义、同一个间隔，但各自独立的 leader lock。
+	s.timingWheel.ScheduleRecurring("dashboard:key-model-daily", interval, func() {
+		s.runScheduledKeyModelDailySync()
 	})
 	// 分组日汇总与键日汇总同一套语义、同一个间隔，但各自独立的 leader lock：
 	// 一个维度的同步失败不该拖住另一个。它服务 monitor V3 的「30 天缓存率均值」，
@@ -372,6 +380,49 @@ func (s *DashboardAggregationService) runStartupKeyUsageDailySync() {
 	defer release()
 	if err := s.syncKeyUsageDailyRollups(ctx, time.Now().UTC()); err != nil {
 		logger.LegacyPrintf("service.dashboard_aggregation", "[DashboardAggregation] 启动键日汇总同步失败: %v", err)
+	}
+}
+
+// runScheduledKeyModelDailySync 周期性把「昨天」发布进 usage_key_model_daily。
+//
+// 与键日汇总同一套语义：只发布「今天以前」的日，今天由读侧用 usage_logs 现算，
+// 因此稳态下每次只重算昨天一天，成本与历史深度无关。关掉开关后 Sync 读 state
+// 就返回，读侧同时立即回落 usage_logs。
+func (s *DashboardAggregationService) runScheduledKeyModelDailySync() {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultDashboardAggregationTimeout)
+	defer cancel()
+	if err := s.syncKeyModelDailyRollups(ctx, time.Now().UTC()); err != nil {
+		logger.LegacyPrintf("service.dashboard_aggregation", "[DashboardAggregation] 键 model 日汇总同步失败: %v", err)
+	}
+}
+
+// syncKeyModelDailyRollups 把已关闭的自然日发布进 usage_key_model_daily。
+//
+// 与键日汇总同样用显式类型断言而不是同名方法：这两个维度的 Sync 签名完全相同，
+// Go 无法用同名方法区分，所以各自走接口断言。
+func (s *DashboardAggregationService) syncKeyModelDailyRollups(ctx context.Context, now time.Time) error {
+	if explicit, ok := s.repo.(interface {
+		SyncKeyModelDaily(context.Context, time.Time) error
+	}); ok {
+		return explicit.SyncKeyModelDaily(ctx, now)
+	}
+	repo, ok := s.repo.(UsageKeyModelDailyRollupRepository)
+	if !ok {
+		return nil
+	}
+	return repo.Sync(ctx, now)
+}
+
+func (s *DashboardAggregationService) runStartupKeyModelDailySync() {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultDashboardAggregationBackfillTimeout)
+	defer cancel()
+	release, ok := tryAcquireSingletonLeaderLock(ctx, s.lockCache, s.db, dashboardAggregationKeyModelDailyBackfillLeaderLockKey, s.instanceID, dashboardAggregationKeyModelDailyBackfillLeaderLockTTL)
+	if !ok {
+		return
+	}
+	defer release()
+	if err := s.syncKeyModelDailyRollups(ctx, time.Now().UTC()); err != nil {
+		logger.LegacyPrintf("service.dashboard_aggregation", "[DashboardAggregation] 启动键 model 日汇总同步失败: %v", err)
 	}
 }
 

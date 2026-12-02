@@ -36,6 +36,11 @@ func (r *dashboardAggregationRepository) keyDailyRollup() *usageKeyDailyRollupRe
 	return &usageKeyDailyRollupRepository{sql: r.sql}
 }
 
+// keyModelDailyRollup 惰性创建键 model 日汇总仓储，复用同一个 sqlExecutor。
+func (r *dashboardAggregationRepository) keyModelDailyRollup() *usageKeyModelDailyRollupRepository {
+	return &usageKeyModelDailyRollupRepository{sql: r.sql}
+}
+
 // Sync 把「今天以前」的日发布进 usage_group_daily。
 func (r *dashboardAggregationRepository) Sync(ctx context.Context, now time.Time) error {
 	return r.groupDailyRollup().Sync(ctx, now)
@@ -52,6 +57,18 @@ func (r *dashboardAggregationRepository) BackfillAll(ctx context.Context, chunkD
 // 优先调用本方法，这样两个维度各自独立更新，一个失败不影响另一个。
 func (r *dashboardAggregationRepository) SyncKeyUsageDaily(ctx context.Context, now time.Time) error {
 	return r.keyDailyRollup().Sync(ctx, now)
+}
+
+// SyncKeyModelDaily 把「今天以前」的日发布进 usage_key_model_daily。
+//
+// 与 SyncKeyUsageDaily 同理：单独命名才能与分组维度的 Sync 区分开。
+func (r *dashboardAggregationRepository) SyncKeyModelDaily(ctx context.Context, now time.Time) error {
+	return r.keyModelDailyRollup().Sync(ctx, now)
+}
+
+// BackfillKeyModelDaily 按本地日分片重建全部键 model 日汇总历史。
+func (r *dashboardAggregationRepository) BackfillKeyModelDaily(ctx context.Context, chunkDays int) (int, error) {
+	return r.keyModelDailyRollup().BackfillAll(ctx, chunkDays)
 }
 
 // BackfillKeyUsageDaily 按本地日分片重建全部键日汇总历史。

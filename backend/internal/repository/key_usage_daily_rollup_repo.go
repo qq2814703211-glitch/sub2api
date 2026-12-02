@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -95,6 +96,18 @@ func (r *usageKeyDailyRollupRepository) Sync(ctx context.Context, now time.Time)
 	if !state.enabled || !state.valid {
 		return nil
 	}
+
+	// 927 给 usage_key_daily 加了 duration_non_null_count，但既有日桶都是默认 0。
+	// Sync 只重算「最后一天」，永远不会回头修这些历史行 —— 而读侧一见到
+	// 0 就必须回落（见 LifetimeTotals），于是快路径会一直失效。
+	//
+	// 所以每轮先检查一次：只要存在「有请求但 duration_non_null_count = 0」的日桶，
+	// 就先把它们重算掉。这只会发生在迁移刚上线、或回填被中断之后，稳态下这条
+	// 检查是一条走索引的空查询。
+	if err := r.repairMissingDurationCounts(ctx, timezoneName); err != nil {
+		return err
+	}
+
 	if state.closedBefore == todayDate {
 		return nil
 	}
@@ -127,6 +140,70 @@ func (r *usageKeyDailyRollupRepository) Sync(ctx context.Context, now time.Time)
 	return nil
 }
 
+// repairMissingDurationCounts 重算那些 duration_non_null_count 还停在 927 默认值 0
+// 的日桶。
+//
+// 为什么需要它：927 只加列不改历史行，而 Sync 的职责是「把最后一天发布出去」，
+// 不会回头重扫历史。没有这一步，生产上迁移完成后所有旧日桶都是 0，读侧
+// LifetimeTotals 会一直判定「均值无法精确回答」而回落，快路径等于没上线。
+//
+// 为什么按「该日」重算而不是 UPDATE 一个表达式：duration_non_null_count 需要扫
+// usage_logs 才知道，只能重新聚合。这里按 day 分组找出受影响的日子（通常只有
+// 迁移前的那一批），再对每一天的范围重跑同一条 upsert，保证与增量口径逐行一致。
+//
+// 稳态开销：`WHERE duration_count > 0 AND duration_non_null_count = 0` 在
+// (api_key_id, day) 主键上没有直接可用的索引，但表只有几千行（生产 3224 行），
+// 且这条查询在稳态下返回空集。
+func (r *usageKeyDailyRollupRepository) repairMissingDurationCounts(ctx context.Context, timezoneName string) error {
+	rows, err := r.sql.QueryContext(ctx, `
+		SELECT DISTINCT day::text
+		FROM usage_key_daily
+		WHERE duration_count > 0 AND duration_non_null_count = 0
+		ORDER BY 1
+	`)
+	if err != nil {
+		return fmt.Errorf("查询待修复的键日汇总日桶: %w", err)
+	}
+	var days []string
+	for rows.Next() {
+		var day string
+		if err := rows.Scan(&day); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		days = append(days, day)
+	}
+	scanErr := rows.Err()
+	closeErr := rows.Close()
+	if scanErr != nil {
+		return scanErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if len(days) == 0 {
+		return nil
+	}
+
+	for _, day := range days {
+		// 用 ParseGroupUsageDate 而不是把 DATE 扫成 time.Time：后者落在 UTC 午夜，
+		// 再 In(本地) 会在负偏移时区上退到前一天。这里按日文本还原本地日起点。
+		start, err := service.ParseGroupUsageDate(day)
+		if err != nil {
+			return fmt.Errorf("解析键日汇总日桶 %q: %w", day, err)
+		}
+		end := service.GroupUsageTodayStart(start.In(timezone.Location()).AddDate(0, 0, 1))
+		if _, err := r.sql.ExecContext(ctx, keyUsageDailyUpsertSQL,
+			start.UTC(), end.UTC(), timezoneName); err != nil {
+			return fmt.Errorf("修复键日汇总 %s: %w", day, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // keyUsageDailyUpsertSQL 是唯一一处定义日桶口径的 SQL。
 //
 // 查询侧与回填侧都复用它，保证「回填的日」与「增量重算的日」逐行同口径。
@@ -135,7 +212,7 @@ const keyUsageDailyUpsertSQL = `
 INSERT INTO usage_key_daily (
     api_key_id, day, requests, input_tokens, output_tokens,
     cache_creation_tokens, cache_read_tokens, total_cost, actual_cost,
-    duration_sum, duration_count, computed_at
+    duration_sum, duration_count, duration_non_null_count, computed_at
 )
 SELECT
     ul.api_key_id,
@@ -148,7 +225,8 @@ SELECT
     COALESCE(SUM(ul.total_cost), 0),
     COALESCE(SUM(ul.actual_cost), 0),
     COALESCE(SUM(COALESCE(ul.duration_ms, 0)), 0),
-    COUNT(*)
+    COUNT(*),
+    COUNT(ul.duration_ms)
     , now()
 FROM usage_logs ul
 WHERE ul.created_at >= $1 AND ul.created_at < $2
@@ -163,6 +241,7 @@ ON CONFLICT (api_key_id, day) DO UPDATE SET
     actual_cost           = EXCLUDED.actual_cost,
     duration_sum          = EXCLUDED.duration_sum,
     duration_count        = EXCLUDED.duration_count,
+    duration_non_null_count = EXCLUDED.duration_non_null_count,
     computed_at           = EXCLUDED.computed_at
 `
 
@@ -192,6 +271,12 @@ func (r *usageKeyDailyRollupRepository) BackfillAll(ctx context.Context, chunkDa
 
 	cursor := service.GroupUsageTodayStart(earliest.Time)
 	end := service.GroupUsageTodayStart(latest.Time.Add(24 * time.Hour))
+	// 上限不能超过「今天零点」：closed_before 是「已关闭日的右开边界」，越过
+	// 今天会让 readState 的 `closedBefore > todayDate` 防御判定成立，整个汇总表
+	// 被判为无效 —— 回填反而把快路径关掉了。生产库 MAX(created_at) 就是今天。
+	if todayStart := service.GroupUsageTodayStart(time.Now()); end.After(todayStart) {
+		end = todayStart
+	}
 	chunks := 0
 	for cursor.Before(end) {
 		next := cursor.AddDate(0, 0, chunkDays)

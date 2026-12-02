@@ -31,6 +31,13 @@ type UsageKeyDailyPoint struct {
 	ActualCost          float64
 	DurationSum         int64
 	DurationCount       int64
+	// DurationNonNullCount 是该日 duration_ms IS NOT NULL 的行数。
+	//
+	// 与 DurationCount（COUNT(*)）分开存，是因为 usage_logs.duration_ms 可为
+	// NULL，而 AVG(duration_ms) 会忽略 NULL 行；用 COUNT(*) 当分母会把那些行
+	// 按 0 计入平均值，算出来的均值偏小。0 表示这一列还没有被重算过（927 之前
+	// 写入的行），此时均值不可由汇总表回答，读侧必须回落原始查询。
+	DurationNonNullCount int64
 }
 
 // UsageKeyDailyReader 是读侧能力。与写侧分开，读路径不依赖同步实现。
@@ -46,4 +53,9 @@ type UsageKeyDailyReader interface {
 	DailyPoints(ctx context.Context, apiKeyID int64, start, end, now time.Time) ([]UsageKeyDailyPoint, error)
 	// TotalsForKeys 返回一批 key 在 [start, end) 内的合计。
 	TotalsForKeys(ctx context.Context, apiKeyIDs []int64, start, end, now time.Time) (map[int64]UsageKeyDailyPoint, error)
+	// LifetimeTotals 返回某 key 从最早一条记录起、截至 end 的累计值，语义与
+	// GetAPIKeyDashboardStats 的 total 段逐字段一致（含 AVG(duration_ms)）。
+	// 秒级失败（汇总表不可用 / 覆盖不到 / 均值不可回答）返回 ok=false，调用方
+	// 必须回落原始全历史聚合。
+	LifetimeTotals(ctx context.Context, apiKeyID int64, end, now time.Time) (UsageKeyDailyPoint, bool, error)
 }
