@@ -403,7 +403,8 @@ func officialAliyunRichTables(tab string) ([][]officialAliyunRichTableRow, error
 			switch tag.Data {
 			case "p", "div", "br":
 				if cell != nil {
-					cellText.WriteByte(' ')
+					// strings.Builder.WriteByte always returns a nil error.
+					_ = cellText.WriteByte(' ')
 				}
 			case "blockquote":
 				// A note attached to a SKU (e.g. 通义晓蜜's cache discount) is
@@ -411,7 +412,7 @@ func officialAliyunRichTables(tab string) ([][]officialAliyunRichTableRow, error
 				// separator the other rows use, so the cell reads
 				// "<SKU> > <note>" and the SKU id stays the first token.
 				if cell != nil {
-					cellText.WriteString(" > ")
+					_, _ = cellText.WriteString(" > ")
 				}
 			case "table":
 				tableDepth++
@@ -447,11 +448,11 @@ func officialAliyunRichTables(tab string) ([][]officialAliyunRichTableRow, error
 		case html.SelfClosingTagToken:
 			name, _ := z.TagName()
 			if cell != nil && string(name) == "br" {
-				cellText.WriteByte(' ')
+				_ = cellText.WriteByte(' ')
 			}
 		case html.TextToken:
 			if cell != nil {
-				cellText.Write(z.Text())
+				_, _ = cellText.Write(z.Text())
 			}
 		case html.EndTagToken:
 			name, _ := z.TagName()
@@ -509,7 +510,7 @@ func officialAliyunExpandRichTable(table []officialAliyunRichTableRow, width int
 				col++
 			}
 			if cell.rowspan < 1 || cell.rowspan > len(table)-r || cell.colspan < 1 || cell.colspan > width-col {
-				return nil, fmt.Errorf("Beijing row %d exceeds schema width or span bounds", r+1)
+				return nil, fmt.Errorf("beijing row %d exceeds schema width or span bounds", r+1)
 			}
 			for dr := range cell.rowspan {
 				for dc := range cell.colspan {

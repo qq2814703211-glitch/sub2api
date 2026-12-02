@@ -82,8 +82,8 @@ func qwenPublishedCatalogProvider(model string, entry LiteLLMRawEntry) string {
 	// qwen-doc-turbo, ...). A prefix list alone silently drops those rows from
 	// the platform's catalogue; membership in the captured text catalogue is
 	// the identity check, and it stays bounded to documented Beijing SKUs.
-	if !(strings.HasPrefix(model, "qwen") || strings.HasPrefix(model, "qvq-") || strings.HasPrefix(model, "qwq-")) &&
-		!slices.Contains(officialAliyunTextModels, model) {
+	prefixed := strings.HasPrefix(model, "qwen") || strings.HasPrefix(model, "qvq-") || strings.HasPrefix(model, "qwq-")
+	if !prefixed && !slices.Contains(officialAliyunTextModels, model) {
 		return ""
 	}
 	var source struct{ Provider, Currency string }

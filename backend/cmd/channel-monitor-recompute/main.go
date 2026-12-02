@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/cleanup"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	_ "github.com/lib/pq"
 )
@@ -41,12 +42,12 @@ func main() {
 	}
 }
 
-func recompute(ctx context.Context, start, end time.Time) error {
+func recompute(ctx context.Context, start, end time.Time) (retErr error) {
 	db, err := sql.Open("postgres", "")
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer cleanup.Close(&retErr, db)
 	r := repository.NewChannelMonitorV2Repository(db, nil)
 	if err := r.RecomputeRange(ctx, start, end); err != nil {
 		return err

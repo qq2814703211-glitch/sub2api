@@ -90,6 +90,13 @@ func (s *priceSyncStore) WithPriceSyncHead(ctx context.Context, f func([]byte) (
 // delivered on the session that issued LISTEN. pq reconnects on its own and
 // then reports a nil notification, which the caller treats as "notifications
 // may have been missed, re-read the head".
+//
+// The first successful subscription reports the same uncertainty once, for the
+// same reason: LISTEN only takes effect when the server finishes this query, so
+// a revision committed between starting the follower and the subscription being
+// live is announced to nobody. Without that first wake the follower could only
+// notice such a revision on its own backstop, which is deliberately much longer
+// than the notification path.
 func (s *priceSyncStore) FollowPriceSyncHead(ctx context.Context, wake func(reconnected bool)) (err error) {
 	if s.dsn == "" {
 		return errors.New("price sync head listener requires a database DSN")
@@ -111,6 +118,15 @@ func (s *priceSyncStore) FollowPriceSyncHead(ctx context.Context, wake func(reco
 			return err
 		}
 	}
+	// The channel is live from here on. Anything committed before this point
+	// reached no subscriber, so announce that gap exactly once: the follower
+	// re-reads the indexed head, which is cheap and idempotent, instead of
+	// waiting for the backstop.
+	//
+	// Reported as "not a reconnect": the transport did not come back, this is
+	// its first successful subscribe, so the reconnect counter must not be
+	// inflated by a normal start.
+	wake(false)
 	for {
 		select {
 		case <-ctx.Done():
