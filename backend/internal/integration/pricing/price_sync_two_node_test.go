@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -381,13 +382,23 @@ func TestPricePublishCommitDuringSubscribePostgres(t *testing.T) {
 	a := newPriceFollowNode(t, db, socket, source, "commit", true, 30*time.Second)
 	defer a.stop()
 	seedPriceFollowAuto(t, a, source)
-	// The follower's LISTEN is held back, so the save below provably commits
-	// before this process is subscribed to the notification channel.
+	// The follower's LISTEN is held behind a latch, and the test opens it only
+	// after the save has committed and returned its revision. The ordering is
+	// explicit: the notification for that revision provably has no subscriber,
+	// which no timer can guarantee, because a writer descheduled for longer
+	// than the timer would commit after LISTEN and be delivered normally.
+	gate := make(chan struct{})
+	entered := make(chan struct{})
 	b := newPriceFollowNodeWithStore(t, db, socket, source, "follower", 30*time.Second,
 		func(store service.PriceSyncPublishStore) service.PriceSyncPublishStore {
-			return priceLateSubscribeStore{PriceSyncPublishStore: store, delay: 50 * time.Millisecond}
+			return &priceGatedSubscribeStore{PriceSyncPublishStore: store, gate: gate, entered: entered}
 		})
 	defer b.stop()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the follower never reached its subscription")
+	}
 	cur := a.settings(t)
 	overrides := map[string]any{}
 	for k, v := range requireJSONValue[map[string]any](t, cur["manual_overrides"]) {
@@ -396,6 +407,9 @@ func TestPricePublishCommitDuringSubscribePostgres(t *testing.T) {
 	overrides["tok"] = map[string]any{"input": 1, "output": 68}
 	saved := a.save(t, cur, overrides)
 	rev := requireJSONValue[string](t, saved["revision"])
+	// The revision is committed and its NOTIFY was delivered to nobody. Only
+	// now does the follower subscribe.
+	close(gate)
 	// The backstop is 30s: converging inside the limit can only come from the
 	// subscription catch-up, never from a poll.
 	waited := b.observeRevision(t, rev, 12*time.Second)
@@ -404,22 +418,27 @@ func TestPricePublishCommitDuringSubscribePostgres(t *testing.T) {
 	t.Logf("commit during subscribe applied in %v", waited)
 }
 
-// priceLateSubscribeStore subscribes to the head channel only after a delay, so
-// a test can commit inside the subscribe window deterministically.
-type priceLateSubscribeStore struct {
+// priceGatedSubscribeStore holds the follower's subscription behind a latch the
+// test controls. entered is closed once the follower has asked for the
+// subscription and is waiting on the gate, so a test can prove the gate is
+// actually holding it rather than racing an unstarted goroutine.
+type priceGatedSubscribeStore struct {
 	service.PriceSyncPublishStore
-	delay time.Duration
+	gate    <-chan struct{}
+	entered chan struct{}
+	once    sync.Once
 }
 
-func (s priceLateSubscribeStore) FollowPriceSyncHead(ctx context.Context, wake func(reconnected bool)) error {
+func (s *priceGatedSubscribeStore) FollowPriceSyncHead(ctx context.Context, wake func(reconnected bool)) error {
 	follower, ok := s.PriceSyncPublishStore.(service.PriceSyncHeadFollower)
 	if !ok {
 		return nil
 	}
+	s.once.Do(func() { close(s.entered) })
 	select {
 	case <-ctx.Done():
 		return nil
-	case <-time.After(s.delay):
+	case <-s.gate:
 	}
 	return follower.FollowPriceSyncHead(ctx, wake)
 }
