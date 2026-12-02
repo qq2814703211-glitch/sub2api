@@ -20,8 +20,12 @@ import (
 //     行（33.4%）在 UTC 与 Asia/Shanghai 下落入不同日期。
 //  2. 整日重算，不做累加。同一天可能有迟到日志（重试、补录），累加会重复
 //     计费；DELETE+INSERT 或 ON CONFLICT DO UPDATE 覆盖才是幂等的。
-//  3. 只发布「已关闭」的日（day < 本地今日）。今天还在增长，读侧用
+//  3. 只发布「已关闭」的日（day < closed_before）。今天还在增长，读侧用
 //     usage_logs 补这一段，避免把不完整的日桶当成最终值返回给用户。
+//  4. closed_before 会被源表变更退回（迁移 929 的语句级触发器）。所以 Sync 的
+//     工作不是「推进到昨天」，而是「把 [closed_before, closedBeforeTarget) 这段
+//     重新算一遍并把水位推回目标值」—— 正常情况下这段就是昨天一天，被失效退回
+//     时可能是多天。
 type usageKeyDailyRollupRepository struct {
 	sql sqlExecutor
 }
@@ -38,49 +42,10 @@ func newUsageKeyDailyRollupRepositoryWithSQL(sqlq sqlExecutor) *usageKeyDailyRol
 	return &usageKeyDailyRollupRepository{sql: sqlq}
 }
 
-// keyDailyRollupState 是 usage_key_daily_state 的一次快照。
-type keyDailyRollupState struct {
-	valid        bool
-	enabled      bool
-	closedBefore string // date，已关闭日的右开边界
-	timezoneName string
-}
-
-// readState 读水位。时区不一致或水位在未来一律按「无效」处理：宁可全量重算，
-// 也不能把两份不同日历口径的日桶混在一起。
-func (r *usageKeyDailyRollupRepository) readState(ctx context.Context, timezoneName, todayDate string) (keyDailyRollupState, error) {
-	var rowCount int
-	var closedBefore sql.NullString
-	var stateTimezone sql.NullString
-	var enabled sql.NullBool
-	if err := scanSingleRow(ctx, r.sql, `
-		SELECT COUNT(*), MAX(closed_before)::text, MAX(timezone_name), BOOL_AND(enabled)
-		FROM usage_key_daily_state
-		WHERE id = 1
-	`, nil, &rowCount, &closedBefore, &stateTimezone, &enabled); err != nil {
-		return keyDailyRollupState{}, fmt.Errorf("读取键日汇总水位: %w", err)
-	}
-	state := keyDailyRollupState{
-		closedBefore: "1970-01-01",
-		timezoneName: timezoneName,
-	}
-	if !enabled.Valid || !enabled.Bool {
-		return state, nil
-	}
-	state.enabled = true
-	if rowCount != 1 || !closedBefore.Valid || !stateTimezone.Valid ||
-		stateTimezone.String != timezoneName || closedBefore.String > todayDate {
-		return state, nil
-	}
-	state.valid = true
-	state.closedBefore = closedBefore.String
-	return state, nil
-}
-
-// Sync 把今日以前的用量发布进 usage_key_daily。
+// Sync 把 closed_before 之后、今日之前的用量发布进 usage_key_daily。
 //
-// 每次只重算 [closedBefore, todayStart) 这一段：已关闭的日不重复扫。水位前进
-// 到今日零点，因此稳态下每次只处理昨天一天。
+// 每次只重算 [closedBefore, todayStart) 这一段：已发布的日不重复扫。正常情况
+// 下这段只有昨天一天；源表变更把水位退回之后，这段会覆盖被退回的每一天。
 func (r *usageKeyDailyRollupRepository) Sync(ctx context.Context, now time.Time) error {
 	if r == nil || r.sql == nil {
 		return nil
@@ -93,15 +58,15 @@ func (r *usageKeyDailyRollupRepository) Sync(ctx context.Context, now time.Time)
 	if err != nil {
 		return err
 	}
-	if !state.enabled || !state.valid {
+	if !state.valid {
 		return nil
 	}
 
-	// 927 给 usage_key_daily 加了 duration_non_null_count，但既有日桶都是默认 0。
-	// Sync 只重算「最后一天」，永远不会回头修这些历史行 —— 而读侧一见到
-	// 0 就必须回落（见 LifetimeTotals），于是快路径会一直失效。
+	// 927 给 usage_key_daily 加了 duration 计数器，但既有日桶都是默认值。
+	// Sync 只重算 [closedBefore, today)，永远不会回头修这些历史行 —— 而读侧
+	// 一见到「未计算」就必须回落（见 LifetimeTotals），于是快路径会一直失效。
 	//
-	// 所以每轮先检查一次：只要存在「有请求但 duration_non_null_count = 0」的日桶，
+	// 所以每轮先检查一次：只要存在 duration_counts_computed = false 的日桶，
 	// 就先把它们重算掉。这只会发生在迁移刚上线、或回填被中断之后，稳态下这条
 	// 检查是一条走索引的空查询。
 	if err := r.repairMissingDurationCounts(ctx, timezoneName); err != nil {
@@ -117,7 +82,7 @@ func (r *usageKeyDailyRollupRepository) Sync(ctx context.Context, now time.Time)
 		return fmt.Errorf("解析键日汇总水位 %q: %w", state.closedBefore, err)
 	}
 
-	// 该日之前的桶全部作废重算。带 created_at 下界，避免无谓的全表扫描。
+	// 该日之后的桶全部作废重算。带 day 下界，避免无谓的全表扫描。
 	if _, err := r.sql.ExecContext(ctx, `
 		DELETE FROM usage_key_daily
 		WHERE day >= $1::date AND day < $2::date
@@ -140,25 +105,29 @@ func (r *usageKeyDailyRollupRepository) Sync(ctx context.Context, now time.Time)
 	return nil
 }
 
-// repairMissingDurationCounts 重算那些 duration_non_null_count 还停在 927 默认值 0
-// 的日桶。
+// repairMissingDurationCounts 重算那些 duration 计数器还停在 927 默认值的日桶。
 //
-// 为什么需要它：927 只加列不改历史行，而 Sync 的职责是「把最后一天发布出去」，
-// 不会回头重扫历史。没有这一步，生产上迁移完成后所有旧日桶都是 0，读侧
-// LifetimeTotals 会一直判定「均值无法精确回答」而回落，快路径等于没上线。
+// 为什么需要它：927 只加列不改历史行，而 Sync 的职责是「把 closed_before 之后
+// 发布出去」，不会回头重扫历史。没有这一步，生产上迁移完成后所有旧日桶都是
+// 「未计算」，读侧 LifetimeTotals 会一直判定「均值无法精确回答」而回落，
+// 快路径等于没上线。
 //
 // 为什么按「该日」重算而不是 UPDATE 一个表达式：duration_non_null_count 需要扫
 // usage_logs 才知道，只能重新聚合。这里按 day 分组找出受影响的日子（通常只有
 // 迁移前的那一批），再对每一天的范围重跑同一条 upsert，保证与增量口径逐行一致。
 //
-// 稳态开销：`WHERE duration_count > 0 AND duration_non_null_count = 0` 在
-// (api_key_id, day) 主键上没有直接可用的索引，但表只有几千行（生产 3224 行），
-// 且这条查询在稳态下返回空集。
+// 为什么不会反复重算：选中条件是 duration_counts_computed = false，而 upsert 会
+// 把它写成 true。所以一个已经修好的日桶不会再被选中 —— 即使它当天全是 NULL
+// duration（duration_non_null_count = 0 但 computed = true），也不会被误判成
+// 待修，Sync 也不会再改它的 computed_at。
+//
+// 稳态开销：`WHERE NOT duration_counts_computed` 在表只有几千行（生产 3224 行）
+// 时是一条顺序扫，返回空集。
 func (r *usageKeyDailyRollupRepository) repairMissingDurationCounts(ctx context.Context, timezoneName string) error {
 	rows, err := r.sql.QueryContext(ctx, `
 		SELECT DISTINCT day::text
 		FROM usage_key_daily
-		WHERE duration_count > 0 AND duration_non_null_count = 0
+		WHERE NOT duration_counts_computed
 		ORDER BY 1
 	`)
 	if err != nil {
@@ -208,11 +177,16 @@ func (r *usageKeyDailyRollupRepository) repairMissingDurationCounts(ctx context.
 //
 // 查询侧与回填侧都复用它，保证「回填的日」与「增量重算的日」逐行同口径。
 // 参数：$1 窗口起点, $2 窗口终点（右开）, $3 时区名。
+//
+// duration_counts_computed 在写入侧恒为 true：这条 upsert 刚刚从 usage_logs
+// 重新聚合过，两个计数器都是真实值（包括「整天 duration_ms 全是 NULL 所以是 0」
+// 这种合法情形）。
 const keyUsageDailyUpsertSQL = `
 INSERT INTO usage_key_daily (
     api_key_id, day, requests, input_tokens, output_tokens,
     cache_creation_tokens, cache_read_tokens, total_cost, actual_cost,
-    duration_sum, duration_count, duration_non_null_count, computed_at
+    duration_sum, duration_count, duration_non_null_count,
+    duration_counts_computed, computed_at
 )
 SELECT
     ul.api_key_id,
@@ -226,8 +200,9 @@ SELECT
     COALESCE(SUM(ul.actual_cost), 0),
     COALESCE(SUM(COALESCE(ul.duration_ms, 0)), 0),
     COUNT(*),
-    COUNT(ul.duration_ms)
-    , now()
+    COUNT(ul.duration_ms),
+    TRUE,
+    now()
 FROM usage_logs ul
 WHERE ul.created_at >= $1 AND ul.created_at < $2
 GROUP BY 1, 2
@@ -242,6 +217,7 @@ ON CONFLICT (api_key_id, day) DO UPDATE SET
     duration_sum          = EXCLUDED.duration_sum,
     duration_count        = EXCLUDED.duration_count,
     duration_non_null_count = EXCLUDED.duration_non_null_count,
+    duration_counts_computed = EXCLUDED.duration_counts_computed,
     computed_at           = EXCLUDED.computed_at
 `
 
@@ -271,9 +247,9 @@ func (r *usageKeyDailyRollupRepository) BackfillAll(ctx context.Context, chunkDa
 
 	cursor := service.GroupUsageTodayStart(earliest.Time)
 	end := service.GroupUsageTodayStart(latest.Time.Add(24 * time.Hour))
-	// 上限不能超过「今天零点」：closed_before 是「已关闭日的右开边界」，越过
+	// 上限不能超过「今天零点」：closed_before 是「已发布日的右开边界」，越过
 	// 今天会让 readState 的 `closedBefore > todayDate` 防御判定成立，整个汇总表
-	// 被判为无效 —— 回填反而把快路径关掉了。生产库 MAX(created_at) 就是今天。
+	// 被判为无效 —— 回填反而把快路径关掉了。生产库的 MAX(created_at) 就是今天。
 	if todayStart := service.GroupUsageTodayStart(time.Now()); end.After(todayStart) {
 		end = todayStart
 	}

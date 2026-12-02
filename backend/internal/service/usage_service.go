@@ -329,10 +329,25 @@ func (s *UsageService) GetAPIKeyDashboardStats(ctx context.Context, apiKeyID int
 	return stats, nil
 }
 
+// apiKeyStatsTodayReader 是「只查今日与近五分钟」的窄能力。
+//
+// 汇总快路径要用它补今日段和 RPM/TPM：累计段能从 usage_key_daily 回答，但
+// 今日还没发布、5 分钟窗口日桶也表达不了，这两段必须走原始查询。让它们走
+// GetAPIKeyDashboardStats 会把那条没有时间下界的全历史累计聚合一起带上，
+// 等于没优化。
+type apiKeyStatsTodayReader interface {
+	GetAPIKeyTodayStats(ctx context.Context, apiKeyID int64) (*usagestats.UserDashboardStats, error)
+}
+
 // apiKeyDashboardStatsFromRollup 用日汇总表回答 GetAPIKeyDashboardStats 的累计段。
 //
 // 只替换「累计」那一条 SQL；今日段与 RPM/TPM 仍然走原始查询——它们本来就只读
 // 今天 / 最近 5 分钟，与本卡的慢查询无关，改动它们只会扩大回归面。
+//
+// 空 key（从未产生用量）必须返回与原始查询相同的完整结构：TotalAPIKeys=1、
+// 各计数为 0、AverageDurationMs=0。少了今日段会让 handler 输出 0 字节响应
+// （GateWay 里 usageData 的字段来自这个结构），前端解析报
+// `unexpected end of JSON input`。
 func (s *UsageService) apiKeyDashboardStatsFromRollup(ctx context.Context, apiKeyID int64) (*usagestats.UserDashboardStats, bool) {
 	if apiKeyID <= 0 {
 		return nil, false
@@ -350,6 +365,16 @@ func (s *UsageService) apiKeyDashboardStatsFromRollup(ctx context.Context, apiKe
 	if !ok {
 		return nil, false
 	}
+	todayReader, ok := s.usageRepo.(apiKeyStatsTodayReader)
+	if !ok {
+		// 仓储不支持窄查询：宁可回落到原路径，也不能返回缺今日段的结构。
+		return nil, false
+	}
+	todayStats, err := todayReader.GetAPIKeyTodayStats(ctx, apiKeyID)
+	if err != nil {
+		logger.LegacyPrintf("service.usage", "key today stats read failed, falling back to raw scan: %v", err)
+		return nil, false
+	}
 
 	stats := &usagestats.UserDashboardStats{
 		// API Key 维度不需要统计 key 数量，与原始实现一致。
@@ -362,10 +387,26 @@ func (s *UsageService) apiKeyDashboardStatsFromRollup(ctx context.Context, apiKe
 		TotalCacheReadTokens:     totals.CacheReadTokens,
 		TotalCost:                totals.TotalCost,
 		TotalActualCost:          totals.ActualCost,
+		TodayRequests:            todayStats.TodayRequests,
+		TodayInputTokens:         todayStats.TodayInputTokens,
+		TodayOutputTokens:        todayStats.TodayOutputTokens,
+		TodayCacheCreationTokens: todayStats.TodayCacheCreationTokens,
+		TodayCacheReadTokens:     todayStats.TodayCacheReadTokens,
+		TodayCost:                todayStats.TodayCost,
+		TodayActualCost:          todayStats.TodayActualCost,
+		Rpm:                      todayStats.Rpm,
+		Tpm:                      todayStats.Tpm,
 	}
 	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens +
 		stats.TotalCacheCreationTokens + stats.TotalCacheReadTokens
-	stats.AverageDurationMs = float64(totals.DurationSum) / float64(totals.DurationNonNullCount)
+	stats.TodayTokens = stats.TodayInputTokens + stats.TodayOutputTokens +
+		stats.TodayCacheCreationTokens + stats.TodayCacheReadTokens
+	// AVG 的分母是 COUNT(duration_ms)：一条 duration_ms 全是 NULL 的记录里
+	// AVG 返回 NULL 被 COALESCE 折成 0，所以分母为 0 时答案就是 0，不是 NaN。
+	// 直接做除法会让空 key 的 JSON 出现 NaN（encoding/json 直接报错）。
+	if totals.DurationNonNullCount > 0 {
+		stats.AverageDurationMs = float64(totals.DurationSum) / float64(totals.DurationNonNullCount)
+	}
 	return stats, true
 }
 

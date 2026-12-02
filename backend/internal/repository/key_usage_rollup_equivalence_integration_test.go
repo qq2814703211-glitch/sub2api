@@ -211,7 +211,8 @@ func rebuildKeyRollups(t *testing.T, apiKeyID int64) {
 		INSERT INTO usage_key_daily (
 			api_key_id, day, requests, input_tokens, output_tokens,
 			cache_creation_tokens, cache_read_tokens, total_cost, actual_cost,
-			duration_sum, duration_count, duration_non_null_count, computed_at)
+			duration_sum, duration_count, duration_non_null_count,
+			duration_counts_computed, computed_at)
 		SELECT ul.api_key_id,
 		       (ul.created_at AT TIME ZONE $2::text)::date,
 		       COUNT(*),
@@ -224,6 +225,7 @@ func rebuildKeyRollups(t *testing.T, apiKeyID int64) {
 		       COALESCE(SUM(COALESCE(ul.duration_ms, 0)), 0),
 		       COUNT(*),
 		       COUNT(ul.duration_ms),
+		       TRUE,
 		       now()
 		FROM usage_logs ul
 		WHERE ul.api_key_id = $1
@@ -239,6 +241,7 @@ func rebuildKeyRollups(t *testing.T, apiKeyID int64) {
 			duration_sum = EXCLUDED.duration_sum,
 			duration_count = EXCLUDED.duration_count,
 			duration_non_null_count = EXCLUDED.duration_non_null_count,
+			duration_counts_computed = EXCLUDED.duration_counts_computed,
 			computed_at = EXCLUDED.computed_at
 	`, apiKeyID, tzNameForTests())
 	require.NoError(t, err, "rebuild usage_key_daily")
@@ -641,7 +644,9 @@ func TestLifetimeTotalsFallsBackWhenDurationNotBackfilled(t *testing.T) {
 	markRollupsUsable(t, closedBefore, rollupMinDayOf(t, f.apiKeyID))
 
 	_, err := integrationDB.ExecContext(context.Background(),
-		`UPDATE usage_key_daily SET duration_non_null_count = 0 WHERE api_key_id = $1`, f.apiKeyID)
+		`UPDATE usage_key_daily
+		 SET duration_non_null_count = 0, duration_counts_computed = FALSE
+		 WHERE api_key_id = $1`, f.apiKeyID)
 	require.NoError(t, err)
 
 	repo := newUsageKeyDailyRollupRepositoryWithSQL(integrationDB)
@@ -649,7 +654,7 @@ func TestLifetimeTotalsFallsBackWhenDurationNotBackfilled(t *testing.T) {
 
 	_, ok, err := repo.LifetimeTotals(context.Background(), f.apiKeyID, now, now)
 	require.NoError(t, err)
-	require.False(t, ok, "duration_non_null_count 未回填时必须回落")
+	require.False(t, ok, "duration 计数器未回填时必须回落")
 }
 
 // TestLifetimeTotalsZeroForUnknownKey 锁死「key 没有任何用量」时的行为：
@@ -689,9 +694,14 @@ func TestSyncRepairsHistoricalDurationCount(t *testing.T) {
 	now := parseLocalDay(t, closedBefore).Add(12 * time.Hour).In(loc)
 	markRollupsUsable(t, closedBefore, rollupMinDayOf(t, f.apiKeyID))
 
-	// 先造出「迁移前」的状态：历史日桶的 duration_non_null_count 丢回 0。
+	// 先造出「迁移前」的状态：历史日桶的 duration 计数器丢回默认值。
+	// duration_counts_computed 必须一起置 false —— 这正是 927 区分「尚未回填」
+	// 与「已算出且全 NULL（答案为 0）」的判据；只把 count 写 0 而保留 computed，
+	// 表示「今天已重算过、答案就是 0」，读侧会（正确地）直接采信。
 	_, err := integrationDB.ExecContext(context.Background(),
-		`UPDATE usage_key_daily SET duration_non_null_count = 0 WHERE api_key_id = $1`, f.apiKeyID)
+		`UPDATE usage_key_daily
+		 SET duration_non_null_count = 0, duration_counts_computed = FALSE
+		 WHERE api_key_id = $1`, f.apiKeyID)
 	require.NoError(t, err)
 
 	repo := newUsageKeyDailyRollupRepositoryWithSQL(integrationDB)
@@ -707,9 +717,9 @@ func TestSyncRepairsHistoricalDurationCount(t *testing.T) {
 	var stillZero int
 	require.NoError(t, integrationDB.QueryRowContext(context.Background(),
 		`SELECT COUNT(*) FROM usage_key_daily
-		 WHERE api_key_id = $1 AND duration_count > 0 AND duration_non_null_count = 0`,
+		 WHERE api_key_id = $1 AND NOT duration_counts_computed`,
 		f.apiKeyID).Scan(&stillZero))
-	require.Zero(t, stillZero, "Sync 之后不应再有 duration_non_null_count = 0 的日桶")
+	require.Zero(t, stillZero, "Sync 之后不应再有未计算计数器 的日桶")
 
 	got, okAfter, err := repo.LifetimeTotals(context.Background(), f.apiKeyID, now, now)
 	require.NoError(t, err)

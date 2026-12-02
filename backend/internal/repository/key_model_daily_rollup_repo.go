@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -35,51 +34,94 @@ func newUsageKeyModelDailyRollupRepositoryWithSQL(sqlq sqlExecutor) *usageKeyMod
 	return &usageKeyModelDailyRollupRepository{sql: sqlq}
 }
 
+// keyModelDailyRollupState 是 usage_key_model_daily_state 的一次快照。
+//
+// 与 keyDailyRollupState 分开定义而不是复用：两张表的水位列不完全相同
+// （model 表多 backfilled_from），而且模型段读路径需要 backfilled_from 来判断
+// 「汇总表从哪天开始有日桶」，日表用的是「逐 key 比 MIN(day)」的另一套判据。
 type keyModelDailyRollupState struct {
 	valid          bool
-	enabled        bool
-	closedBefore   string
-	backfilledFrom string
+	closedBefore   string // date，已发布日的右开边界
+	backfilledFrom string // date，已发布区间的左闭边界
+	retainedDate   string // date，可读下界（更早的 raw 已被保留期清理）
 	timezoneName   string
+}
+
+// closedBeforeStart 返回 closedBefore 那一天的本地零点（UTC 时刻）。
+func (s keyModelDailyRollupState) closedBeforeStart() time.Time {
+	at, err := service.ParseGroupUsageDate(s.closedBefore)
+	if err != nil {
+		return time.Time{}
+	}
+	return at.UTC()
+}
+
+// backfilledFromStart 返回已发布区间的左闭边界（UTC 时刻）。
+func (s keyModelDailyRollupState) backfilledFromStart() time.Time {
+	at, err := service.ParseGroupUsageDate(s.backfilledFrom)
+	if err != nil {
+		return time.Time{}
+	}
+	return at.UTC()
+}
+
+// retainedFromStart 返回可读下界（UTC 时刻）。
+func (s keyModelDailyRollupState) retainedFromStart() time.Time {
+	at, err := service.ParseGroupUsageDate(s.retainedDate)
+	if err != nil {
+		return time.Time{}
+	}
+	return at.UTC()
 }
 
 // readState 读水位。与 usage_key_daily 的 readState 同一套「宁可无效也不混读」
 // 的判定：时区不一致、水位在未来、未启用，一律返回无效。
 func (r *usageKeyModelDailyRollupRepository) readState(ctx context.Context, timezoneName, todayDate string) (keyModelDailyRollupState, error) {
 	var rowCount int
-	var closedBefore, backfilledFrom sql.NullString
+	var closedBefore, backfilledFrom, retainedDate sql.NullString
 	var stateTimezone sql.NullString
 	var enabled sql.NullBool
 	if err := scanSingleRow(ctx, r.sql, `
 		SELECT COUNT(*), MAX(closed_before)::text, MAX(backfilled_from)::text,
-		       MAX(timezone_name), BOOL_AND(enabled)
+		       MAX(timezone_name), BOOL_AND(enabled),
+		       MAX((retained_from AT TIME ZONE $1::text)::date::text)
 		FROM usage_key_model_daily_state
 		WHERE id = 1
-	`, nil, &rowCount, &closedBefore, &backfilledFrom, &stateTimezone, &enabled); err != nil {
+	`, []any{timezoneName}, &rowCount, &closedBefore, &backfilledFrom, &stateTimezone, &enabled, &retainedDate); err != nil {
 		return keyModelDailyRollupState{}, fmt.Errorf("读取键 model 日汇总水位: %w", err)
 	}
 	state := keyModelDailyRollupState{
 		closedBefore:   "1970-01-01",
 		backfilledFrom: "9999-12-31",
+		retainedDate:   "1970-01-01",
 		timezoneName:   timezoneName,
 	}
 	if !enabled.Valid || !enabled.Bool {
 		return state, nil
 	}
-	state.enabled = true
-	if rowCount != 1 || !closedBefore.Valid || !stateTimezone.Valid ||
+	if rowCount != 1 || !closedBefore.Valid || !backfilledFrom.Valid || !stateTimezone.Valid ||
 		stateTimezone.String != timezoneName || closedBefore.String > todayDate {
 		return state, nil
 	}
+	if _, err := service.ParseGroupUsageDate(closedBefore.String); err != nil {
+		return state, nil //nolint:nilerr // 解析不出来就是水位不可信，交由调用方回落
+	}
+	if _, err := service.ParseGroupUsageDate(backfilledFrom.String); err != nil {
+		return state, nil //nolint:nilerr // 同上
+	}
 	state.valid = true
 	state.closedBefore = closedBefore.String
-	if backfilledFrom.Valid {
-		state.backfilledFrom = backfilledFrom.String
+	state.backfilledFrom = backfilledFrom.String
+	if retainedDate.Valid && retainedDate.String != "" {
+		state.retainedDate = retainedDate.String
 	}
 	return state, nil
 }
 
 // keyModelDailyUpsertSQL 是唯一一处定义 model 日桶口径的 SQL。
+//
+// account_cost 的乘积在写入侧算一次，读侧直接 SUM。列类型是裸 NUMERIC，
+// 所以乘积的 14 位小数在写入时不会被舍入（见迁移 928 的说明）。
 const keyModelDailyUpsertSQL = `
 INSERT INTO usage_key_model_daily (
     api_key_id, day, model, requests, input_tokens, output_tokens,
@@ -116,10 +158,11 @@ ON CONFLICT (api_key_id, day, model) DO UPDATE SET
     computed_at           = EXCLUDED.computed_at
 `
 
-// Sync 把今日以前的用量发布进 usage_key_model_daily。
+// Sync 把 closed_before 之后、今日之前的用量发布进 usage_key_model_daily。
 //
 // 每次只重算 [closedBefore, todayStart) 这一段，水位前进到今日零点，因此稳态下
-// 每次只处理昨天一天，成本与历史深度无关。
+// 每次只处理昨天一天，成本与历史深度无关。源表变更把水位退回之后（迁移 929），
+// 这一段会覆盖被退回的每一天。
 func (r *usageKeyModelDailyRollupRepository) Sync(ctx context.Context, now time.Time) error {
 	if r == nil || r.sql == nil {
 		return nil
@@ -132,7 +175,7 @@ func (r *usageKeyModelDailyRollupRepository) Sync(ctx context.Context, now time.
 	if err != nil {
 		return err
 	}
-	if !state.enabled || !state.valid {
+	if !state.valid {
 		return nil
 	}
 
@@ -158,7 +201,7 @@ func (r *usageKeyModelDailyRollupRepository) Sync(ctx context.Context, now time.
 		return fmt.Errorf("解析键 model 日汇总水位 %q: %w", state.closedBefore, err)
 	}
 
-	// 该日之前的桶全部作废重算，避免迟到日志造成的重复计数。
+	// 该日之后的桶全部作废重算，避免迟到日志造成的重复计数。
 	if _, err := r.sql.ExecContext(ctx, `
 		DELETE FROM usage_key_model_daily
 		WHERE day >= $1::date AND day < $2::date
@@ -206,8 +249,8 @@ func (r *usageKeyModelDailyRollupRepository) BackfillAll(ctx context.Context, ch
 	fromDate := service.GroupUsageDate(service.GroupUsageTodayStart(earliest.Time))
 	cursor := service.GroupUsageTodayStart(earliest.Time)
 	end := service.GroupUsageTodayStart(latest.Time.Add(24 * time.Hour))
-	// 上限不能超过「今天零点」。closed_before 的语义是「已关闭日的右开边界」，
-	// 今天还没关，水位越过今天会让 readState 的 `closedBefore > todayDate`
+	// 上限不能超过「今天零点」。closed_before 的语义是「已发布日的右开边界」，
+	// 今天还没过完，水位越过今天会让 readState 的 `closedBefore > todayDate`
 	// 防御判定成立、整个汇总表被判为无效 —— 回填反而把快路径关掉了。
 	// 生产库的 MAX(created_at) 就是「今天」，这条分支每次都会走到。
 	if todayStart := service.GroupUsageTodayStart(time.Now()); end.After(todayStart) {
@@ -225,6 +268,9 @@ func (r *usageKeyModelDailyRollupRepository) BackfillAll(ctx context.Context, ch
 		}
 		cursor = next
 		chunks++
+		if err := ctx.Err(); err != nil {
+			return chunks, err
+		}
 	}
 
 	if _, err := r.sql.ExecContext(ctx, `
@@ -272,7 +318,7 @@ func (r *usageKeyModelDailyRollupRepository) RollupUsable(ctx context.Context) (
 //
 //	raw_head   [start, rollup_start)      —— 起点那个半日 + 汇总表没覆盖的更早历史
 //	rollup     [rollup_start, rollup_end) —— 整日，走汇总表
-//	raw_tail   [rollup_end, end)          —— 终点那个半日 + 今天
+//	raw_tail   [rollup_end, end)          —— 终点那个半日 + 未发布的日
 //
 // 四个刻意的写法，全部由本地 8.9M 行实测逼出来：
 //
@@ -372,15 +418,18 @@ FROM (
     UNION ALL SELECT * FROM raw_all
 ) merged
 GROUP BY model
-ORDER BY SUM(total_tokens) DESC
+ORDER BY SUM(total_tokens) DESC, model ASC
 `
 
 // ModelPoints 返回某 key 在 [start, end) 内按 model 的合计。
 //
 // 语义与 usageLogRepository.getModelStatsWithFiltersBySource 在
 // ModelSourceRequested 下的结果逐字段一致：同样的 model 表达式、同样的九列、
-// 同样的 ORDER BY requests DESC（原查询是 total_tokens DESC，调用方按需重排时
-// 不会依赖这里的顺序；这里按 requests 排只是让结果稳定）。
+// 同样的 ORDER BY total_tokens DESC, model ASC（并列时按 model 定序，两侧一致）。
+//
+// 汇总表只能服务「整日」，且端点必须是常数（运行期端点进不了 index cond）。
+// 所以这里把三段区间全部算成具体时刻，SQL 只负责比较。左边界同时受两个水位
+// 约束：backfilled_from（发布从哪天开始）与 retained_from（哪天的 raw 还在）。
 func (r *usageKeyModelDailyRollupRepository) ModelPoints(
 	ctx context.Context, apiKeyID int64, start, end, now time.Time,
 ) ([]service.UsageKeyModelDailyPoint, error) {
@@ -388,31 +437,30 @@ func (r *usageKeyModelDailyRollupRepository) ModelPoints(
 		return nil, nil
 	}
 	timezoneName := service.GroupUsageTimezoneName()
-	loc := timezone.Location()
 
 	state, err := r.readState(ctx, timezoneName, service.GroupUsageDate(service.GroupUsageTodayStart(now)))
 	if err != nil {
 		return nil, err
 	}
 
-	// 汇总表只能服务「整日」，且端点必须是常数（运行期端点进不了 index cond）。
-	// 所以这里把三段区间全部算成具体时刻，SQL 只负责比较。
-	rollupStart := ceilToLocalDay(start, loc)
-	rollupEnd := floorToLocalDay(end, loc)
+	rollupStart := ceilToLocalDay(start)
+	rollupEnd := floorToLocalDay(end)
 
-	if state.valid && state.enabled {
+	if state.valid {
 		// 汇总表覆盖不到的历史必须走 raw：把起点推后到 backfilled_from。
-		if from, parseErr := service.ParseGroupUsageDate(state.backfilledFrom); parseErr == nil {
-			if fromLocal := from.In(loc); fromLocal.After(rollupStart) {
-				rollupStart = fromLocal
-			}
+		if from := state.backfilledFromStart(); from.After(rollupStart) {
+			rollupStart = from
 		}
-		// 今天及以后还没有日桶：终点提前到本地今日零点。
-		if closedThrough := closedThroughLocal(now, loc); closedThrough.Before(rollupEnd) {
-			rollupEnd = closedThrough
+		// 早于可读下界的日桶对应的 raw 已被清理，读了会让合计偏高。
+		if floor := state.retainedFromStart(); floor.After(rollupStart) {
+			rollupStart = floor
+		}
+		// closed_before 之后还没有日桶（今天，以及被失效退回的日）。
+		if closed := state.closedBeforeStart(); closed.Before(rollupEnd) {
+			rollupEnd = closed
 		}
 	}
-	rollupUsed := state.valid && state.enabled && rollupStart.Before(rollupEnd)
+	rollupUsed := state.valid && rollupStart.Before(rollupEnd)
 
 	rows, err := r.sql.QueryContext(ctx, keyModelPointsSQL,
 		apiKeyID, start, end, rollupStart, rollupEnd, rollupUsed, timezoneName)
@@ -442,30 +490,32 @@ func (r *usageKeyModelDailyRollupRepository) ModelPoints(
 }
 
 // ceilToLocalDay 把 t 向上取整到本地自然日界：t 恰在日界时原样返回，
-// 否则返回下一个本地日界。返回值带 loc 时区，与 t 可直接比较。
-func ceilToLocalDay(t time.Time, loc *time.Location) time.Time {
-	local := t.In(loc)
-	y, m, d := local.Date()
-	dayStart := time.Date(y, m, d, 0, 0, 0, 0, loc)
-	if local.Equal(dayStart) {
-		return dayStart
+// 否则返回下一个本地日界。
+//
+// 不直接用 time.Date(t.In(loc).Date(), ..., loc)：loc 是 service 包私有的时区
+// 对象，而且夏令时在零点跳变的日期上，构造出来的 00:00 可能不是真实的日起点。
+// 走 service 的日文本 + ParseGroupUsageDate 才与汇总表写入侧的日桶口径一致。
+func ceilToLocalDay(t time.Time) time.Time {
+	start := floorToLocalDay(t)
+	if start.Equal(t) {
+		return start
 	}
-	return dayStart.AddDate(0, 0, 1)
+	// start 是本地零点，加 36 小时必然落在下一个本地日的白天（夏令时偏移
+	// 最多 ±2 小时），再取那天零点即为下一个日界。
+	next, err := service.ParseGroupUsageDate(service.GroupUsageDate(start.Add(36 * time.Hour)))
+	if err != nil {
+		return t
+	}
+	return next
 }
 
 // floorToLocalDay 把 t 向下取整到本地自然日界。
-func floorToLocalDay(t time.Time, loc *time.Location) time.Time {
-	local := t.In(loc)
-	y, m, d := local.Date()
-	return time.Date(y, m, d, 0, 0, 0, 0, loc)
-}
-
-// closedThroughLocal 返回「汇总表已闭合到」的本地日界（本地今日零点）。
-//
-// 与 keyDailyRollupCoversThrough 同一个语义（那个函数返回 UTC 时刻，这里返回
-// 带 loc 的时刻，便于与本函数的其他返回值直接比较）。
-func closedThroughLocal(now time.Time, loc *time.Location) time.Time {
-	return floorToLocalDay(now, loc)
+func floorToLocalDay(t time.Time) time.Time {
+	start, err := service.ParseGroupUsageDate(service.GroupUsageDate(t))
+	if err != nil {
+		return t
+	}
+	return start
 }
 
 var _ service.UsageKeyModelDailyRollupRepository = (*usageKeyModelDailyRollupRepository)(nil)
