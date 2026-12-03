@@ -608,7 +608,17 @@ func (r *usageKeyDailyRollupRepository) LifetimeTotals(
 	out.APIKeyID = apiKeyID
 
 	if !minLogDay.Valid {
-		// 该 key 一条记录都没有：累计值全 0，与原始查询的 COALESCE(...,0) 一致。
+		// 该 key 在 usage_logs 里一条记录都没有。
+		//
+		// 这里必须是全 0，不能把 rollup_part 求和的结果当答案：源表为空的唯一
+		// 正确累计是 0（原查询 COALESCE(...,0) 也是 0）。汇总表里若还留着日桶，
+		// 那是「源行已被清理、日桶还没作废」的中间态 —— 读侧把它算进去就等于
+		// 复活已删除的历史费用（复审反例：按行删光 usage_logs 后回填返回成功，
+		// 快路径继续返回费用 2.5，原查询是 0）。
+		//
+		// 重建路径已经在空源分支上先删桶再发布，这是最后一道防线：即使回填
+		// 再出错，也不该让读者看到不存在的费用。
+		out = service.UsageKeyDailyPoint{APIKeyID: apiKeyID}
 		return out, true, nil
 	}
 	if minLogDay.String < state.retainedDate {

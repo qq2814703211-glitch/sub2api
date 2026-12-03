@@ -66,6 +66,22 @@ func newUsageHTTPFixture(t *testing.T) *usageHTTPFixture {
 		fx.execSQL(`UPDATE usage_key_daily_state SET enabled = $1`, enabled)
 		fx.execSQL(`UPDATE usage_key_model_daily_state SET enabled = $1`, enabled)
 	}
+	// 用例结束必须清掉自己写进去的 usage_logs / 汇总桶。
+	//
+	// 这不是洁癖：仓库里有别的集成用例（例如
+	// TestUsageLogRepoSuite/TestDashboardAggregationConsistency）会对整张
+	// usage_dashboard_daily 做全表聚合，而 seedRows 写的是「今天这一小时」的行。
+	// 不清掉就会让那些用例把本文件的样本算进去，表现为「单独跑绿、全套跑红」。
+	t.Cleanup(func() {
+		ctx := context.Background()
+		for _, stmt := range []string{
+			`DELETE FROM usage_logs WHERE api_key_id = $1`,
+			`DELETE FROM usage_key_daily WHERE api_key_id = $1`,
+			`DELETE FROM usage_key_model_daily WHERE api_key_id = $1`,
+		} {
+			_, _ = integrationDB.ExecContext(ctx, stmt, f.apiKeyID)
+		}
+	})
 	return fx
 }
 
