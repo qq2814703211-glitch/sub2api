@@ -52,5 +52,10 @@ type UsageKeyModelDailyReader interface {
 	// 整天落在 [start, end) 内的日来自汇总表；两端的半日（以及今天）由
 	// usage_logs 现算，因为它们无法被日桶表达。返回的每一项都等于直接扫
 	// usage_logs 同一窗口同一 model 的聚合结果。
-	ModelPoints(ctx context.Context, apiKeyID int64, start, end, now time.Time) ([]UsageKeyModelDailyPoint, error)
+	//
+	// requestTimezone 是本次请求的分日口径（handler 的 timezone 参数解析出的
+	// location 名），可选：不传等价于「请求时区 == 服务端配置时区」。名字与桶
+	// 时区不等时整窗按原始时间戳读 usage_logs —— 桶存的是桶时区的自然日，
+	// 异时区请求硬读桶会既错来源又错分日。
+	ModelPoints(ctx context.Context, apiKeyID int64, start, end, now time.Time, requestTimezone ...string) ([]UsageKeyModelDailyPoint, error)
 }

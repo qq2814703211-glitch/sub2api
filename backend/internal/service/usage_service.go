@@ -508,8 +508,8 @@ func (s *UsageService) GetGroupStatsWithFilters(ctx context.Context, startTime, 
 // same requested-model expression, same nine columns, same account_cost
 // formula. Any gap (rollup disabled, not backfilled far enough back, unusual
 // window) leaves the boundary days to the raw scan, which is what it always did.
-func (s *UsageService) GetAPIKeyModelStats(ctx context.Context, apiKeyID int64, startTime, endTime time.Time) ([]usagestats.ModelStat, error) {
-	if stats, ok := s.apiKeyModelStatsFromRollup(ctx, apiKeyID, startTime, endTime); ok {
+func (s *UsageService) GetAPIKeyModelStats(ctx context.Context, apiKeyID int64, startTime, endTime time.Time, requestTimezone ...string) ([]usagestats.ModelStat, error) {
+	if stats, ok := s.apiKeyModelStatsFromRollup(ctx, apiKeyID, startTime, endTime, firstTimezone(requestTimezone)); ok {
 		return stats, nil
 	}
 	stats, err := s.usageRepo.GetModelStatsWithFilters(ctx, startTime, endTime, 0, apiKeyID, 0, 0, nil, nil, nil)
@@ -520,7 +520,7 @@ func (s *UsageService) GetAPIKeyModelStats(ctx context.Context, apiKeyID int64, 
 }
 
 // apiKeyModelStatsFromRollup 用 model 日汇总表回答 GetAPIKeyModelStats。
-func (s *UsageService) apiKeyModelStatsFromRollup(ctx context.Context, apiKeyID int64, startTime, endTime time.Time) ([]usagestats.ModelStat, bool) {
+func (s *UsageService) apiKeyModelStatsFromRollup(ctx context.Context, apiKeyID int64, startTime, endTime time.Time, timezoneName string) ([]usagestats.ModelStat, bool) {
 	if apiKeyID <= 0 || startTime.IsZero() || endTime.IsZero() || !endTime.After(startTime) {
 		return nil, false
 	}
@@ -536,7 +536,7 @@ func (s *UsageService) apiKeyModelStatsFromRollup(ctx context.Context, apiKeyID 
 	if !usable {
 		return nil, false
 	}
-	points, err := reader.ModelPoints(ctx, apiKeyID, startTime, endTime, timezone.Now())
+	points, err := reader.ModelPoints(ctx, apiKeyID, startTime, endTime, timezone.Now(), timezoneName)
 	if err != nil {
 		logger.LegacyPrintf("service.usage", "key model daily rollup read failed, falling back to raw scan: %v", err)
 		return nil, false
@@ -575,8 +575,13 @@ func (s *UsageService) apiKeyModelStatsFromRollup(ctx context.Context, apiKeyID 
 // millisecond. Any window the rollup cannot express (unusual bounds, rollup
 // disabled or not yet backfilled) falls through to the original query below, so
 // the response is never allowed to differ from the raw aggregation.
-func (s *UsageService) GetAPIKeyDailyUsage(ctx context.Context, userID, apiKeyID int64, startTime, endTime time.Time) ([]usagestats.APIKeyDailyUsagePoint, error) {
-	if points, ok := s.apiKeyDailyUsageFromRollup(ctx, apiKeyID, startTime, endTime); ok {
+//
+// timezoneName 是本次请求的分日口径（`timezone` 参数解析出的 location 名）。
+// 日桶按桶时区存自然日，「名字相等」才允许读桶，否则整窗按请求时区读
+// usage_logs —— 这一条必须由调用方传进来，仓储不能自己读全局配置，否则带
+// timezone 参数的请求会既错分日口径又错来源（复审反例：71 次 vs 1 次）。
+func (s *UsageService) GetAPIKeyDailyUsage(ctx context.Context, userID, apiKeyID int64, startTime, endTime time.Time, requestTimezone ...string) ([]usagestats.APIKeyDailyUsagePoint, error) {
+	if points, ok := s.apiKeyDailyUsageFromRollup(ctx, apiKeyID, startTime, endTime, firstTimezone(requestTimezone)); ok {
 		return points, nil
 	}
 	trend, err := s.usageRepo.GetUsageTrendWithFilters(ctx, startTime, endTime, "day", 0, apiKeyID, 0, 0, "", nil, nil, nil)
@@ -612,7 +617,7 @@ func (s *UsageService) GetAPIKeyDailyUsage(ctx context.Context, userID, apiKeyID
 //     cache_read_tokens，TotalTokens 是四项之和（含两个 cache 项）——与
 //     trend 查询的 SUM(input+output+cache_creation+cache_read) 一致。
 //   - Cost/ActualCost 分别取 total_cost / actual_cost。
-func (s *UsageService) apiKeyDailyUsageFromRollup(ctx context.Context, apiKeyID int64, startTime, endTime time.Time) ([]usagestats.APIKeyDailyUsagePoint, bool) {
+func (s *UsageService) apiKeyDailyUsageFromRollup(ctx context.Context, apiKeyID int64, startTime, endTime time.Time, timezoneName string) ([]usagestats.APIKeyDailyUsagePoint, bool) {
 	if apiKeyID <= 0 {
 		return nil, false
 	}
@@ -621,7 +626,7 @@ func (s *UsageService) apiKeyDailyUsageFromRollup(ctx context.Context, apiKeyID 
 		return nil, false
 	}
 	now := timezone.Now()
-	rows, err := reader.DailyPoints(ctx, apiKeyID, startTime, endTime, now)
+	rows, err := reader.DailyPoints(ctx, apiKeyID, startTime, endTime, now, timezoneName)
 	if err != nil {
 		logger.LegacyPrintf("service.usage", "key daily rollup trend read failed, falling back to raw scan: %v", err)
 		return nil, false
@@ -656,8 +661,8 @@ func (s *UsageService) apiKeyDailyUsageFromRollup(ctx context.Context, apiKeyID 
 // the daily trend now consult usage_key_daily when the requested window aligns to
 // local day boundaries; the raw aggregate below stays as the fallback for any
 // other window, so an odd range still returns exactly what it always did.
-func (s *UsageService) GetAPIKeyUsageSummary(ctx context.Context, apiKeyID int64, startTime, endTime time.Time) (*usagestats.APIKeyUsageSummary, error) {
-	if summary, ok := s.apiKeyUsageSummaryFromRollup(ctx, apiKeyID, startTime, endTime); ok {
+func (s *UsageService) GetAPIKeyUsageSummary(ctx context.Context, apiKeyID int64, startTime, endTime time.Time, requestTimezone ...string) (*usagestats.APIKeyUsageSummary, error) {
+	if summary, ok := s.apiKeyUsageSummaryFromRollup(ctx, apiKeyID, startTime, endTime, firstTimezone(requestTimezone)); ok {
 		return summary, nil
 	}
 	stats, err := s.usageRepo.GetAPIKeyStatsAggregated(ctx, apiKeyID, startTime, endTime)
@@ -678,12 +683,15 @@ func (s *UsageService) GetAPIKeyUsageSummary(ctx context.Context, apiKeyID int64
 
 // apiKeyUsageSummaryFromRollup 用日汇总表答复单 key 的区间汇总。
 //
-// 只有当窗口两端都落在本地日界上时才可用：日桶无法表达「从某个半天开始」，
-// 硬套会少算或多算起止那半天。窗口不整日时回落到原始聚合查询。
+// 只有当窗口两端都落在本地日界上时才可用：日桶无法表达「从某个半天开始」，硬套
+// 会少算或多算起止那半天。窗口不整日时回落到原始聚合查询。
+//
+// timezoneName 是本次请求的分日口径：日桶按桶时区存自然日，名字不等时整窗回落
+// raw（仓储内部的 `snapshot.usable` 判据），所以这里必须把请求时区原样下传。
 //
 // AverageDurationMs 不在 APIKeyUsageSummary 里，所以这里不需要它；但写侧仍然
 // 存了 duration_sum/duration_count，便于以后要加平均耗时而不必改表。
-func (s *UsageService) apiKeyUsageSummaryFromRollup(ctx context.Context, apiKeyID int64, startTime, endTime time.Time) (*usagestats.APIKeyUsageSummary, bool) {
+func (s *UsageService) apiKeyUsageSummaryFromRollup(ctx context.Context, apiKeyID int64, startTime, endTime time.Time, timezoneName string) (*usagestats.APIKeyUsageSummary, bool) {
 	if apiKeyID <= 0 || startTime.IsZero() || endTime.IsZero() || !endTime.After(startTime) {
 		return nil, false
 	}
@@ -695,7 +703,7 @@ func (s *UsageService) apiKeyUsageSummaryFromRollup(ctx context.Context, apiKeyI
 		return nil, false
 	}
 	now := timezone.Now()
-	totals, err := reader.TotalsForKeys(ctx, []int64{apiKeyID}, startTime, endTime, now)
+	totals, err := reader.TotalsForKeys(ctx, []int64{apiKeyID}, startTime, endTime, now, timezoneName)
 	if err != nil {
 		logger.LegacyPrintf("service.usage", "key daily rollup summary read failed, falling back to raw scan: %v", err)
 		return nil, false
@@ -716,6 +724,17 @@ func (s *UsageService) apiKeyUsageSummaryFromRollup(ctx context.Context, apiKeyI
 		Cost:             row.TotalCost,
 		ActualCost:       row.ActualCost,
 	}, true
+}
+
+// firstTimezone 取出可选请求时区的第一个值；不传就是空串（= 服务端配置时区）。
+//
+// 空串由仓储侧的 resolveRequestTimezone 折成桶时区，所以服务端内部调用不必
+// 关心这个参数，而 handler 一定要把真实请求时区传进来。
+func firstTimezone(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	return values[0]
 }
 
 // onLocalDayBoundary 报告该时刻是否恰好是服务端时区内的零点。
@@ -811,14 +830,17 @@ func (s *UsageService) batchAPIKeyUsageFromRollup(ctx context.Context, apiKeyIDs
 		return nil, false, nil
 	}
 	today := timezone.Today()
+	// 批量接口（管理台/用户 key 列表）没有请求级 timezone 参数，口径就是服务端
+	// 配置时区；显式传进去，仓储才不会替调用方猜。
+	tzName := timezone.Name()
 
-	totals, err := reader.TotalsForKeys(ctx, ids, start, end, now)
+	totals, err := reader.TotalsForKeys(ctx, ids, start, end, now, tzName)
 	if err != nil {
 		// 读汇总失败不能变成 500：回落到原始查询即可，但要把原因留痕。
 		logger.LegacyPrintf("service.usage", "key daily rollup read failed, falling back to raw scan: %v", err)
 		return nil, false, nil
 	}
-	todayTotals, err := reader.TotalsForKeys(ctx, ids, today, now.AddDate(0, 0, 1), now)
+	todayTotals, err := reader.TotalsForKeys(ctx, ids, today, now.AddDate(0, 0, 1), now, tzName)
 	if err != nil {
 		logger.LegacyPrintf("service.usage", "key daily rollup today read failed, falling back to raw scan: %v", err)
 		return nil, false, nil

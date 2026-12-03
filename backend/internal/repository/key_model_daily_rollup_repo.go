@@ -478,11 +478,14 @@ func (r *usageKeyModelDailyRollupRepository) RollupUsable(ctx context.Context) (
 //
 // ORDER BY 与 getModelStatsWithFiltersBySource 一致：total_tokens DESC, model ASC
 // （原查询没有次级键，并列时顺序不稳；两侧都补 model ASC 才能逐行对齐）。
+//
+// 参数分工与 keyDailyPointsSQL 相同：$4 是桶时区（负责全部分日换算），$6 是请求
+// 时区（只参与 usable 判据）。
 const keyModelPointsSQL = `
 WITH snapshot AS (
     SELECT COUNT(*) = 1
            AND COALESCE(BOOL_AND(enabled), FALSE)
-           AND COALESCE(MAX(timezone_name) = $4::text, FALSE)
+           AND COALESCE(MAX(timezone_name) = $6::text, FALSE)
            AND COALESCE(MAX(closed_before) IS NOT NULL, FALSE) AS usable,
            MAX(closed_before) AS closed_before,
            MAX(backfilled_from) AS backfilled_from,
@@ -583,18 +586,22 @@ ORDER BY SUM(total_tokens) DESC, model ASC
 // 所以这里把三段区间全部算成具体时刻，SQL 只负责比较。左边界同时受两个水位
 // 约束：backfilled_from（发布从哪天开始）与 retained_from（哪天的 raw 还在）。
 func (r *usageKeyModelDailyRollupRepository) ModelPoints(
-	ctx context.Context, apiKeyID int64, start, end, now time.Time,
+	ctx context.Context, apiKeyID int64, start, end, now time.Time, requestZone ...string,
 ) ([]service.UsageKeyModelDailyPoint, error) {
 	if r == nil || r.sql == nil || apiKeyID <= 0 || !end.After(start) {
 		return nil, nil
 	}
-	timezoneName := service.GroupUsageTimezoneName()
+	// $4 桶时区：所有 AT TIME ZONE 分日都用它，必须等于数据库会话时区（= 原查询
+	// date_trunc 的分日口径）。$6 请求时区：只参与 usable 判据。两者不能合并，
+	// 理由与 keyDailyPointsSQL 相同（复审反例：异时区请求读到 71 次 / 原查询 1 次）。
+	bucketTimezone := service.GroupUsageTimezoneName()
+	requestTimezone := resolveRequestTimezone(requestZone, bucketTimezone)
 	// 水位与日桶由同一条语句读取（见 keyModelPointsSQL 的说明）；$5 是「今天」，
-	// 只用于「水位超前」的无效判定，与原来 readState 的 todayDate 判据一致。
+	// 桶的上界封顶在这一天。
 	todayDate := service.GroupUsageDate(service.GroupUsageTodayStart(now))
 
 	rows, err := r.sql.QueryContext(ctx, keyModelPointsSQL,
-		apiKeyID, start, end, timezoneName, todayDate)
+		apiKeyID, start, end, bucketTimezone, todayDate, requestTimezone)
 	if err != nil {
 		return nil, fmt.Errorf("读取键 model 日汇总: %w", err)
 	}

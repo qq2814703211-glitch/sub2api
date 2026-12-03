@@ -44,6 +44,19 @@ type keyDailyRollupState struct {
 // 水位落在「今天」之后（回填把水位推过头）**不再**在这里判无效：读侧的四条判据
 // 里已经把它封顶在「今天」，写侧的 Sync 也把目标日夹在今天。判无效只会让快路径
 // 永久关闭，而不会换来正确性。
+// resolveRequestTimezone 把可选的请求时区收成单个名字。
+//
+// 不传、传空、或传了空串都等价于「请求时区 == 服务端配置时区」—— 服务端内部
+// 调用（批量统计、后台聚合）本来就没有请求时区，让它们显式传一遍全局配置只会
+// 制造「传的是哪个值」的歧义。名字相等是刻意的保守判据：Asia/Shanghai 与
+// Etc/GMT+8 当前偏移相同也不是同一套规则（历史偏移、DST 都不同），不认。
+func resolveRequestTimezone(values []string, fallback string) string {
+	if len(values) == 0 || values[0] == "" {
+		return fallback
+	}
+	return values[0]
+}
+
 func (r *usageKeyDailyRollupRepository) readState(ctx context.Context, timezoneName string) (keyDailyRollupState, error) {
 	var rowCount int
 	var closedBefore, retainedDate sql.NullString
@@ -122,20 +135,37 @@ func (r *usageKeyDailyRollupRepository) RollupUsable(ctx context.Context) (bool,
 //
 // 返回的每一天都等于直接扫 usage_logs 同一天的分组结果：已发布的日来自汇总表，
 // 未发布的那部分（今天、被失效退回的日、保留期边界）由 usage_logs 现算。
+//
+// timezoneName 是**本次请求**的分日口径（由 handler 的 timezone 参数解析而来，
+// 空/非法时回退到服务端配置时区）。桶按桶时区存自然日，所以只有请求时区名与桶
+// 时区名完全相同时桶才可能参与；否则整窗按桶时区从 usage_logs 现算 —— 用桶时区
+// 而不是请求时区，是因为原查询（GetUsageTrendWithFilters）的分日靠数据库会话
+// TimeZone（= DSN 里配置的服务端时区 = 桶时区），快路径的两侧 raw 段必须与它
+// 逐日对齐，否则异时区请求的下日界会与慢路径错开一天。
+//
+// 此前这里直接读 service.GroupUsageTimezoneName() 当请求时区用，于是带 timezone
+// 参数的请求既没按请求时区判定来源，也没回落 raw（复审反例：UTC 日桶被异时区
+// 请求读到 71 次，原查询 1 次）。
 func (r *usageKeyDailyRollupRepository) DailyPoints(
-	ctx context.Context, apiKeyID int64, start, end time.Time, now time.Time,
+	ctx context.Context, apiKeyID int64, start, end time.Time, now time.Time, requestTimezone ...string,
 ) ([]service.UsageKeyDailyPoint, error) {
 	if r == nil || r.sql == nil || apiKeyID <= 0 || !end.After(start) {
 		return nil, nil
 	}
-	timezoneName := service.GroupUsageTimezoneName()
+	// $4 桶时区（负责所有分日换算）与 $6 请求时区（只参与 usable 判据）是两个
+	// 不同的值，绝不合并：合并就是上一轮的缺陷形态。
+	bucketTimezone := service.GroupUsageTimezoneName()
+	timezoneName := resolveRequestTimezone(requestTimezone, bucketTimezone)
 	// 水位与日桶由同一条语句读取（见 keyDailyPointsSQL 的说明），$5 是「今天」：
 	// 桶的上界封顶在这一天，今天的桶永远不参与。原先用 $5 判「水位超前 → 整表
 	// 无效」，那会让快路径永久关闭，且换不来正确性（空洞已由封顶消除）。
+	//
+	// 「今天」是服务端时区的今天，不是请求时区的今天：桶的右界（closed_before）
+	// 本来就是服务端时区的发布边界，用它去夹请求时区的窗口只会更保守（多走 raw）。
 	todayDate := service.GroupUsageDate(service.GroupUsageTodayStart(now))
 
 	rows, err := r.sql.QueryContext(ctx, keyDailyPointsSQL,
-		apiKeyID, start, end, timezoneName, todayDate)
+		apiKeyID, start, end, bucketTimezone, todayDate, timezoneName)
 	if err != nil {
 		return nil, fmt.Errorf("读取键日汇总: %w", err)
 	}
@@ -207,11 +237,24 @@ func (r *usageKeyDailyRollupRepository) DailyPoints(
 //
 // 端点用 COALESCE((SELECT ..), $2/$3) 兜底而不是 CASE：CASE 会让 planner
 // 放弃 index cond，而 NULL 兜底在两个分支上都是确定值。
+//
+// 参数分工（这一条是判据 1 的关键，别合并）：
+//
+//	$1 api_key_id
+//	$2 窗口起点   $3 窗口终点
+//	$4 桶时区名 —— 所有 AT TIME ZONE 与 retained_from 的本地日换算都用它。
+//	   必须用桶时区（= 数据库会话时区 = 原查询 date_trunc 的分日口径），
+//	   否则异时区请求的日用界会与慢路径错开一天，快慢不再逐字段相同。
+//	$5 今天（服务端时区日期文本）
+//	$6 请求时区名 —— 只参与 usable 判据（判据 1：名字相等才允许读桶）
+//
+// 合并 $4/$6 就是上一轮的缺陷形态：拿全局时区当请求时区，异时区请求既没回落
+// raw、分日口径也错，两个错叠在一起互相掩盖（复审反例 71 次 vs 原查询 1 次）。
 const keyDailyPointsSQL = `
 WITH snapshot AS (
     SELECT COUNT(*) = 1
            AND COALESCE(BOOL_AND(enabled), FALSE)
-           AND COALESCE(MAX(timezone_name) = $4::text, FALSE)
+           AND COALESCE(MAX(timezone_name) = $6::text, FALSE)
            AND COALESCE(MAX(closed_before) IS NOT NULL, FALSE) AS usable,
            MAX(closed_before) AS closed_before,
            COALESCE(MAX((retained_from AT TIME ZONE $4::text)::date), DATE '1970-01-01') AS retained_day
@@ -303,20 +346,22 @@ ORDER BY day
 // TotalsForKeys 返回一批 key 在 [startDay, endDay) 的合计。
 //
 // 未发布的日永远由 usage_logs 现算，所以调用方不需要区分窗口是否包含今天。
+// timezoneName 是本次请求的时区，判据与 DailyPoints 完全相同。
 func (r *usageKeyDailyRollupRepository) TotalsForKeys(
-	ctx context.Context, apiKeyIDs []int64, start, end time.Time, now time.Time,
+	ctx context.Context, apiKeyIDs []int64, start, end time.Time, now time.Time, requestTimezone ...string,
 ) (map[int64]service.UsageKeyDailyPoint, error) {
 	out := make(map[int64]service.UsageKeyDailyPoint, len(apiKeyIDs))
 	if r == nil || r.sql == nil || len(apiKeyIDs) == 0 || !end.After(start) {
 		return out, nil
 	}
-	timezoneName := service.GroupUsageTimezoneName()
+	bucketTimezone := service.GroupUsageTimezoneName()
+	timezoneName := resolveRequestTimezone(requestTimezone, bucketTimezone)
 	// 水位与日桶由同一条语句读取（见 keyDailyPointsSQL 的说明），$5 是「今天」：
 	// 桶的上界封顶在这一天，避免五分钟窗口之类不覆盖整日的窗口误用桶。
 	todayDate := service.GroupUsageDate(service.GroupUsageTodayStart(now))
 
 	rows, err := r.sql.QueryContext(ctx, keyDailyTotalsSQL,
-		pq.Array(apiKeyIDs), start, end, timezoneName, todayDate)
+		pq.Array(apiKeyIDs), start, end, bucketTimezone, todayDate, timezoneName)
 	if err != nil {
 		return nil, fmt.Errorf("读取键日汇总合计: %w", err)
 	}
@@ -345,7 +390,8 @@ func (r *usageKeyDailyRollupRepository) TotalsForKeys(
 
 // keyDailyTotalsSQL 把汇总表分片与两侧 raw 分片合计成一批 key 的汇总。
 //
-// 参数与 keyDailyPointsSQL 相同（$1 是 id 数组），水位与日桶同样由这一条语句
+// 参数与 keyDailyPointsSQL 相同（$1 是 id 数组，$6 是请求时区名，只参与 usable
+// 判据；$4 是桶时区名，负责全部 AT TIME ZONE 分日），水位与日桶同样由这一条语句
 // 读取，判据也完全相同，理由见 keyDailyPointsSQL 的说明：
 //
 //	lo = GREATEST(ceil(start 本地日), retained_from 本地日)
@@ -357,7 +403,7 @@ const keyDailyTotalsSQL = `
 WITH snapshot AS (
     SELECT COUNT(*) = 1
            AND COALESCE(BOOL_AND(enabled), FALSE)
-           AND COALESCE(MAX(timezone_name) = $4::text, FALSE)
+           AND COALESCE(MAX(timezone_name) = $6::text, FALSE)
            AND COALESCE(MAX(closed_before) IS NOT NULL, FALSE) AS usable,
            MAX(closed_before) AS closed_before,
            COALESCE(MAX((retained_from AT TIME ZONE $4::text)::date), DATE '1970-01-01') AS retained_day
@@ -479,13 +525,19 @@ GROUP BY api_key_id
 //
 // **raw 段没有时间上界**，与 usage_log_repo_dashboard.go 的 totalStatsQuery 逐字
 // 对齐：原查询只按 api_key_id 过滤，一条 `created_at` 比应用时间快几十秒的已提交
-// 行也算进累计。原实现用 `created_at < now` 截断，会把它挡在外面（复审反例：
-// 累计 7 次 / 8.75，原查询 8 次 / 10）。
+// 行也算进累计。上一轮这里写成「今天本地日 + 1 天零点」，理由是给 planner 一个
+// 具体区间以避开 JIT（当时实测代价 8,265 → 966,232、JIT 编译 543 ms）。那个上界
+// **不成立**：读时钟 23:59:50、行 created_at 快 20 秒落到次日 00:00:10，就越过
+// 它，累计 7 次 / 8.75 对原查询 8 次 / 10 —— 时钟偏移一旦跨午夜就是整天漏一条。
+//
+// 现在 raw_to 恒为 'infinity'。生产形状库（perf_shape，热点 key 8,961,000 行）
+// 实测同一条语句两种写法代价相同（15839.69）、执行 8.8~11.3 ms vs 8.8~10.5 ms，
+// 即这个上界对计划根本没有影响，早先的 JIT 归因来自 `usable` 的 ELSE 分支把
+// '-infinity' 留在计划里，与上界无关。正确性优先。
 //
 // 不可用时 rollup_to 塌到 '-infinity'：rollup 段取空区间，raw 段自然覆盖全历史。
 // 所以不需要 raw_all 分支，也就不存在「$6::boolean 两套分支都留在计划里」导致的
-// 代价膨胀（本地 8.96M 行实测：保留布尔分叉时计划代价 2,109,739 触发 JIT，同一条
-// 语句 12 ms 变 630 ms）。
+// 代价膨胀（刻意保留：布尔分叉会让两个分支都进计划）。
 const keyLifetimeTotalsSQL = `
 WITH snapshot AS (
     SELECT COUNT(*) = 1
@@ -502,25 +554,21 @@ bounds AS (
                 THEN LEAST(closed_before, ($2 AT TIME ZONE $3::text)::date)
                 ELSE DATE '-infinity' END AS rollup_to,
            CASE WHEN usable THEN retained_day ELSE DATE '1970-01-01' END AS retained_day,
-           -- raw 段的两端。下界是 rollup_to 的本地零点；上界**不是**过滤条件，
-           -- 只是为了让 planner 有一个具体区间。
+           -- raw 段的下界是 rollup_to 的本地零点；上界是 +infinity。
            --
-           -- 原查询 totalStatsQuery 只按 api_key_id 过滤、没有时间上界，所以语义
-           -- 上界是 +infinity。但直接写成开区间会让 planner 按「该 key 的全部历史」
-           -- 估算 raw 段：本地生产形状实测计划代价 8,265 → 966,232，越过
-           -- jit_above_cost=100000 之后 JIT 编译单独花 543 ms（同一条语句
-           -- jit=on 543.167 ms / jit=off 15.813 ms），把 13 ms 的聚合拖成半秒。
+           -- 上界**不是**过滤条件，用不着为了让 planner 镇定而钉死一个假想边界：
+           -- 原查询 totalStatsQuery 只按 api_key_id 过滤、没有时间上界，任何有限的
+           -- 上界都会在时钟偏移跨过它时漏行（复审反例：跨午夜快 20 秒的行，累计
+           -- 7 次 / 8.75 对原查询 8 次 / 10）。
            --
-           -- 取「今天本地日 + 1 天」的零点：created_at 落在未来的已提交行只可能
-           -- 是时钟偏移，量级是秒，一天之外没有，所以这个边界不会漏掉任何一行；
-           -- 同时它把区间钉死，计划代价回到 8,265，JIT 不再触发。
+           -- 区间两端仍然写成具体的两个投影，让 planner 拿到一个半开区间而不是
+           -- 「某个 CTE 列」：生产形状库实测两种写法计划代价都是 15839.69、执行
+           -- 8.8~11.3 ms，所以这里选择语义正确的无上界版本。
            CASE WHEN usable
                 THEN (((LEAST(closed_before, ($2 AT TIME ZONE $3::text)::date))::timestamp)
                       AT TIME ZONE $3::text)
                 ELSE TIMESTAMPTZ '-infinity' END AS raw_from,
-           CASE WHEN usable
-                THEN (((($2 AT TIME ZONE $3::text)::date + 1)::timestamp) AT TIME ZONE $3::text)
-                ELSE TIMESTAMPTZ 'infinity' END AS raw_to,
+           TIMESTAMPTZ 'infinity' AS raw_to,
            usable
     FROM snapshot
 ),

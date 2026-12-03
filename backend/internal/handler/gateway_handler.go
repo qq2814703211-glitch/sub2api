@@ -1713,9 +1713,13 @@ func (h *GatewayHandler) Usage(c *gin.Context) {
 	dailyUsage := h.buildAPIKeyDailyUsage(c, subject.UserID, apiKey.ID, days)
 
 	// Best-effort: 获取模型统计
+	//
+	// 请求时区要一路传到仓储：日桶按桶时区存自然日，异时区请求读桶会拿到错的
+	// 分日与错的来源。这里用与 buildAPIKeyDailyUsage 完全相同的一次解析结果，
+	// 避免两个字段各自 LoadLocation 造成口径漂移。
 	var modelStats any
 	if h.usageService != nil {
-		if stats, err := h.usageService.GetAPIKeyModelStats(ctx, apiKey.ID, startTime, endTime); err == nil && len(stats) > 0 {
+		if stats, err := h.usageService.GetAPIKeyModelStats(ctx, apiKey.ID, startTime, endTime, timezone.ResolveUserLocationName(c.Query("timezone"))); err == nil && len(stats) > 0 {
 			modelStats = stats
 		}
 	}
@@ -1791,7 +1795,11 @@ func (h *GatewayHandler) buildAPIKeyDailyUsage(c *gin.Context, userID, apiKeyID 
 		return nil
 	}
 	startTime, endTime := apiKeyDailyUsageRange(days, c.Query("timezone"))
-	stats, err := h.usageService.GetAPIKeyDailyUsage(c.Request.Context(), userID, apiKeyID, startTime, endTime)
+	// 分日口径用「实际解析出的 location 名」而不是原始参数字符串：空串或非法
+	// 时区都会回退到服务端配置时区，此时名字必须与桶时区逐字相同，快路径才不会被
+	// 误判成异时区而整体回落 raw。
+	tzName := timezone.ResolveUserLocationName(c.Query("timezone"))
+	stats, err := h.usageService.GetAPIKeyDailyUsage(c.Request.Context(), userID, apiKeyID, startTime, endTime, tzName)
 	if err != nil {
 		return nil
 	}

@@ -745,7 +745,10 @@ func (h *UsageHandler) GetMyAPIKeyDailyUsage(c *gin.Context) {
 
 	userTZ := c.Query("timezone")
 	startTime, endTime := apiKeyDailyUsageRange(days, userTZ)
-	items, err := h.usageService.GetAPIKeyDailyUsage(c.Request.Context(), subject.UserID, apiKeyID, startTime, endTime)
+	// 日桶按桶时区存自然日；把请求实际解析出的 location 名下传，仓储据此判定桶
+	// 能否参与（名字不等 → 整窗按请求时区读 usage_logs）。
+	tzName := timezone.ResolveUserLocationName(userTZ)
+	items, err := h.usageService.GetAPIKeyDailyUsage(c.Request.Context(), subject.UserID, apiKeyID, startTime, endTime, tzName)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -804,20 +807,22 @@ func (h *UsageHandler) GetMyAPIKeyUsage(c *gin.Context) {
 	userTZ := c.Query("timezone")
 	startTime, endTime := apiKeyDailyUsageRange(days, userTZ)
 	todayStart := timezone.StartOfDayInUserLocation(timezone.NowInUserLocation(userTZ), userTZ)
+	// 与 GetAPIKeyDailyUsage 同一口径：请求实际解析出的 location 名。
+	tzName := timezone.ResolveUserLocationName(userTZ)
 
-	rangeSummary, err := h.usageService.GetAPIKeyUsageSummary(c.Request.Context(), apiKeyID, startTime, endTime)
+	rangeSummary, err := h.usageService.GetAPIKeyUsageSummary(c.Request.Context(), apiKeyID, startTime, endTime, tzName)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
-	todaySummary, err := h.usageService.GetAPIKeyUsageSummary(c.Request.Context(), apiKeyID, todayStart, todayStart.AddDate(0, 0, 1))
+	todaySummary, err := h.usageService.GetAPIKeyUsageSummary(c.Request.Context(), apiKeyID, todayStart, todayStart.AddDate(0, 0, 1), tzName)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 	todaySummary.Date = todayStart.Format("2006-01-02")
 
-	items, err := h.usageService.GetAPIKeyDailyUsage(c.Request.Context(), subject.UserID, apiKeyID, startTime, endTime)
+	items, err := h.usageService.GetAPIKeyDailyUsage(c.Request.Context(), subject.UserID, apiKeyID, startTime, endTime, tzName)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
