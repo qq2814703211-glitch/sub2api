@@ -36,19 +36,15 @@ type keyDailyRollupState struct {
 	// 早于它的日桶对应的 usage_logs 已被保留期清理删除，不能再读。
 	retainedDate string
 	timezoneName string
-	// watermarkAheadOfToday 表示水位落在「今天」之后。
-	//
-	// 这是异常状态（回填把水位推过了今天）。对按窗口读的 DailyPoints /
-	// TotalsForKeys 必须回落：水位超前会让「今天」这一段被当成已发布的最终日，
-	// 返回不完整的日桶。但对 LifetimeTotals 无害 —— 它统计的是「截至 now 的全部
-	// 行」，水位超前只是说明今天也被标成 final，求和结果仍然等于 raw。所以由
-	// 调用方按需决定，而不是在这里一刀切判无效。
-	watermarkAheadOfToday bool
 }
 
-// readState 读水位。时区不一致、水位在未来、时区名解析不出来，一律按「无效」
-// 处理：宁可全量重算，也不能把两份不同日历口径的日桶混在一起。
-func (r *usageKeyDailyRollupRepository) readState(ctx context.Context, timezoneName, todayDate string) (keyDailyRollupState, error) {
+// readState 读水位。时区不一致、时区名解析不出来，一律按「无效」处理：
+// 宁可全量重算，也不能把两份不同日历口径的日桶混在一起。
+//
+// 水位落在「今天」之后（回填把水位推过头）**不再**在这里判无效：读侧的四条判据
+// 里已经把它封顶在「今天」，写侧的 Sync 也把目标日夹在今天。判无效只会让快路径
+// 永久关闭，而不会换来正确性。
+func (r *usageKeyDailyRollupRepository) readState(ctx context.Context, timezoneName string) (keyDailyRollupState, error) {
 	var rowCount int
 	var closedBefore, retainedDate sql.NullString
 	var stateTimezone sql.NullString
@@ -79,11 +75,6 @@ func (r *usageKeyDailyRollupRepository) readState(ctx context.Context, timezoneN
 		// 日期已在 SQL 侧按服务端时区截断，两边口径一致。
 		state.retainedDate = retainedDate.String
 	}
-	// 水位落在今天之后是异常状态（回填把水位推过了今天）。按窗口读的路径必须
-	// 回落（见 rollupWindow），否则「今天」会被当成已发布的最终日返回，缺掉
-	// 日界之后新写入的行。累计段不受影响：它统计截至 now 的全部行，水位超前
-	// 只说明今天也被标成 final，求和结果仍与 raw 一致。
-	state.watermarkAheadOfToday = closedBefore.String > todayDate
 	if _, err := service.ParseGroupUsageDate(state.closedBefore); err != nil {
 		return invalid, nil //nolint:nilerr // 与上面的 valid 判定同语义，均降级为回落
 	}
@@ -138,8 +129,9 @@ func (r *usageKeyDailyRollupRepository) DailyPoints(
 		return nil, nil
 	}
 	timezoneName := service.GroupUsageTimezoneName()
-	// 水位与日桶由同一条语句读取（见 keyDailyPointsSQL 的说明），$5 是「今天」，
-	// 只用于「水位超前」的无效判定，与原来 readState 的 todayDate 判据一致。
+	// 水位与日桶由同一条语句读取（见 keyDailyPointsSQL 的说明），$5 是「今天」：
+	// 桶的上界封顶在这一天，今天的桶永远不参与。原先用 $5 判「水位超前 → 整表
+	// 无效」，那会让快路径永久关闭，且换不来正确性（空洞已由封顶消除）。
 	todayDate := service.GroupUsageDate(service.GroupUsageTodayStart(now))
 
 	rows, err := r.sql.QueryContext(ctx, keyDailyPointsSQL,
@@ -172,23 +164,41 @@ func (r *usageKeyDailyRollupRepository) DailyPoints(
 
 // keyDailyPointsSQL 把「已发布日」「未发布的两侧」拼成一个按日序列。
 //
-// 参数：$1 api_key_id, $2 窗口起点, $3 窗口终点, $4 时区名。
+// 参数：$1 api_key_id, $2 窗口起点, $3 窗口终点, $4 时区名, $5 今天（本地日期文本）。
 //
 // **水位与日桶必须在同一条语句里读。** 分两条 SQL 时，两语句之间可能插进一次
 // BackfillAll 的「退水位 + 删桶 + 写第一块」，在途请求就会拿着旧的高水位去读
 // 正在重建的桶（复审反例：在途累计 7.5 / 原查询 8.75，yesterday 整项消失）。
 // 一条语句在 READ COMMITTED 下就是一个快照，这个类别从根上消失。
 //
-// 边界在 segment CTE 里算，与原先 Go 侧 rollupWindow 逐字对应：
+// **一个日桶要参与，必须同时满足四条判据**（缺一条就把那一天交回 raw）：
 //
-//	lo = GREATEST(start_day, LEAST(retained_day, hi))，hi < lo 或不可用时为 NULL
-//	hi = LEAST(closed_before, 覆盖 end 的那一日次日)，不可用时为 NULL
+//  1. 桶时区 == 当前时区口径（snapshot.usable 里的 timezone_name 比较）
+//  2. 该本地日被窗口**完整覆盖**：day >= ceil(起点所在本地日) 且 day < floor(终点所在本地日)
+//  3. day < closed_before（已发布）
+//  4. day >= retained_from 的本地日（那些天的 raw 还在）
+//
+// 判据 2 是「完整覆盖」，不是「有交集」：日桶只能表达整个自然日。窗口起点在
+// 12-01 08:00 时，12-01 这一桶只覆盖了 08:00 之后的部分；窗口终点在 12-02 00:30
+// 时，12-02 这一桶还包含 00:30 之后的用量。两端一律交给 raw 按原始时间戳读
+// （复审反例：起止各差一分钟导致首日 2 次 / 原查询 1 次，以及 [00:00,00:30) 的
+// 窗口返回了一整天）。
+//
+// 判据 3 的上界还要再封顶在「今天」：今天的桶即便存在也不是终值（Sync 只发布
+// day < today 的日），封顶后今天永远走 raw，也就不会出现「水位超前 → rollup_to
+// 落到明天 → 今天既不在桶里也不在 raw 里」的空洞（复审反例：累计 2 次 / 原查询
+// 7 次）。
+//
+// 边界在 CTE 里算，Go 侧不做任何日期运算：
+//
+//	lo = GREATEST(ceil(start 本地日), retained_from 本地日)，hi <= lo 或不可用时为 NULL
+//	hi = LEAST(floor(end 本地日), closed_before, 今天)，不可用时为 NULL
 //
 // 三段互不重叠、并集恰好是 [start, end)：
 //
-//	raw_head [+2, lo)       —— 汇总表左边界之前（保留期边界、或窗口起点本身）
+//	raw_head [+2, lo)       —— 汇总表左边界之前（起点那个半日、保留期边界）
 //	rollup   [lo, hi)
-//	raw_tail [hi, +3)       —— 未发布的日（今天、以及被失效退回的日子）
+//	raw_tail [hi, +3)       —— 终点那个半日 + 未发布的日
 //
 // 不可用时 lo/hi 都是 NULL，COALESCE 让 raw_head 取空区间、raw_tail 覆盖整窗，
 // 等价于原来的 raw_all 分支。因此不需要布尔开关，也就不会出现「两套分支都留在
@@ -202,8 +212,7 @@ WITH snapshot AS (
     SELECT COUNT(*) = 1
            AND COALESCE(BOOL_AND(enabled), FALSE)
            AND COALESCE(MAX(timezone_name) = $4::text, FALSE)
-           AND COALESCE(MAX(closed_before) IS NOT NULL, FALSE)
-           AND COALESCE(MAX(closed_before) <= $5::date, FALSE) AS usable,
+           AND COALESCE(MAX(closed_before) IS NOT NULL, FALSE) AS usable,
            MAX(closed_before) AS closed_before,
            COALESCE(MAX((retained_from AT TIME ZONE $4::text)::date), DATE '1970-01-01') AS retained_day
     FROM usage_key_daily_state
@@ -211,22 +220,26 @@ WITH snapshot AS (
 ),
 bounds AS (
     SELECT usable,
-           ($2 AT TIME ZONE $4::text)::date AS start_day,
-           ($3 AT TIME ZONE $4::text)::date
-             + CASE WHEN ($3 AT TIME ZONE $4::text)::time = TIME '00:00:00' THEN 0 ELSE 1 END AS end_ceil_day,
+           ($2 AT TIME ZONE $4::text)::date
+             + CASE WHEN ($2 AT TIME ZONE $4::text)::time = TIME '00:00:00' THEN 0 ELSE 1 END AS start_ceil_day,
+           ($3 AT TIME ZONE $4::text)::date AS end_floor_day,
            retained_day,
-           closed_before
+           closed_before,
+           $5::date AS today
     FROM snapshot
 ),
 segment AS (
-    SELECT CASE WHEN hi IS NOT NULL AND GREATEST(start_day, LEAST(retained_day, hi)) < hi
-                THEN GREATEST(start_day, LEAST(retained_day, hi)) END AS lo,
-           CASE WHEN hi IS NOT NULL AND GREATEST(start_day, LEAST(retained_day, hi)) < hi
-                THEN hi END AS hi
-    FROM (SELECT start_day, retained_day,
-                 CASE WHEN usable AND closed_before IS NOT NULL
-                      THEN LEAST(closed_before, end_ceil_day) END AS hi
-          FROM bounds) b
+    SELECT CASE WHEN hi IS NOT NULL AND lo < hi THEN lo END AS lo,
+           CASE WHEN hi IS NOT NULL AND lo < hi THEN hi END AS hi
+    FROM (
+        SELECT hi, GREATEST(start_ceil_day, retained_day) AS lo
+        FROM (
+            SELECT start_ceil_day, retained_day,
+                   CASE WHEN usable
+                        THEN LEAST(end_floor_day, closed_before, today) END AS hi
+            FROM bounds
+        ) h
+    ) s
 ),
 rollup_part AS (
     SELECT day, requests, input_tokens, output_tokens,
@@ -298,7 +311,8 @@ func (r *usageKeyDailyRollupRepository) TotalsForKeys(
 		return out, nil
 	}
 	timezoneName := service.GroupUsageTimezoneName()
-	// 水位与日桶由同一条语句读取（见 keyDailyPointsSQL 的说明）。
+	// 水位与日桶由同一条语句读取（见 keyDailyPointsSQL 的说明），$5 是「今天」：
+	// 桶的上界封顶在这一天，避免五分钟窗口之类不覆盖整日的窗口误用桶。
 	todayDate := service.GroupUsageDate(service.GroupUsageTodayStart(now))
 
 	rows, err := r.sql.QueryContext(ctx, keyDailyTotalsSQL,
@@ -332,14 +346,19 @@ func (r *usageKeyDailyRollupRepository) TotalsForKeys(
 // keyDailyTotalsSQL 把汇总表分片与两侧 raw 分片合计成一批 key 的汇总。
 //
 // 参数与 keyDailyPointsSQL 相同（$1 是 id 数组），水位与日桶同样由这一条语句
-// 读取，理由见 keyDailyPointsSQL 的说明。
+// 读取，判据也完全相同，理由见 keyDailyPointsSQL 的说明：
+//
+//	lo = GREATEST(ceil(start 本地日), retained_from 本地日)
+//	hi = LEAST(floor(end 本地日), closed_before, 今天)
+//
+// TotalsForKeys 也被五分钟窗口（RPM/TPM 那类调用）使用：那种窗口不完整覆盖任何
+// 本地日，于是 lo >= hi，桶整段不参与，全部按原始时间戳从 usage_logs 读。
 const keyDailyTotalsSQL = `
 WITH snapshot AS (
     SELECT COUNT(*) = 1
            AND COALESCE(BOOL_AND(enabled), FALSE)
            AND COALESCE(MAX(timezone_name) = $4::text, FALSE)
-           AND COALESCE(MAX(closed_before) IS NOT NULL, FALSE)
-           AND COALESCE(MAX(closed_before) <= $5::date, FALSE) AS usable,
+           AND COALESCE(MAX(closed_before) IS NOT NULL, FALSE) AS usable,
            MAX(closed_before) AS closed_before,
            COALESCE(MAX((retained_from AT TIME ZONE $4::text)::date), DATE '1970-01-01') AS retained_day
     FROM usage_key_daily_state
@@ -347,22 +366,26 @@ WITH snapshot AS (
 ),
 bounds AS (
     SELECT usable,
-           ($2 AT TIME ZONE $4::text)::date AS start_day,
-           ($3 AT TIME ZONE $4::text)::date
-             + CASE WHEN ($3 AT TIME ZONE $4::text)::time = TIME '00:00:00' THEN 0 ELSE 1 END AS end_ceil_day,
+           ($2 AT TIME ZONE $4::text)::date
+             + CASE WHEN ($2 AT TIME ZONE $4::text)::time = TIME '00:00:00' THEN 0 ELSE 1 END AS start_ceil_day,
+           ($3 AT TIME ZONE $4::text)::date AS end_floor_day,
            retained_day,
-           closed_before
+           closed_before,
+           $5::date AS today
     FROM snapshot
 ),
 segment AS (
-    SELECT CASE WHEN hi IS NOT NULL AND GREATEST(start_day, LEAST(retained_day, hi)) < hi
-                THEN GREATEST(start_day, LEAST(retained_day, hi)) END AS lo,
-           CASE WHEN hi IS NOT NULL AND GREATEST(start_day, LEAST(retained_day, hi)) < hi
-                THEN hi END AS hi
-    FROM (SELECT start_day, retained_day,
-                 CASE WHEN usable AND closed_before IS NOT NULL
-                      THEN LEAST(closed_before, end_ceil_day) END AS hi
-          FROM bounds) b
+    SELECT CASE WHEN hi IS NOT NULL AND lo < hi THEN lo END AS lo,
+           CASE WHEN hi IS NOT NULL AND lo < hi THEN hi END AS hi
+    FROM (
+        SELECT hi, GREATEST(start_ceil_day, retained_day) AS lo
+        FROM (
+            SELECT start_ceil_day, retained_day,
+                   CASE WHEN usable
+                        THEN LEAST(end_floor_day, closed_before, today) END AS hi
+            FROM bounds
+        ) h
+    ) s
 ),
 rollup_part AS (
     SELECT api_key_id, requests, input_tokens, output_tokens,
@@ -441,21 +464,28 @@ GROUP BY api_key_id
 // 块」，于是请求拿着旧的高水位去读正在重建的桶，累计从 8.75 掉到 7.5。一条语句
 // 在 READ COMMITTED 下就是一个快照，这个类别从根上消失，不依赖任何写者自觉。
 //
-// 参数：$1 api_key_id, $2 now（统计上界）, $3 时区名。
+// 参数：$1 api_key_id, $2 now（统计上界；只用来算「今天」是哪一天）, $3 时区名。
 //
-// 边界全部在 SQL 的 bounds CTE 里算，口径与原先 Go 侧逐字对应：
+// 边界全部在 SQL 的 bounds CTE 里算：
 //
-//	rollup_to = 可用时 LEAST(closed_before, 覆盖 end 的那一日次日)，否则 '-infinity'
+//	rollup_to = 可用时 LEAST(closed_before, $2 所在本地日)，否则 '-infinity'
 //	retained  = 可用时 retained_from 的本地日，否则 1970-01-01
 //
-// 水位超前（closed_before > 今天）对累计段无害，所以不判无效 —— 这与原实现一致：
-// 上界被 end_ceil_day 封顶，今天用整日桶回答，求和结果仍等于 raw（见
-// TestKeyUsageDailyRollupWatermarkAheadOfToday）。
+// **上界必须封顶在「今天」。** 只写 LEAST(closed_before, 覆盖 end 的那一日次日)
+// 时，若水位被回填推到明天（升级时可能残留的异常状态），rollup_to 会落到明天，
+// 而桶只到昨天 —— 今天那一段既不在 rollup 段里、也不在 raw 段里，累计直接少算
+// （复审反例：累计 2 次 / 2.5，原查询 7 次 / 8.75）。封顶到今天的本地日之后，
+// 今天永远由 raw 回答，空洞不存在。
 //
-// 不可用时 rollup_to 塌到 '-infinity'：rollup 段取空区间，raw_tail 的
-// `created_at >= '-infinity'` 自然覆盖全历史。所以不需要 raw_all 分支，也就不
-// 存在「$6::boolean 两套分支都留在计划里」导致的代价膨胀（本地 8.96M 行实测：
-// 保留布尔分叉时计划代价 2,109,739 触发 JIT，同一条语句 12 ms 变 630 ms）。
+// **raw 段没有时间上界**，与 usage_log_repo_dashboard.go 的 totalStatsQuery 逐字
+// 对齐：原查询只按 api_key_id 过滤，一条 `created_at` 比应用时间快几十秒的已提交
+// 行也算进累计。原实现用 `created_at < now` 截断，会把它挡在外面（复审反例：
+// 累计 7 次 / 8.75，原查询 8 次 / 10）。
+//
+// 不可用时 rollup_to 塌到 '-infinity'：rollup 段取空区间，raw 段自然覆盖全历史。
+// 所以不需要 raw_all 分支，也就不存在「$6::boolean 两套分支都留在计划里」导致的
+// 代价膨胀（本地 8.96M 行实测：保留布尔分叉时计划代价 2,109,739 触发 JIT，同一条
+// 语句 12 ms 变 630 ms）。
 const keyLifetimeTotalsSQL = `
 WITH snapshot AS (
     SELECT COUNT(*) = 1
@@ -469,9 +499,7 @@ WITH snapshot AS (
 ),
 bounds AS (
     SELECT CASE WHEN usable
-                THEN LEAST(closed_before,
-                           ($2 AT TIME ZONE $3::text)::date
-                           + CASE WHEN ($2 AT TIME ZONE $3::text)::time = TIME '00:00:00' THEN 0 ELSE 1 END)
+                THEN LEAST(closed_before, ($2 AT TIME ZONE $3::text)::date)
                 ELSE DATE '-infinity' END AS rollup_to,
            CASE WHEN usable THEN retained_day ELSE DATE '1970-01-01' END AS retained_day,
            usable
@@ -512,7 +540,6 @@ raw_tail AS (
     FROM usage_logs ul
     WHERE ul.api_key_id = $1
       AND ul.created_at >= ((SELECT rollup_to FROM bounds)::timestamp AT TIME ZONE $3::text)
-      AND ul.created_at <  $2
 )
 SELECT SUM(requests), SUM(input_tokens), SUM(output_tokens),
        SUM(cache_creation_tokens), SUM(cache_read_tokens),

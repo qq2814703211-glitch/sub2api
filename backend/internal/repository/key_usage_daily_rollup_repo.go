@@ -198,7 +198,7 @@ func (r *usageKeyDailyRollupRepository) syncLocked(ctx context.Context, now time
 	todayDate := service.GroupUsageDate(todayStart)
 	timezoneName := service.GroupUsageTimezoneName()
 
-	state, err := r.readState(ctx, timezoneName, todayDate)
+	state, err := r.readState(ctx, timezoneName)
 	if err != nil {
 		return err
 	}

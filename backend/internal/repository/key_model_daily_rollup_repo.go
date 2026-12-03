@@ -54,8 +54,12 @@ type keyModelDailyRollupState struct {
 }
 
 // readState 读水位。与 usage_key_daily 的 readState 同一套「宁可无效也不混读」
-// 的判定：时区不一致、水位在未来、未启用，一律返回无效。
-func (r *usageKeyModelDailyRollupRepository) readState(ctx context.Context, timezoneName, todayDate string) (keyModelDailyRollupState, error) {
+// 的判定：时区不一致、未启用，一律返回无效。
+//
+// 水位落在「今天」之后（回填把水位推过头）**不**判无效：读侧把上界封顶在「今天」，
+// 今天的桶永远不参与，也就不会把未完成的日当终值读出来。判无效只会让快路径永久
+// 关闭，换不来任何正确性。
+func (r *usageKeyModelDailyRollupRepository) readState(ctx context.Context, timezoneName string) (keyModelDailyRollupState, error) {
 	var rowCount int
 	var closedBefore, backfilledFrom, retainedDate sql.NullString
 	var stateTimezone sql.NullString
@@ -79,7 +83,7 @@ func (r *usageKeyModelDailyRollupRepository) readState(ctx context.Context, time
 		return state, nil
 	}
 	if rowCount != 1 || !closedBefore.Valid || !backfilledFrom.Valid || !stateTimezone.Valid ||
-		stateTimezone.String != timezoneName || closedBefore.String > todayDate {
+		stateTimezone.String != timezoneName {
 		return state, nil
 	}
 	if _, err := service.ParseGroupUsageDate(closedBefore.String); err != nil {
@@ -163,7 +167,7 @@ func (r *usageKeyModelDailyRollupRepository) syncLocked(ctx context.Context, now
 	todayDate := service.GroupUsageDate(todayStart)
 	timezoneName := service.GroupUsageTimezoneName()
 
-	state, err := r.readState(ctx, timezoneName, todayDate)
+	state, err := r.readState(ctx, timezoneName)
 	if err != nil {
 		return err
 	}
@@ -406,8 +410,7 @@ func (r *usageKeyModelDailyRollupRepository) RollupUsable(ctx context.Context) (
 	if r == nil || r.sql == nil {
 		return false, nil
 	}
-	todayDate := service.GroupUsageDate(service.GroupUsageTodayStart(time.Now()))
-	state, err := r.readState(ctx, service.GroupUsageTimezoneName(), todayDate)
+	state, err := r.readState(ctx, service.GroupUsageTimezoneName())
 	if err != nil {
 		return false, err
 	}
@@ -460,10 +463,12 @@ func (r *usageKeyModelDailyRollupRepository) RollupUsable(ctx context.Context) (
 // 正在重建的桶（复审反例：model_stats 的 yesterday 整项消失 / 少报费用）。
 // 一条语句在 READ COMMITTED 下就是一个快照，这个类别从根上消失。
 //
-// 边界在 segment CTE 里算，与原先 Go 侧逐字对应：
+// 日桶参与的判据与 keyDailyPointsSQL 相同：时区一致、该本地日被窗口**完整覆盖**、
+// 已发布（day < closed_before）、raw 还在（day >= retained_from 的本地日）。
+// 上界同样封顶在「今天」：今天的桶不是终值，今天一律由 raw 回答。
 //
-//	lo = GREATEST(ceil(start), backfilled_from, retained_from)
-//	hi = LEAST(floor(end), closed_before)
+//	lo = GREATEST(ceil(start 本地日), backfilled_from, retained_from 本地日)
+//	hi = LEAST(floor(end 本地日), closed_before, 今天)
 //	lo < hi 才启用 rollup 段，否则整窗走 raw
 //
 // 不可用时 lo/hi 都是 NULL，COALESCE 让 raw_head 取空区间、raw_tail 覆盖整窗，
@@ -478,8 +483,7 @@ WITH snapshot AS (
     SELECT COUNT(*) = 1
            AND COALESCE(BOOL_AND(enabled), FALSE)
            AND COALESCE(MAX(timezone_name) = $4::text, FALSE)
-           AND COALESCE(MAX(closed_before) IS NOT NULL, FALSE)
-           AND COALESCE(MAX(closed_before) <= $5::date, FALSE) AS usable,
+           AND COALESCE(MAX(closed_before) IS NOT NULL, FALSE) AS usable,
            MAX(closed_before) AS closed_before,
            MAX(backfilled_from) AS backfilled_from,
            COALESCE(MAX((retained_from AT TIME ZONE $4::text)::date), DATE '1970-01-01') AS retained_day
@@ -492,7 +496,8 @@ bounds AS (
              + CASE WHEN ($2 AT TIME ZONE $4::text)::time = TIME '00:00:00' THEN 0 ELSE 1 END AS start_ceil_day,
            ($3 AT TIME ZONE $4::text)::date AS end_floor_day,
            backfilled_from,
-           closed_before
+           closed_before,
+           $5::date AS today
     FROM snapshot
 ),
 segment AS (
@@ -500,7 +505,7 @@ segment AS (
            CASE WHEN hi IS NOT NULL AND lo < hi THEN hi END AS hi
     FROM (SELECT closed_before,
                  CASE WHEN usable THEN
-                     LEAST(end_floor_day, closed_before)
+                     LEAST(end_floor_day, closed_before, today)
                  END AS hi,
                  GREATEST(start_ceil_day, backfilled_from, retained_day) AS lo
           FROM bounds) b
