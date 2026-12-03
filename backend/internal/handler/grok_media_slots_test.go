@@ -309,7 +309,10 @@ func TestGrokMediaLookupSlotLifecycle(t *testing.T) {
 				h.GrokVideoStatus(c)
 				slots.assertReleased(t)
 				if strings.HasPrefix(scenario, "mismatch") {
-					require.Equal(t, 404, w.Code)
+					// A bound-account mismatch means the task cannot be served
+					// right now, not that it is missing: retryable, not 404.
+					require.Equal(t, http.StatusServiceUnavailable, w.Code)
+					require.Equal(t, "5", w.Header().Get("Retry-After"))
 				}
 				if scenario == "normal" || scenario == "wait then acquired" {
 					require.Equal(t, 200, w.Code)
