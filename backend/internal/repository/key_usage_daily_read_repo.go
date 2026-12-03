@@ -502,6 +502,25 @@ bounds AS (
                 THEN LEAST(closed_before, ($2 AT TIME ZONE $3::text)::date)
                 ELSE DATE '-infinity' END AS rollup_to,
            CASE WHEN usable THEN retained_day ELSE DATE '1970-01-01' END AS retained_day,
+           -- raw 段的两端。下界是 rollup_to 的本地零点；上界**不是**过滤条件，
+           -- 只是为了让 planner 有一个具体区间。
+           --
+           -- 原查询 totalStatsQuery 只按 api_key_id 过滤、没有时间上界，所以语义
+           -- 上界是 +infinity。但直接写成开区间会让 planner 按「该 key 的全部历史」
+           -- 估算 raw 段：本地生产形状实测计划代价 8,265 → 966,232，越过
+           -- jit_above_cost=100000 之后 JIT 编译单独花 543 ms（同一条语句
+           -- jit=on 543.167 ms / jit=off 15.813 ms），把 13 ms 的聚合拖成半秒。
+           --
+           -- 取「今天本地日 + 1 天」的零点：created_at 落在未来的已提交行只可能
+           -- 是时钟偏移，量级是秒，一天之外没有，所以这个边界不会漏掉任何一行；
+           -- 同时它把区间钉死，计划代价回到 8,265，JIT 不再触发。
+           CASE WHEN usable
+                THEN (((LEAST(closed_before, ($2 AT TIME ZONE $3::text)::date))::timestamp)
+                      AT TIME ZONE $3::text)
+                ELSE TIMESTAMPTZ '-infinity' END AS raw_from,
+           CASE WHEN usable
+                THEN (((($2 AT TIME ZONE $3::text)::date + 1)::timestamp) AT TIME ZONE $3::text)
+                ELSE TIMESTAMPTZ 'infinity' END AS raw_to,
            usable
     FROM snapshot
 ),
@@ -539,7 +558,8 @@ raw_tail AS (
            0::bigint AS uncomputed_days
     FROM usage_logs ul
     WHERE ul.api_key_id = $1
-      AND ul.created_at >= ((SELECT rollup_to FROM bounds)::timestamp AT TIME ZONE $3::text)
+      AND ul.created_at >= (SELECT raw_from FROM bounds)
+      AND ul.created_at <  (SELECT raw_to FROM bounds)
 )
 SELECT SUM(requests), SUM(input_tokens), SUM(output_tokens),
        SUM(cache_creation_tokens), SUM(cache_read_tokens),
