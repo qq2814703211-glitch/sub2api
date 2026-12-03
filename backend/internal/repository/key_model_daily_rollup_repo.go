@@ -406,6 +406,11 @@ func (r *usageKeyModelDailyRollupRepository) backfillLocked(ctx context.Context,
 }
 
 // RollupUsable 报告汇总表是否可服务读请求。
+//
+// 与 usage_key_daily 的同名方法一样，它只比读节点分日时区（这里没有请求上下文）；
+// 「桶能否参与」的完整判据在 keyModelPointsSQL 的 snapshot.usable 里，同时比 $4
+// 读节点分日时区与 $6 请求时区。前置探测挡不住「探测之后另一个时区的节点发布」
+// 那一刻，同语句快照才挡得住。
 func (r *usageKeyModelDailyRollupRepository) RollupUsable(ctx context.Context) (bool, error) {
 	if r == nil || r.sql == nil {
 		return false, nil
@@ -463,7 +468,8 @@ func (r *usageKeyModelDailyRollupRepository) RollupUsable(ctx context.Context) (
 // 正在重建的桶（复审反例：model_stats 的 yesterday 整项消失 / 少报费用）。
 // 一条语句在 READ COMMITTED 下就是一个快照，这个类别从根上消失。
 //
-// 日桶参与的判据与 keyDailyPointsSQL 相同：时区一致、该本地日被窗口**完整覆盖**、
+// 日桶参与的判据与 keyDailyPointsSQL 相同：时区一致（**同时**等于 $4 读节点分日
+// 时区与 $6 请求时区，缺一即整窗 raw）、该本地日被窗口**完整覆盖**、
 // 已发布（day < closed_before）、raw 还在（day >= retained_from 的本地日）。
 // 上界同样封顶在「今天」：今天的桶不是终值，今天一律由 raw 回答。
 //
@@ -479,13 +485,17 @@ func (r *usageKeyModelDailyRollupRepository) RollupUsable(ctx context.Context) (
 // ORDER BY 与 getModelStatsWithFiltersBySource 一致：total_tokens DESC, model ASC
 // （原查询没有次级键，并列时顺序不稳；两侧都补 model ASC 才能逐行对齐）。
 //
-// 参数分工与 keyDailyPointsSQL 相同：$4 是桶时区（负责全部分日换算），$6 是请求
-// 时区（只参与 usable 判据）。
+// 参数分工与 keyDailyPointsSQL 相同：$4 是桶时区（负责全部分日换算，同时是
+// usable 判据的一半），$6 是请求时区（usable 判据的另一半）。只比 $6 会漏掉
+// 「桶由另一个时区的节点写入并发布」这一维，在途请求就会把一条用量记到错误的
+// 日期（复审反例：读节点 UTC + 请求 Asia/Shanghai + 另一节点回填发布，11-29 变
+// 11-30，候选连红两遍 / 父提交连绿两遍）。
 const keyModelPointsSQL = `
 WITH snapshot AS (
     SELECT COUNT(*) = 1
            AND COALESCE(BOOL_AND(enabled), FALSE)
            AND COALESCE(MAX(timezone_name) = $6::text, FALSE)
+           AND COALESCE(MAX(timezone_name) = $4::text, FALSE)
            AND COALESCE(MAX(closed_before) IS NOT NULL, FALSE) AS usable,
            MAX(closed_before) AS closed_before,
            MAX(backfilled_from) AS backfilled_from,

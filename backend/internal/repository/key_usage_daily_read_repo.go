@@ -124,6 +124,12 @@ func (r *usageKeyDailyRollupRepository) rollupStateUsable(ctx context.Context, t
 }
 
 // RollupUsable 报告汇总表是否可服务读请求。
+//
+// 它只比 state.timezone_name 与**读节点分日时区**，因为这一层没有请求上下文。
+// 所以它不是「桶能否参与」的充分条件：真正的判据在取桶的同一条 SQL 里
+// （snapshot.usable 同时比 $4 读节点分日时区与 $6 请求时区，见 keyDailyPointsSQL）。
+// 两条语句之间 state 可能被另一个时区的节点改写并发布 —— 前置探测挡不住那一刻，
+// 同语句快照才挡得住。
 func (r *usageKeyDailyRollupRepository) RollupUsable(ctx context.Context) (bool, error) {
 	if r == nil || r.sql == nil {
 		return false, nil
@@ -208,6 +214,22 @@ func (r *usageKeyDailyRollupRepository) DailyPoints(
 //  3. day < closed_before（已发布）
 //  4. day >= retained_from 的本地日（那些天的 raw 还在）
 //
+// 判据 1 的 "当前时区口径" 是**两个**名字，必须同时相等：
+//
+//	state.timezone_name = $4  读节点分日时区（= 数据库会话时区 = 慢路径 date_trunc 口径）
+//	state.timezone_name = $6  请求时区（本次 HTTP 的 timezone 参数）
+//
+// 只比 $6 会漏掉「桶是另一个时区的节点写的」这一维：读节点 UTC、请求
+// Asia/Shanghai、另一节点以 Asia/Shanghai 回填并发布，则一条
+// `2026-11-29 20:00:00+00` 的行被写进 day=2026-11-30 的桶，而 raw 段与慢路径
+// 都按读节点 UTC 归到 11-29 —— 在途请求读到 11-30、原查询和新请求都是 11-29
+// （复审反例：候选连红两遍，父提交连绿两遍）。$4 恒等于 GroupUsageTimezoneName()，
+// 生产上三者同为 Asia/Shanghai 时该项恒真、零成本；它防的是滚动升级期间新旧
+// 节点配置不一致导致「快路径安静地读错日历」。
+//
+// 累计段的 keyLifetimeTotalsSQL 只比状态时区与 $3（读节点分日时区），因为它没有
+// 请求时区参数 —— 那个形状是对的，不要为了「一致性」给它加请求时区。
+//
 // 判据 2 是「完整覆盖」，不是「有交集」：日桶只能表达整个自然日。窗口起点在
 // 12-01 08:00 时，12-01 这一桶只覆盖了 08:00 之后的部分；窗口终点在 12-02 00:30
 // 时，12-02 这一桶还包含 00:30 之后的用量。两端一律交给 raw 按原始时间戳读
@@ -245,8 +267,10 @@ func (r *usageKeyDailyRollupRepository) DailyPoints(
 //	$4 桶时区名 —— 所有 AT TIME ZONE 与 retained_from 的本地日换算都用它。
 //	   必须用桶时区（= 数据库会话时区 = 原查询 date_trunc 的分日口径），
 //	   否则异时区请求的日用界会与慢路径错开一天，快慢不再逐字段相同。
+//	   **同时它也是 usable 判据的一半**：state.timezone_name 必须等于它，
+//	   否则桶的日键不是读节点日历下的日键（见上方判据 1）。
 //	$5 今天（服务端时区日期文本）
-//	$6 请求时区名 —— 只参与 usable 判据（判据 1：名字相等才允许读桶）
+//	$6 请求时区名 —— 只参与 usable 判据（判据 1 的另一半）
 //
 // 合并 $4/$6 就是上一轮的缺陷形态：拿全局时区当请求时区，异时区请求既没回落
 // raw、分日口径也错，两个错叠在一起互相掩盖（复审反例 71 次 vs 原查询 1 次）。
@@ -255,6 +279,7 @@ WITH snapshot AS (
     SELECT COUNT(*) = 1
            AND COALESCE(BOOL_AND(enabled), FALSE)
            AND COALESCE(MAX(timezone_name) = $6::text, FALSE)
+           AND COALESCE(MAX(timezone_name) = $4::text, FALSE)
            AND COALESCE(MAX(closed_before) IS NOT NULL, FALSE) AS usable,
            MAX(closed_before) AS closed_before,
            COALESCE(MAX((retained_from AT TIME ZONE $4::text)::date), DATE '1970-01-01') AS retained_day
@@ -390,9 +415,10 @@ func (r *usageKeyDailyRollupRepository) TotalsForKeys(
 
 // keyDailyTotalsSQL 把汇总表分片与两侧 raw 分片合计成一批 key 的汇总。
 //
-// 参数与 keyDailyPointsSQL 相同（$1 是 id 数组，$6 是请求时区名，只参与 usable
-// 判据；$4 是桶时区名，负责全部 AT TIME ZONE 分日），水位与日桶同样由这一条语句
-// 读取，判据也完全相同，理由见 keyDailyPointsSQL 的说明：
+// 参数与 keyDailyPointsSQL 相同（$1 是 id 数组）。usable 判据是**两个**时区名字
+// 都必须等于 state.timezone_name：$4 读节点分日时区（负责全部 AT TIME ZONE 分日）
+// 与 $6 请求时区。水位与日桶同样由这一条语句读取，判据也完全相同，理由见
+// keyDailyPointsSQL 的说明：
 //
 //	lo = GREATEST(ceil(start 本地日), retained_from 本地日)
 //	hi = LEAST(floor(end 本地日), closed_before, 今天)
@@ -404,6 +430,7 @@ WITH snapshot AS (
     SELECT COUNT(*) = 1
            AND COALESCE(BOOL_AND(enabled), FALSE)
            AND COALESCE(MAX(timezone_name) = $6::text, FALSE)
+           AND COALESCE(MAX(timezone_name) = $4::text, FALSE)
            AND COALESCE(MAX(closed_before) IS NOT NULL, FALSE) AS usable,
            MAX(closed_before) AS closed_before,
            COALESCE(MAX((retained_from AT TIME ZONE $4::text)::date), DATE '1970-01-01') AS retained_day
