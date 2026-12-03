@@ -46,27 +46,6 @@ type keyDailyRollupState struct {
 	watermarkAheadOfToday bool
 }
 
-// closedBeforeStart 返回 closedBefore 那一天的本地零点（UTC 时刻）。
-//
-// closedBefore 恒为可解析的本地日期（readState 解析失败时会把整张表判为无效），
-// 所以这里可以忽略错误；调用点仍然检查 valid。
-func (s keyDailyRollupState) closedBeforeStart() time.Time {
-	at, err := service.ParseGroupUsageDate(s.closedBefore)
-	if err != nil {
-		return time.Time{}
-	}
-	return at.UTC()
-}
-
-// retainedFromStart 返回可读下界的第一个时刻（UTC 时刻）。
-func (s keyDailyRollupState) retainedFromStart() time.Time {
-	at, err := service.ParseGroupUsageDate(s.retainedDate)
-	if err != nil {
-		return time.Time{}
-	}
-	return at.UTC()
-}
-
 // readState 读水位。时区不一致、水位在未来、时区名解析不出来，一律按「无效」
 // 处理：宁可全量重算，也不能把两份不同日历口径的日桶混在一起。
 func (r *usageKeyDailyRollupRepository) readState(ctx context.Context, timezoneName, todayDate string) (keyDailyRollupState, error) {
@@ -148,31 +127,6 @@ func (r *usageKeyDailyRollupRepository) RollupUsable(ctx context.Context) (bool,
 	return r.rollupStateUsable(ctx, service.GroupUsageTimezoneName())
 }
 
-// rollupWindow 把请求窗口 [start, end) 切成「汇总表可服务的一段」与两侧。
-//
-// 返回的 rollupStart/rollupEnd 就是 SQL 的绑定参数：只有 [rollupStart, rollupEnd)
-// 这一段的整日来自汇总表，其余由 usage_logs 现算。used=false 时两个端点都取
-// 窗口端点，raw 分支独占整段。
-func (s keyDailyRollupState) rollupWindow(start, end time.Time) (rollupStart, rollupEnd time.Time, used bool) {
-	if !s.valid || s.watermarkAheadOfToday {
-		return start, end, false
-	}
-	// 左闭：不早于可读下界（更早的日桶对应的 raw 已被清理）。
-	rollupStart = start
-	if floor := s.retainedFromStart(); floor.After(rollupStart) {
-		rollupStart = floor
-	}
-	// 右开：不晚于已发布边界。
-	rollupEnd = end
-	if closed := s.closedBeforeStart(); closed.Before(rollupEnd) {
-		rollupEnd = closed
-	}
-	if !rollupStart.Before(rollupEnd) {
-		return start, end, false
-	}
-	return rollupStart, rollupEnd, true
-}
-
 // DailyPoints 返回某 key 在 [startDay, endDay) 内的按日汇总。
 //
 // 返回的每一天都等于直接扫 usage_logs 同一天的分组结果：已发布的日来自汇总表，
@@ -184,14 +138,12 @@ func (r *usageKeyDailyRollupRepository) DailyPoints(
 		return nil, nil
 	}
 	timezoneName := service.GroupUsageTimezoneName()
-	state, err := r.readState(ctx, timezoneName, service.GroupUsageDate(service.GroupUsageTodayStart(now)))
-	if err != nil {
-		return nil, err
-	}
-	rollupStart, rollupEnd, used := state.rollupWindow(start, end)
+	// 水位与日桶由同一条语句读取（见 keyDailyPointsSQL 的说明），$5 是「今天」，
+	// 只用于「水位超前」的无效判定，与原来 readState 的 todayDate 判据一致。
+	todayDate := service.GroupUsageDate(service.GroupUsageTodayStart(now))
 
 	rows, err := r.sql.QueryContext(ctx, keyDailyPointsSQL,
-		apiKeyID, start, end, rollupStart, rollupEnd, timezoneName, used)
+		apiKeyID, start, end, timezoneName, todayDate)
 	if err != nil {
 		return nil, fmt.Errorf("读取键日汇总: %w", err)
 	}
@@ -220,33 +172,74 @@ func (r *usageKeyDailyRollupRepository) DailyPoints(
 
 // keyDailyPointsSQL 把「已发布日」「未发布的两侧」拼成一个按日序列。
 //
-// 参数：$1 api_key_id, $2 窗口起点, $3 窗口终点,
-// $4 汇总表起点（可读下界与窗口起点的较大值）, $5 汇总表终点（已发布边界的较小值）,
-// $6 时区名, $7 汇总表这一段是否启用。
+// 参数：$1 api_key_id, $2 窗口起点, $3 窗口终点, $4 时区名。
+//
+// **水位与日桶必须在同一条语句里读。** 分两条 SQL 时，两语句之间可能插进一次
+// BackfillAll 的「退水位 + 删桶 + 写第一块」，在途请求就会拿着旧的高水位去读
+// 正在重建的桶（复审反例：在途累计 7.5 / 原查询 8.75，yesterday 整项消失）。
+// 一条语句在 READ COMMITTED 下就是一个快照，这个类别从根上消失。
+//
+// 边界在 segment CTE 里算，与原先 Go 侧 rollupWindow 逐字对应：
+//
+//	lo = GREATEST(start_day, LEAST(retained_day, hi))，hi < lo 或不可用时为 NULL
+//	hi = LEAST(closed_before, 覆盖 end 的那一日次日)，不可用时为 NULL
 //
 // 三段互不重叠、并集恰好是 [start, end)：
 //
-//	raw_head [+2, +4)       —— 汇总表左边界之前（保留期边界、或窗口起点本身）
-//	rollup   [+4, +5)
-//	raw_tail [+5, +3)       —— 未发布的日（今天、以及被失效退回的日子）
+//	raw_head [+2, lo)       —— 汇总表左边界之前（保留期边界、或窗口起点本身）
+//	rollup   [lo, hi)
+//	raw_tail [hi, +3)       —— 未发布的日（今天、以及被失效退回的日子）
 //
-// three_segments 的写法与 keyModelPointsSQL 一致：端点全是绑定参数、不用 NOT
-// 表达「排除整日」、不用 CASE 选端点。这三条都是本地 8.9M 行实测逼出来的，
-// 违反任何一条都会让 planner 放弃 (api_key_id, created_at) 复合索引。
+// 不可用时 lo/hi 都是 NULL，COALESCE 让 raw_head 取空区间、raw_tail 覆盖整窗，
+// 等价于原来的 raw_all 分支。因此不需要布尔开关，也就不会出现「两套分支都留在
+// 计划里」的代价膨胀（本地实测：布尔分叉让 DailyPoints 计划代价从 5,066 涨到
+// 45,367，planner 由 HashAggregate 退成 Sort+GroupAggregate）。
+//
+// 端点用 COALESCE((SELECT ..), $2/$3) 兜底而不是 CASE：CASE 会让 planner
+// 放弃 index cond，而 NULL 兜底在两个分支上都是确定值。
 const keyDailyPointsSQL = `
-WITH rollup_part AS (
+WITH snapshot AS (
+    SELECT COUNT(*) = 1
+           AND COALESCE(BOOL_AND(enabled), FALSE)
+           AND COALESCE(MAX(timezone_name) = $4::text, FALSE)
+           AND COALESCE(MAX(closed_before) IS NOT NULL, FALSE)
+           AND COALESCE(MAX(closed_before) <= $5::date, FALSE) AS usable,
+           MAX(closed_before) AS closed_before,
+           COALESCE(MAX((retained_from AT TIME ZONE $4::text)::date), DATE '1970-01-01') AS retained_day
+    FROM usage_key_daily_state
+    WHERE id = 1
+),
+bounds AS (
+    SELECT usable,
+           ($2 AT TIME ZONE $4::text)::date AS start_day,
+           ($3 AT TIME ZONE $4::text)::date
+             + CASE WHEN ($3 AT TIME ZONE $4::text)::time = TIME '00:00:00' THEN 0 ELSE 1 END AS end_ceil_day,
+           retained_day,
+           closed_before
+    FROM snapshot
+),
+segment AS (
+    SELECT CASE WHEN hi IS NOT NULL AND GREATEST(start_day, LEAST(retained_day, hi)) < hi
+                THEN GREATEST(start_day, LEAST(retained_day, hi)) END AS lo,
+           CASE WHEN hi IS NOT NULL AND GREATEST(start_day, LEAST(retained_day, hi)) < hi
+                THEN hi END AS hi
+    FROM (SELECT start_day, retained_day,
+                 CASE WHEN usable AND closed_before IS NOT NULL
+                      THEN LEAST(closed_before, end_ceil_day) END AS hi
+          FROM bounds) b
+),
+rollup_part AS (
     SELECT day, requests, input_tokens, output_tokens,
            cache_creation_tokens, cache_read_tokens,
            total_cost, actual_cost, duration_sum, duration_count,
            duration_non_null_count
     FROM usage_key_daily
-    WHERE $7::boolean
-      AND api_key_id = $1
-      AND day >= ($4 AT TIME ZONE $6::text)::date
-      AND day <  ($5 AT TIME ZONE $6::text)::date
+    WHERE api_key_id = $1
+      AND day >= COALESCE((SELECT lo FROM segment), DATE '-infinity')
+      AND day <  COALESCE((SELECT hi FROM segment), DATE '-infinity')
 ),
 raw_head AS (
-    SELECT (ul.created_at AT TIME ZONE $6::text)::date AS day,
+    SELECT (ul.created_at AT TIME ZONE $4::text)::date AS day,
            COUNT(*) AS requests,
            COALESCE(SUM(ul.input_tokens), 0) AS input_tokens,
            COALESCE(SUM(ul.output_tokens), 0) AS output_tokens,
@@ -258,14 +251,13 @@ raw_head AS (
            COUNT(*) AS duration_count,
            COUNT(ul.duration_ms) AS duration_non_null_count
     FROM usage_logs ul
-    WHERE $7::boolean
-      AND ul.api_key_id = $1
+    WHERE ul.api_key_id = $1
       AND ul.created_at >= $2
-      AND ul.created_at <  $4
+      AND ul.created_at <  COALESCE((SELECT lo FROM segment)::timestamp AT TIME ZONE $4::text, $2)
     GROUP BY 1
 ),
 raw_tail AS (
-    SELECT (ul.created_at AT TIME ZONE $6::text)::date AS day,
+    SELECT (ul.created_at AT TIME ZONE $4::text)::date AS day,
            COUNT(*) AS requests,
            COALESCE(SUM(ul.input_tokens), 0) AS input_tokens,
            COALESCE(SUM(ul.output_tokens), 0) AS output_tokens,
@@ -277,28 +269,8 @@ raw_tail AS (
            COUNT(*) AS duration_count,
            COUNT(ul.duration_ms) AS duration_non_null_count
     FROM usage_logs ul
-    WHERE $7::boolean
-      AND ul.api_key_id = $1
-      AND ul.created_at >= $5
-      AND ul.created_at <  $3
-    GROUP BY 1
-),
-raw_all AS (
-    SELECT (ul.created_at AT TIME ZONE $6::text)::date AS day,
-           COUNT(*) AS requests,
-           COALESCE(SUM(ul.input_tokens), 0) AS input_tokens,
-           COALESCE(SUM(ul.output_tokens), 0) AS output_tokens,
-           COALESCE(SUM(ul.cache_creation_tokens), 0) AS cache_creation_tokens,
-           COALESCE(SUM(ul.cache_read_tokens), 0) AS cache_read_tokens,
-           COALESCE(SUM(ul.total_cost), 0) AS total_cost,
-           COALESCE(SUM(ul.actual_cost), 0) AS actual_cost,
-           COALESCE(SUM(COALESCE(ul.duration_ms, 0)), 0) AS duration_sum,
-           COUNT(*) AS duration_count,
-           COUNT(ul.duration_ms) AS duration_non_null_count
-    FROM usage_logs ul
-    WHERE NOT $7::boolean
-      AND ul.api_key_id = $1
-      AND ul.created_at >= $2
+    WHERE ul.api_key_id = $1
+      AND ul.created_at >= COALESCE((SELECT hi FROM segment)::timestamp AT TIME ZONE $4::text, $2)
       AND ul.created_at <  $3
     GROUP BY 1
 )
@@ -310,7 +282,6 @@ FROM (
     SELECT * FROM rollup_part
     UNION ALL SELECT * FROM raw_head
     UNION ALL SELECT * FROM raw_tail
-    UNION ALL SELECT * FROM raw_all
 ) merged
 GROUP BY day
 ORDER BY day
@@ -327,14 +298,11 @@ func (r *usageKeyDailyRollupRepository) TotalsForKeys(
 		return out, nil
 	}
 	timezoneName := service.GroupUsageTimezoneName()
-	state, err := r.readState(ctx, timezoneName, service.GroupUsageDate(service.GroupUsageTodayStart(now)))
-	if err != nil {
-		return nil, err
-	}
-	rollupStart, rollupEnd, used := state.rollupWindow(start, end)
+	// 水位与日桶由同一条语句读取（见 keyDailyPointsSQL 的说明）。
+	todayDate := service.GroupUsageDate(service.GroupUsageTodayStart(now))
 
 	rows, err := r.sql.QueryContext(ctx, keyDailyTotalsSQL,
-		pq.Array(apiKeyIDs), start, end, rollupStart, rollupEnd, timezoneName, used)
+		pq.Array(apiKeyIDs), start, end, timezoneName, todayDate)
 	if err != nil {
 		return nil, fmt.Errorf("读取键日汇总合计: %w", err)
 	}
@@ -362,18 +330,49 @@ func (r *usageKeyDailyRollupRepository) TotalsForKeys(
 }
 
 // keyDailyTotalsSQL 把汇总表分片与两侧 raw 分片合计成一批 key 的汇总。
-// 参数与 keyDailyPointsSQL 相同，只是 $1 是 id 数组。
+//
+// 参数与 keyDailyPointsSQL 相同（$1 是 id 数组），水位与日桶同样由这一条语句
+// 读取，理由见 keyDailyPointsSQL 的说明。
 const keyDailyTotalsSQL = `
-WITH rollup_part AS (
+WITH snapshot AS (
+    SELECT COUNT(*) = 1
+           AND COALESCE(BOOL_AND(enabled), FALSE)
+           AND COALESCE(MAX(timezone_name) = $4::text, FALSE)
+           AND COALESCE(MAX(closed_before) IS NOT NULL, FALSE)
+           AND COALESCE(MAX(closed_before) <= $5::date, FALSE) AS usable,
+           MAX(closed_before) AS closed_before,
+           COALESCE(MAX((retained_from AT TIME ZONE $4::text)::date), DATE '1970-01-01') AS retained_day
+    FROM usage_key_daily_state
+    WHERE id = 1
+),
+bounds AS (
+    SELECT usable,
+           ($2 AT TIME ZONE $4::text)::date AS start_day,
+           ($3 AT TIME ZONE $4::text)::date
+             + CASE WHEN ($3 AT TIME ZONE $4::text)::time = TIME '00:00:00' THEN 0 ELSE 1 END AS end_ceil_day,
+           retained_day,
+           closed_before
+    FROM snapshot
+),
+segment AS (
+    SELECT CASE WHEN hi IS NOT NULL AND GREATEST(start_day, LEAST(retained_day, hi)) < hi
+                THEN GREATEST(start_day, LEAST(retained_day, hi)) END AS lo,
+           CASE WHEN hi IS NOT NULL AND GREATEST(start_day, LEAST(retained_day, hi)) < hi
+                THEN hi END AS hi
+    FROM (SELECT start_day, retained_day,
+                 CASE WHEN usable AND closed_before IS NOT NULL
+                      THEN LEAST(closed_before, end_ceil_day) END AS hi
+          FROM bounds) b
+),
+rollup_part AS (
     SELECT api_key_id, requests, input_tokens, output_tokens,
            cache_creation_tokens, cache_read_tokens,
            total_cost, actual_cost, duration_sum, duration_count,
            duration_non_null_count
     FROM usage_key_daily
-    WHERE $7::boolean
-      AND api_key_id = ANY($1)
-      AND day >= ($4 AT TIME ZONE $6::text)::date
-      AND day <  ($5 AT TIME ZONE $6::text)::date
+    WHERE api_key_id = ANY($1)
+      AND day >= COALESCE((SELECT lo FROM segment), DATE '-infinity')
+      AND day <  COALESCE((SELECT hi FROM segment), DATE '-infinity')
 ),
 raw_head AS (
     SELECT ul.api_key_id,
@@ -388,10 +387,9 @@ raw_head AS (
            COUNT(*) AS duration_count,
            COUNT(ul.duration_ms) AS duration_non_null_count
     FROM usage_logs ul
-    WHERE $7::boolean
-      AND ul.api_key_id = ANY($1)
+    WHERE ul.api_key_id = ANY($1)
       AND ul.created_at >= $2
-      AND ul.created_at <  $4
+      AND ul.created_at <  COALESCE((SELECT lo FROM segment)::timestamp AT TIME ZONE $4::text, $2)
     GROUP BY ul.api_key_id
 ),
 raw_tail AS (
@@ -407,28 +405,8 @@ raw_tail AS (
            COUNT(*) AS duration_count,
            COUNT(ul.duration_ms) AS duration_non_null_count
     FROM usage_logs ul
-    WHERE $7::boolean
-      AND ul.api_key_id = ANY($1)
-      AND ul.created_at >= $5
-      AND ul.created_at <  $3
-    GROUP BY ul.api_key_id
-),
-raw_all AS (
-    SELECT ul.api_key_id,
-           COUNT(*) AS requests,
-           COALESCE(SUM(ul.input_tokens), 0) AS input_tokens,
-           COALESCE(SUM(ul.output_tokens), 0) AS output_tokens,
-           COALESCE(SUM(ul.cache_creation_tokens), 0) AS cache_creation_tokens,
-           COALESCE(SUM(ul.cache_read_tokens), 0) AS cache_read_tokens,
-           COALESCE(SUM(ul.total_cost), 0) AS total_cost,
-           COALESCE(SUM(ul.actual_cost), 0) AS actual_cost,
-           COALESCE(SUM(COALESCE(ul.duration_ms, 0)), 0) AS duration_sum,
-           COUNT(*) AS duration_count,
-           COUNT(ul.duration_ms) AS duration_non_null_count
-    FROM usage_logs ul
-    WHERE NOT $7::boolean
-      AND ul.api_key_id = ANY($1)
-      AND ul.created_at >= $2
+    WHERE ul.api_key_id = ANY($1)
+      AND ul.created_at >= COALESCE((SELECT hi FROM segment)::timestamp AT TIME ZONE $4::text, $2)
       AND ul.created_at <  $3
     GROUP BY ul.api_key_id
 )
@@ -440,7 +418,6 @@ FROM (
     SELECT * FROM rollup_part
     UNION ALL SELECT * FROM raw_head
     UNION ALL SELECT * FROM raw_tail
-    UNION ALL SELECT * FROM raw_all
 ) merged
 GROUP BY api_key_id
 `
@@ -459,13 +436,48 @@ GROUP BY api_key_id
 // AVG 返回 NULL，原查询用 COALESCE(...,0) 折成 0 —— 所以 count = 0 时答案是 0，
 // 不是「回答不了」。判定「回答不了」靠 duration_counts_computed。
 //
-// 参数：$1 api_key_id, $2 汇总表右开边界（本地日期的零点）, $3 now,
-// $4 可读左闭边界（本地日期的零点）, $5 时区名, $6 汇总表是否启用。
+// **水位与日桶必须在同一条语句里读**。usage_key_daily_state 与 usage_key_daily
+// 分属两条 SQL 时，两语句之间可能插进一次 BackfillAll 的「退水位 + 删桶 + 写第一
+// 块」，于是请求拿着旧的高水位去读正在重建的桶，累计从 8.75 掉到 7.5。一条语句
+// 在 READ COMMITTED 下就是一个快照，这个类别从根上消失，不依赖任何写者自觉。
 //
-// rollup 段是 [retained, closedBefore)：早于 retained 的日桶对应的 raw 已经被
-// 清理删掉，读了会让累计偏高；晚于 closedBefore 的日还没发布，必须由 raw 现算。
+// 参数：$1 api_key_id, $2 now（统计上界）, $3 时区名。
+//
+// 边界全部在 SQL 的 bounds CTE 里算，口径与原先 Go 侧逐字对应：
+//
+//	rollup_to = 可用时 LEAST(closed_before, 覆盖 end 的那一日次日)，否则 '-infinity'
+//	retained  = 可用时 retained_from 的本地日，否则 1970-01-01
+//
+// 水位超前（closed_before > 今天）对累计段无害，所以不判无效 —— 这与原实现一致：
+// 上界被 end_ceil_day 封顶，今天用整日桶回答，求和结果仍等于 raw（见
+// TestKeyUsageDailyRollupWatermarkAheadOfToday）。
+//
+// 不可用时 rollup_to 塌到 '-infinity'：rollup 段取空区间，raw_tail 的
+// `created_at >= '-infinity'` 自然覆盖全历史。所以不需要 raw_all 分支，也就不
+// 存在「$6::boolean 两套分支都留在计划里」导致的代价膨胀（本地 8.96M 行实测：
+// 保留布尔分叉时计划代价 2,109,739 触发 JIT，同一条语句 12 ms 变 630 ms）。
 const keyLifetimeTotalsSQL = `
-WITH rollup_part AS (
+WITH snapshot AS (
+    SELECT COUNT(*) = 1
+           AND COALESCE(BOOL_AND(enabled), FALSE)
+           AND COALESCE(MAX(timezone_name) = $3::text, FALSE)
+           AND COALESCE(MAX(closed_before) IS NOT NULL, FALSE) AS usable,
+           MAX(closed_before) AS closed_before,
+           COALESCE(MAX((retained_from AT TIME ZONE $3::text)::date), DATE '1970-01-01') AS retained_day
+    FROM usage_key_daily_state
+    WHERE id = 1
+),
+bounds AS (
+    SELECT CASE WHEN usable
+                THEN LEAST(closed_before,
+                           ($2 AT TIME ZONE $3::text)::date
+                           + CASE WHEN ($2 AT TIME ZONE $3::text)::time = TIME '00:00:00' THEN 0 ELSE 1 END)
+                ELSE DATE '-infinity' END AS rollup_to,
+           CASE WHEN usable THEN retained_day ELSE DATE '1970-01-01' END AS retained_day,
+           usable
+    FROM snapshot
+),
+rollup_part AS (
     SELECT SUM(requests) AS requests,
            SUM(input_tokens) AS input_tokens,
            SUM(output_tokens) AS output_tokens,
@@ -480,10 +492,9 @@ WITH rollup_part AS (
            -- 927 之前写入的日桶计数器从未写过：不能当成「全 NULL，答案是 0」。
            COALESCE(SUM(CASE WHEN duration_counts_computed THEN 0 ELSE 1 END), 0) AS uncomputed_days
     FROM usage_key_daily
-    WHERE $6::boolean
-      AND api_key_id = $1
-      AND day >= ($4 AT TIME ZONE $5::text)::date
-      AND day <  ($2 AT TIME ZONE $5::text)::date
+    WHERE api_key_id = $1
+      AND day >= LEAST((SELECT retained_day FROM bounds), (SELECT rollup_to FROM bounds))
+      AND day <  (SELECT rollup_to FROM bounds)
 ),
 raw_tail AS (
     SELECT COUNT(*) AS requests,
@@ -500,26 +511,8 @@ raw_tail AS (
            0::bigint AS uncomputed_days
     FROM usage_logs ul
     WHERE ul.api_key_id = $1
-      AND ul.created_at >= $2
-      AND ul.created_at <  $3
-),
-raw_all AS (
-    SELECT COUNT(*) AS requests,
-           COALESCE(SUM(ul.input_tokens), 0) AS input_tokens,
-           COALESCE(SUM(ul.output_tokens), 0) AS output_tokens,
-           COALESCE(SUM(ul.cache_creation_tokens), 0) AS cache_creation_tokens,
-           COALESCE(SUM(ul.cache_read_tokens), 0) AS cache_read_tokens,
-           COALESCE(SUM(ul.total_cost), 0) AS total_cost,
-           COALESCE(SUM(ul.actual_cost), 0) AS actual_cost,
-           COALESCE(SUM(COALESCE(ul.duration_ms, 0)), 0) AS duration_sum,
-           COUNT(*) AS duration_count,
-           COUNT(ul.duration_ms) AS duration_non_null_count,
-           NULL::text AS min_bucket_day,
-           0::bigint AS uncomputed_days
-    FROM usage_logs ul
-    WHERE NOT $6::boolean
-      AND ul.api_key_id = $1
-      AND ul.created_at < $3
+      AND ul.created_at >= ((SELECT rollup_to FROM bounds)::timestamp AT TIME ZONE $3::text)
+      AND ul.created_at <  $2
 )
 SELECT SUM(requests), SUM(input_tokens), SUM(output_tokens),
        SUM(cache_creation_tokens), SUM(cache_read_tokens),
@@ -527,12 +520,14 @@ SELECT SUM(requests), SUM(input_tokens), SUM(output_tokens),
        SUM(duration_sum), SUM(duration_count), SUM(duration_non_null_count),
        COALESCE(SUM(uncomputed_days), 0),
        MIN(min_bucket_day),
-       (SELECT (MIN(created_at) AT TIME ZONE $5::text)::date::text
+       (SELECT usable FROM bounds),
+       (SELECT rollup_to FROM bounds)::text,
+       (SELECT retained_day FROM bounds)::text,
+       (SELECT (MIN(created_at) AT TIME ZONE $3::text)::date::text
           FROM usage_logs WHERE api_key_id = $1)
 FROM (
     SELECT * FROM rollup_part
     UNION ALL SELECT * FROM raw_tail
-    UNION ALL SELECT * FROM raw_all
 ) merged
 `
 
@@ -552,6 +547,11 @@ FROM (
 // 注意「覆盖到最早一条」不能只靠 closed_before：closed_before 只说明「已发布到
 // 哪一天」，不说明「发布是从哪一天开始的」。所以这里显式比较**可读窗口内**汇总表
 // 的最早日与 usage_logs 的最早日。
+//
+// 水位（usage_key_daily_state）与日桶（usage_key_daily）在同一条 SQL 里读，
+// 由 SQL 返回 usable / rollup_to / retained_day 三个判定值。这样「读水位」与
+// 「按水位切区间读桶」永远是同一个 MVCC 快照：BackfillAll 在两语句之间退水位、
+// 删桶、写第一块时，在途请求不会读到「旧水位 + 新桶」的半成品。
 func (r *usageKeyDailyRollupRepository) LifetimeTotals(
 	ctx context.Context, apiKeyID int64, end, now time.Time,
 ) (service.UsageKeyDailyPoint, bool, error) {
@@ -560,52 +560,33 @@ func (r *usageKeyDailyRollupRepository) LifetimeTotals(
 		return out, false, nil
 	}
 	timezoneName := service.GroupUsageTimezoneName()
-	// state 本身不可信时（enabled=false / 时区口径不符 / state 行缺失）一律回落。
-	// 这条检查是回滚承诺的落点：运维把 enabled 置 false 就该立刻退回原查询。
-	state, err := r.readState(ctx, timezoneName, service.GroupUsageDate(service.GroupUsageTodayStart(now)))
-	if err != nil {
-		return out, false, fmt.Errorf("检查 key 日汇总可用性: %w", err)
-	}
-	if !state.valid {
-		return out, false, nil
-	}
 
-	// 汇总表只能按整日提供数据，所以它的右开边界必须是「日界」而不是任意时刻。
-	//
-	// 若直接把边界压到 end，end 落在当天正午时会出现空洞：`day < 当天` 把今天
-	// 整个桶排除，而 raw tail 区间 [当天正午, end) 是空的 —— 今天的数据凭空消失。
-	// 反例是回填把水位推到明天、而 end=今天正午的库（水位超前对累计段无害，
-	// 因为今天的桶此时确实已被算全）。
-	//
-	// 所以上界取 min(水位日期, 覆盖 end 的那一日的次日零点)：
-	//   - 稳态（水位=今天、end=现在）：上界=今天零点，今天由 raw 现算；
-	//   - 水位超前（水位=明天）：上界=今天次日零点，今天用整日桶回答。
-	rollupEndDate := state.closedBefore
-	if endCeil := ceilToLocalDay(end); service.GroupUsageDate(endCeil) < rollupEndDate {
-		rollupEndDate = service.GroupUsageDate(endCeil)
-	}
-	rollupEnd, err := service.ParseGroupUsageDate(rollupEndDate)
-	if err != nil {
-		return out, false, fmt.Errorf("解析汇总表右开边界 %q: %w", rollupEndDate, err)
-	}
-	retainedFrom := state.retainedFromStart()
-	if retainedFrom.After(rollupEnd) {
-		retainedFrom = rollupEnd
-	}
-
-	var minBucketDay, minLogDay sql.NullString
+	// 不可信时（enabled=false / 时区口径不符 / state 行缺失）一律回落。这条
+	// 检查是回滚承诺的落点：运维把 enabled 置 false 就该立刻退回原查询。
+	// usable 由同一条语句里的 snapshot CTE 给出，与日桶同快照。
+	var minBucketDay, minLogDay, rollupToText, retainedDayText sql.NullString
+	var usable bool
 	var uncomputedDays int64
 	if err := scanSingleRow(ctx, r.sql, keyLifetimeTotalsSQL,
-		[]any{apiKeyID, rollupEnd, end, retainedFrom, timezoneName, state.valid},
+		[]any{apiKeyID, end, timezoneName},
 		&out.Requests, &out.InputTokens, &out.OutputTokens,
 		&out.CacheCreationTokens, &out.CacheReadTokens,
 		&out.TotalCost, &out.ActualCost,
 		&out.DurationSum, &out.DurationCount, &out.DurationNonNullCount,
-		&uncomputedDays, &minBucketDay, &minLogDay,
+		&uncomputedDays, &minBucketDay,
+		&usable, &rollupToText, &retainedDayText,
+		&minLogDay,
 	); err != nil {
 		return out, false, fmt.Errorf("读取 key 累计汇总: %w", err)
 	}
 	out.APIKeyID = apiKeyID
+	if !usable {
+		return out, false, nil
+	}
+
+	// rollup_to 是我们的右开边界：关闭日界之后的行由 raw 现算，两边不重叠。
+	rollupEndDate := rollupToText.String
+	retainedDate := retainedDayText.String
 
 	if !minLogDay.Valid {
 		// 该 key 在 usage_logs 里一条记录都没有。
@@ -621,7 +602,7 @@ func (r *usageKeyDailyRollupRepository) LifetimeTotals(
 		out = service.UsageKeyDailyPoint{APIKeyID: apiKeyID}
 		return out, true, nil
 	}
-	if minLogDay.String < state.retainedDate {
+	if minLogDay.String < retainedDate {
 		// raw 里还有早于可读下界的行：rollup 段与 raw 段都不覆盖它们，累计会偏小。
 		return out, false, nil
 	}

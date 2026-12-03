@@ -53,33 +53,6 @@ type keyModelDailyRollupState struct {
 	timezoneName   string
 }
 
-// closedBeforeStart 返回 closedBefore 那一天的本地零点（UTC 时刻）。
-func (s keyModelDailyRollupState) closedBeforeStart() time.Time {
-	at, err := service.ParseGroupUsageDate(s.closedBefore)
-	if err != nil {
-		return time.Time{}
-	}
-	return at.UTC()
-}
-
-// backfilledFromStart 返回已发布区间的左闭边界（UTC 时刻）。
-func (s keyModelDailyRollupState) backfilledFromStart() time.Time {
-	at, err := service.ParseGroupUsageDate(s.backfilledFrom)
-	if err != nil {
-		return time.Time{}
-	}
-	return at.UTC()
-}
-
-// retainedFromStart 返回可读下界（UTC 时刻）。
-func (s keyModelDailyRollupState) retainedFromStart() time.Time {
-	at, err := service.ParseGroupUsageDate(s.retainedDate)
-	if err != nil {
-		return time.Time{}
-	}
-	return at.UTC()
-}
-
 // readState 读水位。与 usage_key_daily 的 readState 同一套「宁可无效也不混读」
 // 的判定：时区不一致、水位在未来、未启用，一律返回无效。
 func (r *usageKeyModelDailyRollupRepository) readState(ctx context.Context, timezoneName, todayDate string) (keyModelDailyRollupState, error) {
@@ -478,8 +451,61 @@ func (r *usageKeyModelDailyRollupRepository) RollupUsable(ctx context.Context) (
 // 贡献为 NULL 被丢弃；分列求和会把这种行当成 0 继续计入其余列，两者不等。
 //
 // 窗口整日对齐且汇总表全覆盖时，head/tail 结果集为空，rollup 独答。
+// keyModelPointsSQL 把「已发布日」「未发布的两侧」按 model 拼起来。
+//
+// 参数：$1 api_key_id, $2 窗口起点, $3 窗口终点, $4 时区名, $5 今天（本地日期文本）。
+//
+// **水位与日桶必须在同一条语句里读。** 分两条 SQL 时，两语句之间可能插进一次
+// BackfillAll 的「退水位 + 删桶 + 写第一块」，在途请求就会拿着旧的高水位去读
+// 正在重建的桶（复审反例：model_stats 的 yesterday 整项消失 / 少报费用）。
+// 一条语句在 READ COMMITTED 下就是一个快照，这个类别从根上消失。
+//
+// 边界在 segment CTE 里算，与原先 Go 侧逐字对应：
+//
+//	lo = GREATEST(ceil(start), backfilled_from, retained_from)
+//	hi = LEAST(floor(end), closed_before)
+//	lo < hi 才启用 rollup 段，否则整窗走 raw
+//
+// 不可用时 lo/hi 都是 NULL，COALESCE 让 raw_head 取空区间、raw_tail 覆盖整窗，
+// 等价于原来的 raw_all 分支 —— 因此不需要 $6::boolean 开关。布尔分叉会把两套
+// 分支都留在计划里：本地实测 DailyPoints 同形状的计划代价从 5,066 涨到 45,367，
+// 跨过 jit_above_cost 后 10 ms 级查询变成 600 ms 级（见 keyLifetimeTotalsSQL 注释）。
+//
+// ORDER BY 与 getModelStatsWithFiltersBySource 一致：total_tokens DESC, model ASC
+// （原查询没有次级键，并列时顺序不稳；两侧都补 model ASC 才能逐行对齐）。
 const keyModelPointsSQL = `
-WITH rollup_part AS (
+WITH snapshot AS (
+    SELECT COUNT(*) = 1
+           AND COALESCE(BOOL_AND(enabled), FALSE)
+           AND COALESCE(MAX(timezone_name) = $4::text, FALSE)
+           AND COALESCE(MAX(closed_before) IS NOT NULL, FALSE)
+           AND COALESCE(MAX(closed_before) <= $5::date, FALSE) AS usable,
+           MAX(closed_before) AS closed_before,
+           MAX(backfilled_from) AS backfilled_from,
+           COALESCE(MAX((retained_from AT TIME ZONE $4::text)::date), DATE '1970-01-01') AS retained_day
+    FROM usage_key_model_daily_state
+    WHERE id = 1
+),
+bounds AS (
+    SELECT usable, retained_day,
+           ($2 AT TIME ZONE $4::text)::date
+             + CASE WHEN ($2 AT TIME ZONE $4::text)::time = TIME '00:00:00' THEN 0 ELSE 1 END AS start_ceil_day,
+           ($3 AT TIME ZONE $4::text)::date AS end_floor_day,
+           backfilled_from,
+           closed_before
+    FROM snapshot
+),
+segment AS (
+    SELECT CASE WHEN hi IS NOT NULL AND lo < hi THEN lo END AS lo,
+           CASE WHEN hi IS NOT NULL AND lo < hi THEN hi END AS hi
+    FROM (SELECT closed_before,
+                 CASE WHEN usable THEN
+                     LEAST(end_floor_day, closed_before)
+                 END AS hi,
+                 GREATEST(start_ceil_day, backfilled_from, retained_day) AS lo
+          FROM bounds) b
+),
+rollup_part AS (
     SELECT d.model,
            SUM(d.requests) AS requests,
            SUM(d.input_tokens) AS input_tokens,
@@ -491,10 +517,9 @@ WITH rollup_part AS (
            SUM(d.actual_cost) AS actual_cost,
            SUM(d.account_cost) AS account_cost
     FROM usage_key_model_daily d
-    WHERE $6::boolean
-      AND d.api_key_id = $1
-      AND d.day >= ($4 AT TIME ZONE $7::text)::date
-      AND d.day <  ($5 AT TIME ZONE $7::text)::date
+    WHERE d.api_key_id = $1
+      AND d.day >= COALESCE((SELECT lo FROM segment), DATE '-infinity')
+      AND d.day <  COALESCE((SELECT hi FROM segment), DATE '-infinity')
     GROUP BY d.model
 ),
 raw_head AS (
@@ -509,10 +534,9 @@ raw_head AS (
            COALESCE(SUM(ul.actual_cost), 0) AS actual_cost,
            COALESCE(SUM(COALESCE(ul.account_stats_cost, ul.total_cost) * COALESCE(ul.account_rate_multiplier, 1)), 0) AS account_cost
     FROM usage_logs ul
-    WHERE $6::boolean
-      AND ul.api_key_id = $1
+    WHERE ul.api_key_id = $1
       AND ul.created_at >= $2
-      AND ul.created_at <  $4
+      AND ul.created_at <  COALESCE((SELECT lo FROM segment)::timestamp AT TIME ZONE $4::text, $2)
     GROUP BY 1
 ),
 raw_tail AS (
@@ -527,27 +551,8 @@ raw_tail AS (
            COALESCE(SUM(ul.actual_cost), 0) AS actual_cost,
            COALESCE(SUM(COALESCE(ul.account_stats_cost, ul.total_cost) * COALESCE(ul.account_rate_multiplier, 1)), 0) AS account_cost
     FROM usage_logs ul
-    WHERE $6::boolean
-      AND ul.api_key_id = $1
-      AND ul.created_at >= $5
-      AND ul.created_at <  $3
-    GROUP BY 1
-),
-raw_all AS (
-    SELECT COALESCE(NULLIF(TRIM(ul.requested_model), ''), ul.model) AS model,
-           COUNT(*) AS requests,
-           COALESCE(SUM(ul.input_tokens), 0) AS input_tokens,
-           COALESCE(SUM(ul.output_tokens), 0) AS output_tokens,
-           COALESCE(SUM(ul.cache_creation_tokens), 0) AS cache_creation_tokens,
-           COALESCE(SUM(ul.cache_read_tokens), 0) AS cache_read_tokens,
-           COALESCE(SUM(ul.input_tokens + ul.output_tokens + ul.cache_creation_tokens + ul.cache_read_tokens), 0) AS total_tokens,
-           COALESCE(SUM(ul.total_cost), 0) AS total_cost,
-           COALESCE(SUM(ul.actual_cost), 0) AS actual_cost,
-           COALESCE(SUM(COALESCE(ul.account_stats_cost, ul.total_cost) * COALESCE(ul.account_rate_multiplier, 1)), 0) AS account_cost
-    FROM usage_logs ul
-    WHERE NOT $6::boolean
-      AND ul.api_key_id = $1
-      AND ul.created_at >= $2
+    WHERE ul.api_key_id = $1
+      AND ul.created_at >= COALESCE((SELECT hi FROM segment)::timestamp AT TIME ZONE $4::text, $2)
       AND ul.created_at <  $3
     GROUP BY 1
 )
@@ -558,7 +563,6 @@ FROM (
     SELECT * FROM rollup_part
     UNION ALL SELECT * FROM raw_head
     UNION ALL SELECT * FROM raw_tail
-    UNION ALL SELECT * FROM raw_all
 ) merged
 GROUP BY model
 ORDER BY SUM(total_tokens) DESC, model ASC
@@ -580,33 +584,12 @@ func (r *usageKeyModelDailyRollupRepository) ModelPoints(
 		return nil, nil
 	}
 	timezoneName := service.GroupUsageTimezoneName()
-
-	state, err := r.readState(ctx, timezoneName, service.GroupUsageDate(service.GroupUsageTodayStart(now)))
-	if err != nil {
-		return nil, err
-	}
-
-	rollupStart := ceilToLocalDay(start)
-	rollupEnd := floorToLocalDay(end)
-
-	if state.valid {
-		// 汇总表覆盖不到的历史必须走 raw：把起点推后到 backfilled_from。
-		if from := state.backfilledFromStart(); from.After(rollupStart) {
-			rollupStart = from
-		}
-		// 早于可读下界的日桶对应的 raw 已被清理，读了会让合计偏高。
-		if floor := state.retainedFromStart(); floor.After(rollupStart) {
-			rollupStart = floor
-		}
-		// closed_before 之后还没有日桶（今天，以及被失效退回的日）。
-		if closed := state.closedBeforeStart(); closed.Before(rollupEnd) {
-			rollupEnd = closed
-		}
-	}
-	rollupUsed := state.valid && rollupStart.Before(rollupEnd)
+	// 水位与日桶由同一条语句读取（见 keyModelPointsSQL 的说明）；$5 是「今天」，
+	// 只用于「水位超前」的无效判定，与原来 readState 的 todayDate 判据一致。
+	todayDate := service.GroupUsageDate(service.GroupUsageTodayStart(now))
 
 	rows, err := r.sql.QueryContext(ctx, keyModelPointsSQL,
-		apiKeyID, start, end, rollupStart, rollupEnd, rollupUsed, timezoneName)
+		apiKeyID, start, end, timezoneName, todayDate)
 	if err != nil {
 		return nil, fmt.Errorf("读取键 model 日汇总: %w", err)
 	}
@@ -630,35 +613,6 @@ func (r *usageKeyModelDailyRollupRepository) ModelPoints(
 		return nil, err
 	}
 	return points, nil
-}
-
-// ceilToLocalDay 把 t 向上取整到本地自然日界：t 恰在日界时原样返回，
-// 否则返回下一个本地日界。
-//
-// 不直接用 time.Date(t.In(loc).Date(), ..., loc)：loc 是 service 包私有的时区
-// 对象，而且夏令时在零点跳变的日期上，构造出来的 00:00 可能不是真实的日起点。
-// 走 service 的日文本 + ParseGroupUsageDate 才与汇总表写入侧的日桶口径一致。
-func ceilToLocalDay(t time.Time) time.Time {
-	start := floorToLocalDay(t)
-	if start.Equal(t) {
-		return start
-	}
-	// start 是本地零点，加 36 小时必然落在下一个本地日的白天（夏令时偏移
-	// 最多 ±2 小时），再取那天零点即为下一个日界。
-	next, err := service.ParseGroupUsageDate(service.GroupUsageDate(start.Add(36 * time.Hour)))
-	if err != nil {
-		return t
-	}
-	return next
-}
-
-// floorToLocalDay 把 t 向下取整到本地自然日界。
-func floorToLocalDay(t time.Time) time.Time {
-	start, err := service.ParseGroupUsageDate(service.GroupUsageDate(t))
-	if err != nil {
-		return t
-	}
-	return start
 }
 
 var _ service.UsageKeyModelDailyRollupRepository = (*usageKeyModelDailyRollupRepository)(nil)
