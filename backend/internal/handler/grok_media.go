@@ -17,6 +17,22 @@ import (
 	"go.uber.org/zap"
 )
 
+const (
+	// videoLookupUnavailableRetryAfterSeconds is how long a polling client should
+	// wait before re-reading a task the gateway cannot serve for the moment.
+	// Video lookups are idempotent reads, so retrying is always the right advice.
+	videoLookupUnavailableRetryAfterSeconds = 5
+	// videoLookupAccountUnavailableMessage must never say "not found": the task
+	// exists and was already accepted (and billed), only its bound account is
+	// temporarily unusable. Telling the client "not found" makes it abandon a
+	// task it already paid for.
+	videoLookupAccountUnavailableMessage = "Video task exists but its bound account is temporarily unavailable; please retry later"
+	// videoLookupRouteGroupUnresolvedMessage keeps the failure visible without
+	// claiming the task is missing: a route-group/cache read failure is either
+	// transient or a configuration error, never evidence the task does not exist.
+	videoLookupRouteGroupUnresolvedMessage = "Video task exists but its route group could not be resolved; please retry later"
+)
+
 // GrokImages handles xAI image generation/editing through Grok groups.
 func (h *OpenAIGatewayHandler) GrokImages(c *gin.Context) {
 	endpoint := service.GrokMediaEndpointImagesGenerations
@@ -84,6 +100,19 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		zap.Any("group_id", apiKey.GroupID),
 		zap.String("endpoint", string(endpoint)),
 	)
+	// lookupLog is reqLog without the primary-group binding. The two "task
+	// exists but cannot be served right now" events below must each serialize
+	// exactly one numeric group_id, and that value has to be the group the
+	// event is actually about — the candidate route that failed to resolve, or
+	// the group used to select the account. Repeating the request-level group
+	// under the same key makes collectors attribute the event to either group.
+	lookupLog := requestLogger(
+		c,
+		"handler.openai_gateway.grok_media",
+		zap.Int64("user_id", subject.UserID),
+		zap.Int64("api_key_id", apiKey.ID),
+		zap.String("endpoint", string(endpoint)),
+	)
 	if !h.ensureResponsesDependencies(c, reqLog) {
 		return
 	}
@@ -127,6 +156,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 	}
 
 	reqLog = reqLog.With(zap.String("model", requestModel))
+	lookupLog = lookupLog.With(zap.String("model", requestModel))
 	setOpsRequestContext(c, requestModel, false)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeSync))
 
@@ -241,7 +271,22 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				}
 				routed, routeErr := h.gatewayService.ResolveAPIKeyRouteGroup(c.Request.Context(), apiKey, gid)
 				if routeErr != nil {
-					h.errorResponse(c, http.StatusNotFound, "not_found_error", "Video request not found")
+					// The durable job exists (it was loaded just above for this
+					// exact owner tuple), so the task is not missing: the key's
+					// route group could not be resolved. That is a cache/DB read
+					// failure or a configuration drift, both retryable — never a
+					// 404, which would make the client abandon a billed task.
+					lookupLog.Warn("grok_media.video_lookup_route_group_unresolved",
+						zap.Int64("key_id", apiKey.ID),
+						// Never a second group_id: the request-level primary
+						// is carried under its own name, and group_id stays
+						// the candidate route the durable job was found under.
+						zap.Int64("group_id", gid),
+						zap.Int64("primary_group_id", derefGroupID(apiKey.GroupID)),
+						zap.Error(routeErr),
+					)
+					c.Header("Retry-After", strconv.Itoa(videoLookupUnavailableRetryAfterSeconds))
+					h.errorResponse(c, http.StatusServiceUnavailable, "service_unavailable", videoLookupRouteGroupUnresolvedMessage)
 					return
 				}
 				apiKey = routed
@@ -362,7 +407,22 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				return
 			}
 			if boundLookupAccountID > 0 && errors.Is(err, service.ErrNoAvailableAccounts) {
-				h.errorResponse(c, http.StatusNotFound, "not_found_error", "Video request not found")
+				// The task binding exists, but sticky selection (PreserveStickyBinding:
+				// true, DisableStickyEscape: true) refused the bound account this
+				// instant — rate limited, paused, unschedulable, at concurrency, or
+				// under a scheduling threshold. The task is done and already billed.
+				// This branch used to answer 404 with no log at all: clients stopped
+				// polling a finished task and nothing in the logs explained why.
+				lookupLog.Warn("grok_media.video_lookup_no_available_account",
+					zap.Int64("bound_account_id", boundLookupAccountID),
+					// apiKey.GroupID is the group the selection was made in:
+					// after a durable route hit it is that route, not the
+					// inbound primary. exactly one group_id per record.
+					zap.Int64("group_id", derefGroupID(apiKey.GroupID)),
+					zap.Error(err),
+				)
+				c.Header("Retry-After", strconv.Itoa(videoLookupUnavailableRetryAfterSeconds))
+				h.errorResponse(c, http.StatusServiceUnavailable, "service_unavailable", videoLookupAccountUnavailableMessage)
 				return
 			}
 			reqLog.Warn("grok_media.account_select_failed",
@@ -411,7 +471,11 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				zap.Int64("bound_account_id", boundLookupAccountID),
 				zap.Int64("selected_account_id", selection.Account.ID),
 			)
-			h.errorResponse(c, http.StatusNotFound, "not_found_error", "Video request not found")
+			// The task exists; scheduling produced a different account than the
+			// one owning it. Polling must be retried (or wait for the binding to
+			// become schedulable again), not abandoned as a missing task.
+			c.Header("Retry-After", strconv.Itoa(videoLookupUnavailableRetryAfterSeconds))
+			h.errorResponse(c, http.StatusServiceUnavailable, "service_unavailable", videoLookupAccountUnavailableMessage)
 			return
 		}
 
