@@ -104,6 +104,18 @@ func parseCrossZoneDBID(raw string) (crossZoneDBID, error) {
 	return crossZoneDBID{database: parts[0], addr: parts[1], port: parts[2]}, nil
 }
 
+// compareCrossZoneDBIdentity 是库标识的比较逻辑，抽成纯函数便于直接测「同名库、不同实例」。
+//
+// 三个分量缺一不可：只比 database 会漏掉「两个实例上各有一个 sub2api_test」，
+// 那正是多人同时跑集成测试时最容易撞的形态。
+func compareCrossZoneDBIdentity(parent, child crossZoneDBID) error {
+	if parent == child {
+		return nil
+	}
+	return fmt.Errorf("写入子进程连的不是父进程的库，跨时区发布对它不可见："+
+		"parent(%s) child(%s)", parent, child)
+}
+
 // sameDatabase 判定子进程与父进程连的是不是同一个库。
 //
 // 这是「回归真的在跨时区发布上跑」的唯一凭据：两边不同库时，子进程的发布对父进程
@@ -113,11 +125,7 @@ func sameDatabase(ctx context.Context, child crossZoneDBID) error {
 	if err != nil {
 		return fmt.Errorf("读取父进程库标识: %w", err)
 	}
-	if parent != child {
-		return fmt.Errorf("写入子进程连的不是父进程的库，跨时区发布对它不可见："+
-			"parent(%s) child(%s)", parent, child)
-	}
-	return nil
+	return compareCrossZoneDBIdentity(parent, child)
 }
 
 // TestUsageCrossZoneWriter 是子进程入口：以 Asia/Shanghai 重建并发布两张汇总表。
@@ -653,6 +661,33 @@ func TestUsageRollupThreeWayTimezoneEqualityReadsBuckets(t *testing.T) {
 	days, _ := fetchUsageDays(t, fx.server.URL+"/v1/usage?days=7")
 	require.Equal(t, float64(71), days[yesterdayDay],
 		"三者时区相同时必须读到桶（71），读不到说明快路径被静默关闭")
+}
+
+// TestCrossZoneDBIdentityComparison 直接测库标识比较的三个分量。
+//
+// 这是「自证断言真的会失败」的纯函数级覆盖：TestUsageCrossZoneWriterRejectsForeignDatabase
+// 只覆盖「换库名」一种形态，而多人同时跑集成测试时最容易撞的是「两个实例上各有一个
+// sub2api_test」—— 只比 database 会放过它。
+func TestCrossZoneDBIdentityComparison(t *testing.T) {
+	base := crossZoneDBID{database: "sub2api_test", addr: "172.17.0.20/32", port: "5432"}
+
+	require.NoError(t, compareCrossZoneDBIdentity(base, base), "三项全等必须通过")
+
+	cases := []struct {
+		name  string
+		child crossZoneDBID
+		want  string
+	}{
+		{"换库名", crossZoneDBID{database: "other", addr: base.addr, port: base.port}, "other"},
+		{"同名库不同实例", crossZoneDBID{database: base.database, addr: "172.17.0.99/32", port: base.port}, "172.17.0.99"},
+		{"同名库同实例不同端口", crossZoneDBID{database: base.database, addr: base.addr, port: "5433"}, "5433"},
+	}
+	for _, c := range cases {
+		err := compareCrossZoneDBIdentity(base, c.child)
+		require.Error(t, err, "%s：必须报错", c.name)
+		require.Contains(t, err.Error(), base.database, "%s：错误里要有父库名", c.name)
+		require.Contains(t, err.Error(), c.want, "%s：错误里要能看出差异在哪", c.name)
+	}
 }
 
 // mustDBIdentity 读取父进程的库标识，供日志留证。
