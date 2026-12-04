@@ -315,6 +315,17 @@ func crossZoneRealForeignDatabaseControl(t *testing.T, ctx context.Context, pare
 		"子进程的库名必须与父进程不同，否则这个反向控制什么也没测到")
 	t.Logf("反向控制使用本用例新建的唯一库：%s（父进程 %s）", child, parent)
 
+	// 子进程跑的是正式 BackfillAll，它在**那个**库里发布并把 timezone_name 写成
+	// Asia/Shanghai。回读这一条，反向控制就从「连上了另一个库」变成「真的写进了
+	// 另一个库」—— 父进程那边仍是 UTC，两边的差异是可见的后果，不是推断。
+	foreignState := crossZoneStateTimezone(t, ctx, foreignDSN, "usage_key_daily_state")
+	require.Equal(t, "Asia/Shanghai", foreignState,
+		"子进程的发布必须落在它自己那个库（%s）里", foreignName)
+	require.Equal(t, "UTC", stateTimezone(t, "usage_key_daily_state"),
+		"父进程的 state 不能被另一个库里的发布改到")
+	t.Logf("发布落点自证：子进程库 %s 的 state.timezone_name=%s，父进程仍为 UTC",
+		foreignName, foreignState)
+
 	err = sameDatabase(ctx, child)
 	require.Error(t, err, "两库不同时 sameDatabase 必须报错，否则自证形同虚设")
 	require.Contains(t, err.Error(), parent.database, "错误里必须出现父进程的库名")
@@ -353,6 +364,18 @@ func crossZoneSyntheticForeignIdentityControl(t *testing.T, ctx context.Context,
 	require.Contains(t, err.Error(), foreign.database, "错误里必须出现合成的异库名")
 	t.Logf("反向控制=合成 identity（调用方未提供第二库）：parent=%s synthetic=%s；sameDatabase 拒绝：%v",
 		parent, foreign, err)
+}
+
+// crossZoneStateTimezone 用一条独立连接读另一个库里的 state 表，作为发布落点的证据。
+func crossZoneStateTimezone(t *testing.T, ctx context.Context, dsn, table string) string {
+	t.Helper()
+	db, err := openSQLWithRetry(ctx, dsn, 10*time.Second)
+	require.NoError(t, err, "连到目标库读 state：%s", scrubDSN(dsn))
+	defer func() { _ = db.Close() }()
+	var zone string
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT timezone_name FROM `+table+` WHERE id = 1`).Scan(&zone))
+	return zone
 }
 
 // crossZoneCreateForeignDatabase 在自有实例上建一个唯一名的库，返回库名。
