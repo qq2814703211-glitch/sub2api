@@ -1307,7 +1307,7 @@ func TestOpenAIGatewayService_APIKeyPassthrough_RebuildsUpstreamErrors(t *testin
 			retryAfter:     "17",
 			wantStatus:     http.StatusBadGateway,
 			wantMessage:    "Upstream access denied",
-			wantRetryAfter: "17",
+			wantRetryAfter: "",
 		},
 		{
 			name:         "upstream unauthorized is reported as gateway failure",
@@ -1435,27 +1435,37 @@ func TestOpenAIGatewayService_APIKeyPassthrough_RebuildsUpstreamErrors(t *testin
 func TestWriteOpenAIPassthroughErrorHeaders_StrictRetryAfter(t *testing.T) {
 	now := time.Now().UTC()
 	tests := []struct {
-		name string
-		raw  string
-		want bool
+		name           string
+		upstreamStatus int
+		raw            string
+		want           string
 	}{
-		{name: "positive delay seconds", raw: "17", want: true},
-		{name: "fractional delay", raw: "1.5"},
-		{name: "scientific notation", raw: "1e3"},
-		{name: "explicit plus sign", raw: "+17"},
-		{name: "zero", raw: "0"},
-		{name: "negative delay", raw: "-1"},
-		{name: "uint64 overflow", raw: "18446744073709551616"},
-		{name: "future http date", raw: now.Add(time.Hour).Format(http.TimeFormat), want: true},
-		{name: "past http date", raw: now.Add(-time.Hour).Format(http.TimeFormat)},
+		{name: "429 positive delay seconds", upstreamStatus: http.StatusTooManyRequests, raw: "17", want: "17"},
+		{name: "429 fractional delay", upstreamStatus: http.StatusTooManyRequests, raw: "1.5"},
+		{name: "429 scientific notation", upstreamStatus: http.StatusTooManyRequests, raw: "1e3"},
+		{name: "429 explicit plus sign", upstreamStatus: http.StatusTooManyRequests, raw: "+17"},
+		{name: "429 zero", upstreamStatus: http.StatusTooManyRequests, raw: "0"},
+		{name: "429 negative delay", upstreamStatus: http.StatusTooManyRequests, raw: "-1"},
+		{name: "429 uint64 overflow", upstreamStatus: http.StatusTooManyRequests, raw: "18446744073709551616"},
+		{name: "429 one second over seven days", upstreamStatus: http.StatusTooManyRequests, raw: "604801"},
+		{name: "429 seven days exactly is capped", upstreamStatus: http.StatusTooManyRequests, raw: "604800", want: "300"},
+		{name: "429 future http date", upstreamStatus: http.StatusTooManyRequests, raw: now.Add(time.Hour).Format(http.TimeFormat), want: "300"},
+		{name: "429 http date over seven days", upstreamStatus: http.StatusTooManyRequests, raw: now.Add(8 * 24 * time.Hour).Format(http.TimeFormat)},
+		{name: "429 past http date", upstreamStatus: http.StatusTooManyRequests, raw: now.Add(-time.Hour).Format(http.TimeFormat)},
+		{name: "429 garbage", upstreamStatus: http.StatusTooManyRequests, raw: "not-a-date"},
+		// 非 429 上游状态一律不写，即使上游给了合法的 Retry-After。
+		{name: "403 mapped to 502", upstreamStatus: http.StatusForbidden, raw: "17"},
+		{name: "501 not implemented", upstreamStatus: http.StatusNotImplemented, raw: "17"},
+		{name: "530 origin dns error", upstreamStatus: 530, raw: "17"},
+		{name: "529 overloaded", upstreamStatus: 529, raw: "17"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			dst := http.Header{"Retry-After": []string{"stale"}}
-			writeOpenAIPassthroughErrorHeaders(dst, http.Header{"Retry-After": []string{tt.raw}})
-			if tt.want {
-				require.Equal(t, tt.raw, dst.Get("Retry-After"))
+			writeOpenAIPassthroughErrorHeaders(dst, tt.upstreamStatus, http.Header{"Retry-After": []string{tt.raw}}, nil)
+			if tt.want != "" {
+				require.Equal(t, tt.want, dst.Get("Retry-After"))
 			} else {
 				require.Empty(t, dst.Get("Retry-After"))
 			}

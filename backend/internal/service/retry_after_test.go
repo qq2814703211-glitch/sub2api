@@ -33,19 +33,62 @@ func TestUpstreamRateLimitRetryAfterSeconds_HeaderMillisecondsRoundsUp(t *testin
 }
 
 func TestUpstreamRateLimitRetryAfterSeconds_BodyMilliseconds(t *testing.T) {
+	// 裁决 A 只认上游响应头；body 里的 retry-after-ms 不是响应头，不写下游头。
 	body := []byte(`{"error":{"headers":{"retry-after-ms":"1500"}}}`)
 
 	seconds, ok := UpstreamRateLimitRetryAfterSeconds(http.StatusTooManyRequests, nil, body, 300)
-	require.True(t, ok)
-	require.Equal(t, 2, seconds)
+	require.False(t, ok, "body retry-after-ms hints are not upstream response headers")
+	require.Zero(t, seconds)
 }
 
 func TestUpstreamRateLimitRetryAfterSeconds_BodySeconds(t *testing.T) {
+	// 同上：缺头时即使 body 带 retry-after 也不写。
 	body := []byte(`{"response":{"error":{"headers":{"retry-after":"12"}}}}`)
 
 	seconds, ok := UpstreamRateLimitRetryAfterSeconds(http.StatusTooManyRequests, nil, body, 300)
-	require.True(t, ok)
-	require.Equal(t, 12, seconds)
+	require.False(t, ok, "body retry-after hints are not upstream response headers")
+	require.Zero(t, seconds)
+}
+
+func TestUpstreamRateLimitRetryAfterSeconds_HeaderMillisecondsBeyondSevenDays(t *testing.T) {
+	seconds, ok := UpstreamRateLimitRetryAfterSeconds(
+		http.StatusTooManyRequests,
+		http.Header{"Retry-After-Ms": []string{"604800001"}},
+		nil,
+		300,
+	)
+	require.False(t, ok, "hints beyond seven days are rejected, not clamped")
+	require.Zero(t, seconds)
+}
+
+func TestUpstreamRateLimitRetryAfterSeconds_RejectsFractionalDeltaSeconds(t *testing.T) {
+	seconds, ok := UpstreamRateLimitRetryAfterSeconds(
+		http.StatusTooManyRequests,
+		http.Header{"Retry-After": []string{"1.2"}},
+		nil,
+		300,
+	)
+	require.False(t, ok, "RFC delta-seconds must be an integer; fractional values are illegal")
+	require.Zero(t, seconds)
+}
+
+func TestUpstreamRateLimitRetryAfterSeconds_RejectsHintsBeyondSevenDays(t *testing.T) {
+	header := http.Header{"Retry-After": []string{time.Now().Add(8 * 24 * time.Hour).UTC().Format(http.TimeFormat)}}
+
+	seconds, ok := UpstreamRateLimitRetryAfterSeconds(http.StatusTooManyRequests, header, nil, 300)
+	require.False(t, ok, "http dates beyond seven days are rejected, not clamped")
+	require.Zero(t, seconds)
+}
+
+func TestUpstreamRateLimitRetryAfterSeconds_SevenDaysExactlyIsCapped(t *testing.T) {
+	seconds, ok := UpstreamRateLimitRetryAfterSeconds(
+		http.StatusTooManyRequests,
+		http.Header{"Retry-After": []string{"604800"}},
+		nil,
+		300,
+	)
+	require.True(t, ok, "seven days exactly is still a legal hint")
+	require.Equal(t, 300, seconds, "the downstream cap still applies")
 }
 
 func TestUpstreamRateLimitRetryAfterSeconds_CapsAtConfiguredMaximum(t *testing.T) {
