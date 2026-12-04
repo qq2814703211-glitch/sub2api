@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/http"
 	"strings"
 	"syscall"
 
@@ -111,7 +110,7 @@ func openAIUpstreamRequestMayHaveReachedUpstreamViaPlugin(err error) bool {
 //     content the client already consumed.
 func openAIUpstreamResetRetryAllowed(
 	c *gin.Context,
-	req *http.Request,
+	bodyReplayable bool,
 	clientCtx context.Context,
 	outputSizeBefore int,
 	connectionReset bool,
@@ -119,9 +118,12 @@ func openAIUpstreamResetRetryAllowed(
 	if !connectionReset {
 		return false
 	}
-	if c == nil || c.Writer == nil || req == nil || req.GetBody == nil {
-		// Without GetBody the consumed request body cannot be replayed; replaying
-		// would send an empty/partial payload and bill a second broken attempt.
+	if c == nil || c.Writer == nil || !bodyReplayable {
+		// Without a replayable body the consumed request cannot be recreated;
+		// replaying would send an empty/partial payload and bill a second
+		// broken attempt. The flag is sampled by the caller before it releases
+		// the request's replay source, because the release drops GetBody the
+		// moment the transport is done with it.
 		return false
 	}
 	if clientCtx != nil && clientCtx.Err() != nil {

@@ -1121,6 +1121,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		// excluded, matching the first-output failover accounting).
 		attemptOutputSizeBefore := OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		// #8933 samples replayability before the release below: the reset retry
+		// needs to know whether this attempt's body can still be recreated, and
+		// the release drops GetBody as soon as the transport is done with it.
+		attemptBodyReplayable := upstreamReq != nil && upstreamReq.GetBody != nil
 		// Transport replay is finished; an issued upload reader keeps its own bytes.
 		releaseOpenAIPassthroughUpstreamRequest(upstreamReq)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
@@ -1147,7 +1151,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			// (the shared connection died), so replay once on a fresh connection
 			// instead of turning the incident into an account failure / 502.
 			if !connectionResetRetryUsed && !openAIUpstreamRequestMayHaveReachedUpstreamViaPlugin(err) && openAIUpstreamResetRetryAllowed(
-				c, upstreamReq, ctx, attemptOutputSizeBefore, isOpenAIUpstreamConnectionResetError(err),
+				c, attemptBodyReplayable, ctx, attemptOutputSizeBefore, isOpenAIUpstreamConnectionResetError(err),
 			) {
 				connectionResetRetryUsed = true
 				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying once on the same account after upstream connection reset before any client output (account: %s): %v", account.Name, err)
@@ -1302,7 +1306,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 		// HTTP errors above still replay in memory; successful responses only need
 		// billing scalars and an explicitly bounded compact fallback source.
-		body = nil
+		// #8933 merge resolution: the rewritten body bytes stay alive until this
+		// attempt's response handling returns, because a pre-output connection
+		// reset replays the same request on the same account and needs the exact
+		// payload. Everything that duplicated it (the parsed map, the request
+		// view, the lineage alias) is still released here, so the long-stream
+		// retention fix from 0.3.3 keeps its real win.
 		originalBody = nil //nolint:ineffassign // Release this frame's rewritten-body alias before response streaming.
 		lineageEntryBody = nil
 		requestView = openAIRequestView{}
@@ -1324,7 +1333,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				// failure, so no failover/health bookkeeping is involved.
 				var resetFailoverErr *UpstreamFailoverError
 				if !connectionResetRetryUsed && errors.As(err, &resetFailoverErr) && openAIUpstreamResetRetryAllowed(
-					c, upstreamReq, ctx, attemptOutputSizeBefore, resetFailoverErr.ConnectionResetBeforeOutput,
+					c, attemptBodyReplayable, ctx, attemptOutputSizeBefore, resetFailoverErr.ConnectionResetBeforeOutput,
 				) {
 					connectionResetRetryUsed = true
 					if resp.Body != nil {
