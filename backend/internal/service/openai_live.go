@@ -195,6 +195,17 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 		}
 
 		account := selection.Account
+		// Upstream 0.2.27 moved content audit to after account selection so the
+		// decision is taken on the selected credential. The RPM / quota / slot
+		// reservation made before this point is deliberately not rewound; the
+		// joint Live lease is released because this creation terminates.
+		if modErr := checkAccountModerationHook(ctx, account.ID); modErr != nil {
+			if selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+			releaseJoint()
+			return nil, modErr
+		}
 		if joint.leaseID == "" {
 			if cb := apiKeyQueueAuthRevalidatorFromContext(ctx); cb != nil {
 				limit, authErr := s.concurrencyService.revalidateAPIKeyQueueAuth(ctx, cb)

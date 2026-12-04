@@ -235,19 +235,22 @@
 
           <template #cell-usage="{ row }">
             <div class="text-sm">
-              <template v-if="usageState === 'ready' && usageStats[row.id]">
-                <div class="flex items-center gap-1.5">
-                  <span class="text-gray-500 dark:text-gray-400">{{ t('keys.today') }}:</span>
-                  <span class="font-medium text-gray-900 dark:text-white">
-                    ${{ usageStats[row.id].today_actual_cost.toFixed(4) }}
-                  </span>
-                </div>
-                <div class="mt-0.5 flex items-center gap-1.5">
-                  <span class="text-gray-500 dark:text-gray-400">{{ t('keys.total') }}:</span>
-                  <span class="font-medium text-gray-900 dark:text-white">
-                    ${{ usageStats[row.id].total_actual_cost.toFixed(4) }}
-                  </span>
-                </div>
+              <template v-if="usageState === 'ready'">
+                <template v-if="usageStats[row.id]">
+                  <div class="flex items-center gap-1.5">
+                    <span class="text-gray-500 dark:text-gray-400">{{ t('keys.today') }}:</span>
+                    <span class="font-medium text-gray-900 dark:text-white">
+                      ${{ usageStats[row.id].today_actual_cost.toFixed(4) }}
+                    </span>
+                  </div>
+                  <div class="mt-0.5 flex items-center gap-1.5">
+                    <span class="text-gray-500 dark:text-gray-400">{{ t('keys.total') }}:</span>
+                    <span class="font-medium text-gray-900 dark:text-white">
+                      ${{ usageStats[row.id].total_actual_cost.toFixed(4) }}
+                    </span>
+                  </div>
+                </template>
+                <span v-else :title="t('usage.statsUnavailable')">—</span>
               </template>
               <div v-else-if="usageState === 'error'" class="space-y-1">
                 <span role="status" class="text-gray-500 dark:text-gray-400">{{ t('keys.usageFailed') }}</span>

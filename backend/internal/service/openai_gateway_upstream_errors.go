@@ -799,6 +799,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		return nil, (&UpstreamFailoverError{
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           body,
+			ResponseHeaders:        resp.Header.Clone(),
 			RetryableOnSameAccount: false,
 		}).withQwenHTTPErrorCode(account, qwenCode)
 	}
@@ -857,6 +858,12 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		errMsg = upstreamMsg
 	}
 
+	// Upstream 0.2.27: explicit upstream rate limits are the only status where
+	// the provider's own cooldown hint is safe to forward.
+	SetUpstreamRateLimitRetryAfter(c, resp.StatusCode, resp.Header, body, s.cfg)
+
+	// GloryCode keeps the 5-argument writer so the qwen upstream error code is
+	// still surfaced to clients.
 	writeOpenAIErrorWithCode(c, statusCode, errType, errMsg, qwenCode)
 
 	if upstreamMsg == "" {
@@ -992,6 +999,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		return nil, (&UpstreamFailoverError{
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           body,
+			ResponseHeaders:        resp.Header.Clone(),
 			RetryableOnSameAccount: false,
 		}).withQwenHTTPErrorCode(account, qwenCode)
 	}
@@ -1011,6 +1019,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		errType = "api_error"
 	}
 
+	SetUpstreamRateLimitRetryAfter(c, resp.StatusCode, resp.Header, body, s.cfg)
 	writeError(c, resp.StatusCode, errType, upstreamMsg, qwenCode)
 	return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 }
