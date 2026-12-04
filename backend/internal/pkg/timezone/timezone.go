@@ -164,3 +164,24 @@ func StartOfDayInUserLocation(t time.Time, userTZ string) time.Time {
 	t = t.In(loc)
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
 }
+
+// ResolveUserLocationName returns the canonical name of the location that
+// NowInUserLocation and StartOfDayInUserLocation resolve to for userTZ.
+//
+// 日汇总桶按「名字相等」判定能否参与读请求：请求时区名与桶时区名不同就整窗回落
+// raw。所以这个函数必须与那两个函数的回退规则逐字一致 —— 空串或不合法时区都回退
+// 到服务端配置时区，此时返回的必须正是 Location().String()（即
+// service.GroupUsageTimezoneName()），否则普通请求会全部误判为「异时区」而静默
+// 关掉快路径。
+//
+// 名字相等是刻意的保守判据：Asia/Shanghai 与 Etc/GMT+8 即使当前偏移相同也不认，
+// 因为它们不是同一套规则（历史偏移、夏令时都不同）。宁可慢，不可错。
+func ResolveUserLocationName(userTZ string) string {
+	if userTZ == "" {
+		return Location().String()
+	}
+	if userLoc, err := time.LoadLocation(userTZ); err == nil {
+		return userLoc.String()
+	}
+	return Location().String()
+}

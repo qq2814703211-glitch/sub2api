@@ -586,6 +586,23 @@ func (r *usageLogRepository) GetAPIKeyDashboardStats(ctx context.Context, apiKey
 	}
 	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens + stats.TotalCacheCreationTokens + stats.TotalCacheReadTokens
 
+	// 今日 + 近五分钟：这两段本来就窄（生产实测 13.4 ms / 1.3 ms），与累计段的
+	// 全历史成本无关，所以抽成独立方法供汇总快路径复用，避免为了拿今天而重跑
+	// 那条没有时间下界的累计聚合。
+	if err := r.fillAPIKeyTodayAndPerformance(ctx, apiKeyID, today, stats); err != nil {
+		return nil, err
+	}
+	return stats, nil
+}
+
+// fillAPIKeyTodayAndPerformance 填今日段与 RPM/TPM。
+//
+// 抽出来的原因：汇总快路径（service.UsageService.apiKeyDashboardStatsFromRollup）
+// 只用汇总表回答累计段，今日与近五分钟仍然必须走原始查询 —— 汇总表不发布今天，
+// 而 RPM/TPM 是 5 分钟窗口，日桶根本表达不了。
+func (r *usageLogRepository) fillAPIKeyTodayAndPerformance(
+	ctx context.Context, apiKeyID int64, today time.Time, stats *UserDashboardStats,
+) error {
 	// 今日 Token 统计
 	todayStatsQuery := `
 		SELECT
@@ -612,17 +629,28 @@ func (r *usageLogRepository) GetAPIKeyDashboardStats(ctx context.Context, apiKey
 		&stats.TodayCost,
 		&stats.TodayActualCost,
 	); err != nil {
-		return nil, err
+		return err
 	}
 	stats.TodayTokens = stats.TodayInputTokens + stats.TodayOutputTokens + stats.TodayCacheCreationTokens + stats.TodayCacheReadTokens
 
 	// 性能指标：RPM 和 TPM（最近5分钟，按 API Key 过滤）
 	rpm, tpm, err := r.getPerformanceStatsByAPIKey(ctx, apiKeyID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	stats.Rpm = rpm
 	stats.Tpm = tpm
+	return nil
+}
 
+// GetAPIKeyTodayStats 只返回今日段与 RPM/TPM，累计段留空。
+//
+// 供汇总快路径使用：累计段由 usage_key_daily 回答，今日与近五分钟必须保留原始
+// 查询（汇总表不发布今天，日桶也表达不了 5 分钟窗口）。
+func (r *usageLogRepository) GetAPIKeyTodayStats(ctx context.Context, apiKeyID int64) (*UserDashboardStats, error) {
+	stats := &UserDashboardStats{TotalAPIKeys: 1, ActiveAPIKeys: 1}
+	if err := r.fillAPIKeyTodayAndPerformance(ctx, apiKeyID, timezone.Today(), stats); err != nil {
+		return nil, err
+	}
 	return stats, nil
 }

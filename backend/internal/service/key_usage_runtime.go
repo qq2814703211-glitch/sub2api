@@ -17,13 +17,17 @@ func ProvideKeyUsageRuntime(db *sql.DB) *keyusage.Runtime {
 	return runtime
 }
 
-func ProvideUsageService(repo UsageLogRepository, users UserRepository, client *dbent.Client, invalidator APIKeyAuthCacheInvalidator, runtime *keyusage.Runtime, keyDaily UsageKeyDailyRollupRepository) *UsageService {
+func ProvideUsageService(repo UsageLogRepository, users UserRepository, client *dbent.Client, invalidator APIKeyAuthCacheInvalidator, runtime *keyusage.Runtime, keyDaily UsageKeyDailyRollupRepository, keyModelDaily UsageKeyModelDailyRollupRepository) *UsageService {
 	s := NewUsageService(repo, users, client, invalidator)
 	s.keyUsage = runtime
 	// keyDaily 同时满足 UsageKeyDailyReader（读）与 UsageKeyDailyRollupRepository
 	// （写/回填）。这里只持有读侧接口：读路径不该有能力触发回填。
 	if keyDaily != nil {
 		s.keyDaily = keyDaily
+	}
+	// 同理，keyModelDaily 只以读侧接口进入服务层。
+	if keyModelDaily != nil {
+		s.keyModelDaily = keyModelDaily
 	}
 	return s
 }

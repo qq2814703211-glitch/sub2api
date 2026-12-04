@@ -228,10 +228,21 @@ func (r *dashboardAggregationRepository) CleanupAggregates(ctx context.Context, 
 }
 
 // CleanupUsageLogs 删除服务端配置时区内 cutoff 所在自然日零点之前的 usage_logs。
-// 删除前先把分组日汇总的保留下界推进到该零点，被删除的记录不触发日桶失效。
+//
+// 删除前先把两张 key 汇总表与分组汇总的保留下界推进到该零点：被删除的记录
+// 不属于任何可读日桶，既不该触发失效（否则每次清理都把水位拉回 1970），也不该
+// 继续被读侧当成可用历史。
+//
+// 为什么必须在删之前推进而不是靠触发器：整月分区走的是 DROP TABLE，行级/语句级
+// 触发器在 DDL 上根本不触发（PostgreSQL 的既成事实），事后没有任何机会补记。
+// 而事件触发器（ddl_command_end）需要超级用户权限，迁移里拿不到，所以走应用侧
+// 显式失效这条路。
 func (r *dashboardAggregationRepository) CleanupUsageLogs(ctx context.Context, cutoff time.Time) error {
 	cutoff = service.GroupUsageTodayStart(cutoff)
 	if err := expireGroupUsageRollupsBefore(ctx, r.sql, cutoff); err != nil {
+		return err
+	}
+	if err := expireKeyUsageRollupsBefore(ctx, r.sql, cutoff); err != nil {
 		return err
 	}
 	isPartitioned, err := r.isUsageLogsPartitioned(ctx)
@@ -579,9 +590,14 @@ func isPostgresLockNotAvailable(err error) bool {
 	return errors.As(err, &pqErr) && pqErr.Code == "55P03"
 }
 
-// dropUsageLogsPartition 删除一个 usage_logs 月分区。分区内不早于保留下界的记录参与分组日汇总，
+// dropUsageLogsPartition 删除一个 usage_logs 月分区。分区内不早于保留下界的记录参与日汇总，
 // 删除后按其中最早的时刻使日桶失效；状态行的 FOR KEY SHARE 使失效与重建的登记、发布串行。
 // DROP 需要父表 ACCESS EXCLUSIVE 锁，排队期间会挡住 usage_logs 写入，因此限定锁等待时长。
+//
+// 为什么必须在这里显式失效、不能靠触发器：整月分区走的是 DROP TABLE，而
+// PostgreSQL 的 DML 触发器（行级与语句级）在 DDL 上根本不触发，事件触发器
+// （ddl_command_end）又需要超级用户权限，迁移里建不了。所以分组与两张键表
+// 都在 DROP 之后由应用侧显式失效。
 func (r *dashboardAggregationRepository) dropUsageLogsPartition(ctx context.Context, name string) error {
 	drop := func(q sqlExecutor) error {
 		var expiredBefore time.Time
@@ -604,6 +620,9 @@ func (r *dashboardAggregationRepository) dropUsageLogsPartition(ctx context.Cont
 			return err
 		}
 		if earliestRetained.Valid {
+			if err := invalidateKeyUsageRollupsAt(ctx, q, earliestRetained.Time); err != nil {
+				return err
+			}
 			return invalidateGroupUsageRollupsAt(ctx, q, earliestRetained.Time)
 		}
 		return nil
