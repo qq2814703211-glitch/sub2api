@@ -65,13 +65,25 @@ func TestMain(m *testing.M) {
 	// 子进程必须连父进程实际连上的同一个库：父进程把 DSN 通过 *_CHILD 传下来，
 	// 这里优先采用，**禁止**再起一套 Testcontainers —— 否则父子各初始化一个库，
 	// 父进程回读到的仍是迁移默认的 UTC，回归要么假绿要么像评论 835 那样假红。
+	//
+	// 反向控制（连错库）需要子进程连到一个**另一个已存在的库**。那条路径只读库标识、
+	// 不跑迁移、不写任何东西，所以它不需要 Redis，也不能要求调用方有 CREATEDB 权限
+	// （评论 870 的第二个反例：外部专用库 owner 是 NOCREATEDB）。
+	identityOnly := strings.TrimSpace(os.Getenv("SUB2API_TEST_IDENTITY_ONLY")) == "1"
 	if childDSN := strings.TrimSpace(os.Getenv("SUB2API_TEST_POSTGRES_DSN_CHILD")); childDSN != "" {
 		childRedis := strings.TrimSpace(os.Getenv("SUB2API_TEST_REDIS_ADDR_CHILD"))
-		if childRedis == "" {
+		if childRedis == "" && !identityOnly {
 			log.Print("SUB2API_TEST_POSTGRES_DSN_CHILD requires SUB2API_TEST_REDIS_ADDR_CHILD")
 			os.Exit(1)
 		}
 		dsn, redisAddr = childDSN, childRedis
+	}
+	if identityOnly {
+		if dsn == "" {
+			log.Print("SUB2API_TEST_IDENTITY_ONLY requires SUB2API_TEST_POSTGRES_DSN (or *_CHILD)")
+			os.Exit(1)
+		}
+		os.Exit(runIntegrationIdentityOnly(ctx, dsn))
 	}
 	if dsn != "" || redisAddr != "" {
 		if dsn == "" || redisAddr == "" {
@@ -191,6 +203,49 @@ func runIntegrationWithExternalServices(ctx context.Context, m *testing.M, dsn, 
 	integrationRedisAddr = redisAddr
 	log.Print("integration tests use explicitly configured PostgreSQL and Redis")
 	return m.Run()
+}
+
+// runIntegrationIdentityOnly 只连一次 DSN、回报库标识与「这个库有没有汇总表」然后退出，
+// 用于反向控制的子进程。
+//
+// 反向控制要证明的是「子进程连的不是父进程那个库」，不是「子进程能把那个库初始化
+// 好」。所以这条路径刻意**不跑迁移、不写任何东西、不连 Redis**：
+//
+//   - 不写库 → 反向控制可以借用一个已经存在的库（例如 `postgres`），不必新建，
+//     也就不会删掉调用方预置的同名库（评论 870 的第一个反例）；
+//   - 不执行 DDL → 不需要 CREATEDB 权限，外部专用库的 NOCREATEDB owner 也能跑
+//     （评论 870 的第二个反例：`pq: permission denied to create database`）。
+//
+// 除了库标识，它还回报 `to_regclass('public.usage_key_daily_state')` 是否存在：父进程
+// 库里这份表是迁移建的、一定在；借用的 `postgres` 维护库里没有本项目任何表。两项合起来
+// 才能证明子进程是**真的**看进了另一个库的 catalog，而不只是把自己的库名念错。
+func runIntegrationIdentityOnly(ctx context.Context, dsn string) int {
+	db, err := openSQLWithRetry(ctx, dsn, 30*time.Second)
+	if err != nil {
+		log.Printf("identity-only probe failed to open DB: %v", err)
+		return 1
+	}
+	defer func() { _ = db.Close() }()
+
+	raw := ""
+	if err := db.QueryRowContext(ctx, crossZoneDBIdentitySQL).Scan(&raw); err != nil {
+		log.Printf("identity-only probe failed to read its database identity: %v", err)
+		return 1
+	}
+	id, err := parseCrossZoneDBID(raw)
+	if err != nil {
+		log.Printf("identity-only probe got a malformed identity: %v", err)
+		return 1
+	}
+	var hasTables bool
+	if err := db.QueryRowContext(ctx,
+		`SELECT to_regclass('public.usage_key_daily_state') IS NOT NULL`).Scan(&hasTables); err != nil {
+		log.Printf("identity-only probe failed to read its catalog: %v", err)
+		return 1
+	}
+	fmt.Printf("%s%s\n", crossZoneChildIdentityMarker, id.wire())
+	fmt.Printf("%s%t\n", crossZoneChildRollupTablesMarker, hasTables)
+	return 0
 }
 
 func dockerIsAvailable(ctx context.Context) bool {
