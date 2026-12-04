@@ -23,6 +23,8 @@ import (
 	mw "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
 
@@ -59,16 +61,24 @@ import (
 //  3. 失败出口必须放开闸门。断言失败走 t.Fatalf 时测试体里那句 close 不会执行，
 //     处理器挂住会让 httptest.Server.Close 无限等待 —— 这正是评论 835 里
 //     「Close 卡住、整个测试超时」的形态。
+//
+// 反向控制的错库来源按环境分档（评论 895 第 11 轮设计）：
+//
+//   - 默认 Testcontainers 路径：实例归本套件所有，建一个唯一名库并用**真实写入子进程**
+//     连进去发布。建前断言同名库不存在，cleanup 只 DROP 这一个名字。
+//   - 显式 DSN 路径：调用方只保证一个专库，不建库、不借库、不要任何额外授权，改用
+//     「真实连接读到的父库标识 + 合成异库名」，日志明写不是真实跨库。
 
 // crossZoneChildIdentityMarker 是子进程回报「我连的是哪个库」的行前缀。
 const crossZoneChildIdentityMarker = "CROSSZONE_CHILD_DB_ID="
 
 // crossZoneChildRollupTablesMarker 是子进程回报「这个库里有没有汇总表」的行前缀。
 //
-// identity-only 子进程不写库，所以它无法用「发布写到了哪里」来自证；改用 catalog
-// 自证：父进程用一个独立连接读同一个库的同一条语句，子进程的回报必须与它一致；
-// 而父进程自己库里那份表一定在，两个库上的取值因此互为反向 —— 这才能区分
-// 「真的看进另一个库」与「只是把自己的库名念错」。
+// 反向控制要证明的是「子进程连的不是父进程那个库」。默认路径下这条由真实写入子进程
+// 的库标识 + 新建的唯一库承担（写进另一个库这件事本身可观测）；显式 DSN 路径下由
+// 合成 identity 承担。identity-only 探针仍保留，供正控读取同一库的 catalog 作为对照：
+// 父进程库里那份表是迁移建的、一定在，探针必须报 true，否则「探针永远连不上」会让
+// 整套自证看起来是绿的。
 const crossZoneChildRollupTablesMarker = "CROSSZONE_CHILD_HAS_ROLLUP_TABLES="
 
 // crossZoneRollupTableProbeSQL 是 catalog 自证用的探针，父子两侧共用同一条语句。
@@ -237,27 +247,22 @@ func runCrossZoneWriter(t *testing.T, ctx context.Context) {
 
 // TestUsageCrossZoneWriterRejectsForeignDatabase 是自证的反向控制。
 //
-// 让子进程故意连到同一实例上的**另一个已存在的库**，断言：
-//   - 子进程确实跑起来并连上了那个库（说明失败不是「连不上」造成的假阴性）；
-//   - 父进程的 sameDatabase 报错，且错误里同时出现两边的库名；
-//   - 父进程的 state 时区仍是父进程自己写的那个值 —— 子进程的发布对它不可见，
-//     这正是「两库不同」的可观测后果，也是评论 835 里
-//     usage_block_792_regression_test.go:81 报 expected Asia/Shanghai / actual UTC 的机制。
-//
 // 没有这条，`sameDatabase` 可能永远返回 nil（例如两边都不是真实连接），整套回归就
-// 会在「父子各自一个库」的情况下继续假绿。
+// 会在「父子各自一个库」的情况下继续假绿 —— 评论 835 的 `actual: UTC` 正是这么来的。
 //
-// 库的归属（评论 870）：本用例**不创建、也不删除任何数据库**。旧写法用固定名
-// `sub2api_cross_zone_identity_check` 先 DROP 再 CREATE，会删掉调用方预置的同名库，
-// 并且在 NOCREATEDB 角色下直接 `pq: permission denied to create database`。
-// 现在改为借用一个已存在的库（优先 `postgres` 维护库），子进程走
-// `SUB2API_TEST_IDENTITY_ONLY=1`：只读一次库标识、不跑迁移、不写任何表。于是
-//   - 预置库与其内容天然不受影响；
-//   - 不需要 CREATEDB 权限；
-//   - 仍然是真的子进程 + 真的跨库连接 + 真的 identity 比较，不是纯函数断言。
+// 错库的来源按环境分档（评论 895），因为显式 DSN 的契约只保证**一个**专库：
 //
-// 另加一道自证：用例前后各取一次 `pg_database` 全集，要求逐项相同 —— 本用例对整个
-// 实例的库集合零影响，这一点由用例自己在日志里给出，不靠外部脚本断言。
+//   - 默认 Testcontainers 路径：实例由本套件自己拉起，于是新建一个唯一名的第二个库
+//     `sub2api_cross_zone_<pid>_<rand>`，让**真实写入子进程**连进去发布。建库前先断言
+//     同名库不存在；cleanup 只 DROP 这一个名字，**不得**用 `DROP DATABASE IF EXISTS`
+//     去碰别的库；用例前后各取一次 `pg_database` 全集，证明库集合只多了这一个。
+//   - 显式 DSN 路径：调用方只保证一个专库，也不该被迫扩大授权（评论 895 前一轮的
+//     反例：只撤第二个库的 CONNECT 就 `sql: no rows in result set`）。于是不建库、
+//     不借库、不要求任何额外权限，反向控制改为「真实连接读父库标识 + 合成一个异库名」，
+//     日志明写这不是真实跨库验证。
+//
+// 两条路径都断言：sameDatabase 报错且报文同时含两边库名；父进程两张 state 表仍是
+// 父进程自己写的 UTC —— 子进程的发布对它不可见。
 //
 // 注意：父进程的 state 必须**先**被显式置成 UTC。迁移 `918:51` 的默认值是
 // Asia/Shanghai，空库直接断言「仍是 UTC」会在第一步就红 —— 那是夹具写错，不是缺陷。
@@ -275,66 +280,136 @@ func TestUsageCrossZoneWriterRejectsForeignDatabase(t *testing.T) {
 	require.Equal(t, "UTC", stateTimezone(t, "usage_key_daily_state"))
 	require.Equal(t, "UTC", stateTimezone(t, "usage_key_model_daily_state"))
 
+	if integrationSelfProvisioned {
+		crossZoneRealForeignDatabaseControl(t, ctx, parent)
+	} else {
+		crossZoneSyntheticForeignIdentityControl(t, ctx, parent)
+	}
+
+	// 不管走哪一档，父进程这边必须一个字都没变。
+	require.Equal(t, "UTC", stateTimezone(t, "usage_key_daily_state"),
+		"子进程写的是另一个库，父进程的 state 必须仍是父进程写的 UTC")
+	require.Equal(t, "UTC", stateTimezone(t, "usage_key_model_daily_state"))
+}
+
+// crossZoneRealForeignDatabaseControl 在**本套件自己拉起的实例**上做真实跨库对照。
+//
+// 库名唯一（pid + 随机后缀），建前断言不存在，cleanup 只删这一个；因此调用方预置的
+// 任何同名库、以及实例上任何别的库都不会被本用例碰到。
+func crossZoneRealForeignDatabaseControl(t *testing.T, ctx context.Context, parent crossZoneDBID) {
+	t.Helper()
+
 	databasesBefore, err := crossZoneDatabaseNames(ctx)
 	require.NoError(t, err)
 	require.NotEmpty(t, databasesBefore)
 
-	foreign, err := crossZoneBorrowForeignDatabase(ctx, parent)
-	require.NoError(t, err,
-		"反向控制需要同一实例上另一个可连接的库；实例上的库：%v", databasesBefore)
-	require.NotEqual(t, parent, foreign.id, "借到的库不能是父进程自己那个")
-	t.Logf("反向控制借用已存在库：%s（父进程 %s），该库含汇总表=%t",
-		foreign.id, parent, foreign.hasRollupTable)
+	foreignName := crossZoneCreateForeignDatabase(t, ctx)
 
-	child, out, err := crossZoneIdentityProbeRun(ctx, foreign.dsn)
-	require.NoError(t, err, "子进程应当能连上同一实例的另一个库：\n%s", out)
-	require.Equal(t, foreign.id, child.id,
-		"子进程应当连到借来的库 %s，实际 %s", foreign.id, child.id)
-	require.Equal(t, foreign.hasRollupTable, child.hasRollupTable,
-		"子进程看到的 catalog 必须与父进程连同一个库时看到的一致（%s）", foreign.id)
-	require.NotEqual(t, parent.database, child.id.database,
+	foreignDSN, err := crossZoneDSNWithDatabase(integrationDSN, foreignName)
+	require.NoError(t, err)
+	child, out, err := crossZoneWriterRun(ctx, foreignDSN, integrationRedisAddr)
+	require.NoError(t, err, "写入子进程应当能连上本用例自己建的第二个库：\n%s", out)
+	require.Equal(t, foreignName, child.database,
+		"子进程应当连到本用例新建的库 %s，实际 %s", foreignName, child)
+	require.NotEqual(t, parent.database, child.database,
 		"子进程的库名必须与父进程不同，否则这个反向控制什么也没测到")
-	t.Logf("子进程 catalog 自证：库=%s 含汇总表=%t（父进程对同一库的独立读数为 %t）",
-		child.id, child.hasRollupTable, foreign.hasRollupTable)
+	t.Logf("反向控制使用本用例新建的唯一库：%s（父进程 %s）", child, parent)
 
-	// 借用目标是 `postgres` 维护库时，catalog 读数还能再加一道硬断言：它一定没有
-	// 本项目的任何表。这样「子进程看到的 catalog」与「父进程库的 catalog」就互为反向。
-	var parentHasTables bool
-	require.NoError(t, integrationDB.QueryRowContext(ctx, crossZoneRollupTableProbeSQL).Scan(&parentHasTables))
-	require.True(t, parentHasTables,
-		"父进程库里必须有 usage_key_daily_state（迁移建过），否则 catalog 自证没有对照")
-	if foreign.isPostgres {
-		require.False(t, child.hasRollupTable,
-			"postgres 维护库不该有汇总表；子进程报 true 说明它其实还在父进程那个库里")
-	}
-	t.Logf("父进程 catalog 对照：库=%s 含汇总表=%t；借用库 %s 含汇总表=%t（isPostgres=%t）",
-		parent, parentHasTables, foreign.id, child.hasRollupTable, foreign.isPostgres)
-
-	err = sameDatabase(ctx, child.id)
+	err = sameDatabase(ctx, child)
 	require.Error(t, err, "两库不同时 sameDatabase 必须报错，否则自证形同虚设")
 	require.Contains(t, err.Error(), parent.database, "错误里必须出现父进程的库名")
-	require.Contains(t, err.Error(), child.id.database, "错误里必须出现子进程的库名")
+	require.Contains(t, err.Error(), child.database, "错误里必须出现子进程的库名")
 	t.Logf("自证按预期失败：%v", err)
 
-	// 子进程连的是另一个库，父进程这边必须一个字都没变。
-	require.Equal(t, "UTC", stateTimezone(t, "usage_key_daily_state"),
-		"子进程写的是另一个库，父进程的 state 必须仍是父进程写的 UTC")
-	require.Equal(t, "UTC", stateTimezone(t, "usage_key_model_daily_state"))
-
-	// 库集合自证：本用例不创建、不删除任何库。
+	// 库集合自证：本用例只新增了自己创建的那一个库。
 	databasesAfter, err := crossZoneDatabaseNames(ctx)
 	require.NoError(t, err)
-	require.ElementsMatch(t, databasesBefore, databasesAfter,
-		"反向控制不得增删实例上的任何数据库（评论 870：本用例没有亲手创建的库一律不得 DROP）")
-	t.Logf("库集合前后一致（%d 个库）：%v", len(databasesAfter), databasesAfter)
+	want := append(append([]string{}, databasesBefore...), foreignName)
+	require.ElementsMatch(t, want, databasesAfter,
+		"反向控制只应新增本用例自己创建的那一个库，实际前后：%v → %v", databasesBefore, databasesAfter)
+	t.Logf("库集合只多了本用例创建的库（%d → %d）：%v", len(databasesBefore), len(databasesAfter), databasesAfter)
+}
+
+// crossZoneSyntheticForeignIdentityControl 在**调用方的显式专库**上做对照。
+//
+// 这里刻意不连第二个库：显式 DSN 的契约只有一个专库，要求维护库或第二库的 CONNECT
+// 就等于给调用方加了一道没写进契约的授权前提（评论 895 的第一条阻断）。所以用真实连接
+// 读父库标识，只把 database 分量换成一个不可能存在的名字，再让 sameDatabase 比较 ——
+// 断言的是比较逻辑本身会拒绝异库，日志里明写它不是真实跨库。
+func crossZoneSyntheticForeignIdentityControl(t *testing.T, ctx context.Context, parent crossZoneDBID) {
+	t.Helper()
+
+	// parent 就是 crossZoneDBIdentity 从真实连接读出来的标识，不是照抄常量。
+	require.NotEmpty(t, parent.database)
+	require.NotEmpty(t, parent.port)
+
+	foreign := parent
+	foreign.database = "cross-zone-foreign-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
+	require.NotEqual(t, parent.database, foreign.database)
+
+	err := sameDatabase(ctx, foreign)
+	require.Error(t, err, "合成的异库 identity 必须被 sameDatabase 拒绝")
+	require.Contains(t, err.Error(), parent.database, "错误里必须出现父进程的库名")
+	require.Contains(t, err.Error(), foreign.database, "错误里必须出现合成的异库名")
+	t.Logf("反向控制=合成 identity（调用方未提供第二库）：parent=%s synthetic=%s；sameDatabase 拒绝：%v",
+		parent, foreign, err)
+}
+
+// crossZoneCreateForeignDatabase 在自有实例上建一个唯一名的库，返回库名。
+//
+// 三条约束来自评论 895：建前断言同名库不存在；cleanup 只 DROP 这一个名字（绝不
+// `DROP DATABASE IF EXISTS`）；库名带 pid 与随机后缀，避免与任何人预置的库撞名。
+func crossZoneCreateForeignDatabase(t *testing.T, ctx context.Context) string {
+	t.Helper()
+
+	name := fmt.Sprintf("sub2api_cross_zone_%d_%s",
+		os.Getpid(), strings.ReplaceAll(uuid.NewString(), "-", "")[:8])
+	require.LessOrEqual(t, len(name), 63, "PostgreSQL 标识符上限 63 字节：%s", name)
+
+	var exists bool
+	require.NoError(t, integrationDB.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)`, name).Scan(&exists))
+	require.False(t, exists, "唯一库名不应已存在：%s", name)
+
+	// TEMPLATE template0：不依赖 template1 的连接状态，也不会继承任何库的对象。
+	if _, err := integrationDB.ExecContext(ctx,
+		`CREATE DATABASE `+pq.QuoteIdentifier(name)+` TEMPLATE template0`); err != nil {
+		t.Fatalf("在自有实例上建反向控制用的第二个库 %s: %v", name, err)
+	}
+	t.Logf("反向控制建库：%s（建前 pg_database 回读不存在=false，cleanup 只删这个名字）", name)
+
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		// FORCE 只作用于这一个名字：子进程已经退出，正常不会有人连着它，
+		// 但万一连接回收慢一拍，也不该让 cleanup 卡在「being accessed by other users」。
+		if _, err := integrationDB.ExecContext(cleanCtx,
+			`DROP DATABASE `+pq.QuoteIdentifier(name)+` WITH (FORCE)`); err != nil {
+			t.Errorf("清理本用例自己创建的库 %s: %v", name, err)
+			return
+		}
+		// 回读证明 cleanup 真的只删了这一个名字，而不是「执行过 DROP 语句」就算完。
+		remaining, err := crossZoneDatabaseNames(cleanCtx)
+		if err != nil {
+			t.Errorf("清理后回读库集合: %v", err)
+			return
+		}
+		for _, db := range remaining {
+			if db == name {
+				t.Errorf("cleanup 后库 %s 仍然存在：%v", name, remaining)
+				return
+			}
+		}
+		t.Logf("cleanup 已删除本用例创建的库 %s，回读库集合：%v", name, remaining)
+	})
+	return name
 }
 
 // TestUsageCrossZoneIdentityProbeOnParentDatabase 是 identity-only 探针的正控。
 //
-// 反向控制靠三项事实判定「子进程看进了另一个库」：库标识不同、catalog 读数与父进程
-// 对同一库的独立读数一致、且该读数与父进程自己库的取值相反。这三项只有在本探针指向
-// 父进程库时同时取反才有区分力。没有这条正控，「探针永远报 false」或「探针永远连不上」
-// 都会让反向控制看起来是绿的。
+// 它证明探针指向**同一个库**时：连得上、读到的标识与父进程逐项相等、且看到迁移建过的
+// 汇总表（true）。没有这条，「探针永远连不上」或「探针永远报 false」都会让依赖它的
+// 自证看起来是绿的。它同时是 `sameDatabase` 的负向对照：同一个库必须返回 nil。
 func TestUsageCrossZoneIdentityProbeOnParentDatabase(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -801,61 +876,6 @@ func crossZoneDatabaseNames(ctx context.Context) ([]string, error) {
 		out = append(out, name)
 	}
 	return out, rows.Err()
-}
-
-// crossZoneForeignDatabase 是「借来的另一个库」的事实：连接标识、DSN 与 catalog 取值。
-type crossZoneForeignDatabase struct {
-	id             crossZoneDBID
-	dsn            string
-	hasRollupTable bool
-	// isPostgres 标记借到的是 PostgreSQL 自带的 `postgres` 维护库：它一定不含本项目
-	// 的任何表，所以 catalog 读数为 false 是确定的，可以当硬断言用。
-	isPostgres bool
-}
-
-// crossZoneBorrowForeignDatabase 挑一个**已经存在**、当前角色能连的库，绝不新建。
-//
-// 优先 `postgres` 维护库：initdb 一定建它，且它不含本项目的任何表，子进程连上去只读
-// catalog 也不会有副作用。`has_database_privilege` 把「连得上」这件事交给数据库自己
-// 判定，避免借到一个父进程能连但子进程连不上的库；连 `postgres` 的权限都没有时退到
-// 别的库，只是那时就不能假定 catalog 取值为 false。
-//
-// 它同时用父进程自己的一条连接读出该库的 catalog 取值，作为子进程回报值的对照 ——
-// 这样断言的是「子进程看到的 catalog 与父进程连同一个库时看到的一样」，而不是拿
-// 父进程库的取值去猜。
-func crossZoneBorrowForeignDatabase(ctx context.Context, parent crossZoneDBID) (crossZoneForeignDatabase, error) {
-	var foreign crossZoneForeignDatabase
-	var name string
-	err := integrationDB.QueryRowContext(ctx, `
-		SELECT datname FROM pg_database
-		WHERE datallowconn AND NOT datistemplate
-		  AND datname <> current_database()
-		  AND has_database_privilege(datname, 'CONNECT')
-		ORDER BY (datname <> 'postgres'), datname
-		LIMIT 1`).Scan(&name)
-	if err != nil {
-		return foreign, fmt.Errorf("找不到可借用的已存在库（父进程 %s）：%w", parent, err)
-	}
-	foreign.isPostgres = name == "postgres"
-	dsn, err := crossZoneDSNWithDatabase(integrationDSN, name)
-	if err != nil {
-		return foreign, err
-	}
-	foreign.dsn = dsn
-
-	// 借到的库标识必须是实测的，而不是照抄父进程的 addr/port 猜出来的。
-	db, err := openSQLWithRetry(ctx, dsn, 10*time.Second)
-	if err != nil {
-		return foreign, fmt.Errorf("借用的库 %s 连不上：%w", name, err)
-	}
-	defer func() { _ = db.Close() }()
-	if foreign.id, err = crossZoneDBIdentity(ctx, db); err != nil {
-		return foreign, err
-	}
-	if err := db.QueryRowContext(ctx, crossZoneRollupTableProbeSQL).Scan(&foreign.hasRollupTable); err != nil {
-		return foreign, err
-	}
-	return foreign, nil
 }
 
 // crossZoneIdentityProbeResult 是 identity-only 子进程回报的两项事实。

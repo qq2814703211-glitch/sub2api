@@ -44,6 +44,15 @@ var (
 	// 写入子进程，它必须复用父进程的库和缓存，而不是各自再起一套 Testcontainers。
 	integrationRedisAddr string
 
+	// integrationSelfProvisioned 记录本次运行是否由本套件自己拉起 PostgreSQL 实例
+	// （默认 Testcontainers 路径为 true，显式 SUB2API_TEST_POSTGRES_DSN 路径为 false）。
+	//
+	// 反向控制的「错库」来源按它分档（评论 895）：
+	//   - 自己的实例 → 建一个唯一名的第二个库，真实写入子进程连进去；
+	//   - 调用方的显式专库 → 只保证一个库，也不该要求额外授权，改用真实连接 +
+	//     合成 identity，并在日志里明写不是真实跨库。
+	integrationSelfProvisioned bool
+
 	redisNamespaceSeq uint64
 )
 
@@ -66,9 +75,15 @@ func TestMain(m *testing.M) {
 	// 这里优先采用，**禁止**再起一套 Testcontainers —— 否则父子各初始化一个库，
 	// 父进程回读到的仍是迁移默认的 UTC，回归要么假绿要么像评论 835 那样假红。
 	//
-	// 反向控制（连错库）需要子进程连到一个**另一个已存在的库**。那条路径只读库标识、
-	// 不跑迁移、不写任何东西，所以它不需要 Redis，也不能要求调用方有 CREATEDB 权限
-	// （评论 870 的第二个反例：外部专用库 owner 是 NOCREATEDB）。
+	// 反向控制（连错库）按环境分档（评论 895）：
+	//   - 默认 Testcontainers 路径：实例归本套件所有，测试自己建一个唯一名库，让真实
+	//     写入子进程连进去；子进程走正常的 external 分支（会迁移那个新库），不需要
+	//     调用方给任何额外授权。
+	//   - 显式 DSN 路径：调用方只保证一个专库，测试不建库、不借库，反向控制改用
+	//     「真实连接读到的父库标识 + 合成异库名」，由用例自己断言比较逻辑拒绝异库。
+	//
+	// identity-only 分支只剩一个用途：正控里读同一个库的 catalog 作为对照
+	// （不跑迁移、不写库、不连 Redis），它同样不要求 CREATEDB。
 	identityOnly := strings.TrimSpace(os.Getenv("SUB2API_TEST_IDENTITY_ONLY")) == "1"
 	if childDSN := strings.TrimSpace(os.Getenv("SUB2API_TEST_POSTGRES_DSN_CHILD")); childDSN != "" {
 		childRedis := strings.TrimSpace(os.Getenv("SUB2API_TEST_REDIS_ADDR_CHILD"))
@@ -170,6 +185,9 @@ func TestMain(m *testing.M) {
 	}
 	integrationRedisAddr = integrationRedis.Options().Addr
 
+	// 实例与缓存都由本套件自己拉起：反向控制可以放心建第二个库。
+	integrationSelfProvisioned = true
+
 	code := m.Run()
 
 	_ = integrationEntClient.Close()
@@ -205,20 +223,14 @@ func runIntegrationWithExternalServices(ctx context.Context, m *testing.M, dsn, 
 	return m.Run()
 }
 
-// runIntegrationIdentityOnly 只连一次 DSN、回报库标识与「这个库有没有汇总表」然后退出，
-// 用于反向控制的子进程。
+// runIntegrationIdentityOnly 只连一次 DSN、回报库标识与「这个库有没有汇总表」然后退出。
 //
-// 反向控制要证明的是「子进程连的不是父进程那个库」，不是「子进程能把那个库初始化
-// 好」。所以这条路径刻意**不跑迁移、不写任何东西、不连 Redis**：
+// 它是正控（TestUsageCrossZoneIdentityProbeOnParentDatabase）的子进程：证明同一库上
+// 探针确实连得上、读到同一个标识、且看到迁移建过的汇总表。这条路径刻意**不跑迁移、
+// 不写任何东西、不连 Redis**，因此不需要 CREATEDB 或任何额外授权。
 //
-//   - 不写库 → 反向控制可以借用一个已经存在的库（例如 `postgres`），不必新建，
-//     也就不会删掉调用方预置的同名库（评论 870 的第一个反例）；
-//   - 不执行 DDL → 不需要 CREATEDB 权限，外部专用库的 NOCREATEDB owner 也能跑
-//     （评论 870 的第二个反例：`pq: permission denied to create database`）。
-//
-// 除了库标识，它还回报 `to_regclass('public.usage_key_daily_state')` 是否存在：父进程
-// 库里这份表是迁移建的、一定在；借用的 `postgres` 维护库里没有本项目任何表。两项合起来
-// 才能证明子进程是**真的**看进了另一个库的 catalog，而不只是把自己的库名念错。
+// 反向控制的错库对照不再走这条路径（评论 895：显式 DSN 的调用方只保证一个专库），
+// 默认路径改用真实写入子进程 + 测试自建的唯一库，显式路径改用合成 identity。
 func runIntegrationIdentityOnly(ctx context.Context, dsn string) int {
 	db, err := openSQLWithRetry(ctx, dsn, 30*time.Second)
 	if err != nil {
@@ -238,8 +250,7 @@ func runIntegrationIdentityOnly(ctx context.Context, dsn string) int {
 		return 1
 	}
 	var hasTables bool
-	if err := db.QueryRowContext(ctx,
-		`SELECT to_regclass('public.usage_key_daily_state') IS NOT NULL`).Scan(&hasTables); err != nil {
+	if err := db.QueryRowContext(ctx, crossZoneRollupTableProbeSQL).Scan(&hasTables); err != nil {
 		log.Printf("identity-only probe failed to read its catalog: %v", err)
 		return 1
 	}
