@@ -170,8 +170,17 @@ func TestOpsErrorLoggerQwenForwardedHTTPCodeRetentionBoundaries(t *testing.T) {
 				} else {
 					require.False(t, clientCode.Exists())
 				}
-				if tc.upstreamStatus == http.StatusTooManyRequests || tc.upstreamStatus == 529 {
+				if tc.upstreamStatus == http.StatusTooManyRequests {
+					// 429 非 capacity-shed 且 Retry-After 安全：透传上游冷却提示。
 					require.Equal(t, "7", client.header.Get("Retry-After"))
+				}
+				if tc.upstreamStatus == 529 {
+					// 529 不再透传 Retry-After（辉 2026-12-05 裁决 A，跟随上游窄化策略）。
+					// 依据 backend/internal/service/retry_after.go 的
+					// UpstreamRateLimitRetryAfterSeconds：只有 statusCode == 429 且非
+					// capacity-shed 才写入，通用 5xx 一律忽略——上游给出的多分钟窗口会
+					// 让客户端睡过一次短暂抖动（#8560、#8938）。
+					require.Empty(t, client.header.Get("Retry-After"))
 				}
 				require.Equal(t, tc.kind, event.Kind)
 				require.False(t, entry.IsBusinessLimited)
