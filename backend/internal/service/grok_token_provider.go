@@ -67,8 +67,46 @@ func (p *GrokTokenProvider) GetAccessToken(ctx context.Context, account *Account
 		return "", errors.New("not a grok oauth account")
 	}
 	selectedProxyID := cloneGrokProxyID(account.ProxyID)
-	if eligibilityErr := grokOAuthRequestAccountEligibilityError(account); eligibilityErr != nil {
+	if eligibilityErr := grokOAuthRequestAccountEligibilityErrorCtx(ctx, account); eligibilityErr != nil {
 		return "", withGrokCredentialFailureSnapshot(eligibilityErr, account)
+	}
+
+	// A task-owner lookup bypasses admission, never the owner's own state.
+	// Read the durable row here, before the token cache is consulted: the
+	// cached-token fast path below returns without ever observing the
+	// database, so an owner that was disabled, auto-paused on an expired
+	// credential, or parked in a temp-unschedulable window after selection
+	// would otherwise keep serving the token it was handed. A row that cannot
+	// be read fails closed; this path never falls back to the snapshot.
+	//
+	// revalidatedRow tracks that the Account the rest of this function uses is
+	// exactly the durable row read and checked here, so the later
+	// CheckTokenVersion step does not repeat the same GetByID.
+	revalidatedRow := false
+	if IsTaskOwnerCredentialOnly(ctx) {
+		if p.accountRepo == nil {
+			return "", withGrokCredentialFailureSnapshot(
+				fmt.Errorf("%w: account repository is not configured", errOAuthRefreshAccountRereadFailed), account)
+		}
+		latestAccount, rereadErr := p.accountRepo.GetByID(ctx, account.ID)
+		if rereadErr != nil || latestAccount == nil {
+			if rereadErr == nil {
+				rereadErr = errors.New("account not found")
+			}
+			return "", withGrokCredentialFailureSnapshot(
+				fmt.Errorf("%w: %v", errOAuthRefreshAccountRereadFailed, rereadErr), account)
+		}
+		if eligibilityErr := grokOAuthRequestAccountEligibilityErrorCtx(ctx, latestAccount); eligibilityErr != nil {
+			return "", withGrokCredentialFailureSnapshot(eligibilityErr, latestAccount)
+		}
+		if !grokCredentialProxyIDsEqual(latestAccount.ProxyID, selectedProxyID) {
+			return "", withGrokCredentialFailureSnapshot(errOAuthRefreshAccountStateChanged, latestAccount)
+		}
+		// Everything below re-derives from this row: keeping the snapshot's
+		// expires_at/token here would let the cache comparison pass on values
+		// the database no longer holds.
+		account = latestAccount
+		revalidatedRow = true
 	}
 
 	expiresAt := account.GetCredentialAsTime("expires_at")
@@ -111,7 +149,7 @@ func (p *GrokTokenProvider) GetAccessToken(ctx context.Context, account *Account
 				return "", withGrokCredentialFailureSnapshot(errGrokOAuthAccessTokenExpired, account)
 			}
 		} else if result != nil && result.Account != nil {
-			if eligibilityErr := grokOAuthRequestAccountEligibilityError(result.Account); eligibilityErr != nil {
+			if eligibilityErr := grokOAuthRequestAccountEligibilityErrorCtx(ctx, result.Account); eligibilityErr != nil {
 				return "", withGrokCredentialFailureSnapshot(eligibilityErr, result.Account)
 			}
 			if !grokCredentialProxyIDsEqual(result.Account.ProxyID, selectedProxyID) {
@@ -119,6 +157,10 @@ func (p *GrokTokenProvider) GetAccessToken(ctx context.Context, account *Account
 			}
 			account = result.Account
 			expiresAt = account.GetCredentialAsTime("expires_at")
+			// The refresh handed back a different row. It passed the gate
+			// above, but it is not the row read at entry, so the version
+			// recheck below must still run on it.
+			revalidatedRow = false
 		}
 	}
 
@@ -131,9 +173,32 @@ func (p *GrokTokenProvider) GetAccessToken(ctx context.Context, account *Account
 	}
 
 	if p.tokenCache != nil {
-		latestAccount, isStale := CheckTokenVersion(ctx, account, p.accountRepo)
-		if isStale && latestAccount != nil {
-			if eligibilityErr := grokOAuthRequestAccountEligibilityError(latestAccount); eligibilityErr != nil {
+		var latestAccount *Account
+		isStale := false
+		if !revalidatedRow {
+			latestAccount, isStale = CheckTokenVersion(ctx, account, p.accountRepo)
+		}
+		// A task-owner lookup gates the row it ultimately holds, always: the
+		// durable row this round last read may be the one a refresh handed back,
+		// and a refresh that returns a usable row can still be followed by a
+		// durable row that was disabled, auto-paused on an expired credential, or
+		// parked in a temp-unschedulable window. account_repo.go writes those
+		// state changes without bumping _token_version, so version movement
+		// cannot be the trigger. Off-marker the original isStale gate stands and
+		// the unmarked path is unchanged. (CheckTokenVersion never reports
+		// isStale with a nil row, so this condition is exactly the original one
+		// off-marker.)
+		revalidate := IsTaskOwnerCredentialOnly(ctx) || (!revalidatedRow && isStale)
+		if revalidate {
+			if latestAccount == nil {
+				// Nothing was reread above: the Account this function holds is the
+				// durable row read at entry (or the row the refresh returned and
+				// already gated), so that is the row to gate. A nil row coming out
+				// of CheckTokenVersion keeps failing closed through the eligibility
+				// gate below, exactly as before.
+				latestAccount = account
+			}
+			if eligibilityErr := grokOAuthRequestAccountEligibilityErrorCtx(ctx, latestAccount); eligibilityErr != nil {
 				return "", withGrokCredentialFailureSnapshot(eligibilityErr, latestAccount)
 			}
 			if !grokCredentialProxyIDsEqual(latestAccount.ProxyID, selectedProxyID) {
@@ -147,7 +212,14 @@ func (p *GrokTokenProvider) GetAccessToken(ctx context.Context, account *Account
 			if latestExpiry == nil || !time.Now().Before(*latestExpiry) {
 				return "", withGrokCredentialFailureSnapshot(errGrokOAuthAccessTokenExpired, latestAccount)
 			}
-		} else {
+			// The gated row is the one being answered with, so its expiry is the
+			// one the cache TTL below must derive from.
+			expiresAt = latestExpiry
+		}
+		// Cache publication is exactly where it was: a stale version row is
+		// answered straight from the reread row and never republished, everything
+		// else warms the cache as before.
+		if !isStale {
 			ttl := 30 * time.Minute
 			if expiresAt != nil {
 				until := time.Until(*expiresAt)
@@ -266,7 +338,7 @@ func (p *GrokTokenProvider) waitForRefreshedToken(ctx context.Context, account *
 				return "", errOAuthRefreshAccountStateChanged
 			} else {
 				sawAuthoritativeState = true
-				if eligibilityErr := grokOAuthRequestAccountEligibilityError(latest); eligibilityErr != nil {
+				if eligibilityErr := grokOAuthRequestAccountEligibilityErrorCtx(waitCtx, latest); eligibilityErr != nil {
 					return "", withGrokCredentialFailureSnapshot(eligibilityErr, latest)
 				}
 				if !grokCredentialProxyIDsEqual(latest.ProxyID, selectedProxyID) {

@@ -25,6 +25,13 @@ const (
 	openAIAccountScheduleLayerGuardianParent   = "guardian_parent"
 	openAIAccountScheduleLayerSessionSticky    = "session_hash"
 	openAIAccountScheduleLayerLoadBalance      = "load_balance"
+	// OpenAIScheduleLayerTaskOwnerCredentialOnly marks a video status/content
+	// lookup that the scheduler refused for its task-owner account and that was
+	// then served by reading that account's credential directly. It is not a
+	// scheduling layer: no admission gate ran, the account was chosen because it
+	// already owns the billed task. Exported so the media handler can label the
+	// bypass on its own log line.
+	OpenAIScheduleLayerTaskOwnerCredentialOnly = "task_owner_credential_only"
 	openAIAdvancedSchedulerSettingKey          = "openai_advanced_scheduler_enabled"
 )
 

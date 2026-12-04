@@ -487,6 +487,25 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			zap.Int64("latency_ms", scheduleDecision.LatencyMs),
 			zap.Float64("load_skew", scheduleDecision.LoadSkew),
 		)
+		if boundLookupAccountID > 0 && scheduleDecision.Layer == service.OpenAIScheduleLayerTaskOwnerCredentialOnly {
+			// The scheduler refused the task owner for new traffic, so this lookup
+			// went straight to the owner's credential. The task is done and billed;
+			// record that the poll was served by the bypass rather than absorbed by
+			// the pool, so the next incident does not have to re-derive it.
+			// lookupLog carries no group_id, so exactly one numeric group_id is
+			// serialized per record.
+			lookupLog.Info("grok_media.video_lookup_task_owner_bypass",
+				zap.Int64("bound_account_id", boundLookupAccountID),
+				zap.Int64("group_id", derefGroupID(apiKey.GroupID)),
+				zap.String("layer", scheduleDecision.Layer),
+			)
+			// The forward path reads the token through getRequestCredential too.
+			// Carry the same marker so the credential read that actually polls the
+			// upstream is unlocked by the same decision, not re-vetoed by the
+			// scheduling gate a second time.
+			requestCtx = service.WithTaskOwnerCredentialOnly(requestCtx)
+			c.Request = c.Request.WithContext(requestCtx)
+		}
 
 		account := selection.Account
 		if endpoint.IsGenerationRequest() && (!endpoint.IsOpenAIAsyncVideo() || compatibleVideoOnGrok) {

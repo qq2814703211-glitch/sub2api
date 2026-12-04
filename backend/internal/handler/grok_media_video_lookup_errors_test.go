@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -218,6 +219,100 @@ func TestGrokVideoLookupRouteGroupFieldsSerializeUnambiguously(t *testing.T) {
 		"the failed candidate route must be the only group_id in the record")
 	require.Equal(t, []int64{24}, videoLookupSerializedInts(t, entry, "primary_group_id"),
 		"the inbound primary group must be carried under its own key")
+}
+
+// The card's goal observed end-to-end at the handler: the task owner is refused
+// by the scheduler (schedulable=false, exactly like production account 504) yet
+// the lookup is served by its credential. A served poll must not surface as 404
+// or 503, and the bypass must leave its own log line naming the bound account.
+func TestGrokVideoLookupServesUnschedulableTaskOwner(t *testing.T) {
+	// Account 1 owns the binding in the fixture. Marking it unschedulable is the
+	// single condition that used to turn this lookup into "not found".
+	h, slots, _, upstream := newGrokMediaSlotHandlerWithAccounts(t, false, false,
+		func(accounts []service.Account) { accounts[0].Schedulable = false })
+	ctx, logs := newVideoLookupObservedContext(t)
+	c, w := grokMediaSlotContext(ctx, false)
+
+	h.GrokVideoStatus(c)
+
+	require.NotEqual(t, http.StatusNotFound, w.Code, w.Body.String())
+	require.NotEqual(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+	require.Equal(t, 1, upstream.calls, "the owning account's credential must reach the upstream")
+	slots.assertReleased(t)
+
+	entry := videoLookupLogEntry(t, logs, "grok_media.video_lookup_task_owner_bypass")
+	require.EqualValues(t, 1, videoLookupField(t, entry, "bound_account_id").Integer)
+	require.Equal(t, []int64{24}, videoLookupSerializedInts(t, entry, "group_id"),
+		"the bypass record must name the group exactly once")
+}
+
+// The bypass must work for the shape production account 504 actually has:
+// platform=grok, type=oauth. Its token is issued by GrokTokenProvider, which
+// re-checks scheduling eligibility on every credential read, so an API-Key-only
+// fixture would pass while the real account still failed.
+func TestGrokVideoLookupServesUnschedulableOAuthTaskOwner(t *testing.T) {
+	h, slots, _, upstream := newGrokMediaSlotHandlerWithAccounts(t, true, false,
+		func(accounts []service.Account) { accounts[0].Schedulable = false })
+	ctx, logs := newVideoLookupObservedContext(t)
+	c, w := grokMediaSlotContext(ctx, false)
+
+	h.GrokVideoStatus(c)
+
+	require.NotEqual(t, http.StatusNotFound, w.Code, w.Body.String())
+	require.NotEqual(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+	require.Equal(t, 1, upstream.calls, "the OAuth owning account's credential must reach the upstream")
+	slots.assertReleased(t)
+
+	entry := videoLookupLogEntry(t, logs, "grok_media.video_lookup_task_owner_bypass")
+	require.EqualValues(t, 1, videoLookupField(t, entry, "bound_account_id").Integer)
+}
+
+// The other half of the same contract: the task-owner bypass skips admission
+// windows only. When the owner's own account state is broken the lookup must
+// stay retryable and must not spend an upstream request finding that out.
+//
+// Two layers are covered: the account-state gates in
+// LoadVideoRequestBoundAccount (disabled / expired / temp cooldown) and a
+// failure inside the credential read itself (refresh token absent), which only
+// happens after GetAccessToken was actually entered.
+func TestGrokVideoLookupTaskOwnerCredentialGateFailureReturnsRetryable503(t *testing.T) {
+	past := time.Now().Add(-time.Hour)
+	future := time.Now().Add(time.Hour)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*service.Account)
+	}{
+		{name: "owner disabled", mutate: func(a *service.Account) { a.Status = service.StatusDisabled }},
+		{name: "owner credential expired", mutate: func(a *service.Account) {
+			a.AutoPauseOnExpired = true
+			a.ExpiresAt = &past
+		}},
+		{name: "owner in temp cooldown", mutate: func(a *service.Account) { a.TempUnschedulableUntil = &future }},
+		{name: "owner credential cannot be read", mutate: func(a *service.Account) {
+			delete(a.Credentials, "refresh_token")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, slots, _, upstream := newGrokMediaSlotHandlerWithAccounts(t, true, false,
+				func(accounts []service.Account) {
+					accounts[0].Schedulable = false
+					tc.mutate(&accounts[0])
+				})
+			ctx, logs := newVideoLookupObservedContext(t)
+			c, w := grokMediaSlotContext(ctx, false)
+
+			h.GrokVideoStatus(c)
+
+			require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+			require.Equal(t, "5", w.Header().Get("Retry-After"))
+			require.Equal(t, "service_unavailable", gjson.GetBytes(w.Body.Bytes(), "error.type").String())
+			require.NotContains(t, w.Body.String(), "not found")
+			require.Zero(t, upstream.calls, "a credential-defective owner must not reach any upstream")
+			slots.assertReleased(t)
+			require.Empty(t, logs.FilterMessage("grok_media.video_lookup_task_owner_bypass").All(),
+				"the bypass must not be logged for an owner it refused")
+		})
+	}
 }
 
 // Branch 2 anti-regression: a task that really is absent (no durable job for
