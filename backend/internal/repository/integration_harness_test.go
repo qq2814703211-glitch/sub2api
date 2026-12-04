@@ -40,6 +40,10 @@ var (
 	integrationEntClient *dbent.Client
 	integrationRedis     *redisclient.Client
 
+	// integrationRedisAddr 记录父进程实际连上的 Redis 地址。跨时区回归要拉起
+	// 写入子进程，它必须复用父进程的库和缓存，而不是各自再起一套 Testcontainers。
+	integrationRedisAddr string
+
 	redisNamespaceSeq uint64
 )
 
@@ -56,6 +60,19 @@ func TestMain(m *testing.M) {
 	// production DSN. Supplying just one endpoint is an error, never a skip.
 	dsn := strings.TrimSpace(os.Getenv("SUB2API_TEST_POSTGRES_DSN"))
 	redisAddr := strings.TrimSpace(os.Getenv("SUB2API_TEST_REDIS_ADDR"))
+
+	// 跨时区回归要拉起写入子进程（timezone.Init 是进程级全局状态，同一进程换不掉）。
+	// 子进程必须连父进程实际连上的同一个库：父进程把 DSN 通过 *_CHILD 传下来，
+	// 这里优先采用，**禁止**再起一套 Testcontainers —— 否则父子各初始化一个库，
+	// 父进程回读到的仍是迁移默认的 UTC，回归要么假绿要么像评论 835 那样假红。
+	if childDSN := strings.TrimSpace(os.Getenv("SUB2API_TEST_POSTGRES_DSN_CHILD")); childDSN != "" {
+		childRedis := strings.TrimSpace(os.Getenv("SUB2API_TEST_REDIS_ADDR_CHILD"))
+		if childRedis == "" {
+			log.Print("SUB2API_TEST_POSTGRES_DSN_CHILD requires SUB2API_TEST_REDIS_ADDR_CHILD")
+			os.Exit(1)
+		}
+		dsn, redisAddr = childDSN, childRedis
+	}
 	if dsn != "" || redisAddr != "" {
 		if dsn == "" || redisAddr == "" {
 			log.Print("both SUB2API_TEST_POSTGRES_DSN and SUB2API_TEST_REDIS_ADDR are required")
@@ -139,6 +156,7 @@ func TestMain(m *testing.M) {
 		log.Printf("failed to ping redis: %v", err)
 		os.Exit(1)
 	}
+	integrationRedisAddr = integrationRedis.Options().Addr
 
 	code := m.Run()
 
@@ -170,6 +188,7 @@ func runIntegrationWithExternalServices(ctx context.Context, m *testing.M, dsn, 
 		log.Printf("failed to ping external test Redis: %v", err)
 		return 1
 	}
+	integrationRedisAddr = redisAddr
 	log.Print("integration tests use explicitly configured PostgreSQL and Redis")
 	return m.Run()
 }
