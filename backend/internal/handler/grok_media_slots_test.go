@@ -206,6 +206,23 @@ func (p grokMediaSlotProber) ProbeMediaEligibility(ctx context.Context, id int64
 
 func newGrokMediaSlotHandler(t *testing.T, oauth, mismatch bool, platforms ...string) (*OpenAIGatewayHandler, *grokMediaSlotsCache, *grokMediaSlotBindings, *grokMediaSlotUpstream) {
 	t.Helper()
+	return newGrokMediaSlotHandlerWithAccounts(t, oauth, mismatch, nil, platforms...)
+}
+
+// newGrokMediaSlotHandlerWithAccounts is the same fixture with one hook: mutate
+// receives the account slice before the gateway is built, so a test can flip a
+// property (for example Schedulable) on the account the binding names.
+func newGrokMediaSlotHandlerWithAccounts(t *testing.T, oauth, mismatch bool, mutate func([]service.Account), platforms ...string) (*OpenAIGatewayHandler, *grokMediaSlotsCache, *grokMediaSlotBindings, *grokMediaSlotUpstream) {
+	t.Helper()
+	return newGrokMediaSlotHandlerWithWrappedRepo(t, oauth, mismatch, mutate, nil, platforms...)
+}
+
+// newGrokMediaSlotHandlerWithWrappedRepo additionally lets a test wrap the
+// account repository the gateway and the token provider share, so a scenario
+// can make the durable row differ between the admission read and the later
+// credential read.
+func newGrokMediaSlotHandlerWithWrappedRepo(t *testing.T, oauth, mismatch bool, mutate func([]service.Account), wrapRepo func(service.AccountRepository) service.AccountRepository, platforms ...string) (*OpenAIGatewayHandler, *grokMediaSlotsCache, *grokMediaSlotBindings, *grokMediaSlotUpstream) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	accounts := make([]service.Account, 3)
 	for i := range accounts {
@@ -223,6 +240,9 @@ func newGrokMediaSlotHandler(t *testing.T, oauth, mismatch bool, platforms ...st
 			accounts[i].Credentials["expires_at"] = time.Now().Add(7 * 24 * time.Hour).UTC().Format(time.RFC3339)
 		}
 	}
+	if mutate != nil {
+		mutate(accounts)
+	}
 	slots := &grokMediaSlotsCache{accounts: map[string]int64{}, users: map[string]int64{}}
 	concurrency := service.NewConcurrencyService(slots)
 	bindings := &grokMediaSlotBindings{owner: 1}
@@ -234,14 +254,17 @@ func newGrokMediaSlotHandler(t *testing.T, oauth, mismatch bool, platforms ...st
 	cfg.Gateway.Scheduling.StickySessionWaitTimeout = 20 * time.Millisecond
 	cfg.Gateway.Scheduling.StickySessionMaxWaiting = 3
 	cfg.Gateway.OpenAIScheduler.StickyEscapeEnabled = true
-	repo := grokMediaSlotRepo{openAIImagesFailoverAccountRepo: openAIImagesFailoverAccountRepo{accounts: accounts}, mismatch: mismatch}
-	provider := service.NewGrokTokenProvider(repo, nil)
+	var accountRepo service.AccountRepository = grokMediaSlotRepo{openAIImagesFailoverAccountRepo: openAIImagesFailoverAccountRepo{accounts: accounts}, mismatch: mismatch}
+	if wrapRepo != nil {
+		accountRepo = wrapRepo(accountRepo)
+	}
+	provider := service.NewGrokTokenProvider(accountRepo, nil)
 	if oauth {
 		_, err := provider.GetAccessToken(context.Background(), &accounts[1])
 		require.NoError(t, err)
 	}
 	billingService := service.NewBillingService(cfg, nil)
-	gateway := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, bindings, cfg, nil, concurrency, billingService, nil, nil, upstream, nil, nil, provider, service.NewModelPricingResolver(nil, billingService), nil, nil, nil, nil)
+	gateway := service.NewOpenAIGatewayService(accountRepo, nil, nil, nil, nil, nil, bindings, cfg, nil, concurrency, billingService, nil, nil, upstream, nil, nil, provider, service.NewModelPricingResolver(nil, billingService), nil, nil, nil, nil)
 	groupID := int64(24)
 	require.NoError(t, gateway.BindGrokMediaVideoRequestAccount(context.Background(), &groupID, "task", 10, 20, 1))
 	bindings.writes = 0

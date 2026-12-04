@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -409,6 +411,13 @@ func (s *OpenAIGatewayService) SelectGrokMediaVideoRequestAccount(
 	return s.SelectMediaVideoRequestAccount(ctx, groupID, sessionHash, accountID, requestedModel, PlatformGrok)
 }
 
+// SelectMediaVideoRequestAccount resolves the upstream account that serves a
+// video status/content lookup.
+//
+// Status and content polls carry no model, so a composite group's
+// composite_model_routes cannot re-resolve their target platform; the account
+// bound when the task was created is both the authoritative answer and the only
+// upstream that can answer the poll.
 func (s *OpenAIGatewayService) SelectMediaVideoRequestAccount(
 	ctx context.Context, groupID *int64, sessionHash string, accountID int64, requestedModel, platform string,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
@@ -424,16 +433,118 @@ func (s *OpenAIGatewayService) SelectMediaVideoRequestAccount(
 		RequestedModel: requestedModel, RequiredTransport: OpenAIUpstreamTransportHTTPSSE,
 		RequirePrivacySet: s.openAIGroupRequiresPrivacySet(ctx, groupID),
 	})
-	if err != nil {
+	if err == nil && selection != nil && selection.Account != nil {
+		decision.StickySessionHit = true
+		decision.SelectedAccountID = selection.Account.ID
+		decision.SelectedAccountType = selection.Account.Type
+		return selection, decision, nil
+	}
+	if err != nil && !errors.Is(err, ErrNoAvailableAccounts) {
 		return nil, decision, err
 	}
-	if selection == nil || selection.Account == nil {
-		return nil, decision, ErrNoAvailableAccounts
+	// The scheduler refused the task's own account. A billed video lookup is not
+	// new traffic: the account that owns the task is the only upstream that can
+	// answer it, so fall back to a credential-level direct read before giving up.
+	acc, loadErr := s.LoadVideoRequestBoundAccount(ctx, accountID, groupID, platform)
+	if loadErr != nil {
+		if err != nil {
+			return nil, decision, err
+		}
+		return nil, decision, loadErr
 	}
+	// The scheduler can also refuse by returning an empty selection without an
+	// error; keep the log field non-empty so every bypass record says why.
+	schedulerError := "no selection returned"
+	if err != nil {
+		schedulerError = err.Error()
+	}
+	slog.Info("grok_media.video_lookup_task_owner_credential_only",
+		"account_id", acc.ID,
+		"group_id", derefGroupID(groupID),
+		"scheduler_error", schedulerError,
+	)
+	cfg := s.schedulingConfig()
+	decision.Layer = OpenAIScheduleLayerTaskOwnerCredentialOnly
 	decision.StickySessionHit = true
-	decision.SelectedAccountID = selection.Account.ID
-	decision.SelectedAccountType = selection.Account.Type
-	return selection, decision, nil
+	decision.SelectedAccountID = acc.ID
+	decision.SelectedAccountType = acc.Type
+	// WaitPlan must be non-nil: the handler rejects a nil WaitPlan with 503
+	// before it ever reaches the upstream, so a fallback hit without it would be
+	// indistinguishable from the pre-fix behaviour.
+	return &AccountSelectionResult{
+		Account: acc,
+		WaitPlan: &AccountWaitPlan{
+			AccountID:      acc.ID,
+			MaxConcurrency: acc.Concurrency,
+			Timeout:        cfg.StickySessionWaitTimeout,
+			MaxWaiting:     cfg.StickySessionMaxWaiting,
+		},
+	}, decision, nil
+}
+
+// LoadVideoRequestBoundAccount reads the account that owns an already-billed
+// video task straight from the database and returns it as the task's sole
+// legitimate upstream. Video status/content lookups are not new traffic: they
+// only ask "what happened to the task this account already accepted".
+//
+// Deliberately NOT consulted here (they gate admission of new traffic and have
+// no say over a task's own account answering for itself):
+//   - Account.Schedulable (the admin pause switch)
+//   - RateLimitResetAt and OverloadUntil
+//   - account quota / quota auto-pause
+//   - OpenAI scheduling thresholds
+//   - the Grok free-quota soft gate
+//   - team+model 429 cooldown and per-model transient blocks
+//   - account concurrency thresholds
+//
+// A task owner that is active, on the expected platform, still in the task's
+// group, and holding a usable credential is allowed to answer — exactly like
+// pollVideoBillingJob, which keeps polling the persisted account long after the
+// same account stopped being schedulable for new requests.
+func (s *OpenAIGatewayService) LoadVideoRequestBoundAccount(
+	ctx context.Context, accountID int64, groupID *int64, platform string,
+) (*Account, error) {
+	if s == nil || s.accountRepo == nil || accountID <= 0 {
+		return nil, ErrNoAvailableAccounts
+	}
+	// GetByID, never the scheduler snapshot: the snapshot only contains accounts
+	// the pool believes are schedulable, which is the very state this lookup
+	// must look past.
+	account, err := s.accountRepo.GetByID(ctx, accountID)
+	if err != nil || account == nil {
+		return nil, ErrNoAvailableAccounts
+	}
+	if account.Status != StatusActive {
+		return nil, ErrNoAvailableAccounts
+	}
+	if account.Platform != NormalizeOpenAICompatiblePlatform(platform) {
+		return nil, ErrNoAvailableAccounts
+	}
+	if !s.openAIAccountMatchesSchedulingGroup(account, groupID) {
+		return nil, ErrNoAvailableAccounts
+	}
+	// Expired credentials and a live temp-unschedulable window are credential
+	// defects, not shaping: 401/token-refresh exhaustion and transport faults
+	// park the account in TempUnschedulableUntil, and an expired credential
+	// cannot be swapped in for another account on this path.
+	now := time.Now()
+	if account.AutoPauseOnExpired && account.ExpiresAt != nil && !now.Before(*account.ExpiresAt) {
+		return nil, ErrNoAvailableAccounts
+	}
+	if account.TempUnschedulableUntil != nil && now.Before(*account.TempUnschedulableUntil) {
+		return nil, ErrNoAvailableAccounts
+	}
+	// Credential read, not an admission decision. The account already owns the
+	// billed task, so the scheduling gates that shape new traffic must not veto
+	// it: GetAccessToken re-checks IsSchedulable() for Grok OAuth accounts, which
+	// is exactly the flag production account 504 has set to false. Marking the
+	// context keeps the credential-integrity checks (proxy, refresh token,
+	// access-token expiry, refresh lock protocol) while skipping the gates.
+	token, _, err := s.getRequestCredential(WithTaskOwnerCredentialOnly(ctx), nil, account)
+	if err != nil || strings.TrimSpace(token) == "" {
+		return nil, ErrNoAvailableAccounts
+	}
+	return account, nil
 }
 
 // GrokVideoPendingBilling is the create-time snapshot used when status polling
