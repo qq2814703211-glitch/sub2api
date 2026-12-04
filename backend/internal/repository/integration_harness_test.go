@@ -40,6 +40,19 @@ var (
 	integrationEntClient *dbent.Client
 	integrationRedis     *redisclient.Client
 
+	// integrationRedisAddr 记录父进程实际连上的 Redis 地址。跨时区回归要拉起
+	// 写入子进程，它必须复用父进程的库和缓存，而不是各自再起一套 Testcontainers。
+	integrationRedisAddr string
+
+	// integrationSelfProvisioned 记录本次运行是否由本套件自己拉起 PostgreSQL 实例
+	// （默认 Testcontainers 路径为 true，显式 SUB2API_TEST_POSTGRES_DSN 路径为 false）。
+	//
+	// 反向控制的「错库」来源按它分档（评论 895）：
+	//   - 自己的实例 → 建一个唯一名的第二个库，真实写入子进程连进去；
+	//   - 调用方的显式专库 → 只保证一个库，也不该要求额外授权，改用真实连接 +
+	//     合成 identity，并在日志里明写不是真实跨库。
+	integrationSelfProvisioned bool
+
 	redisNamespaceSeq uint64
 )
 
@@ -56,6 +69,37 @@ func TestMain(m *testing.M) {
 	// production DSN. Supplying just one endpoint is an error, never a skip.
 	dsn := strings.TrimSpace(os.Getenv("SUB2API_TEST_POSTGRES_DSN"))
 	redisAddr := strings.TrimSpace(os.Getenv("SUB2API_TEST_REDIS_ADDR"))
+
+	// 跨时区回归要拉起写入子进程（timezone.Init 是进程级全局状态，同一进程换不掉）。
+	// 子进程必须连父进程实际连上的同一个库：父进程把 DSN 通过 *_CHILD 传下来，
+	// 这里优先采用，**禁止**再起一套 Testcontainers —— 否则父子各初始化一个库，
+	// 父进程回读到的仍是迁移默认的 UTC，回归要么假绿要么像评论 835 那样假红。
+	//
+	// 反向控制（连错库）按环境分档（评论 895）：
+	//   - 默认 Testcontainers 路径：实例归本套件所有，测试自己建一个唯一名库，让真实
+	//     写入子进程连进去；子进程走正常的 external 分支（会迁移那个新库），不需要
+	//     调用方给任何额外授权。
+	//   - 显式 DSN 路径：调用方只保证一个专库，测试不建库、不借库，反向控制改用
+	//     「真实连接读到的父库标识 + 合成异库名」，由用例自己断言比较逻辑拒绝异库。
+	//
+	// identity-only 分支只剩一个用途：正控里读同一个库的 catalog 作为对照
+	// （不跑迁移、不写库、不连 Redis），它同样不要求 CREATEDB。
+	identityOnly := strings.TrimSpace(os.Getenv("SUB2API_TEST_IDENTITY_ONLY")) == "1"
+	if childDSN := strings.TrimSpace(os.Getenv("SUB2API_TEST_POSTGRES_DSN_CHILD")); childDSN != "" {
+		childRedis := strings.TrimSpace(os.Getenv("SUB2API_TEST_REDIS_ADDR_CHILD"))
+		if childRedis == "" && !identityOnly {
+			log.Print("SUB2API_TEST_POSTGRES_DSN_CHILD requires SUB2API_TEST_REDIS_ADDR_CHILD")
+			os.Exit(1)
+		}
+		dsn, redisAddr = childDSN, childRedis
+	}
+	if identityOnly {
+		if dsn == "" {
+			log.Print("SUB2API_TEST_IDENTITY_ONLY requires SUB2API_TEST_POSTGRES_DSN (or *_CHILD)")
+			os.Exit(1)
+		}
+		os.Exit(runIntegrationIdentityOnly(ctx, dsn))
+	}
 	if dsn != "" || redisAddr != "" {
 		if dsn == "" || redisAddr == "" {
 			log.Print("both SUB2API_TEST_POSTGRES_DSN and SUB2API_TEST_REDIS_ADDR are required")
@@ -139,6 +183,10 @@ func TestMain(m *testing.M) {
 		log.Printf("failed to ping redis: %v", err)
 		os.Exit(1)
 	}
+	integrationRedisAddr = integrationRedis.Options().Addr
+
+	// 实例与缓存都由本套件自己拉起：反向控制可以放心建第二个库。
+	integrationSelfProvisioned = true
 
 	code := m.Run()
 
@@ -170,8 +218,45 @@ func runIntegrationWithExternalServices(ctx context.Context, m *testing.M, dsn, 
 		log.Printf("failed to ping external test Redis: %v", err)
 		return 1
 	}
+	integrationRedisAddr = redisAddr
 	log.Print("integration tests use explicitly configured PostgreSQL and Redis")
 	return m.Run()
+}
+
+// runIntegrationIdentityOnly 只连一次 DSN、回报库标识与「这个库有没有汇总表」然后退出。
+//
+// 它是正控（TestUsageCrossZoneIdentityProbeOnParentDatabase）的子进程：证明同一库上
+// 探针确实连得上、读到同一个标识、且看到迁移建过的汇总表。这条路径刻意**不跑迁移、
+// 不写任何东西、不连 Redis**，因此不需要 CREATEDB 或任何额外授权。
+//
+// 反向控制的错库对照不再走这条路径（评论 895：显式 DSN 的调用方只保证一个专库），
+// 默认路径改用真实写入子进程 + 测试自建的唯一库，显式路径改用合成 identity。
+func runIntegrationIdentityOnly(ctx context.Context, dsn string) int {
+	db, err := openSQLWithRetry(ctx, dsn, 30*time.Second)
+	if err != nil {
+		log.Printf("identity-only probe failed to open DB: %v", err)
+		return 1
+	}
+	defer func() { _ = db.Close() }()
+
+	raw := ""
+	if err := db.QueryRowContext(ctx, crossZoneDBIdentitySQL).Scan(&raw); err != nil {
+		log.Printf("identity-only probe failed to read its database identity: %v", err)
+		return 1
+	}
+	id, err := parseCrossZoneDBID(raw)
+	if err != nil {
+		log.Printf("identity-only probe got a malformed identity: %v", err)
+		return 1
+	}
+	var hasTables bool
+	if err := db.QueryRowContext(ctx, crossZoneRollupTableProbeSQL).Scan(&hasTables); err != nil {
+		log.Printf("identity-only probe failed to read its catalog: %v", err)
+		return 1
+	}
+	fmt.Printf("%s%s\n", crossZoneChildIdentityMarker, id.wire())
+	fmt.Printf("%s%t\n", crossZoneChildRollupTablesMarker, hasTables)
+	return 0
 }
 
 func dockerIsAvailable(ctx context.Context) bool {
