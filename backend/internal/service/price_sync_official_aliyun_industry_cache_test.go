@@ -13,6 +13,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// catalogNamesForProvider returns the catalog model names for the platform whose
+// LiteLLM provider label matches provider. Upstream 0.2.27 replaced
+// ListModelNamesByProvider(string) with ListModelNamesForPlatform(PlatformSpec),
+// so the provider label is mapped back through the platform registry.
+func catalogNamesForProvider(t *testing.T, catalog *PricingService, provider string) []string {
+	t.Helper()
+	provider = strings.TrimSpace(provider)
+	for _, spec := range domain.Platforms() {
+		if strings.EqualFold(spec.LiteLLMProvider, provider) {
+			return catalog.ListModelNamesForPlatform(spec)
+		}
+	}
+	t.Fatalf("no platform registered for LiteLLM provider %q", provider)
+	return nil
+}
+
 // The Beijing context-cache document publishes the industry-model groups as
 // Markdown links (数据挖掘, 对话分析) instead of 千问 labels. Reading only the
 // 千问 groups made qwen-doc-turbo's two documented hit prices invisible, so the
@@ -97,9 +113,9 @@ func TestModelPricingSyncQwenIndustryCatalogProvider(t *testing.T) {
 			require.NoError(t, err)
 			catalog := newStubPricingServiceFromJSON(t, string(body))
 			if tc.want {
-				require.Contains(t, catalog.ListModelNamesByProvider("dashscope"), tc.model)
+				require.Contains(t, catalogNamesForProvider(t, catalog, "dashscope"), tc.model)
 			} else {
-				require.NotContains(t, catalog.ListModelNamesByProvider("dashscope"), tc.model)
+				require.NotContains(t, catalogNamesForProvider(t, catalog, "dashscope"), tc.model)
 			}
 		})
 	}

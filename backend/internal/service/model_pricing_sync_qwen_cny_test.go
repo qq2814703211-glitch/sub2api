@@ -109,12 +109,12 @@ func TestModelPricingSyncQwenCatalogProvider(t *testing.T) {
 			require.NoError(t, err)
 			catalog := newStubPricingServiceFromJSON(t, string(body))
 			if tc.want {
-				require.Contains(t, catalog.ListModelNamesByProvider("dashscope"), tc.model)
+				require.Contains(t, catalogNamesForProvider(t, catalog, "dashscope"), tc.model)
 			} else {
-				require.NotContains(t, catalog.ListModelNamesByProvider("dashscope"), tc.model)
+				require.NotContains(t, catalogNamesForProvider(t, catalog, "dashscope"), tc.model)
 			}
 			if tc.explicit != "" {
-				require.Contains(t, catalog.ListModelNamesByProvider(tc.explicit), tc.model)
+				require.Contains(t, catalogNamesForProvider(t, catalog, tc.explicit), tc.model)
 			}
 		})
 	}
