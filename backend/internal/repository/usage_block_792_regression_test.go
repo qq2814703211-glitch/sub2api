@@ -203,6 +203,9 @@ func runCrossZoneWriter(t *testing.T, ctx context.Context) {
 	child, out, err := crossZoneWriterRun(ctx, integrationDSN, integrationRedisAddr)
 	require.NoError(t, err, "写入节点子进程失败：\n%s", out)
 	require.NoError(t, sameDatabase(ctx, child), "子进程输出：\n%s", out)
+	// 通过路径也把两边的库标识留在日志里：没有这一行，「父子同库」只能靠
+	// sameDatabase 没报错来间接推断，复核者无法从原始输出里核对。
+	t.Logf("写入子进程与读节点同库：%s", child)
 
 	for _, table := range []string{"usage_key_daily_state", "usage_key_model_daily_state"} {
 		var zone string
