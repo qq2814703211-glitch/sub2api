@@ -277,7 +277,7 @@ func TestFailoverExhaustionRejectsSecretBearingRetryAfter(t *testing.T) {
 	require.NotContains(t, recorder.Body.String(), "must-not-leak")
 }
 
-func TestFailoverExhaustionCapsFarFutureRetryAfterDate(t *testing.T) {
+func TestFailoverExhaustionRejectsFarFutureRetryAfterDate(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -291,8 +291,10 @@ func TestFailoverExhaustionCapsFarFutureRetryAfterDate(t *testing.T) {
 	}, false)
 
 	require.Equal(t, http.StatusTooManyRequests, recorder.Code)
-	require.Equal(t, "300", recorder.Header().Get("Retry-After"),
-		"absurd upstream windows must be capped instead of forwarded verbatim")
+	// 裁决 A：超过 7 天的窗口整条判非法、不写下游头，而不是截断成 300 照写。
+	// 依据上游 retry_after.go 的窄化策略（#8560、#8938）与辉 2026-12-05 裁决。
+	require.Empty(t, recorder.Header().Get("Retry-After"),
+		"windows beyond 7 days are invalid, not clamped")
 }
 
 func TestFailoverExhaustionConvertsRetryAfterDateToSeconds(t *testing.T) {
@@ -441,7 +443,7 @@ func TestOpsWebSocketCredentialFailoverExhaustedIsRecorded(t *testing.T) {
 	require.Equal(t, service.GrokCredentialUnavailableClientMessage, job.entry.ErrorMessage)
 }
 
-func TestFailoverExhaustionUsesBodyRetryAfterMs(t *testing.T) {
+func TestFailoverExhaustionIgnoresBodyRetryAfterMs(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -453,8 +455,10 @@ func TestFailoverExhaustionUsesBodyRetryAfterMs(t *testing.T) {
 	}, false)
 
 	require.Equal(t, http.StatusTooManyRequests, recorder.Code)
-	require.Equal(t, "2", recorder.Header().Get("Retry-After"),
-		"body-provided millisecond hints are converted to whole seconds")
+	// 裁决 A 只认上游响应头：body 的 error.headers.retry-after* 是请求内容回显区，
+	// 不是响应头，缺头时不得据此写下游 Retry-After。
+	require.Empty(t, recorder.Header().Get("Retry-After"),
+		"body-provided hints are not upstream response headers")
 }
 
 func TestFailoverExhaustionCapacityShedOmitsRetryAfter(t *testing.T) {
