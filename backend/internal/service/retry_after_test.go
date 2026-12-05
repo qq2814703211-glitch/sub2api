@@ -21,15 +21,42 @@ func TestUpstreamRateLimitRetryAfterSeconds_Header(t *testing.T) {
 	require.Equal(t, 17, seconds)
 }
 
-func TestUpstreamRateLimitRetryAfterSeconds_HeaderMillisecondsRoundsUp(t *testing.T) {
+func TestUpstreamRateLimitRetryAfterSeconds_VendorMillisecondsAloneIsNotForwarded(t *testing.T) {
+	// 裁决 A 的下游写头只认标准 Retry-After。Retry-After-Ms 是厂商扩展，仍然
+	// 供内部冷却（openAIRequestScopedRetryDelay）使用，但缺 Retry-After 时不得
+	// 据它给客户端补写头。
 	seconds, ok := UpstreamRateLimitRetryAfterSeconds(
 		http.StatusTooManyRequests,
 		http.Header{"Retry-After-Ms": []string{"1500"}},
 		nil,
 		300,
 	)
+	require.False(t, ok, "vendor Retry-After-Ms must not reach the downstream header")
+	require.Zero(t, seconds)
+}
+
+func TestUpstreamRateLimitRetryAfterSeconds_StandardHeaderWinsOverVendorMilliseconds(t *testing.T) {
+	// 标准头合法时优先用它：Retry-After: 7 + Retry-After-Ms: 1500 → 7。
+	seconds, ok := UpstreamRateLimitRetryAfterSeconds(
+		http.StatusTooManyRequests,
+		http.Header{"Retry-After": []string{"7"}, "Retry-After-Ms": []string{"1500"}},
+		nil,
+		300,
+	)
 	require.True(t, ok)
-	require.Equal(t, 2, seconds, "sub-second hints must round up, never to zero")
+	require.Equal(t, 7, seconds)
+}
+
+func TestUpstreamRateLimitRetryAfterSeconds_IllegalHeaderIsNotRescuedByVendorMilliseconds(t *testing.T) {
+	// Retry-After 非法（超过 7 天）时整条判非法，不得由合法的 Retry-After-Ms 兜底。
+	seconds, ok := UpstreamRateLimitRetryAfterSeconds(
+		http.StatusTooManyRequests,
+		http.Header{"Retry-After": []string{"604801"}, "Retry-After-Ms": []string{"1500"}},
+		nil,
+		300,
+	)
+	require.False(t, ok, "an illegal Retry-After is not rescued by the vendor millisecond hint")
+	require.Zero(t, seconds)
 }
 
 func TestUpstreamRateLimitRetryAfterSeconds_BodyMilliseconds(t *testing.T) {
@@ -51,13 +78,14 @@ func TestUpstreamRateLimitRetryAfterSeconds_BodySeconds(t *testing.T) {
 }
 
 func TestUpstreamRateLimitRetryAfterSeconds_HeaderMillisecondsBeyondSevenDays(t *testing.T) {
+	// 厂商毫秒头本身不参与下游写头判定，超 7 天更不可能写。
 	seconds, ok := UpstreamRateLimitRetryAfterSeconds(
 		http.StatusTooManyRequests,
 		http.Header{"Retry-After-Ms": []string{"604800001"}},
 		nil,
 		300,
 	)
-	require.False(t, ok, "hints beyond seven days are rejected, not clamped")
+	require.False(t, ok, "vendor millisecond hints never reach the downstream header")
 	require.Zero(t, seconds)
 }
 

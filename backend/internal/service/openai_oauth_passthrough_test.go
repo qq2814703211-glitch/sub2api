@@ -1439,6 +1439,7 @@ func TestWriteOpenAIPassthroughErrorHeaders_StrictRetryAfter(t *testing.T) {
 		upstreamStatus int
 		raw            string
 		want           string
+		maxSeconds     int
 	}{
 		{name: "429 positive delay seconds", upstreamStatus: http.StatusTooManyRequests, raw: "17", want: "17"},
 		{name: "429 fractional delay", upstreamStatus: http.StatusTooManyRequests, raw: "1.5"},
@@ -1449,6 +1450,8 @@ func TestWriteOpenAIPassthroughErrorHeaders_StrictRetryAfter(t *testing.T) {
 		{name: "429 uint64 overflow", upstreamStatus: http.StatusTooManyRequests, raw: "18446744073709551616"},
 		{name: "429 one second over seven days", upstreamStatus: http.StatusTooManyRequests, raw: "604801"},
 		{name: "429 seven days exactly is capped", upstreamStatus: http.StatusTooManyRequests, raw: "604800", want: "300"},
+		{name: "429 hour is capped by default", upstreamStatus: http.StatusTooManyRequests, raw: "3600", want: "300"},
+		{name: "429 relies on caller-supplied cap", upstreamStatus: http.StatusTooManyRequests, raw: "120", want: "60", maxSeconds: 60},
 		{name: "429 future http date", upstreamStatus: http.StatusTooManyRequests, raw: now.Add(time.Hour).Format(http.TimeFormat), want: "300"},
 		{name: "429 http date over seven days", upstreamStatus: http.StatusTooManyRequests, raw: now.Add(8 * 24 * time.Hour).Format(http.TimeFormat)},
 		{name: "429 past http date", upstreamStatus: http.StatusTooManyRequests, raw: now.Add(-time.Hour).Format(http.TimeFormat)},
@@ -1463,7 +1466,11 @@ func TestWriteOpenAIPassthroughErrorHeaders_StrictRetryAfter(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			dst := http.Header{"Retry-After": []string{"stale"}}
-			writeOpenAIPassthroughErrorHeaders(dst, tt.upstreamStatus, http.Header{"Retry-After": []string{tt.raw}}, nil)
+			maxSeconds := tt.maxSeconds
+			if maxSeconds <= 0 {
+				maxSeconds = DownstreamRetryAfterMaxSeconds(nil)
+			}
+			writeOpenAIPassthroughErrorHeaders(dst, tt.upstreamStatus, http.Header{"Retry-After": []string{tt.raw}}, nil, maxSeconds)
 			if tt.want != "" {
 				require.Equal(t, tt.want, dst.Get("Retry-After"))
 			} else {

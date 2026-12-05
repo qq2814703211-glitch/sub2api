@@ -59,11 +59,13 @@ func DownstreamRetryAfterMaxSeconds(cfg *config.Config) int {
 // sleep through what is usually a short blip (#8560, #8938). Generic 5xx
 // responses are ignored for the same reason.
 //
-// The hint itself must come from the upstream response headers (Retry-After as
-// RFC delta-seconds or an HTTP date, or the Retry-After-Ms vendor extension)
-// and must stay within seven days. Anything else — fractional seconds, body
-// hints, hints further out than a week — is rejected outright instead of being
-// clamped: an out-of-range value is not a hint we should shorten and pass on.
+// The hint itself must come from the upstream Retry-After response header (RFC
+// delta-seconds or an HTTP date) and must stay within seven days. Anything else
+// — fractional seconds, body hints, the Retry-After-Ms vendor extension, hints
+// further out than a week — is rejected outright instead of being clamped: an
+// out-of-range value is not a hint we should shorten and pass on.
+// Retry-After-Ms is still honored by the internal cooldown paths
+// (openAIRequestScopedRetryDelay); it just never reaches the client.
 func UpstreamRateLimitRetryAfterSeconds(statusCode int, headers http.Header, body []byte, maxSeconds int) (int, bool) {
 	if statusCode != http.StatusTooManyRequests {
 		return 0, false
@@ -101,10 +103,14 @@ func SetUpstreamRateLimitRetryAfter(c *gin.Context, statusCode int, headers http
 }
 
 // parseUpstreamRetryAfterHeader reads the retry hint from the upstream response
-// headers only: Retry-After (RFC delta-seconds or HTTP date) and the
-// Retry-After-Ms vendor extension. Body hints are intentionally ignored — the
-// downstream policy mirrors an upstream rate-limit *header*, and a JSON body
-// field is not that header (#8560, #8938).
+// header only: Retry-After as RFC delta-seconds or an HTTP date. Body hints are
+// intentionally ignored — the downstream policy mirrors an upstream rate-limit
+// *header*, and a JSON body field is not that header (#8560, #8938).
+//
+// The Retry-After-Ms vendor extension is deliberately NOT consulted here. It
+// feeds the internal cooldown paths (openAIRequestScopedRetryDelay), but per
+// the downstream policy a missing or illegal Retry-After must leave the client
+// header unset even when a valid millisecond hint is present.
 //
 // Values must be legitimate and no further out than upstreamRetryAfterMaxSeconds
 // (7 days). Fractional delta-seconds ("1.2"), garbage, non-positive values and
@@ -113,10 +119,7 @@ func parseUpstreamRetryAfterHeader(headers http.Header) (time.Duration, bool) {
 	if headers == nil {
 		return 0, false
 	}
-	if delay, ok := parseUpstreamRetryAfterSecondsHeader(headers.Get("Retry-After")); ok {
-		return delay, true
-	}
-	return parseUpstreamRetryAfterMillisecondsHeader(headers.Get("Retry-After-Ms"))
+	return parseUpstreamRetryAfterSecondsHeader(headers.Get("Retry-After"))
 }
 
 // parseUpstreamRetryAfterSecondsHeader 解析 Retry-After：纯整数 delta-seconds
@@ -138,24 +141,6 @@ func parseUpstreamRetryAfterSecondsHeader(raw string) (time.Duration, bool) {
 		return 0, false
 	}
 	delay := time.Until(resetAt)
-	if delay <= 0 || delay > upstreamRetryAfterMaxSeconds*time.Second {
-		return 0, false
-	}
-	return delay, true
-}
-
-// parseUpstreamRetryAfterMillisecondsHeader 解析 Retry-After-Ms 厂商扩展。
-// 只接受纯数字（可带小数毫秒），同样受 7 天上限约束。
-func parseUpstreamRetryAfterMillisecondsHeader(raw string) (time.Duration, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 0, false
-	}
-	millis, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(millis) || math.IsInf(millis, 0) || millis <= 0 {
-		return 0, false
-	}
-	delay := time.Duration(millis * float64(time.Millisecond))
 	if delay <= 0 || delay > upstreamRetryAfterMaxSeconds*time.Second {
 		return 0, false
 	}
