@@ -154,6 +154,9 @@ func registerModelPricingSyncRoutes(admin *gin.RouterGroup, h *handler.Handlers)
 		// settings 的更新走字段白名单，未知键会被静默丢弃（返回 200 但没写）。
 		group.GET("/cny-official", h.Admin.ModelPricingSync.GetCNYOfficialConfig)
 		group.PUT("/cny-official", h.Admin.ModelPricingSync.UpdateCNYOfficialConfig)
+		// 主动同步：立即从现有全部来源重新采集，只发布范围内的模型。
+		// 请求体二选一：{"scope":"site"} 或 {"models":["MiniMax-M2.1", ...]}。
+		group.POST("/sync", h.Admin.ModelPricingSync.SyncModels)
 	}
 }
 

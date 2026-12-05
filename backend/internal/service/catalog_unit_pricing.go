@@ -33,13 +33,17 @@ func (s *BillingService) exactCatalogRow(model string) *LiteLLMModelPricing {
 	return s.pricingService.exactCatalogRow(model)
 }
 
+// exactCatalogRow 是 per_request / per_image / per_second 三种按单位计价口径的
+// 唯一目录入口，所以大小写折叠必须在这里兜底：请求名 `MiniMax-M2.1` 与
+// `minimax-m2.1` 必须命中同一行按次/按张价。精确命中仍排在折叠之前。
 func (p *PricingService) exactCatalogRow(model string) *LiteLLMModelPricing {
 	if p == nil {
 		return nil
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return p.pricingData[strings.TrimSpace(model)]
+	row, _ := p.lookupCatalogLocked(model)
+	return row
 }
 
 func (s *BillingService) exactCatalogUnit(model string) *ResolvedPricing {

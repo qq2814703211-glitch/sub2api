@@ -270,7 +270,8 @@ func cloneOfficialQuote(q PriceSyncQuote) PriceSyncQuote {
 // managed quote has no field for. An unreadable or malformed source says
 // nothing of the kind, so its diagnosis must not stop settlement.
 func officialContradictedTariff(problem string) bool {
-	return strings.HasPrefix(problem, "expected gap:") && strings.Contains(problem, "verified CNY/MTok:")
+	document, _, _ := strings.Cut(problem, priceSyncUnavailableMessagePrefix)
+	return strings.HasPrefix(document, "expected gap:") && strings.Contains(document, "verified CNY/MTok:")
 }
 
 // A per-SKU diagnostic caused by an unreadable source document carries this

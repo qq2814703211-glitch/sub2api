@@ -199,9 +199,7 @@ func TestPriceSyncOfficialAliyunIndustryCacheConflictRetiresProjection(t *testin
 func TestPriceSyncWithheldCatalogRowsFailClosed(t *testing.T) {
 	ctx := context.Background()
 	const sku = "qwen-doc-turbo"
-	// qwen3-max is the other half of the contract: Beijing never publishes an
-	// exact row for it, so the very first sync has no Auto/Effective/Entries at
-	// all. The base catalog row must not bill that state either.
+	// Beijing publishes no exact row for qwen3-max. Its base rate stays active.
 	const uncatalogued = "qwen3-max"
 	const catalogJSON = `{"ledger-control":{"input_cost_per_token":0.003},"qwen3-max":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000083},"qwen-doc-turbo":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000081,"output_cost_per_token":0.000091,"cache_read_input_token_cost":0.000071}}`
 	newNode := func(store PriceSyncPublishStore) (*ModelPricingSyncService, *BillingService) {
@@ -263,10 +261,7 @@ func TestPriceSyncWithheldCatalogRowsFailClosed(t *testing.T) {
 	require.NoError(t, err, "an unrelated catalog SKU keeps billing")
 	require.InDelta(t, 3000.0, controlCost.ActualCost, 1e-9)
 
-	// The first sync never published a qwen3-max row (no exact Beijing tariff),
-	// so its state is "native CNY auto with no quote at all" rather than a
-	// documented contradiction. That is the same settled decision: the
-	// same-named catalog row must not bill input, output or cache hits.
+	// Missing the Beijing tariff leaves a placeholder and the base catalog rate.
 	gap := s.active.Models[uncatalogued]
 	require.NotNil(t, gap)
 	require.True(t, gap.NativeCNY)
@@ -274,22 +269,15 @@ func TestPriceSyncWithheldCatalogRowsFailClosed(t *testing.T) {
 	require.Nil(t, gap.Effective)
 	require.Empty(t, s.active.Entries[uncatalogued])
 	require.Contains(t, gap.Issue, "no exact Beijing tariff row")
-	require.Nil(t, s.pricing.GetModelPricing(uncatalogued), "an unpriced native SKU must not fall back to the catalog row")
-	for _, usage := range []UsageTokens{
-		{InputTokens: 1_000_000},
-		{OutputTokens: 1_000_000},
-		{CacheReadTokens: 1_000_000},
-	} {
-		cost, billErr := billing.CalculateCost(uncatalogued, usage, 1)
-		require.Error(t, billErr, "billing must fail closed for %+v", usage)
-		require.Nil(t, cost)
-	}
+	require.True(t, gap.ScopeNoQuote)
+	require.False(t, officialContradictedTariff(gap.Issue))
+	require.NotContains(t, priceSyncWithheldCatalogRows(s.active), uncatalogued)
+	gapCost, err := billing.CalculateCost(uncatalogued, UsageTokens{InputTokens: 1_000_000}, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 83.0, gapCost.ActualCost, 1e-9)
 
-	// The withholding is persisted revision state, not the transient diagnostic
-	// text. The next round can lose the cache document entirely (deadline, 500,
-	// empty body, missing section) and the diagnosis becomes "unavailable
-	// source: ..." instead of the contradiction; that rewrite must not put the
-	// contradicted catalog row back into billing.
+	// The revision retains the recorded contradiction across cache document
+	// outages, including deadline, empty body, and missing section.
 	beforeRevision := s.active.Revision
 	for _, outage := range []struct {
 		name string
@@ -314,6 +302,7 @@ func TestPriceSyncWithheldCatalogRowsFailClosed(t *testing.T) {
 			require.Nil(t, m.Auto)
 			require.Nil(t, m.Effective)
 			require.Empty(t, s.active.Entries[sku])
+			require.True(t, officialContradictedTariff(m.Issue), m.Issue)
 			require.Nil(t, s.pricing.GetModelPricing(sku), "an outage cannot resurrect the withheld catalog row")
 			s.pricing.mu.RLock()
 			_, installed := s.pricing.pricingData[sku]

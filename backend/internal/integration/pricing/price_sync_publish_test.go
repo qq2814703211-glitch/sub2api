@@ -90,7 +90,7 @@ func TestPricePublishAdminPostgres(t *testing.T) {
 	history := repository.NewModelPricingSyncHistoryRepository(db)
 	source := &publishHTTPSource{}
 	source.output.Store(120)
-	sync, e := service.ProvideModelPricingSyncService(cfg, p, history, source, nil, repository.NewPriceSyncPublishStore(db))
+	sync, e := service.ProvideModelPricingSyncService(cfg, p, history, source, nil, repository.NewPriceSyncPublishStore(db), nil)
 	require.NoError(t, e)
 	h := admin.NewModelPricingSyncHandler(sync, history)
 	r := gin.New()
@@ -194,7 +194,7 @@ func TestPricePublishAdminPostgres(t *testing.T) {
 	peerPricing, e := service.ProvidePricingService(cfg, nil)
 	require.NoError(t, e)
 	defer peerPricing.Stop()
-	peer, e := service.ProvideModelPricingSyncService(cfg, peerPricing, history, source, nil, repository.NewPriceSyncPublishStore(db))
+	peer, e := service.ProvideModelPricingSyncService(cfg, peerPricing, history, source, nil, repository.NewPriceSyncPublishStore(db), nil)
 	require.NoError(t, e)
 	results := make(chan error, 2)
 	start := make(chan struct{})

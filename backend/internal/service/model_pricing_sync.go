@@ -164,6 +164,10 @@ type ModelPricingSyncService struct {
 	cnyLastErr     string
 	cnyLastApplied int
 
+	// syncGuard 保证同一进程内（含定时任务与按钮触发的主动同步）同一时刻只有
+	// 一轮同步在跑。第二个请求立刻 409，见 ErrPriceSyncInProgress。
+	syncGuard priceSyncRunGuard
+
 	stopCh   chan struct{}
 	stopOnce sync.Once
 	wg       sync.WaitGroup
@@ -187,6 +191,9 @@ type ModelPricingSyncConfig struct {
 	// SettingsReader 读取 pricing.cny_official。为 nil 时人民币口径整体关闭，
 	// 行为与未引入该功能前完全一致（只有 usd 一档）。
 	SettingsReader cnyOfficialSettingsReader
+	// SiteModels 是「站内模型」的只读清单来源（渠道 ModelPricing / ModelMapping
+	// 的只读投影）。为 nil 时站内清单退化成只用当前 pricing_v2.models 键。
+	SiteModels SiteModelLister
 }
 
 // modelPricingSyncFetcher 是抓取注册表的抽象。生产环境传 PricingRemoteClient
@@ -238,6 +245,22 @@ func NewModelPricingSyncService(cfg *ModelPricingSyncConfig, pricing *PricingSer
 		follow:   newPriceSyncFollow(),
 		stopCh:   make(chan struct{}),
 	}
+}
+
+// NewModelPricingSyncServiceForTest 与 wire 里的 ProvideModelPricingSyncService 等价：
+// 只是把采集器固定成生产同一条 collectPriceSyncV2，供跨包测试（handler 层的真实
+// HTTP 往返）拿到一个配置完整的服务，而不用把 syncCfg.Collector 这种未导出字段
+// 暴露给生产代码。参数与 NewModelPricingSyncService 相同。
+func NewModelPricingSyncServiceForTest(
+	cfg *ModelPricingSyncConfig,
+	pricing *PricingService,
+	history ModelPricingSyncHistoryRepository,
+	fetcher modelPricingSyncFetcher,
+) *ModelPricingSyncService {
+	if cfg != nil && cfg.Collector == nil {
+		cfg.Collector = collectPriceSyncV2
+	}
+	return NewModelPricingSyncService(cfg, pricing, history, fetcher)
 }
 
 // SyncEnabled 报告同步是否可用：没有配置 override_file 就没有写入目标，
@@ -328,6 +351,19 @@ func (s *ModelPricingSyncService) Status() map[string]any {
 	// Scope is reported from the follow state's own lock: never hold s.mu while
 	// reading it, because publishers take buildMu first and s.mu second.
 	s.mergePriceSyncFollow(status)
+	// B8：站内模型清单与计数，供前端「指定模型」的候选与计数使用。
+	// 清单读取失败不影响 status 本身：站内清单是辅助信息，缺了按钮仍然能用
+	// （指定模型支持自由输入）。失败原因必须显式给出，前端不能把「读不到」
+	// 画成「0 个模型」。
+	status["site_model_definition"] = PriceSyncSiteModelDefinition
+	if models, err := s.SiteModelNames(context.Background()); err == nil {
+		status["site_models"] = models
+		status["site_model_count"] = len(models)
+	} else {
+		status["site_models"] = []string{}
+		status["site_model_count"] = 0
+		status["site_models_error"] = err.Error()
+	}
 	return status
 }
 
@@ -342,10 +378,17 @@ func sortedStrings[V any](in map[string]V) []string {
 }
 
 // Sync collects outside the publication lock and applies a complete V2 revision.
+//
+// 定时任务与主动同步共用这一个入口，所以两者共享同一把进程内互斥（syncGuard）：
+// 定时任务在跑时按钮请求立刻得到 ErrPriceSyncInProgress。
 func (s *ModelPricingSyncService) Sync(ctx context.Context) (int, error) {
 	if !s.SyncEnabled() {
 		return 0, fmt.Errorf("model pricing sync requires pricing.override_file")
 	}
+	if !s.syncGuard.tryAcquire() {
+		return 0, ErrPriceSyncInProgress
+	}
+	defer s.syncGuard.release()
 	return s.syncPublished(ctx)
 }
 

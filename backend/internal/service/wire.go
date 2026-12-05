@@ -681,6 +681,7 @@ func ProvideModelPricingSyncService(
 	remoteClient PricingRemoteClient,
 	settingService *SettingService,
 	store PriceSyncPublishStore,
+	siteModels SiteModelLister,
 ) (*ModelPricingSyncService, error) {
 	if cfg == nil {
 		return NewModelPricingSyncService(nil, pricingService, historyRepo, nil), nil
@@ -693,6 +694,8 @@ func ProvideModelPricingSyncService(
 		// Followers are woken by the commit itself; this is only the bounded
 		// backstop for lost notifications, reconnects and restarts.
 		FollowInterval: time.Duration(cfg.Pricing.PublishFollowBackstopSeconds) * time.Second,
+		// 主动同步的「站内全部模型」需要渠道侧的只读模型清单。
+		SiteModels: siteModels,
 	}
 	if settingService != nil {
 		syncCfg.SettingsReader = settingService

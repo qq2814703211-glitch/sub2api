@@ -92,8 +92,11 @@ func TestSetCNYOfficialPricingSettings_RejectsNegativePrice(t *testing.T) {
 	require.Error(t, err)
 }
 
-// TestSetCNYOfficialPricingSettings_NormalizesKeys 键做小写+去空格归一。
-func TestSetCNYOfficialPricingSettings_NormalizesKeys(t *testing.T) {
+// TestSetCNYOfficialPricingSettings_PreservesKeyCase 键只去空格，大小写原样保留。
+//
+// 运营按上游真实大小写（如 `MiniMax-M2.1`）配置模型名，保存后必须原样回读；
+// 强制小写会让这条配置在生产上永远命中不到对应价格行。
+func TestSetCNYOfficialPricingSettings_PreservesKeyCase(t *testing.T) {
 	svc, _ := newCNYSettingsService()
 	ctx := context.Background()
 
@@ -102,13 +105,15 @@ func TestSetCNYOfficialPricingSettings_NormalizesKeys(t *testing.T) {
 		ManualOverrides: map[string]CNYOfficialManualPrice{"  DeepSeek/DeepSeek-Flash  ": {Input: 1}},
 	})
 	require.NoError(t, err)
-	_, ok := saved.ManualOverrides["deepseek/deepseek-flash"]
-	require.True(t, ok, "键应被归一成小写去空格形式")
+	_, ok := saved.ManualOverrides["DeepSeek/DeepSeek-Flash"]
+	require.True(t, ok, "键应只去掉首尾空格，大小写原样保留")
+	_, folded := saved.ManualOverrides["deepseek/deepseek-flash"]
+	require.False(t, folded, "不得额外落一条小写键")
 }
 
-// TestSetCNYOfficialPricingSettings_RejectsDuplicateAfterNormalize
-// 归一后冲突的键必须拒绝，否则静默丢一条。
-func TestSetCNYOfficialPricingSettings_RejectsDuplicateAfterNormalize(t *testing.T) {
+// TestSetCNYOfficialPricingSettings_RejectsDuplicateAfterFold
+// 折叠后冲突的键必须拒绝，否则静默丢一条。
+func TestSetCNYOfficialPricingSettings_RejectsDuplicateAfterFold(t *testing.T) {
 	svc, _ := newCNYSettingsService()
 	_, err := svc.SetCNYOfficialPricingSettings(context.Background(), &CNYOfficialPricingSettings{
 		Enabled: true,
@@ -117,7 +122,9 @@ func TestSetCNYOfficialPricingSettings_RejectsDuplicateAfterNormalize(t *testing
 			"DEEPSEEK/deepseek-flash ": {Input: 2},
 		},
 	})
-	require.Error(t, err, "归一后重复的键必须报错，不能静默丢一条")
+	require.Error(t, err, "折叠后重复的键必须报错，不能静默丢一条")
+	require.Contains(t, err.Error(), "deepseek/deepseek-flash")
+	require.Contains(t, err.Error(), "DEEPSEEK/deepseek-flash", "错误信息必须点名两个原始键")
 }
 
 // TestSetCNYOfficialPricingSettings_WrittenValueIsReadableBySync

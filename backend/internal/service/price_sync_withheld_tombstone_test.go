@@ -179,6 +179,85 @@ func TestPriceSyncDeletedManualFallsBackToVerifiedAutoQuote(t *testing.T) {
 	publishMeasure(t, billing, publishModel, 120, 52)
 }
 
+func TestPriceSyncManualRemovalUsesVerifiedQuoteAndWithholding(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name     string
+		explicit bool
+		withheld bool
+	}{
+		{name: "delete-after-outage", explicit: true},
+		{name: "restore-after-outage"},
+		{name: "delete-with-tombstone", explicit: true, withheld: true},
+		{name: "restore-with-tombstone", withheld: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &publishTestStore{}
+			s, billing := publishFixture(t, store)
+			cfg := publishConfig(t, s)
+			cfg.Enabled = true
+			cfg.ManualOverrides[publishModel] = publishManual(t, `{"input":13,"output":68,"cache_write_1h":26}`)
+			publishSet(t, s, cfg)
+			publishSupply(s, publishQuote(publishModel, 120, 52, "verified after manual card"))
+			_, err := s.Sync(ctx)
+			require.NoError(t, err)
+			before := s.active.Models[publishModel]
+			require.NotNil(t, before.Auto)
+			publishMeasure(t, billing, publishModel, 68, 26)
+
+			if tc.withheld {
+				_, err = s.publish(ctx, func(h *priceSyncRevision) (bool, error) {
+					return h.withhold("Kimi-K3.1-Pro-HighSpeed"), nil
+				})
+				require.NoError(t, err)
+			} else {
+				s.cfg.Collector = func(context.Context, modelPricingSyncFetcher, string, *CNYOfficialPricingSettings) (PriceSyncCollection, error) {
+					return PriceSyncCollection{SourceErrors: map[string]string{"basellm": "fixture fetch timeout"}}, nil
+				}
+				report, err := s.SyncModels(ctx, &PriceSyncRequest{Models: []string{publishModel}})
+				require.NoError(t, err)
+				require.Len(t, report.Results, 1)
+				require.Equal(t, priceSyncStatusFailed, report.Results[0].Status)
+				require.Equal(t, 1, report.Totals.Failed)
+				require.Contains(t, report.Results[0].Message, "basellm: fixture fetch timeout")
+				require.Equal(t, before.Auto, s.active.Models[publishModel].Auto)
+				require.Equal(t, before.Effective, s.active.Models[publishModel].Effective)
+				publishMeasure(t, billing, publishModel, 68, 26)
+			}
+
+			cfg = publishConfig(t, s)
+			delete(cfg.ManualOverrides, publishModel)
+			var deleted []string
+			if tc.explicit {
+				deleted = []string{publishModel}
+			}
+			saved, err := s.SavePublishedSettingsWithDeletions(ctx, cfg, deleted)
+			if tc.withheld && !tc.explicit {
+				require.ErrorIs(t, err, ErrPriceSyncConflict)
+				require.Equal(t, cfg.Revision, publishConfig(t, s).Revision)
+				publishMeasure(t, billing, publishModel, 68, 26)
+				return
+			}
+			require.NoError(t, err)
+			require.NotContains(t, saved.ManualOverrides, publishModel)
+			peer, peerBilling := publishFixture(t, store)
+			require.Equal(t, saved.Revision, publishConfig(t, peer).Revision)
+			if tc.withheld {
+				require.Equal(t, map[string]string{"Kimi-K3.1-Pro-HighSpeed": priceSyncCatalogWithheldReason}, peer.active.CatalogWithheld)
+				require.NotContains(t, peer.active.Entries, publishModel)
+				for _, node := range []*BillingService{billing, peerBilling} {
+					_, err = node.CalculateCost(publishModel, UsageTokens{OutputTokens: 1_000_000}, 1)
+					require.ErrorContains(t, err, "pricing not found")
+				}
+				return
+			}
+			require.Empty(t, peer.active.CatalogWithheld)
+			publishMeasure(t, billing, publishModel, 120, 52)
+			publishMeasure(t, peerBilling, publishModel, 120, 52)
+		})
+	}
+}
+
 // An operator card created before the first automatic collection has no
 // collected identity: the revision builds its model row from the card alone, so
 // nothing marked the SKU as native CNY. Removing that card then deleted the row

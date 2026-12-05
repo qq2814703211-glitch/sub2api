@@ -77,7 +77,44 @@ export default {
       revisionConflict: 'The price revision changed. Your draft is still here. Note your edits before loading the latest revision.',
       discardAndReload: 'Discard draft and reload', discardDraft: 'Discard unsaved changes',
       sourceFailures: 'Source errors',
-      restoreFailed: 'Failed to restore automatic pricing'
+      restoreFailed: 'Failed to restore automatic pricing',
+      manualSync: {
+        title: 'Sync now',
+        description:
+          'Re-collect from every existing source (models.dev / cny-official / first-party documents) immediately, and publish prices only for the selected scope. Auto prices, effective prices and diagnostics of models outside the scope stay untouched.',
+        scopeSite: 'All site models ({count})',
+        scopeSiteUnavailable: 'All site models (list unavailable)',
+        scopeModels: 'Selected models',
+        candidatesLabel: 'Site candidates ({count})',
+        candidatesEmpty: 'No site model candidates yet; type model names below.',
+        candidatesUnavailable:
+          'Failed to read the site model list, so no candidates can be shown; type model names below.',
+        candidatesUnavailableLabel: 'Site candidates (list unavailable)',
+        modelsLabel: 'Model names',
+        modelsPlaceholder: 'MiniMax-M2.1, GLM-5.3-Prime …',
+        modelsHint: 'Separate with commas, spaces or newlines; {count} selected, up to {limit} per run.',
+        run: 'Sync now',
+        running: 'Syncing…',
+        waiting: 'Re-collecting from all sources; this can take up to {seconds}s. Please do not click again.',
+        draftKept: 'A new revision was published, but this page has unsaved manual price drafts. The drafts were kept — save or discard them, then refresh.',
+        siteModelsError: 'Failed to read the site model list: {message}. You can still enter model names manually.',
+        failed: 'Sync failed',
+        summary: '{count} models in {duration} ms',
+        scopeValue: 'Scope: {scope}',
+        totals: 'added {added} · updated {updated} · unchanged {unchanged} · no quote {no_quote} · failed {failed}',
+        noRevision: 'Prices did not change; no new revision was written',
+        colModel: 'Model',
+        colStatus: 'Status',
+        colSource: 'Source',
+        colMessage: 'Message',
+        status: {
+          added: 'added',
+          updated: 'updated',
+          unchanged: 'unchanged',
+          no_quote: 'no quote',
+          failed: 'failed'
+        }
+      },
     },
     pricingSource: {
       title: 'Pricing Source Priority',
@@ -179,7 +216,7 @@ export default {
       errThresholdInvalid: 'Must be an integer of 0 or more',
       errMultiplierInvalid: 'Must be a number of at least 1',
       errThresholdRequiredForMultiplier:
-        'A threshold above 0 is required when a multiplier is set, otherwise the tier never applies'
+        'A threshold above 0 is required when a multiplier is set, otherwise the tier never applies',
     }
   }
 }

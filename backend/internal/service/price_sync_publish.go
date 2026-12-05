@@ -40,6 +40,9 @@ type priceSyncModel struct {
 	// currency mismatch and the billing block status.
 	LegacyAuto       bool                   `json:"legacy_auto,omitempty"`
 	LegacyQuarantine *priceSyncLegacyStatus `json:"legacy_quarantine,omitempty"`
+	// ScopeNoQuote records a completed collection without a publishable quote.
+	// The row can still carry a previous Auto, Effective and catalog projection.
+	ScopeNoQuote bool `json:"scope_no_quote,omitempty"`
 }
 
 type priceSyncRevision struct {
@@ -53,53 +56,30 @@ type priceSyncRevision struct {
 	// managed CNY tariff, keyed by SKU with the reason the decision was taken.
 	// It lives outside Models because an explicit manual deletion removes the
 	// model row itself: the withholding has to outlive that removal, every
-	// later catalog rebuild and any fresh node replaying the revision. Only a
-	// verified automatic quote or an operator card clears an entry.
+	// later catalog rebuild and any fresh node replaying the revision. A new
+	// verified quote clears the tombstone. An operator card masks it while active.
 	CatalogWithheld map[string]string `json:"catalog_withheld,omitempty"`
 }
 
-// priceSyncWithheldCatalogRows lists the SKUs this revision proves carry no
-// usable managed tariff, so a same-named base catalog row must not bill them.
-// Two proven states qualify:
-//
-//   - a first-party document names the SKU's verified list prices together with
-//     a meter the single-rate tariff cannot express, so Auto/Effective were
-//     retired; and
-//   - a native CNY automatic SKU has no auto quote and no effective quote at
-//     all (first sync, an unlisted Beijing row, or a sub-source outage), so the
-//     only remaining price is the foreign-currency catalog row a CNY policy
-//     must never fall back to.
-//
-// The predicate reads persisted revision state only, never the transient Issue
-// text: after a retirement the next round may carry the outage or the missing
-// row diagnosis instead of the original contradiction, and that rewrite must
-// not resurrect the catalog row. Only a verified quote that republishes
-// Auto/Effective, or an operator card, clears the withholding.
-//
-// The revision's own CatalogWithheld map is the durable carrier. A model row
-// can disappear entirely (an explicit manual deletion removes it), and a
-// decision that only existed as "row absent" would silently un-withhold the
-// SKU, so the tombstone is stored beside Models instead of inside it.
+// priceSyncWithheldCatalogRows includes decisions recorded on model rows and
+// tombstones whose model rows were deleted.
 func priceSyncWithheldCatalogRows(h *priceSyncRevision) map[string]bool {
-	if h == nil || (len(h.Models) == 0 && len(h.CatalogWithheld) == 0) {
+	if h == nil {
 		return nil
 	}
 	out := map[string]bool{}
-	for k := range h.CatalogWithheld {
-		out[k] = true
-	}
 	for k, m := range h.Models {
 		if priceSyncWithheldModel(h, k, m) {
 			out[k] = true
 		}
 	}
-	// A row the revision now prices — a verified automatic quote or an
-	// operator card, both of which carry their own precedence — is billable
-	// again even while its tombstone stays recorded, so deleting that card
-	// re-arms the withholding without a second sync.
-	for k := range out {
-		if priceSyncBillable(h, k, h.Models[k]) {
-			delete(out, k)
+	if len(h.CatalogWithheld) > 0 {
+		index := priceSyncKeyIndex(h)
+		for k := range h.CatalogWithheld {
+			modelKey := index.byIdentity[priceSyncFoldedModelKey(k)]
+			if priceSyncWithheldModel(h, k, h.Models[modelKey]) {
+				out[k] = true
+			}
 		}
 	}
 	if len(out) == 0 {
@@ -133,35 +113,25 @@ func priceSyncNativePolicySKU(model string) bool {
 	return slices.Contains(officialAliyunTextModels, model)
 }
 
-// priceSyncBillable reports whether the revision itself carries a price for the
-// SKU that outranks the base catalog: a verified automatic quote, an effective
-// (manual or restored) quote, an operator card in settings, an external file
-// row, or a legacy row the tariff layer already refuses on its own terms. Such
-// a row keeps its own precedence, so a stored tombstone must not delete it.
-//
-// A quote carrying a diagnostic is not a price. A first-party document that
-// disproved the automatic tariff clears Auto/Effective, but a row can also be
-// left with a blocking Issue still attached (an operator card outranks the
-// retirement and keeps its own Effective), and calling that structural remnant
-// billable would un-withhold the SKU and reinstall the base catalog row.
-func priceSyncBillable(h *priceSyncRevision, k string, m *priceSyncModel) bool {
-	if m != nil {
-		if m.External || m.LegacyQuarantine != nil || m.LegacyAuto {
-			return true
-		}
-		if m.Effective != nil {
-			return true
-		}
-		if m.Auto != nil && m.Issue == "" {
-			return true
+// manualOverrideFor 按身份返回手配卡片：`MiniMax-M2.1` 与 `minimax-m2.1` 是同一
+// 模型，精确写法优先，否则折叠匹配。
+func priceSyncManualOverride(manual map[string]CNYOfficialManualPrice, k string) (CNYOfficialManualPrice, bool) {
+	if manual == nil {
+		return CNYOfficialManualPrice{}, false
+	}
+	if card, ok := manual[k]; ok {
+		return card, true
+	}
+	folded := priceSyncFoldedModelKey(k)
+	if folded == "" {
+		return CNYOfficialManualPrice{}, false
+	}
+	for key, card := range manual {
+		if priceSyncFoldedModelKey(key) == folded {
+			return card, true
 		}
 	}
-	if h != nil && h.Settings.ManualOverrides != nil {
-		if _, ok := h.Settings.ManualOverrides[k]; ok {
-			return true
-		}
-	}
-	return false
+	return CNYOfficialManualPrice{}, false
 }
 
 // withhold records the SKU in the revision's durable withholding set.
@@ -179,48 +149,66 @@ func (h *priceSyncRevision) withhold(k string) bool {
 	return true
 }
 
+// priceSyncWithheld 按身份判断某个写法是否已被本修订拒售（大小写不敏感）。
+func (h *priceSyncRevision) priceSyncWithheld(k string) bool {
+	if h == nil || len(h.CatalogWithheld) == 0 {
+		return false
+	}
+	k = strings.TrimSpace(k)
+	if k == "" {
+		return false
+	}
+	if _, ok := h.CatalogWithheld[k]; ok {
+		return true
+	}
+	folded := priceSyncFoldedModelKey(k)
+	if folded == "" {
+		return false
+	}
+	for key := range h.CatalogWithheld {
+		if priceSyncFoldedModelKey(key) == folded {
+			return true
+		}
+	}
+	return false
+}
+
 // releaseWithheld clears the SKU from the durable withholding set.
+// 按身份清除：墓碑记的是 SKU，换一种大小写写法公布可信报价同样解除拒售。
 func (h *priceSyncRevision) releaseWithheld(k string) bool {
-	if h == nil {
+	if h == nil || len(h.CatalogWithheld) == 0 {
 		return false
 	}
-	if _, ok := h.CatalogWithheld[k]; !ok {
+	folded := priceSyncFoldedModelKey(k)
+	changed := false
+	for key := range h.CatalogWithheld {
+		if key == k || (folded != "" && priceSyncFoldedModelKey(key) == folded) {
+			delete(h.CatalogWithheld, key)
+			changed = true
+		}
+	}
+	if !changed {
 		return false
 	}
-	delete(h.CatalogWithheld, k)
 	if len(h.CatalogWithheld) == 0 {
 		h.CatalogWithheld = nil
 	}
 	return true
 }
 
-// priceSyncWithheldModel is the single predicate behind withholding: a native
-// CNY automatic SKU with no billable quote of its own. The manual card, the
-// external file row and the explicitly priced group/channel keep their own
-// precedence outside this revision, and a legacy quarantined row keeps its
-// import projection because the tariff layer already refuses it with a
-// TariffPriceIssue (the legacy evidence machinery needs that row to restore).
+// priceSyncWithheldModel applies the same recorded decision during collection
+// and catalog installation. Manual, external and legacy tariffs keep their
+// own precedence.
 func priceSyncWithheldModel(h *priceSyncRevision, k string, m *priceSyncModel) bool {
-	if h == nil || m == nil {
+	if h == nil || (m != nil && (m.Mode == "manual" || m.External || m.LegacyQuarantine != nil || m.LegacyAuto)) {
 		return false
 	}
-	if m.Mode != "auto" || m.External || m.Auto != nil || m.Effective != nil {
+	withheld := h.priceSyncWithheld(k) || (m != nil && officialContradictedTariff(m.Issue))
+	if !withheld {
 		return false
 	}
-	// A revision published before the native flag existed carries an operator
-	// card (or a collected row) without NativeCNY, so the absence of the flag
-	// is not evidence that the SKU is foreign. Fall back to the policy
-	// predicate, which recognizes Alibaba's own SKUs from the name alone.
-	if !m.NativeCNY && !priceSyncNativePolicySKU(k) {
-		return false
-	}
-	if m.LegacyQuarantine != nil || m.LegacyAuto {
-		return false
-	}
-	if _, manual := h.Settings.ManualOverrides[k]; manual {
-		return false
-	}
-	return true
+	_, manual := priceSyncManualOverride(h.Settings.ManualOverrides, k)
+	return !manual
 }
 
 func priceSyncStatus(h *priceSyncRevision) map[string]any {
@@ -384,13 +372,36 @@ func (s *ModelPricingSyncService) publish(ctx context.Context, mutate priceSyncM
 		// only the override projection left pricing_service's base row billing
 		// the contradicted rate. Remove it from the installed view as well.
 		withheld = priceSyncWithheldCatalogRows(head)
-		for model := range withheld {
-			delete(ready, model)
-		}
-		for model, row := range head.Models {
-			if row.Effective != nil && ready[model] == nil {
-				return "", nil, fmt.Errorf("价卡未被结算目录加载: %s", model)
+		var foldedWithheld map[string]bool
+		if len(withheld) > 0 {
+			// 按身份删除：墓碑写 `Qwen-Flash` 时目录里的小写行同样要删。
+			foldedWithheld = make(map[string]bool, len(withheld))
+			for model := range withheld {
+				if folded := priceSyncFoldedModelKey(model); folded != "" {
+					foldedWithheld[folded] = true
+				}
 			}
+			for model := range ready {
+				if withheld[model] || foldedWithheld[priceSyncFoldedModelKey(model)] {
+					delete(ready, model)
+				}
+			}
+		}
+		// 价卡必须真的进了结算目录。按身份判定：目录按上游真实写法存放，运营手配
+		// 可能写另一种大小写（`minimax-m2.1` 对目录 `MiniMax-M2.1`），精确键查不到
+		// 不代表价卡没加载。
+		readyFold := priceSyncFoldCatalogKeys(ready)
+		for model, row := range head.Models {
+			if row.Effective == nil || foldedWithheld[priceSyncFoldedModelKey(model)] {
+				continue
+			}
+			if _, ok := ready[model]; ok {
+				continue
+			}
+			if key, ok := readyFold[priceSyncFoldedModelKey(model)]; ok && ready[key] != nil {
+				continue
+			}
+			return "", nil, fmt.Errorf("价卡未被结算目录加载: %s", model)
 		}
 		return head.Revision, payload, nil
 	})
@@ -413,7 +424,7 @@ func (s *ModelPricingSyncService) publish(ctx context.Context, mutate priceSyncM
 	if ready != nil {
 		p.projectionFault = false
 		p.mu.Lock()
-		p.pricingData = ready
+		p.installCatalogLocked(ready)
 		p.catalogRevision = head.Revision
 		p.catalogBaseHash = baseHash
 		p.customFilesHash = fp
@@ -476,7 +487,7 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 	deletedKeys := normalizeStringSet(deleted)
 	deletedSet := make(map[string]struct{}, len(deletedKeys))
 	for _, key := range deletedKeys {
-		deletedSet[key] = struct{}{}
+		deletedSet[priceSyncFoldedModelKey(key)] = struct{}{}
 	}
 	h, err := s.publish(ctx, func(h *priceSyncRevision) (bool, error) {
 		// Omitted manual_overrides is a settings-only request. An explicit {}
@@ -484,9 +495,16 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 		if in.ManualOverrides == nil {
 			cfg.ManualOverrides = h.Settings.ManualOverrides
 		}
+		// 删除名单按大小写不敏感匹配：`MiniMax-M2.1` 与 `minimax-m2.1` 是同一
+		// 模型，因此「同时在 manual_overrides 与 deleted_overrides」这条 400 也
+		// 必须折叠后判定，否则换个写法就能既保留又删除。
+		keptFolded := make(map[string]string, len(cfg.ManualOverrides))
+		for key := range cfg.ManualOverrides {
+			keptFolded[priceSyncFoldedModelKey(key)] = key
+		}
 		for _, key := range deletedKeys {
-			if _, keep := cfg.ManualOverrides[key]; keep {
-				return false, fmt.Errorf("%w: %s 同时出现在 manual_overrides 和 deleted_overrides", ErrPriceSyncInvalid, key)
+			if kept, keep := keptFolded[priceSyncFoldedModelKey(key)]; keep {
+				return false, fmt.Errorf("%w: %s 同时出现在 manual_overrides 和 deleted_overrides", ErrPriceSyncInvalid, kept)
 			}
 		}
 		if priceSyncEqual(h.Settings, *cfg) {
@@ -495,38 +513,35 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 		if in.Revision == "" || in.Revision != h.Revision {
 			return false, ErrPriceSyncConflict
 		}
+		// A5：运营在 manual_overrides 里显式改写了大小写（同一身份、不同写法）
+		// 时，以运营写法为准原地改名：整条行（Models / Entries / withheld /
+		// 手配卡片）搬到运营写法，保留其余字段，绝不新建一条仅大小写不同的第二行
+		// （A6）。必须排在下面的删除循环之前，否则旧写法会被当成「本条被删掉」。
+		renamePriceSyncManualKeys(h, cfg.ManualOverrides)
 		now := time.Now().UTC()
 		if cfg.SourceURL != h.Settings.SourceURL || cfg.Enabled != h.Settings.Enabled {
 			for _, m := range h.Models {
-				if m.Auto != nil && m.Auto.Currency == "CNY" {
+				if m.Auto != nil && m.Auto.Currency == "CNY" && !officialContradictedTariff(m.Issue) {
 					m.Issue = "采集设置已变更，需重新核验"
 				}
 			}
 		}
 		for k, manual := range h.Settings.ManualOverrides {
 			if _, keep := cfg.ManualOverrides[k]; !keep {
-				if _, remove := deletedSet[k]; remove {
-					// Explicit deletion: the card and its projection go.
-					// The model row must not simply vanish, though: the base
-					// catalog carries same-named rows, and "no model row at
-					// all" is not a decision that a later catalog rebuild can
-					// read back. Hand the SKU to its verified automatic quote
-					// when it still has one, and otherwise persist a
-					// withholding tombstone so the catalog row cannot bill in
-					// the meantime.
-					//
-					// A surviving Auto only counts while it carries no
-					// diagnostic. A first-party document that disproved this
-					// SKU's automatic tariff writes that diagnosis on the row;
-					// structurally valid rates are not evidence that the
-					// document was wrong, so the deletion must withhold rather
-					// than restore a refuted price.
+				if _, remove := deletedSet[priceSyncFoldedModelKey(k)]; remove {
+					// Drop the card's projection. A verified native CNY quote
+					// can take over while it has no recorded contradiction or
+					// tombstone. Otherwise a managed native SKU needs a durable
+					// tombstone to keep the base catalog from billing it.
 					delete(h.Entries, k)
 					m := h.Models[k]
 					if m == nil {
 						continue
 					}
-					verifiedAuto := m.Auto != nil && m.Issue == "" && !m.External && m.LegacyQuarantine == nil && !m.LegacyAuto && priceSyncValid(k, m.Auto, nil, now) == nil
+					withheld := h.priceSyncWithheld(k)
+					verifiedAuto := !withheld && !officialContradictedTariff(m.Issue) &&
+						!m.External && m.LegacyQuarantine == nil && !m.LegacyAuto &&
+						priceSyncValid(k, m.Auto, nil, now) == nil
 					// Only a managed native CNY SKU may fall back to its verified
 					// automatic quote. A foreign model, and equally a native-looking
 					// name carrying a USD automatic price, keeps the baseline
@@ -536,13 +551,12 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 					// property of the SKU name, so a legacy card that predates the
 					// native flag counts too.
 					native := m.NativeCNY || priceSyncNativePolicySKU(k)
-					cnfAuto := native && m.Auto != nil && m.Auto.Currency == "CNY"
-					if verifiedAuto && cnfAuto {
+					if native && verifiedAuto && m.Auto.Currency == "CNY" {
 						m.Mode = "auto"
 						m.Effective = m.Auto
 						m.ManualEvidence = ""
 						m.PreserveRestoreProjection = false
-						h.releaseWithheld(k)
+
 						row, renderErr := priceSyncRender(h.Entries[k], m.Effective, nil, m.NativeCNY)
 						if renderErr != nil {
 							return false, renderErr
@@ -556,12 +570,12 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 					// legacy row as foreign and let the base catalog bill it once
 					// the card is deleted. The SKU's identity is a property of the
 					// name, not of the collection that wrote the row.
-					if native && !m.External && m.LegacyQuarantine == nil && !m.LegacyAuto {
+					if native && !withheld && !m.External && m.LegacyQuarantine == nil && !m.LegacyAuto {
 						h.withhold(k)
 					}
 					continue
 				}
-				if err := restorePriceSync(k, h.Models[k], now, h.Entries[k], manual); err != nil {
+				if err := h.restorePriceSync(k, now, manual); err != nil {
 					return false, fmt.Errorf("%w: %v", ErrPriceSyncConflict, err)
 				}
 				if m := h.Models[k]; !m.preserveLegacyRestoreEntry(h.Entries[k]) {
@@ -622,6 +636,46 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 		return nil, err
 	}
 	return publishedSettings(h)
+}
+
+// renamePriceSyncManualKeys 把修订里与运营手配同身份、不同写法的行搬到运营写法。
+//
+// A5：运营在 `manual_overrides` 里显式改写大小写时，以运营写法为准（原地改名，
+// 保留其余字段）；A6：不得因此留下仅大小写不同的第二行。
+//
+// `renamePriceSyncKey` 已经保证目标写法未被占用才搬（占用时说明现场已有两个写法，
+// 那是更早就存在的数据缺陷，不能靠改名掩盖）。
+func renamePriceSyncManualKeys(h *priceSyncRevision, manual map[string]CNYOfficialManualPrice) {
+	if h == nil || len(manual) == 0 {
+		return
+	}
+	index := priceSyncKeyIndex(h)
+	for _, operatorKey := range sortedStrings(manual) {
+		operatorKey = strings.TrimSpace(operatorKey)
+		if operatorKey == "" {
+			continue
+		}
+		folded := priceSyncFoldedModelKey(operatorKey)
+		existing, ok := index.byIdentity[folded]
+		if !ok || existing == operatorKey {
+			continue
+		}
+		// 卡片本身也要跟着搬：否则改名后旧卡片会被当成「被删除的条目」。
+		renamed := false
+		if card, has := h.Settings.ManualOverrides[existing]; has {
+			if _, occupied := h.Settings.ManualOverrides[operatorKey]; !occupied {
+				delete(h.Settings.ManualOverrides, existing)
+				h.Settings.ManualOverrides[operatorKey] = card
+				renamed = true
+			}
+		}
+		if h.renamePriceSyncKey(existing, operatorKey) {
+			renamed = true
+		}
+		if renamed {
+			index = priceSyncKeyIndex(h)
+		}
+	}
 }
 
 const priceSyncMaxAge = 24 * time.Hour
@@ -711,12 +765,16 @@ func priceSyncValid(model string, q *PriceSyncQuote, prior *PriceSyncQuote, now 
 	return nil
 }
 
-func restorePriceSync(k string, m *priceSyncModel, now time.Time, entry json.RawMessage, manual CNYOfficialManualPrice) error {
+func (h *priceSyncRevision) restorePriceSync(k string, now time.Time, manual CNYOfficialManualPrice) error {
+	m := h.Models[k]
 	if m == nil || m.External {
 		return fmt.Errorf("%s 没有可恢复的自动报价", k)
 	}
-	if m.Issue != "" {
+	if officialContradictedTariff(m.Issue) {
 		return fmt.Errorf("%s: %s", k, m.Issue)
+	}
+	if h.priceSyncWithheld(k) {
+		return fmt.Errorf("%s: %s", k, priceSyncCatalogWithheldReason)
 	}
 	// Dimensions of a temporary manual unit are not requirements of a
 	// different, independently verified automatic unit for the same exact SKU.
@@ -732,12 +790,16 @@ func restorePriceSync(k string, m *priceSyncModel, now time.Time, entry json.Raw
 		return fmt.Errorf("%s 尚无纠错后的新核验证据", k)
 	}
 	freshCorrection := m.Auto.VerifiedAt.After(prior.VerifiedAt) && m.Auto.Evidence != m.ManualEvidence
+	entry := h.Entries[k]
 	var equivalent *PriceSyncQuote
 	var preserve bool
 	if m.Auto.VerifiedAt.Equal(prior.VerifiedAt) || (freshCorrection && !declaresTokenTariff(entry)) {
 		equivalent, preserve = equivalentPriceSyncRestore(m, entry, manual)
 	}
 	if !freshCorrection && equivalent == nil {
+		if m.Issue != "" {
+			return fmt.Errorf("%s 尚无纠错后的新核验证据：%s", k, m.Issue)
+		}
 		return fmt.Errorf("%s 尚无纠错后的新核验证据", k)
 	}
 	m.Mode = "auto"

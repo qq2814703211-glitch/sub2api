@@ -24,6 +24,7 @@ const {
   getStatus,
   getCnyOfficialConfig,
   updateCnyOfficialConfig,
+  runPriceSync,
   showError,
   showSuccess
 } = vi.hoisted(() => ({
@@ -31,6 +32,7 @@ const {
   getStatus: vi.fn(),
   getCnyOfficialConfig: vi.fn(),
   updateCnyOfficialConfig: vi.fn(),
+  runPriceSync: vi.fn(),
   showError: vi.fn(),
   showSuccess: vi.fn()
 }))
@@ -41,7 +43,8 @@ vi.mock('@/api/admin', () => ({
       listHistory,
       getStatus,
       getCnyOfficialConfig,
-      updateCnyOfficialConfig
+      updateCnyOfficialConfig,
+      runPriceSync
     }
   }
 }))
@@ -148,6 +151,7 @@ describe('ModelPricingSyncView 计价口径配置卡片', () => {
     getStatus.mockReset().mockResolvedValue({ enabled: true, interval_seconds: 21600 })
     getCnyOfficialConfig.mockReset()
     updateCnyOfficialConfig.mockReset()
+    runPriceSync.mockReset()
     showError.mockReset()
     showSuccess.mockReset()
   })
@@ -1994,6 +1998,297 @@ describe('Pricing V2 contract', () => {
     await flushPromises()
     expect(wrapper.get(byId('pricing-revisions')).text()).toContain('r2')
     expect(updateCnyOfficialConfig).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+})
+
+describe('立即同步（指定模型 / 站内全部模型）', () => {
+  beforeEach(() => {
+    listHistory.mockReset().mockResolvedValue({ items: [], total: 0 })
+    getStatus.mockReset().mockResolvedValue({
+      enabled: true,
+      site_models: ['MiniMax-M2.1', 'GLM-5.3-Prime', 'deepseek/deepseek-flash'],
+      site_model_count: 3
+    })
+    getCnyOfficialConfig.mockReset()
+    updateCnyOfficialConfig.mockReset()
+    runPriceSync.mockReset()
+    showError.mockReset()
+    showSuccess.mockReset()
+  })
+
+  it('renders the panel with the site-model count from status', async () => {
+    const wrapper = await mountReady()
+
+    const panel = wrapper.get('[data-testid="pricing-manual-sync"]')
+    expect(panel.text()).toContain('立即同步')
+    // 计数来自 status.site_model_count，不是本地硬编码。
+    expect(panel.text()).toContain('站内全部模型（3 个）')
+    wrapper.unmount()
+  })
+
+  it('lets the operator pick models from the site candidates', async () => {
+    runPriceSync.mockResolvedValue({
+      revision: 'r7', changed: false, scope: 'models', model_count: 2, duration_ms: 99,
+      results: [], totals: { added: 0, updated: 0, unchanged: 2, no_quote: 0, failed: 0 }
+    })
+    const wrapper = await mountReady()
+
+    await wrapper.get('[data-testid="pricing-manual-sync-scope-models"]').setValue(true)
+    expect(wrapper.get('[data-testid="pricing-manual-sync-candidates"]').text()).toContain('站内候选（3 个）')
+    expect(wrapper.findAll('[data-testid^="pricing-manual-sync-candidate-"]')).toHaveLength(3)
+    await wrapper.get('[data-testid="pricing-manual-sync-candidate-MiniMax-M2.1"]').trigger('change')
+    await wrapper.get('[data-testid="pricing-manual-sync-candidate-GLM-5.3-Prime"]').trigger('change')
+    await flushPromises()
+
+    // 勾选两个后按钮可用，且提交的是勾选顺序下的原始写法。
+    await wrapper.get('[data-testid="pricing-manual-sync-run"]').trigger('click')
+    await flushPromises()
+    expect(runPriceSync).toHaveBeenCalledWith({ models: ['MiniMax-M2.1', 'GLM-5.3-Prime'] })
+
+    // 取消勾选后只剩一个。
+    await wrapper.get('[data-testid="pricing-manual-sync-candidate-GLM-5.3-Prime"]').trigger('change')
+    await flushPromises()
+    runPriceSync.mockClear()
+    await wrapper.get('[data-testid="pricing-manual-sync-run"]').trigger('click')
+    await flushPromises()
+    expect(runPriceSync).toHaveBeenCalledWith({ models: ['MiniMax-M2.1'] })
+    wrapper.unmount()
+  })
+
+  it('runs a site-scope sync and renders one row per model with totals', async () => {
+    runPriceSync.mockResolvedValue({
+      revision: 'r7',
+      changed: true,
+      scope: 'site',
+      model_count: 3,
+      duration_ms: 3210,
+      results: [
+        { model: 'MiniMax-M2.1', status: 'updated', source: 'cny-official', currency: 'CNY', message: '' },
+        { model: 'GLM-5.3-Prime', status: 'unchanged', source: 'models.dev', currency: 'USD', message: '' },
+        { model: 'deepseek/deepseek-flash', status: 'no_quote', source: '', currency: '', message: '来源未提供该模型报价' }
+      ],
+      totals: { added: 0, updated: 1, unchanged: 1, no_quote: 1, failed: 0 }
+    })
+    const wrapper = await mountReady()
+
+    await wrapper.get('[data-testid="pricing-manual-sync-run"]').trigger('click')
+    await flushPromises()
+
+    // 载荷必须是 { scope: 'site' }，不能带 models。
+    expect(runPriceSync).toHaveBeenCalledTimes(1)
+    expect(runPriceSync).toHaveBeenCalledWith({ scope: 'site' })
+
+    const report = wrapper.get('[data-testid="pricing-manual-sync-report"]')
+    expect(report.text()).toContain('共 3 个模型，耗时 3210 ms')
+    expect(report.text()).toContain('新增 0 · 更新 1 · 未变 1 · 无报价 1 · 失败 0')
+    expect(wrapper.get('[data-testid="pricing-manual-sync-result-MiniMax-M2.1"]').text()).toContain('更新')
+    // 模型名保持后端返回的原始大小写，不做任何折叠。
+    expect(wrapper.find('[data-testid="pricing-manual-sync-result-minimax-m2.1"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="pricing-manual-sync-result-deepseek/deepseek-flash"]').text())
+      .toContain('来源未提供该模型报价')
+
+    // changed=true 时要重新读配置，否则下一次保存会被 CAS 判成冲突。
+    expect(getCnyOfficialConfig).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('sends the selected models with case-insensitive de-duplication', async () => {
+    runPriceSync.mockResolvedValue({
+      revision: 'r7',
+      changed: false,
+      scope: 'models',
+      model_count: 2,
+      duration_ms: 120,
+      results: [],
+      totals: { added: 0, updated: 0, unchanged: 2, no_quote: 0, failed: 0 }
+    })
+    const wrapper = await mountReady()
+
+    await wrapper.get('[data-testid="pricing-manual-sync-scope-models"]').setValue(true)
+    // 自由输入：同一模型另一种大小写 + 换行分隔的第二个模型，只发去重后的首个写法。
+    await wrapper.get('[data-testid="pricing-manual-sync-models"]').setValue('MiniMax-M2.1, minimax-m2.1' + String.fromCharCode(10) + 'GLM-5.3-Prime')
+    await flushPromises()
+    await wrapper.get('[data-testid="pricing-manual-sync-run"]').trigger('click')
+    await flushPromises()
+
+    expect(runPriceSync).toHaveBeenCalledWith({ models: ['MiniMax-M2.1', 'GLM-5.3-Prime'] })
+    // changed=false 时不重读配置，避免冲掉未保存草稿。
+    expect(wrapper.get('[data-testid="pricing-manual-sync-report"]').text()).toContain('本轮价格无变化')
+    wrapper.unmount()
+  })
+
+  it('disables the run button and blocks duplicates while a sync is in flight', async () => {
+    let release: (value: unknown) => void = () => {}
+    runPriceSync.mockReturnValue(new Promise((resolve) => { release = resolve }))
+    const wrapper = await mountReady()
+
+    await wrapper.get('[data-testid="pricing-manual-sync-run"]').trigger('click')
+    await flushPromises()
+
+    const button = wrapper.get('[data-testid="pricing-manual-sync-run"]')
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(button.text()).toContain('同步中')
+    await button.trigger('click')
+    expect(runPriceSync).toHaveBeenCalledTimes(1)
+
+    release({ revision: 'r1', changed: false, scope: 'site', model_count: 3, duration_ms: 1, results: [], totals: { added: 0, updated: 0, unchanged: 3, no_quote: 0, failed: 0 } })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="pricing-manual-sync-run"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('shows the backend 409 message verbatim', async () => {
+    runPriceSync.mockRejectedValueOnce({ status: 409, message: '价格同步正在进行，请稍后重试' })
+    const wrapper = await mountReady()
+
+    await wrapper.get('[data-testid="pricing-manual-sync-run"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="pricing-manual-sync-error"]').text()).toContain('价格同步正在进行，请稍后重试')
+    wrapper.unmount()
+  })
+
+  // C2/C5：后端采集合法窗口 ≥ 50 秒，全局 30 秒默认超时会把正常慢响应画成
+  // Network error。这里钉住三件事：同步请求有自己的更长超时、等待期间有明确提示、
+  // 超时后错误可见（不是「无结果、无错误、无提示」）。
+  it('uses a dedicated long timeout and shows a waiting hint', async () => {
+    let release: ((value: unknown) => void) | undefined
+    runPriceSync.mockReturnValue(new Promise((resolve) => {
+      release = resolve
+    }))
+    const wrapper = await mountReady()
+
+    await wrapper.get('[data-testid="pricing-manual-sync-run"]').trigger('click')
+    await flushPromises()
+
+    // 等待提示必须在，且写出实际等待上限。
+    const waiting = wrapper.get('[data-testid="pricing-manual-sync-waiting"]')
+    expect(waiting.text()).toContain('150')
+
+    release?.({
+      revision: 'r7',
+      changed: false,
+      scope: 'site',
+      model_count: 1,
+      duration_ms: 10,
+      results: [],
+      totals: { added: 0, updated: 0, unchanged: 0, no_quote: 0, failed: 0 }
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="pricing-manual-sync-waiting"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps an unsaved manual draft when the sync publishes a new revision', async () => {
+    runPriceSync.mockResolvedValue({
+      revision: 'r7',
+      changed: true,
+      scope: 'site',
+      model_count: 1,
+      duration_ms: 10,
+      results: [{ model: 'MiniMax-M2.1', status: 'updated', source: 'cny-official', currency: 'CNY', message: '' }],
+      totals: { added: 0, updated: 1, unchanged: 0, no_quote: 0, failed: 0 }
+    })
+    const wrapper = await mountReady()
+
+    // 运营正在编辑但还没保存：改动必须活过这次同步。
+    await wrapper.get('[data-testid="pricing-add-row"]').trigger('click')
+    await wrapper.get('[data-testid="pricing-row-model-1"]').setValue('Draft-Model')
+    const callsBefore = getCnyOfficialConfig.mock.calls.length
+
+    await wrapper.get('[data-testid="pricing-manual-sync-run"]').trigger('click')
+    await flushPromises()
+
+    // 草稿期间不重读配置（loadConfig 会整份重建 overrideRows → 静默丢草稿）。
+    expect(getCnyOfficialConfig.mock.calls.length).toBe(callsBefore)
+    expect(wrapper.get('[data-testid="pricing-manual-sync-draft-kept"]').text()).toContain('草稿已保留')
+    expect((wrapper.get('[data-testid="pricing-row-model-1"]').element as HTMLInputElement).value)
+      .toBe('Draft-Model')
+    wrapper.unmount()
+  })
+
+  it('surfaces site_models_error instead of rendering an empty site', async () => {
+    getStatus.mockResolvedValue({ enabled: true, site_models: [], site_model_count: 0, site_models_error: '渠道表读取失败' })
+    const wrapper = await mountReady()
+
+    expect(wrapper.get('[data-testid="pricing-manual-sync-site-error"]').text()).toContain('渠道表读取失败')
+    wrapper.unmount()
+  })
+
+  it('does not paint an unreadable site list as zero models', async () => {
+    getStatus.mockResolvedValue({ enabled: true, site_models: [], site_model_count: 0, site_models_error: '渠道表读取失败' })
+    const wrapper = await mountReady()
+    const siteScope = wrapper.get('[data-testid="pricing-manual-sync-scope-site"]').element.parentElement as HTMLElement
+
+    // 读不到清单时不能出现「0 个」：那与真实空站无法区分。
+    expect(siteScope.textContent ?? '').not.toContain('0 个')
+    expect(siteScope.textContent ?? '').toContain('清单不可用')
+    // 站内范围此时不可提交，但「指定模型」的自由输入必须仍可用。
+    expect((wrapper.get('[data-testid="pricing-manual-sync-run"]').element as HTMLButtonElement).disabled).toBe(true)
+    await wrapper.get('[data-testid="pricing-manual-sync-scope-models"]').setValue()
+    wrapper.unmount()
+  })
+
+  it.each([
+    { status: 503, message: '状态服务不可用' },
+    new Error('Network error')
+  ])('leaves manual entry available when status fails (%s)', async (error) => {
+    getStatus.mockRejectedValueOnce(error)
+    const wrapper = await mountReady()
+    const siteScope = wrapper.get('[data-testid="pricing-manual-sync-scope-site"]').element.parentElement as HTMLElement
+    expect(siteScope.textContent).toContain('清单不可用')
+    expect(siteScope.textContent).not.toContain('0 个')
+    expect(wrapper.get('[data-testid="pricing-manual-sync-site-error"]').text()).toContain(error.message)
+
+    const button = wrapper.get<HTMLButtonElement>('[data-testid="pricing-manual-sync-run"]')
+    expect(button.element.disabled).toBe(true)
+    await wrapper.get('[data-testid="pricing-manual-sync-scope-models"]').setValue(true)
+    expect(wrapper.get('[data-testid="pricing-manual-sync-candidates"]').text()).toContain('站内候选（清单不可用）')
+    await wrapper.get('[data-testid="pricing-manual-sync-models"]').setValue('New-Model')
+    expect(button.element.disabled).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps the site count unknown when the status has no inventory fields', async () => {
+    getStatus.mockResolvedValue({ enabled: true })
+    const wrapper = await mountReady()
+    const siteScope = wrapper.get('[data-testid="pricing-manual-sync-scope-site"]').element.parentElement as HTMLElement
+    expect(siteScope.textContent).toContain('清单不可用')
+    expect(siteScope.textContent).not.toContain('0 个')
+    wrapper.unmount()
+  })
+
+  it('disables site sync after a failed status refresh and restores it on recovery', async () => {
+    getStatus.mockResolvedValue({ enabled: true, site_models: ['MiniMax-M2.1'], site_model_count: 1 })
+    const wrapper = await mountReady({ ...defaultConfig(), revision: 'r1' })
+    const siteScope = wrapper.get('[data-testid="pricing-manual-sync-scope-site"]').element.parentElement as HTMLElement
+    const button = wrapper.get<HTMLButtonElement>('[data-testid="pricing-manual-sync-run"]')
+    const refresh = wrapper.get('[data-testid="pricing-revisions"] button')
+    expect(siteScope.textContent).toContain('站内全部模型（1 个）')
+    expect(button.element.disabled).toBe(false)
+
+    getStatus.mockRejectedValueOnce(new Error('status unavailable'))
+    await refresh.trigger('click')
+    await flushPromises()
+    expect(siteScope.textContent).toContain('清单不可用')
+    expect(button.element.disabled).toBe(true)
+
+    await refresh.trigger('click')
+    await flushPromises()
+    expect(siteScope.textContent).toContain('站内全部模型（1 个）')
+    expect(button.element.disabled).toBe(false)
+    expect(wrapper.find('[data-testid="pricing-manual-sync-site-error"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('shows a real zero count only for a confirmed empty site', async () => {
+    getStatus.mockResolvedValue({ enabled: true, site_models: [], site_model_count: 0 })
+    const wrapper = await mountReady()
+    const siteScope = wrapper.get('[data-testid="pricing-manual-sync-scope-site"]').element.parentElement as HTMLElement
+
+    expect(siteScope.textContent ?? '').toContain('0 个')
+    expect(siteScope.textContent ?? '').not.toContain('清单不可用')
     wrapper.unmount()
   })
 })
