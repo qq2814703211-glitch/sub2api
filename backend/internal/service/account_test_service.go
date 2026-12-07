@@ -157,6 +157,8 @@ type AccountTestService struct {
 	// grokWSDialer is optional; realtime account tests use the default OpenAI-style
 	// WS dialer when nil (supports proxy + coder/websocket handshake).
 	grokWSDialer openAIWSClientDialer
+	// openAIImageTestKeepaliveInterval overrides the default interval in tests.
+	openAIImageTestKeepaliveInterval time.Duration
 }
 
 func (s *AccountTestService) SetSettingService(settingService *SettingService) {
@@ -3043,6 +3045,20 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 	}
 }
 
+const defaultOpenAIImageTestKeepaliveInterval = 5 * time.Second
+
+func (s *AccountTestService) startOpenAIImageTestKeepalive(c *gin.Context) func() {
+	if c == nil || c.GetBool(accountTestBackgroundKey) {
+		// Background tests capture events in memory and have no connection to keep alive.
+		return func() {}
+	}
+	interval := s.openAIImageTestKeepaliveInterval
+	if interval <= 0 {
+		interval = defaultOpenAIImageTestKeepaliveInterval
+	}
+	return startOpenAISSEKeepalive(c, interval)
+}
+
 // testOpenAIImageAPIKey tests OpenAI image generation using an API Key account.
 func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.Context, account *Account, modelID, prompt string) error {
 	authToken := account.GetOpenAIApiKey()
@@ -3096,13 +3112,21 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 		proxyURL = account.Proxy.URL()
 	}
 
+	// HTTP 200 and test_start have already been flushed. Keep the downstream SSE
+	// stream alive while image generation leaves it idle, then stop before writing
+	// any subsequent test event.
+	stopKeepalive := s.startOpenAIImageTestKeepalive(c)
+	defer stopKeepalive()
+
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	if err != nil {
+		stopKeepalive()
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Request failed: %s", err.Error()))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(resp.Body)
+	stopKeepalive()
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to read response: %s", err.Error()))
 	}
