@@ -54,16 +54,16 @@ func TestPriceSyncTariffExactSKUAndMissingUsage(t *testing.T) {
 	row := strings.ReplaceAll(tariffLadderFixture, "tariff-test", "Tariff-SKU")
 	p := newStubPricingServiceFromJSON(t, row)
 	b := NewBillingService(&config.Config{}, p)
-	for _, model := range []string{"Tariff-SKU", "Tariff-SKU-20261109", "tariff-sku"} {
+	// 身份大小写不敏感（需求 A4）：不同大小写的同一 SKU 命中同一行托管报价；
+	// 带日期后缀的名字是另一个 SKU，仍然必须报错（托管报价只认精确 SKU）。
+	for _, model := range []string{"Tariff-SKU", "tariff-sku"} {
 		c, err := b.CalculateCostUnified(CostInput{Ctx: context.Background(), Resolver: NewModelPricingResolver(nil, b), Model: model, Tokens: UsageTokens{InputTokens: 21}, RateMultiplier: 1})
-		if model == "Tariff-SKU" {
-			require.NoError(t, err)
-			require.Equal(t, 63., c.TotalCost)
-		} else {
-			require.Error(t, err, model)
-			require.Nil(t, c)
-		}
+		require.NoError(t, err, model)
+		require.Equal(t, 63., c.TotalCost, model)
 	}
+	c, err := b.CalculateCostUnified(CostInput{Ctx: context.Background(), Resolver: NewModelPricingResolver(nil, b), Model: "Tariff-SKU-20261109", Tokens: UsageTokens{InputTokens: 21}, RateMultiplier: 1})
+	require.Error(t, err, "带日期后缀是另一个 SKU，托管报价不认")
+	require.Nil(t, c)
 	row = `{"tariff-sku":{"glory_price_source":{"currency":"USD"},"input_cost_per_token":2,"output_cost_per_token":3,"cache_creation_input_token_cost_30m":10,"cache_creation_input_token_cost_12h":20}}`
 	b = NewBillingService(&config.Config{}, newStubPricingServiceFromJSON(t, row))
 	for _, u := range []UsageTokens{{CacheCreationTokens: 1}, {CacheReadTokens: 1}, {CacheCreationTokens: 3, CacheCreation30mTokens: 1, CacheCreation12hTokens: 1}, {CacheCreationTokens: 1, CacheCreation1hTokens: 1}} {

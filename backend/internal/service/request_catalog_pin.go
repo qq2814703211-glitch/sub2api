@@ -66,7 +66,7 @@ func pinRequestCatalog(ctx context.Context, b *BillingService, channels *Channel
 	p := &RequestCatalog{at: timezone.Now()}
 	if live := b.pricingService; live != nil {
 		live.mu.RLock()
-		view := &PricingService{pricingData: live.pricingData}
+		view := &PricingService{pricingData: live.pricingData, pricingFold: live.pricingFold}
 		p.baseHash, p.layersHash, p.revision = live.catalogBaseHash, live.customFilesHash, live.catalogRevision
 		live.mu.RUnlock()
 		p.billing = &BillingService{cfg: b.cfg, pricingService: view, fallbackPrices: b.fallbackPrices, requestPricingAt: p.at, sharedFallbackWarnings: &b.fallbackWarnSeen}

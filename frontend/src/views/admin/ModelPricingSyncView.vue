@@ -587,6 +587,179 @@
             </div>
           </details>
 
+          <!-- 立即同步：主动从现有全部来源重新采集，只发布范围内的模型（B1/B2）。 -->
+          <div class="mt-4 rounded-xl border border-gray-200 p-4 dark:border-dark-700" data-testid="pricing-manual-sync">
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div class="min-w-0">
+                <h3 class="text-sm font-semibold text-gray-900 dark:text-white">
+                  {{ text('manualSync.title') }}
+                </h3>
+                <p class="mt-1 text-xs text-gray-500 dark:text-dark-400">
+                  {{ text('manualSync.description') }}
+                </p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <label class="inline-flex items-center gap-1.5 text-xs text-gray-700 dark:text-gray-300">
+                  <input
+                    v-model="manualSyncScope"
+                    type="radio"
+                    value="site"
+                    :disabled="manualSyncRunning"
+                    data-testid="pricing-manual-sync-scope-site"
+                  />
+                  {{ siteScopeLabel }}
+                </label>
+                <label class="inline-flex items-center gap-1.5 text-xs text-gray-700 dark:text-gray-300">
+                  <input
+                    v-model="manualSyncScope"
+                    type="radio"
+                    value="models"
+                    :disabled="manualSyncRunning"
+                    data-testid="pricing-manual-sync-scope-models"
+                  />
+                  {{ text('manualSync.scopeModels') }}
+                </label>
+              </div>
+            </div>
+
+            <!-- 指定模型：候选来自 status.site_models，也允许自由输入不在清单里的名字。 -->
+            <div v-if="manualSyncScope === 'models'" class="mt-3 space-y-2">
+              <div data-testid="pricing-manual-sync-candidates">
+                <span class="input-label">{{ siteCandidatesLabel }}</span>
+                <div
+                  class="mt-1 max-h-40 overflow-auto rounded-lg border border-gray-200 p-2 dark:border-dark-700"
+                >
+                  <p v-if="!siteModels?.length" class="text-[11px] text-gray-500 dark:text-dark-400">
+                    {{ siteModels == null ? text('manualSync.candidatesUnavailable') : text('manualSync.candidatesEmpty') }}
+                  </p>
+                  <label
+                    v-for="model in siteModels ?? []"
+                    :key="model"
+                    class="mr-3 inline-flex items-center gap-1.5 whitespace-nowrap py-0.5 text-xs text-gray-700 dark:text-gray-300"
+                  >
+                    <input
+                      type="checkbox"
+                      :value="model"
+                      :checked="manualSyncSelected.includes(model)"
+                      :disabled="manualSyncRunning"
+                      :data-testid="`pricing-manual-sync-candidate-${model}`"
+                      @change="toggleManualSyncModel(model)"
+                    />
+                    <span class="font-mono">{{ model }}</span>
+                  </label>
+                </div>
+              </div>
+              <div>
+                <label class="input-label" for="pricing-manual-sync-models">{{ text('manualSync.modelsLabel') }}</label>
+                <textarea
+                  id="pricing-manual-sync-models"
+                  v-model="manualSyncModelsInput"
+                  rows="2"
+                  class="input font-mono text-xs"
+                  :placeholder="text('manualSync.modelsPlaceholder')"
+                  :disabled="manualSyncRunning"
+                  data-testid="pricing-manual-sync-models"
+                />
+              </div>
+              <p class="text-[11px] text-gray-500 dark:text-dark-400">
+                {{ text('manualSync.modelsHint', { count: manualSyncModelList.length, limit: MANUAL_SYNC_MODEL_LIMIT }) }}
+              </p>
+            </div>
+
+            <div class="mt-3 flex flex-wrap items-center justify-end gap-3">
+              <p
+                v-if="manualSyncError"
+                class="mr-auto break-all text-xs text-red-600 dark:text-red-400"
+                role="alert"
+                data-testid="pricing-manual-sync-error"
+              >
+                {{ manualSyncError }}
+              </p>
+              <p
+                v-else-if="manualSyncRunning"
+                class="mr-auto text-xs text-gray-500 dark:text-dark-400"
+                data-testid="pricing-manual-sync-waiting"
+              >
+                {{ text('manualSync.waiting', { seconds: Math.round(PRICE_SYNC_TIMEOUT_MS / 1000) }) }}
+              </p>
+              <button
+                type="button"
+                class="btn btn-primary"
+                :disabled="manualSyncRunning || manualSyncInvalid"
+                data-testid="pricing-manual-sync-run"
+                @click="runManualSync"
+              >
+                <Icon name="refresh" size="sm" />
+                {{ manualSyncRunning ? text('manualSync.running') : text('manualSync.run') }}
+              </button>
+            </div>
+
+            <!-- 站内清单读不到时不能画成「0 个模型」。 -->
+            <p
+              v-if="siteModelsError"
+              class="mt-2 break-all text-xs text-amber-700 dark:text-amber-300"
+              role="alert"
+              data-testid="pricing-manual-sync-site-error"
+            >
+              {{ text('manualSync.siteModelsError', { message: siteModelsError }) }}
+            </p>
+
+            <!-- 同步已发新修订但草稿仍在：明确告诉运营，别让他们以为白改了。 -->
+            <p
+              v-if="manualSyncDraftKept"
+              class="mt-2 break-all text-xs text-amber-700 dark:text-amber-300"
+              data-testid="pricing-manual-sync-draft-kept"
+            >
+              {{ text('manualSync.draftKept') }}
+            </p>
+
+            <!-- 本次结果：逐模型一行 + 汇总。 -->
+            <div v-if="manualSyncReport" class="mt-4" data-testid="pricing-manual-sync-report">
+              <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-gray-600 dark:text-gray-300">
+                <span class="font-medium">{{ text('manualSync.summary', {
+                  count: manualSyncReport.model_count,
+                  duration: manualSyncReport.duration_ms
+                }) }}</span>
+                <span>{{ text('manualSync.scopeValue', { scope: manualSyncReport.scope }) }}</span>
+                <span>{{ text('manualSync.totals', manualSyncReport.totals) }}</span>
+                <span v-if="!manualSyncReport.changed" class="text-gray-500 dark:text-dark-400">
+                  {{ text('manualSync.noRevision') }}
+                </span>
+              </div>
+              <div class="mt-2 max-h-72 overflow-auto rounded-lg border border-gray-200 dark:border-dark-700">
+                <table class="min-w-full text-xs">
+                  <thead class="sticky top-0 bg-gray-50 text-left text-[11px] uppercase tracking-wide text-gray-500 dark:bg-dark-900 dark:text-dark-400">
+                    <tr>
+                      <th class="px-3 py-2">{{ text('manualSync.colModel') }}</th>
+                      <th class="px-3 py-2">{{ text('manualSync.colStatus') }}</th>
+                      <th class="px-3 py-2">{{ text('manualSync.colSource') }}</th>
+                      <th class="px-3 py-2">{{ text('manualSync.colMessage') }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr
+                      v-for="row in manualSyncReport.results"
+                      :key="row.model"
+                      class="border-t border-gray-100 dark:border-dark-800"
+                      :data-testid="`pricing-manual-sync-result-${row.model}`"
+                    >
+                      <td class="break-all px-3 py-1.5 font-mono text-gray-800 dark:text-gray-200">{{ row.model }}</td>
+                      <td class="whitespace-nowrap px-3 py-1.5">
+                        <span class="inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium" :class="syncStatusClass(row.status)">
+                          {{ text(`manualSync.status.${row.status}`) }}
+                        </span>
+                      </td>
+                      <td class="whitespace-nowrap px-3 py-1.5 text-gray-600 dark:text-gray-300">
+                        {{ row.source || '—' }}<span v-if="row.currency"> · {{ row.currency }}</span>
+                      </td>
+                      <td class="break-all px-3 py-1.5 text-gray-600 dark:text-gray-300">{{ row.message || '—' }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
           <div v-if="conflictError" class="mt-4 rounded-lg border border-amber-300 p-3 text-sm text-amber-800 dark:border-amber-800 dark:text-amber-200" role="alert" data-testid="pricing-revision-conflict">
             <p>{{ text('revisionConflict') }}</p>
             <p class="break-words">{{ conflictError }}</p>
@@ -779,7 +952,8 @@ import {
 } from '@/api/admin'
 import {
   BILLING_MODES, DEFAULT_CN_VENDORS, DEFAULT_CNY_SOURCE_URL, getRateUnit, MANUAL_EXTRA_FIELDS,
-  MANUAL_RATE_KEYS, MANUAL_TOKEN_FIELDS, MANUAL_UNIT_FIELDS,
+  MANUAL_RATE_KEYS, MANUAL_TOKEN_FIELDS, MANUAL_UNIT_FIELDS, PRICE_SYNC_TIMEOUT_MS,
+  type PriceSyncRequest, type PriceSyncRunReport, type PriceSyncStatus,
   type PricingBillingMode, type PricingCnyOfficialUpdate, type PricingQuoteRates
 } from '@/api/admin/modelPricingSync'
 import AppLayout from '@/components/layout/AppLayout.vue'
@@ -1011,6 +1185,136 @@ const inspectedModel = ref('')
 /** 保存成功后的基线快照，用来判断是否有未保存改动。 */
 const savedSnapshot = ref('')
 const savedEnabled = ref(true)
+
+// ==================== 立即同步（指定模型 / 站内全部模型） ====================
+
+/** 单次指定模型的上限，与后端 `priceSyncRequestModelLimit` 保持一致。 */
+const MANUAL_SYNC_MODEL_LIMIT = 500
+
+type ManualSyncScope = 'site' | 'models'
+
+const manualSyncScope = ref<ManualSyncScope>('site')
+/** 指定模型的输入：逗号 / 换行 / 空格分隔，也允许直接粘贴一列。 */
+const manualSyncModelsInput = ref('')
+/** 从候选清单勾选的模型（与自由输入合并后再去重）。 */
+const manualSyncSelected = ref<string[]>([])
+const manualSyncRunning = ref(false)
+const manualSyncError = ref('')
+const manualSyncReport = ref<PriceSyncRunReport | null>(null)
+/** 本轮同步已发新修订、但因为页面有未保存草稿而没有重读配置。 */
+const manualSyncDraftKept = ref(false)
+
+/** 勾选 / 取消勾选一个候选模型。 */
+function toggleManualSyncModel(model: string) {
+  const index = manualSyncSelected.value.indexOf(model)
+  if (index >= 0) {
+    manualSyncSelected.value = manualSyncSelected.value.filter((item) => item !== model)
+    return
+  }
+  manualSyncSelected.value = [...manualSyncSelected.value, model]
+}
+
+// 状态请求失败后，旧 status 仍供其他区域读取，但站内清单视为未知。
+const siteModelsError = computed(() => statusError.value || status.value?.site_models_error || '')
+const siteModels = computed(() => siteModelsError.value ? undefined : status.value?.site_models)
+const siteModelCount = computed(() =>
+  siteModelsError.value ? undefined : status.value?.site_model_count ?? siteModels.value?.length,
+)
+const siteScopeLabel = computed(() => {
+  const count = siteModelCount.value
+  return count === undefined
+    ? text('manualSync.scopeSiteUnavailable')
+    : text('manualSync.scopeSite', { count })
+})
+const siteCandidatesLabel = computed(() =>
+  siteModels.value == null
+    ? text('manualSync.candidatesUnavailableLabel')
+    : text('manualSync.candidatesLabel', { count: siteModels.value.length }),
+)
+
+/**
+ * 解析指定模型输入：按逗号 / 空白切分，去空白，按大小写不敏感去重（保留首个写法）。
+ * 与后端 `normalizePriceSyncRequestModels` 同一套规则，前端先按它算合法性与计数。
+ */
+const manualSyncModelList = computed<string[]>(() => {
+  const seen = new Set<string>()
+  const out: string[] = []
+  // 先候选勾选（稳定顺序），再自由输入，按大小写不敏感去重，保留首个写法。
+  for (const raw of [...manualSyncSelected.value, ...manualSyncModelsInput.value.split(/[\s,，;；]+/)]) {
+    const model = raw.trim()
+    if (!model) continue
+    const key = model.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(model)
+  }
+  return out
+})
+
+const manualSyncInvalid = computed(() => {
+  // 清单读不到时无法确定要同步哪些模型：站内范围必须禁用（指定模型仍可自由输入）。
+  if (manualSyncScope.value === 'site') return !siteModelCount.value
+  const count = manualSyncModelList.value.length
+  return count === 0 || count > MANUAL_SYNC_MODEL_LIMIT
+})
+
+/** 状态徽章配色：成功 / 无变化 / 无报价 / 失败各一色。 */
+function syncStatusClass(status: PriceSyncStatus): string {
+  switch (status) {
+    case 'added':
+    case 'updated':
+      return 'bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
+    case 'unchanged':
+      return 'bg-gray-100 text-gray-700 dark:bg-dark-700 dark:text-gray-300'
+    case 'no_quote':
+      return 'bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'
+    default:
+      return 'bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300'
+  }
+}
+
+/**
+ * 立即同步。成功后刷新配置与状态：服务端可能已发新修订，页面上的
+ * `revision` 必须跟着走，否则下一次保存会被 CAS 判成冲突。
+ *
+ * 未保存的手工价草稿必须留住：`loadConfig()` 会整份重建 `overrideRows`，
+ * 直接调用等于静默丢弃运营正在编辑的内容（评审复现过）。所以这里沿用
+ * `refreshPricing()` 的草稿/冲突保护——有草稿或冲突时只刷状态，把「服务端
+ * 已发新修订」显式提示给运营，由他们决定保存还是放弃草稿。
+ */
+async function runManualSync() {
+  if (manualSyncRunning.value || manualSyncInvalid.value) return
+  manualSyncRunning.value = true
+  manualSyncError.value = ''
+  manualSyncReport.value = null
+  try {
+    const request: PriceSyncRequest = manualSyncScope.value === 'site'
+      ? { scope: 'site' }
+      : { models: manualSyncModelList.value }
+    manualSyncReport.value = await adminAPI.modelPricingSync.runPriceSync(request)
+    // 有修订变化才需要重读配置；没有变化时保留当前草稿，避免把运营正在编辑的
+    // 未保存改动冲掉。
+    if (manualSyncReport.value.changed) {
+      const hadDraft = dirty.value || Boolean(conflictError.value)
+      if (hadDraft) {
+        // 草稿/冲突期间只刷状态：revision 变化通过状态提示，草稿原样留着。
+        await loadStatus({ reconcile: false })
+        manualSyncDraftKept.value = true
+      } else {
+        await Promise.all([loadConfig(), loadStatus({ reconcile: false })])
+        manualSyncDraftKept.value = false
+      }
+    } else {
+      manualSyncDraftKept.value = false
+      await loadStatus({ reconcile: false })
+    }
+  } catch (err) {
+    // 409「价格同步正在进行」、超时与其它错误都原样展示后端 message。
+    manualSyncError.value = extractApiErrorMessage(err, text('manualSync.failed'))
+  } finally {
+    manualSyncRunning.value = false
+  }
+}
 
 let nextRowId = 1
 let statusRequest = 0

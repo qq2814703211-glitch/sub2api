@@ -69,7 +69,7 @@ func replayLastWriter(t *testing.T, history service.ModelPricingSyncHistoryRepos
 
 	source := replaySource{"https://models.dev/api.json": readFile(t, filepath.Join(audit, "sources/models-dev.json")), "https://raw.githubusercontent.com/basellm/llm-metadata/main/dist/api/all.json": readFile(t, filepath.Join(audit, "sources/basellm.json"))}
 	settings := service.NewSettingService(replaySettings{manual: string(readFile(t, filepath.Join(root, "shadow/manual.json")))}, cfg)
-	s, err := service.ProvideModelPricingSyncService(cfg, p, history, source, settings, repository.NewPriceSyncPublishStore(storeDB))
+	s, err := service.ProvideModelPricingSyncService(cfg, p, history, source, settings, repository.NewPriceSyncPublishStore(storeDB), nil)
 	require.NoError(t, err)
 	b := service.NewBillingService(cfg, p)
 	type revision struct {

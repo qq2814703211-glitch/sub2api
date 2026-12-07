@@ -54,17 +54,25 @@ func normalizePriceSyncSettings(settings *CNYOfficialPricingSettings) (*CNYOffic
 	}
 	sort.Strings(keys)
 
+	// 模型身份大小写不敏感，展示/存储写法稳定：键只做 TrimSpace，原样保留运营
+	// 输入的大小写（`MiniMax-M2.1` 不会被写成 `minimax-m2.1`）。身份比较统一走
+	// fold（见 priceSyncFoldedModelKey），重复判定与后续查找都按折叠键进行。
+	folded := make(map[string]string, len(keys))
 	for _, rawKey := range keys {
-		key := strings.ToLower(strings.TrimSpace(rawKey))
+		key := strings.TrimSpace(rawKey)
 		if key == "" {
 			return nil, fmt.Errorf("manual_overrides 含空模型键")
 		}
 		// 键原样保留，不剥前缀：覆盖层的键就是模型请求名，而真实模型名本身
 		// 可能带斜杠（生产里存在 `siliconflow/deepseek-v3.2` 这类真条目）。
 		// 剥掉前缀会把真模型写成裸名，顺带覆盖同名的另一条。
-		if _, dup := normalized.ManualOverrides[key]; dup {
-			return nil, fmt.Errorf("manual_overrides 模型键 %q 重复（大小写或空格不同）", rawKey)
+		//
+		// 重复按大小写不敏感判定：`MiniMax-M2.1` 与 `minimax-m2.1` 是同一个
+		// 模型，同时提交就是两个条目抢同一行价格，必须报错并点名两个原始写法。
+		if prev, dup := folded[priceSyncFoldedModelKey(key)]; dup {
+			return nil, fmt.Errorf("manual_overrides 模型键 %q 与 %q 重复：同一模型（大小写不敏感）只允许一个条目", prev, key)
 		}
+		folded[priceSyncFoldedModelKey(key)] = key
 		price := settings.ManualOverrides[rawKey]
 		for name, ptr := range map[string]*float64{"cache_write_30m": price.CacheWrite30m, "cache_write_12h": price.CacheWrite12h, "per_request_price": price.PerRequestPrice, "per_second_price": price.PerSecondPrice} {
 			if ptr != nil && !priceSyncFinite(*ptr) {

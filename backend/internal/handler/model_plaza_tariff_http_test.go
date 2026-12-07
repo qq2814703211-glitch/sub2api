@@ -238,7 +238,7 @@ func TestModelPlazaAdminPublicationHTTP(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(pricing.Stop)
 	history := repository.NewModelPricingSyncHistoryRepository(db)
-	syncService, err := service.ProvideModelPricingSyncService(cfg, pricing, history, nil, nil, repository.NewPriceSyncPublishStore(db))
+	syncService, err := service.ProvideModelPricingSyncService(cfg, pricing, history, nil, nil, repository.NewPriceSyncPublishStore(db), nil)
 	require.NoError(t, err)
 	billing := service.NewBillingService(cfg, pricing)
 	groups := plazaWindowGroups{extraModels: []string{"fixture-manual"}}

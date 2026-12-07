@@ -266,32 +266,21 @@ func TestPriceSyncLegacyCardWithoutNativeFlagKeepsCatalogWithheld(t *testing.T) 
 	require.InDelta(t, 26.0, recovered.ActualCost, 1e-9)
 }
 
-// The withholding predicate reads the same identity. A revision written before
-// the native flag existed can store an automatic row (Mode=auto) with no quote
-// and no marker at all — the row a collected sync leaves when the document had
-// no exact tariff. Without the name fallback the predicate would call it
-// foreign and a catalog rebuild would bill the same-named row again.
-func TestPriceSyncWithheldModelRecognizesLegacyAutoRowWithoutNativeFlag(t *testing.T) {
+func TestPriceSyncWithheldCatalogRowsRequireRecordedDecision(t *testing.T) {
+	const authority = "expected gap: incompatible cache rates; verified CNY/MTok: input 2"
 	h := &priceSyncRevision{Settings: CNYOfficialPricingSettings{ManualOverrides: map[string]CNYOfficialManualPrice{}},
+		CatalogWithheld: map[string]string{"qwen-max": priceSyncCatalogWithheldReason, "Qwen-Long": priceSyncCatalogWithheldReason},
 		Models: map[string]*priceSyncModel{
-			"qwen-flash":                {Mode: "auto"},
-			"qwen-doc-turbo":            {Mode: "auto"},
-			"qwen-hosted/foreign-route": {Mode: "auto"},
-			"unknown-vendor-model":      {Mode: "auto"},
-			"qwen-max":                  {Mode: "auto", NativeCNY: true},
-			"qwen-long":                 {Mode: "manual", Effective: &PriceSyncQuote{Model: "qwen-long"}},
-			"external-route":            {Mode: "auto", External: true},
-			"legacy-qwen-route":         {Mode: "auto", LegacyAuto: true},
+			"qwen-flash":        {Mode: "auto", Issue: priceSyncMessageNoQuote},
+			"qwen-doc-turbo":    {Mode: "auto", Issue: authority},
+			"qwen3-max":         {Mode: "auto", NativeCNY: true},
+			"Qwen-Max":          {Mode: "auto", Issue: priceSyncUnavailableMessagePrefix + "basellm: timeout"},
+			"qwen-long":         {Mode: "manual", Issue: authority, Effective: &PriceSyncQuote{Model: "qwen-long"}},
+			"external-route":    {Mode: "auto", Issue: authority, External: true},
+			"legacy-qwen-route": {Mode: "auto", Issue: authority, LegacyAuto: true},
 		}}
 	withheld := priceSyncWithheldCatalogRows(h)
-	require.True(t, withheld["qwen-flash"], "a documented Beijing SKU is native by name")
-	require.True(t, withheld["qwen-doc-turbo"], "an industry SKU in the captured catalogue is native by name")
-	require.True(t, withheld["qwen-max"], "an explicitly marked native row keeps its own decision")
-	require.False(t, withheld["qwen-hosted/foreign-route"], "a namespaced resale route is not native")
-	require.False(t, withheld["unknown-vendor-model"], "an unknown name is not bound to the native policy")
-	require.False(t, withheld["qwen-long"], "a row with an effective price stays billable")
-	require.False(t, withheld["external-route"], "an external row keeps its own precedence")
-	require.False(t, withheld["legacy-qwen-route"], "a legacy-quarantined row keeps its import projection")
+	require.Equal(t, map[string]bool{"qwen-doc-turbo": true, "qwen-max": true, "Qwen-Max": true}, withheld)
 }
 
 // The lookup side of the same identity rule. Withholding is keyed on the SKU's
@@ -359,6 +348,7 @@ func TestPriceSyncWithheldLookupKeepsNamespacedResaleKey(t *testing.T) {
 	p.mu.Lock()
 	delete(p.pricingData, "partner/Qwen-Flash")
 	p.pricingData["partner/qwen-flash"] = &LiteLLMModelPricing{GloryBillingMode: BillingModeToken, InputCostPerToken: 0.000023}
+	p.installCatalogLocked(p.pricingData)
 	p.mu.Unlock()
 	folded := p.GetModelPricing("partner/Qwen-Flash")
 	require.NotNil(t, folded, "a row stored in lower case still belongs to the mixed-case key")
@@ -369,6 +359,7 @@ func TestPriceSyncWithheldLookupKeepsNamespacedResaleKey(t *testing.T) {
 	// withheld native SKU through its last segment and stays fail-closed.
 	p.mu.Lock()
 	delete(p.pricingData, "partner/qwen-flash")
+	p.installCatalogLocked(p.pricingData)
 	p.mu.Unlock()
 	require.Nil(t, p.GetModelPricing("partner/Qwen-Flash"),
 		"a mixed-case key without its own row must not borrow the withheld sibling")

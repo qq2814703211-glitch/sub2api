@@ -375,8 +375,13 @@ type PricingService struct {
 	remoteClient         PricingRemoteClient
 	mu                   sync.RWMutex
 	pricingData          map[string]*LiteLLMModelPricing
-	lastUpdated          time.Time
-	localHash            string
+	// pricingFold 是 折叠键（去空白 + 全小写）→ pricingData 真实键 的兜底索引。
+	// 与 pricingData 在同一个临界区里一起换（见 installCatalogLocked）：目录按
+	// 上游真实大小写存放，精确命中优先，折叠只在精确未命中时兜底，这样
+	// `MiniMax-M2.1` 与 `minimax-m2.1` 命中同一行价格。
+	pricingFold map[string]string
+	lastUpdated time.Time
+	localHash   string
 	// fallback/override 文件在最近一次成功重建时的内容指纹，定时器据此判断是否
 	// 需要从本地目录缓存重建叠加层。
 	customFilesHash string
@@ -705,7 +710,7 @@ func (s *PricingService) reloadCustomPricingLayers() error {
 	s.mu.Lock()
 	data = s.dropWithheldCatalogRows(data)
 	warnDroppedLongContextLadders(s.pricingData, data)
-	s.pricingData = data
+	s.installCatalogLocked(data)
 	s.catalogRevision = ""
 	s.customFilesHash = fingerprint
 	s.catalogBaseHash = baseHash
@@ -780,7 +785,7 @@ func (s *PricingService) downloadPricingData() error {
 	s.mu.Lock()
 	data = s.dropWithheldCatalogRows(data)
 	warnDroppedLongContextLadders(s.pricingData, data)
-	s.pricingData = data
+	s.installCatalogLocked(data)
 	s.catalogRevision = ""
 	s.lastUpdated = time.Now()
 	s.localHash = syncHash
@@ -1109,26 +1114,73 @@ func warnOrphanCacheTierFields(entries []string) {
 // 文件的解析都经过 parsePricingData，因此 override 是最高优先级的数据源。这里只修补
 // 已存在的条目：目录/回退里都没有的模型由 mergeOverrideOnlyModels 在两层数据合并后
 // 统一并入——若在此处抢先建条目，纯 override 条目会挡住回退文件中同名完整条目的合并。
+//
+// 匹配按「精确优先、折叠兜底」：目录按上游真实大小写存放，运营手配可能写另一种
+// 大小写（`glm-5.3-prime` 对目录 `GLM-5.3-Prime`）。不折叠就会另起一条仅大小写
+// 不同的行，两条价格互相竞争，实收金额取决于请求写法（A4/A6）。
 func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessage) (map[string]json.RawMessage, map[string]tokenPriceOverrides) {
 	overrides := s.loadPricingOverrideEntries()
 	if len(overrides) == 0 {
 		return rawData, nil
 	}
+	fold := priceSyncFoldRawKeys(rawData)
 	priceOverrides := make(map[string]tokenPriceOverrides, len(overrides))
 	for name, patch := range overrides {
-		base, ok := rawData[name]
+		key, ok := rawDataKey(rawData, fold, name)
 		if !ok {
 			continue
 		}
+		base := rawData[key]
 		merged, valid := mergePricingOverrideEntry(base, patch)
 		if !valid {
 			logger.LegacyPrintf("service.pricing", "[Pricing] Warning: override entry %q skipped: not a JSON object", name)
 			continue
 		}
-		rawData[name] = merged
-		priceOverrides[name] = tokenPriceOverridesFromPatch(patch)
+		rawData[key] = merged
+		priceOverrides[key] = tokenPriceOverridesFromPatch(patch)
 	}
 	return rawData, priceOverrides
+}
+
+// priceSyncFoldRawKeys 为原始目录建 折叠键 → 目录真实键 的索引，规则与
+// priceSyncFoldCatalogKeys 一致（同一折叠键按字典序取第一个）。
+func priceSyncFoldRawKeys(raw map[string]json.RawMessage) map[string]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(raw))
+	for key := range raw {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	fold := make(map[string]string, len(keys))
+	for _, key := range keys {
+		folded := priceSyncFoldedModelKey(key)
+		if folded == "" {
+			continue
+		}
+		if _, exists := fold[folded]; exists {
+			continue
+		}
+		fold[folded] = key
+	}
+	return fold
+}
+
+// rawDataKey 按「精确优先、折叠兜底」定位原始目录里的键。
+func rawDataKey(raw map[string]json.RawMessage, fold map[string]string, name string) (string, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", false
+	}
+	if _, ok := raw[name]; ok {
+		return name, true
+	}
+	key, ok := fold[priceSyncFoldedModelKey(name)]
+	if !ok {
+		return "", false
+	}
+	return key, true
 }
 
 func tokenPriceOverridesFromPatch(patch json.RawMessage) tokenPriceOverrides {
@@ -1221,11 +1273,21 @@ func (s *PricingService) mergeOverrideOnlyModels(data map[string]*LiteLLMModelPr
 	if data == nil {
 		data = make(map[string]*LiteLLMModelPricing)
 	}
+	// 折叠索引：目录里已有同一身份的另一种写法时，覆盖条目必须修补那一行，而不是
+	// 另起一条仅大小写不同的行（A4/A6：两条互相竞争的价格）。
+	fold := priceSyncFoldCatalogKeys(data)
 	leftover := make(map[string]json.RawMessage)
 	for name, patch := range overrides {
-		if _, ok := data[name]; !ok {
-			leftover[name] = patch
+		if _, ok := data[name]; ok {
+			continue
 		}
+		if key, ok := fold[priceSyncFoldedModelKey(name)]; ok && key != name {
+			if base, ok := data[key]; ok && base != nil {
+				// 已有同身份行：把补丁按字段并进那一条（与 applyPricingOverrides 同一口径）。
+				continue
+			}
+		}
+		leftover[name] = patch
 	}
 	if len(leftover) == 0 {
 		return data, nil
@@ -1262,6 +1324,10 @@ func (s *PricingService) mergeOverrideOnlyModels(data map[string]*LiteLLMModelPr
 // through a dated sibling of the same base name. Only the withheld name is
 // refused; a sibling SKU queried under its own name keeps its own price.
 //
+// 大小写不敏感：墓碑按 SKU 身份（折叠键）判定，`Qwen-Flash` 被拒售时
+// `qwen-flash` / `QWEN-FLASH` 同样拒绝——否则运营换一种写法配卡片、删卡片就能把
+// 已拒售的基础目录价放回来。
+//
 // A namespaced key that has its own row in the layered catalog is a distinct
 // SKU, not a transport prefix: `openrouter/qwen-flash` is a resale route that
 // happens to share a base name with the native `qwen-flash`, so its last
@@ -1276,7 +1342,7 @@ func (s *PricingService) withheldModelLocked(modelName string) bool {
 	if name == "" {
 		return false
 	}
-	if s.withheldCatalogRows[name] || s.withheldCatalogRows[strings.ToLower(name)] {
+	if s.withheldRowLocked(name) {
 		return true
 	}
 	lower := strings.ToLower(name)
@@ -1290,7 +1356,35 @@ func (s *PricingService) withheldModelLocked(modelName string) bool {
 		return false
 	}
 	for _, candidate := range s.buildModelLookupCandidates(lower) {
-		if s.withheldCatalogRows[candidate] {
+		if s.withheldRowLocked(candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+// withheldRowLocked 按身份判定一个写法是否命中拒售墓碑：精确写法与折叠写法都算。
+// 调用方持有 s.mu。
+func (s *PricingService) withheldRowLocked(name string) bool {
+	if len(s.withheldCatalogRows) == 0 {
+		return false
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	if s.withheldCatalogRows[name] {
+		return true
+	}
+	folded := priceSyncFoldedModelKey(name)
+	if folded == "" {
+		return false
+	}
+	if s.withheldCatalogRows[folded] {
+		return true
+	}
+	for key := range s.withheldCatalogRows {
+		if priceSyncFoldedModelKey(key) == folded {
 			return true
 		}
 	}
@@ -1307,14 +1401,8 @@ func (s *PricingService) withheldModelLocked(modelName string) bool {
 // that publishes `partner/Qwen-Flash` must still match a request for it.
 // Caller holds s.mu.
 func (s *PricingService) hasOwnCatalogRowLocked(key string) bool {
-	if s.pricingData[key] != nil {
-		return true
-	}
-	lower := strings.ToLower(key)
-	if lower == key {
-		return false
-	}
-	return s.pricingData[lower] != nil
+	_, ok := s.lookupCatalogLocked(key)
+	return ok
 }
 
 // dropWithheldCatalogRows removes SKUs whose current revision proves the base
@@ -1322,12 +1410,17 @@ func (s *PricingService) hasOwnCatalogRowLocked(key string) bool {
 // independent sources, so a contradicted row can reappear at any rebuild; this
 // filter runs on every install and keeps settlement fail-closed until a
 // verified quote or an operator card replaces the diagnosis. Caller holds s.mu.
+//
+// 按身份删除：墓碑记 `Qwen-Flash` 时目录里的小写行 `qwen-flash` 同样要删，
+// 否则换一种写法请求就能拿到被拒售的基础目录价。
 func (s *PricingService) dropWithheldCatalogRows(data map[string]*LiteLLMModelPricing) map[string]*LiteLLMModelPricing {
 	if len(s.withheldCatalogRows) == 0 || len(data) == 0 {
 		return data
 	}
-	for model := range s.withheldCatalogRows {
-		delete(data, model)
+	for model := range data {
+		if s.withheldRowLocked(model) {
+			delete(data, model)
+		}
 	}
 	return data
 }
@@ -1381,7 +1474,7 @@ func (s *PricingService) loadPricingData(filePath string) error {
 	s.mu.Lock()
 	pricingData = s.dropWithheldCatalogRows(pricingData)
 	warnDroppedLongContextLadders(s.pricingData, pricingData)
-	s.pricingData = pricingData
+	s.installCatalogLocked(pricingData)
 	s.catalogRevision = ""
 	s.localHash = hashStr
 	s.catalogBaseHash = hashStr
@@ -1563,7 +1656,8 @@ func (s *PricingService) modelPricingCandidate(modelName string) *LiteLLMModelPr
 		return nil
 	}
 
-	if p := s.pricingData[name]; p != nil && (p.explicitMode() || p.tariff != nil) {
+	// 精确优先、折叠兜底：上游真实写法与请求写法不同大小写时命中同一行。
+	if p, ok := s.lookupCatalogLocked(name); ok && p != nil && (p.explicitMode() || p.tariff != nil) {
 		return p
 	}
 	// 标准化模型名称（同时兼容 "models/xxx"、VertexAI 资源名等前缀）
@@ -1617,7 +1711,7 @@ func (s *PricingService) GetImagePrice(modelName string) float64 {
 		return 0
 	}
 	for _, model := range []string{"gpt-image-2", "gpt-image-1.5", "gpt-image-1"} {
-		if pricing := s.pricingData[model]; pricing != nil && !pricing.GloryBillingMode.isCatalogUnit() {
+		if pricing, _ := s.lookupCatalogLocked(model); pricing != nil && !pricing.GloryBillingMode.isCatalogUnit() {
 			return pricing.OutputCostPerImage
 		}
 	}
@@ -1627,18 +1721,20 @@ func (s *PricingService) GetImagePrice(modelName string) float64 {
 // lookupIdentifiedModelPricingLocked 只做"确定性识别"的三步查找：精确键、已知拼写
 // 变体、去掉日期/版本后缀后的同名条目。它刻意不包含 matchByModelFamily /
 // matchOpenAIModel 这类按子串猜系列的兜底——那些兜底会给任意名字都返回一个价格。
-// 调用方必须持有 s.mu 读锁。
+//
+// 候选名都是小写的，而目录按上游真实大小写存放，所以每一步都走
+// lookupCatalogLocked（精确优先、折叠兜底）。调用方必须持有 s.mu 读锁。
 func (s *PricingService) lookupIdentifiedModelPricingLocked(lookupCandidates []string) *LiteLLMModelPricing {
 	if len(lookupCandidates) == 0 {
 		return nil
 	}
 
-	// 1. 精确匹配
+	// 1. 精确匹配（含大小写折叠兜底）
 	for _, candidate := range lookupCandidates {
 		if candidate == "" {
 			continue
 		}
-		if pricing, ok := s.pricingData[candidate]; ok {
+		if pricing, ok := s.lookupCatalogLocked(candidate); ok {
 			return pricing
 		}
 	}
@@ -1647,7 +1743,7 @@ func (s *PricingService) lookupIdentifiedModelPricingLocked(lookupCandidates []s
 	// claude-opus-4-5-20251101 -> claude-opus-4.5-20251101
 	for _, candidate := range lookupCandidates {
 		normalized := strings.ReplaceAll(candidate, "-4-5-", "-4.5-")
-		if pricing, ok := s.pricingData[normalized]; ok {
+		if pricing, ok := s.lookupCatalogLocked(normalized); ok {
 			return pricing
 		}
 	}
@@ -1692,7 +1788,8 @@ func (s *PricingService) GetIdentifiedModelPricing(modelName string) *LiteLLMMod
 	if s.withheldModelLocked(name) {
 		return nil
 	}
-	if p := s.pricingData[name]; p != nil && (p.explicitMode() || p.tariff != nil) {
+	// 精确优先、折叠兜底：与 modelPricingCandidate 同一条规则。
+	if p, ok := s.lookupCatalogLocked(name); ok && p != nil && (p.explicitMode() || p.tariff != nil) {
 		return p
 	}
 	p := s.lookupIdentifiedModelPricingLocked(s.buildModelLookupCandidates(modelLower))
@@ -1864,25 +1961,25 @@ func (s *PricingService) matchByModelFamily(model string) *LiteLLMModelPricing {
 		claude52Model = "claude-mythos-5-2"
 	}
 	if claude52Model != "" {
-		if pricing, ok := s.pricingData[claude52Model]; ok {
+		if pricing, ok := s.lookupCatalogLocked(claude52Model); ok {
 			return pricing
 		}
 		return claude52FallbackPricing
 	}
 	if claude.IsOpus55(model) {
-		if pricing, ok := s.pricingData["claude-opus-5-5"]; ok {
+		if pricing, ok := s.lookupCatalogLocked("claude-opus-5-5"); ok {
 			return pricing
 		}
 		return claudeOpus55FallbackPricing
 	}
 	if claude.IsSonnet55(model) {
-		if pricing, ok := s.pricingData["claude-sonnet-5-5"]; ok {
+		if pricing, ok := s.lookupCatalogLocked("claude-sonnet-5-5"); ok {
 			return pricing
 		}
 		return claudeSonnet55FallbackPricing
 	}
 	if claude.IsHaiku55(model) {
-		if pricing, ok := s.pricingData["claude-haiku-5-5"]; ok {
+		if pricing, ok := s.lookupCatalogLocked("claude-haiku-5-5"); ok {
 			return pricing
 		}
 		return claudeHaiku55FallbackPricing
@@ -2010,7 +2107,7 @@ func (s *PricingService) matchByModelFamily(model string) *LiteLLMModelPricing {
 // 6. 最终回退到 DefaultTestModel (gpt-5.1-codex)
 func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 	if strings.HasPrefix(model, "gpt-5.3-codex-spark") {
-		if pricing, ok := s.pricingData["gpt-5.1-codex"]; ok {
+		if pricing, ok := s.lookupCatalogLocked("gpt-5.1-codex"); ok {
 			logger.LegacyPrintf("service.pricing", "[Pricing][SparkBilling] %s -> %s billing", model, "gpt-5.1-codex")
 			logger.With(zap.String("component", "service.pricing")).
 				Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, "gpt-5.1-codex"))
@@ -2019,13 +2116,13 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 	}
 
 	if openai.IsGPT61TerraModelSpelling(model) {
-		if pricing, ok := s.pricingData["gpt-6.1-terra"]; ok {
+		if pricing, ok := s.lookupCatalogLocked("gpt-6.1-terra"); ok {
 			return pricing
 		}
 		return openAIGPT61TerraFallbackPricing
 	}
 	if base := openai.GPT62ModelID(model); base != "" {
-		if pricing, ok := s.pricingData[base]; ok {
+		if pricing, ok := s.lookupCatalogLocked(base); ok {
 			return pricing
 		}
 		if base == "gpt-6.2-sol" {
@@ -2034,13 +2131,13 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 		return openAIGPT62AstraFallbackPricing
 	}
 	if openai.IsGPT61SolModelSpelling(model) {
-		if pricing, ok := s.pricingData["gpt-6.1-sol"]; ok {
+		if pricing, ok := s.lookupCatalogLocked("gpt-6.1-sol"); ok {
 			return pricing
 		}
 		return openAIGPT61SolFallbackPricing
 	}
 	if openai.IsGPT6SolOrLunaModelSpelling(model) {
-		if pricing, ok := s.pricingData[normalizeKnownOpenAICodexModel(model)]; ok {
+		if pricing, ok := s.lookupCatalogLocked(normalizeKnownOpenAICodexModel(model)); ok {
 			return pricing
 		}
 		if strings.HasPrefix(model, "gpt-6-sol") {
@@ -2053,7 +2150,7 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 	variants := s.generateOpenAIModelVariants(model, openAIModelDatePattern)
 
 	for _, variant := range variants {
-		if pricing, ok := s.pricingData[variant]; ok {
+		if pricing, ok := s.lookupCatalogLocked(variant); ok {
 			logger.With(zap.String("component", "service.pricing")).
 				Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, variant))
 			return pricing
@@ -2061,7 +2158,7 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 	}
 
 	if strings.HasPrefix(model, "gpt-5.3-codex") {
-		if pricing, ok := s.pricingData["gpt-5.2-codex"]; ok {
+		if pricing, ok := s.lookupCatalogLocked("gpt-5.2-codex"); ok {
 			logger.With(zap.String("component", "service.pricing")).
 				Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, "gpt-5.2-codex"))
 			return pricing
@@ -2130,7 +2227,7 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 	}
 	if isOpenAIImageGenerationModel(model) {
 		for _, candidate := range []string{"gpt-image-2", "gpt-image-1.5", "gpt-image-1"} {
-			if pricing, ok := s.pricingData[candidate]; ok {
+			if pricing, ok := s.lookupCatalogLocked(candidate); ok {
 				logger.LegacyPrintf("service.pricing", "[Pricing] OpenAI image fallback matched %s -> %s", model, candidate)
 				return pricing
 			}
@@ -2140,7 +2237,7 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 
 	// 最终回退到 DefaultTestModel
 	defaultModel := strings.ToLower(openai.DefaultTestModel)
-	if pricing, ok := s.pricingData[defaultModel]; ok {
+	if pricing, ok := s.lookupCatalogLocked(defaultModel); ok {
 		logger.LegacyPrintf("service.pricing", "[Pricing] OpenAI fallback to default model %s -> %s", model, defaultModel)
 		return pricing
 	}

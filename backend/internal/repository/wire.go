@@ -107,6 +107,8 @@ var ProviderSet = wire.NewSet(
 	NewPluginRepository,
 	NewPluginKVStore,
 	NewChannelRepository,
+	// 站内模型清单（价格同步「站内全部模型」范围的只读投影）。
+	NewChannelSiteModelsProvider,
 	NewChannelMonitorRepository,
 	NewChannelMonitorV2Repository,
 	NewChannelMonitorV3Repository,

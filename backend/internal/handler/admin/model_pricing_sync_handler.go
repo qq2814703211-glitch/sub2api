@@ -109,3 +109,35 @@ func (h *ModelPricingSyncHandler) UpdateCNYOfficialConfig(c *gin.Context) {
 	}
 	response.Success(c, saved)
 }
+
+// SyncModels 立即检测并同步价格。
+// POST /api/v1/admin/model-pricing-sync/sync
+//
+// 请求体二选一：{"scope":"site"} 或 {"models":["MiniMax-M2.1", ...]}。
+// 立即从现有全部来源重新采集，只对范围内的模型发布修订。
+func (h *ModelPricingSyncHandler) SyncModels(c *gin.Context) {
+	if h.syncService == nil {
+		response.Error(c, http.StatusServiceUnavailable, "settings service unavailable")
+		return
+	}
+	var payload service.PriceSyncRequest
+	if err := c.ShouldBindJSON(&payload); err != nil {
+		response.Error(c, http.StatusBadRequest, "invalid payload: "+err.Error())
+		return
+	}
+	report, err := h.syncService.SyncModels(c.Request.Context(), &payload)
+	if err != nil {
+		status := http.StatusServiceUnavailable
+		switch {
+		case errors.Is(err, service.ErrPriceSyncScopeInvalid):
+			status = http.StatusBadRequest
+		case errors.Is(err, service.ErrPriceSyncInProgress):
+			status = http.StatusConflict
+		case errors.Is(err, service.ErrPriceSyncConflict):
+			status = http.StatusConflict
+		}
+		response.Error(c, status, err.Error())
+		return
+	}
+	response.Success(c, report)
+}

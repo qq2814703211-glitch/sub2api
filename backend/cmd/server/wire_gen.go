@@ -304,7 +304,8 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	auditLogHandler := admin.NewAuditLogHandler(auditLogService, totpService)
 	modelPricingSyncHistoryRepository := repository.NewModelPricingSyncHistoryRepository(db)
 	priceSyncPublishStore := repository.ProvidePriceSyncPublishStore(db, configConfig)
-	modelPricingSyncService, err := service.ProvideModelPricingSyncService(configConfig, pricingService, modelPricingSyncHistoryRepository, pricingRemoteClient, settingService, priceSyncPublishStore)
+	siteModelLister := repository.NewChannelSiteModelsProvider(channelRepository)
+	modelPricingSyncService, err := service.ProvideModelPricingSyncService(configConfig, pricingService, modelPricingSyncHistoryRepository, pricingRemoteClient, settingService, priceSyncPublishStore, siteModelLister)
 	if err != nil {
 		return nil, err
 	}

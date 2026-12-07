@@ -77,7 +77,43 @@ export default {
       revisionConflict: '价格修订已变更。草稿仍保留；请记录需要的改动，再读取最新修订。',
       discardAndReload: '放弃草稿并重新读取', discardDraft: '撤销未保存改动',
       sourceFailures: '采集来源错误',
-      restoreFailed: '无法恢复自动价'
+      restoreFailed: '无法恢复自动价',
+      manualSync: {
+        title: '立即同步',
+        description:
+          '马上从现有全部来源（models.dev / cny-official / 一手文档）重新采集，只发布选中范围的价格。范围外模型的自动价、有效价与诊断保持不变。',
+        scopeSite: '站内全部模型（{count} 个）',
+        scopeSiteUnavailable: '站内全部模型（清单不可用）',
+        scopeModels: '指定模型',
+        candidatesLabel: '站内候选（{count} 个）',
+        candidatesEmpty: '暂无站内模型候选，直接在下方输入模型名即可。',
+        candidatesUnavailable: '站内模型清单读取失败，无法列出候选；请在下方直接输入模型名。',
+        candidatesUnavailableLabel: '站内候选（清单不可用）',
+        modelsLabel: '模型名',
+        modelsPlaceholder: 'MiniMax-M2.1, GLM-5.3-Prime …',
+        modelsHint: '逗号 / 空格 / 换行分隔；已选 {count} 个，单次最多 {limit} 个。',
+        run: '立即同步',
+        running: '同步中…',
+        waiting: '正在从全部来源重新采集，最长等待 {seconds} 秒，请勿重复点击。',
+        draftKept: '本次已发布新修订，但页面存在未保存的手工价草稿：草稿已保留，请保存或放弃后再刷新。',
+        siteModelsError: '站内模型清单读取失败：{message}。仍可用「指定模型」手工输入。',
+        failed: '同步失败',
+        summary: '共 {count} 个模型，耗时 {duration} ms',
+        scopeValue: '范围：{scope}',
+        totals: '新增 {added} · 更新 {updated} · 未变 {unchanged} · 无报价 {no_quote} · 失败 {failed}',
+        noRevision: '本轮价格无变化，未产生新修订',
+        colModel: '模型',
+        colStatus: '状态',
+        colSource: '来源',
+        colMessage: '说明',
+        status: {
+          added: '新增',
+          updated: '更新',
+          unchanged: '未变',
+          no_quote: '无报价',
+          failed: '失败'
+        }
+      },
     },
     pricingSource: {
       title: '计价口径配置',
@@ -176,7 +212,7 @@ export default {
       errPriceInvalid: '需为非负数',
       errThresholdInvalid: '需为不小于 0 的整数',
       errMultiplierInvalid: '需为不小于 1 的数字',
-      errThresholdRequiredForMultiplier: '填了倍率必须同时填阈值（阈值需大于 0），否则阶梯不生效'
+      errThresholdRequiredForMultiplier: '填了倍率必须同时填阈值（阈值需大于 0），否则阶梯不生效',
     }
   }
 }

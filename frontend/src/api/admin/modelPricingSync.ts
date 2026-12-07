@@ -52,6 +52,12 @@ export interface ModelPricingSyncStatus {
   tier_priority?: string[]
   /** 人民币口径的同步侧状态（后端 Status() 输出）。 */
   cny_official?: ModelPricingSyncCnyStatus
+  /** 去重后的站内模型清单（B4 定义：渠道模型 ∪ ModelMapping 键 ∪ 已发布键）。 */
+  site_models?: string[]
+  /** `site_models` 的长度，前端直接用它显示计数。 */
+  site_model_count?: number
+  /** 站内清单读取失败时的原因（此时 site_models 为空）。 */
+  site_models_error?: string
   pricing_v2?: {
     active_revision: string
     models: Record<string, PricingModelStatus>
@@ -126,13 +132,81 @@ export interface ModelPricingSyncCnyStatus {
 
 export type ModelPricingSyncHistoryResponse = PaginatedResponse<ModelPricingSyncHistoryRow>
 
+/**
+ * 主动同步的请求体：`scope` 与 `models` 二选一。
+ *
+ * - `{ scope: 'site' }`  站内全部模型（渠道 ModelPricing[].Models ∪ 渠道
+ *   ModelMapping 的键 ∪ 当前 pricing_v2.models 键）；
+ * - `{ models: [...] }`  指定模型，1..500 条，去重按大小写不敏感。
+ */
+export type PriceSyncRequest =
+  | { scope: 'site'; models?: never }
+  | { scope?: never; models: string[] }
+
+/** 单模型同步结果的状态取值，与后端 `priceSyncStatus*` 常量一一对应。 */
+export const PRICE_SYNC_STATUSES = ['added', 'updated', 'unchanged', 'no_quote', 'failed'] as const
+export type PriceSyncStatus = (typeof PRICE_SYNC_STATUSES)[number]
+
+export interface PriceSyncResult {
+  model: string
+  status: PriceSyncStatus
+  source: string
+  currency: string
+  message: string
+}
+
+export interface PriceSyncTotals {
+  added: number
+  updated: number
+  unchanged: number
+  no_quote: number
+  failed: number
+}
+
+/** `POST /admin/model-pricing-sync/sync` 的响应体，字段名照后端 B6 结构。 */
+export interface PriceSyncRunReport {
+  revision: string
+  changed: boolean
+  scope: 'site' | 'models'
+  model_count: number
+  duration_ms: number
+  results: PriceSyncResult[]
+  totals: PriceSyncTotals
+  /** B4：站内模型的定义原文，后端随响应返回，避免前后端措辞漂移。 */
+  site_model_definition?: string
+}
+
+/**
+ * 主动同步的等待上限（毫秒）。
+ *
+ * 全局 `apiClient` 的 30 秒是给普通管理接口的默认值，而主动同步要跑完整采集：
+ * 后端两路来源各 25 秒超时（`price_sync_collect.go`），合法窗口 ≥ 50 秒。用全局
+ * 默认值会把「正常但慢」的响应画成 `Network error`——页面既没有结果也没有错误
+ * 回执。这里单独放宽到 150 秒，并给界面一个显式的等待提示。
+ */
+export const PRICE_SYNC_TIMEOUT_MS = 150_000
+
+/**
+ * 立即检测并同步价格（指定模型 / 站内全部模型）。
+ *
+ * 后端同一时刻只允许一轮同步（含定时任务）在跑，撞上时返回 409
+ * 「价格同步正在进行，请稍后重试」；调用方原样展示后端 message 即可。
+ */
+export async function runPriceSync(request: PriceSyncRequest): Promise<PriceSyncRunReport> {
+  const { data } = await apiClient.post<PriceSyncRunReport>('/admin/model-pricing-sync/sync', request, {
+    timeout: PRICE_SYNC_TIMEOUT_MS
+  })
+  return data
+}
+
 export async function listHistory(params: ModelPricingSyncHistoryQuery): Promise<ModelPricingSyncHistoryResponse> {
   const { data } = await apiClient.get('/admin/model-pricing-sync/history', { params })
   return data
 }
 
 export async function getStatus(): Promise<ModelPricingSyncStatus> {
-  const { data } = await apiClient.get('/admin/model-pricing-sync/status')
+  const { data, status } = await apiClient.get<ModelPricingSyncStatus>('/admin/model-pricing-sync/status')
+  if (status !== 200) throw new Error(`Request failed with status code ${status}`)
   return data
 }
 
@@ -412,5 +486,6 @@ export default {
   listHistory,
   getStatus,
   getCnyOfficialConfig,
-  updateCnyOfficialConfig
+  updateCnyOfficialConfig,
+  runPriceSync
 }

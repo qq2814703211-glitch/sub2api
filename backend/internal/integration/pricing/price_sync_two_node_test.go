@@ -97,7 +97,7 @@ func newPriceFollowNodeWithStore(t *testing.T, db *sql.DB, socket string, source
 	require.NoError(t, err)
 	history := repository.NewModelPricingSyncHistoryRepository(db)
 	store := wrap(repository.ProvidePriceSyncPublishStore(db, cfg))
-	sync, err := service.ProvideModelPricingSyncService(cfg, pricing, history, source, nil, store)
+	sync, err := service.ProvideModelPricingSyncService(cfg, pricing, history, source, nil, store, nil)
 	require.NoError(t, err)
 	n := &priceFollowNode{name: name, cfg: cfg, pricing: pricing, sync: sync, billing: service.NewBillingService(cfg, pricing), saves: &atomic.Int64{}}
 	h := admin.NewModelPricingSyncHandler(sync, history)

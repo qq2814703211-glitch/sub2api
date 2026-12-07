@@ -125,22 +125,26 @@ func TestModelPricingSyncQwenCNYHandlerGETPUTRoundTrip(t *testing.T) {
 	saved := put(body)
 	require.True(t, saved.Enabled)
 	require.Equal(t, initial.SourceURL, saved.SourceURL)
-	require.Contains(t, saved.ManualOverrides, "qwen-flash")
-	require.Equal(t, 17.0, saved.ManualOverrides["qwen-flash"].Input)
-	require.Equal(t, 41.0, saved.ManualOverrides["qwen-flash"].Output)
+	// A1：键只做 TrimSpace，原样保留运营写法（这里是大写），不再折叠成小写。
+	require.Contains(t, saved.ManualOverrides, "QWEN-FLASH")
+	require.Equal(t, 17.0, saved.ManualOverrides["QWEN-FLASH"].Input)
+	require.Equal(t, 41.0, saved.ManualOverrides["QWEN-FLASH"].Output)
+	require.NotContains(t, saved.ManualOverrides, "qwen-flash", "不得出现全小写键")
 	require.NotEqual(t, initial.Revision, saved.Revision)
 	require.Equal(t, saved.Revision, saved.ActiveRevision)
 
 	reopened := get()
 	require.Equal(t, saved.Revision, reopened.Revision)
 	require.Equal(t, saved.ActiveRevision, reopened.ActiveRevision)
-	require.JSONEq(t, `{"qwen-flash":{"input":17,"output":41,"cache_read":2,"cache_write":3}}`, mustMarshalQwenCNY(t, reopened.ManualOverrides))
+	// A1：回读也必须保留运营原始写法（QWEN-FLASH），不得折叠成小写。
+	require.JSONEq(t, `{"QWEN-FLASH":{"input":17,"output":41,"cache_read":2,"cache_write":3}}`, mustMarshalQwenCNY(t, reopened.ManualOverrides))
 
 	deletePayload, err := json.Marshal(map[string]any{
-		"enabled":           reopened.Enabled,
-		"source_url":        reopened.SourceURL,
-		"manual_overrides":  map[string]any{},
-		"revision":          reopened.Revision,
+		"enabled":          reopened.Enabled,
+		"source_url":       reopened.SourceURL,
+		"manual_overrides": map[string]any{},
+		"revision":         reopened.Revision,
+		// A3：删除名单按大小写不敏感匹配，用小写写法删掉大写行。
 		"deleted_overrides": []string{"qwen-flash"},
 	})
 	require.NoError(t, err)

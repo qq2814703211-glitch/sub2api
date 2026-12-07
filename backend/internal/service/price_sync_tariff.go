@@ -120,8 +120,16 @@ func tariffTokenField(key string) bool {
 	return false
 }
 
+// tariffMatches 报告这条托管报价是否属于该请求名。
+//
+// 身份按折叠键比较：目录按上游真实写法（`MiniMax-M2.1`）发布，而管理端/计费侧
+// 可能用另一种大小写（`minimax-m2.1`）请求同一模型，两者必须命中同一行（A4）。
+// 精确写法仍然优先——它只是不再是否决条件。
 func (p *LiteLLMModelPricing) tariffMatches(model string) bool {
-	return p == nil || p.tariff == nil || p.tariff.model == strings.TrimSpace(model)
+	if p == nil || p.tariff == nil {
+		return true
+	}
+	return priceSyncFoldedModelKey(p.tariff.model) == priceSyncFoldedModelKey(model)
 }
 
 func (t *priceSyncTariff) has(k string) bool {

@@ -40,12 +40,8 @@ const (
 	qwenLedgerPrice  = "https://help.aliyun.com/zh/model-studio/model-pricing.md?mode=pure"
 	qwenLedgerCache  = "https://help.aliyun.com/zh/model-studio/context-cache.md?mode=pure"
 	qwenLedgerCNY    = "https://raw.githubusercontent.com/basellm/llm-metadata/main/dist/api/all.json"
-	// The base catalog carries the same-named rows qwen-flash, qwen-doc-turbo
-	// and qwen3-max. qwen-flash documents two conflicting cache hit rates,
-	// qwen-doc-turbo contradicts its single cache_read rate and qwen3-max never
-	// appears in the Beijing tables, so the published revision must keep all
-	// three out of the installed catalog entirely — including after an explicit
-	// manual deletion removes qwen-flash's card and model row.
+	// qwen-flash and qwen-doc-turbo have documented cache tariff conflicts.
+	// qwen3-max has no Beijing tariff and keeps its base catalog rate.
 	qwenLedgerCatalog = `{"qwen-flash":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000079},"ledger-control":{"input_cost_per_token":0.003},"qwen3-max":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000083},"qwen-doc-turbo":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000081,"output_cost_per_token":0.000091,"cache_read_input_token_cost":0.000071}}`
 )
 
@@ -110,7 +106,7 @@ func TestQwenPriceSyncLedgerPostgres(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(catalog.Stop)
 		history := repository.NewModelPricingSyncHistoryRepository(db)
-		publisher, err := service.ProvideModelPricingSyncService(cfg, catalog, history, sources, nil, repository.ProvidePriceSyncPublishStore(db, cfg))
+		publisher, err := service.ProvideModelPricingSyncService(cfg, catalog, history, sources, nil, repository.ProvidePriceSyncPublishStore(db, cfg), nil)
 		require.NoError(t, err)
 		h := admin.NewModelPricingSyncHandler(publisher, history)
 		router := gin.New()
@@ -253,11 +249,7 @@ func TestQwenPriceSyncLedgerPostgres(t *testing.T) {
 	require.NotContains(t, names.Data.Models, "ledger-control")
 	t.Logf("platform=qwen models=%v", names.Data.Models)
 	t.Run("initial-gap-catalog-row", func(t *testing.T) {
-		// The Beijing text tables never publish a qwen3-max row and the CNY
-		// snapshot has no model-level price for it, so the first sync leaves
-		// Auto/Effective/Entries empty. That state is a persisted decision, not
-		// a transient diagnosis: the same-named base catalog row must not bill
-		// input, output or cache hits while no supported CNY tariff exists.
+		// The lack of a Beijing tariff leaves the base catalog rate billable.
 		const sku = "qwen3-max"
 		m, ok := autoHead.Models[sku]
 		require.True(t, ok)
@@ -267,16 +259,13 @@ func TestQwenPriceSyncLedgerPostgres(t *testing.T) {
 		require.Nil(t, m.Effective)
 		require.Empty(t, autoHead.Entries[sku])
 		require.Contains(t, qwenLedgerCatalog, `"qwen3-max"`)
-		require.NotContains(t, names.Data.Models, sku, "an unpriced native SKU must not be offered for price sync")
-		for _, usage := range []service.UsageTokens{
-			{InputTokens: 1_000_000},
-			{OutputTokens: 1_000_000},
-			{CacheReadTokens: 1_000_000},
-		} {
-			rowCost, rowErr := billing.CalculateCost(sku, usage, 1)
-			t.Logf("%s %+v cost=%+v err=%v", sku, usage, rowCost, rowErr)
-			require.Error(t, rowErr, "the base catalog row must not bill %+v", usage)
-			require.Nil(t, rowCost)
+		require.NotContains(t, autoHead.CatalogWithheld, sku)
+		require.Contains(t, names.Data.Models, sku)
+		for _, spelling := range []string{sku, "Qwen3-Max"} {
+			rowCost, rowErr := billing.CalculateCost(spelling, service.UsageTokens{InputTokens: 1_000_000}, 1)
+			require.NoError(t, rowErr)
+			require.InDelta(t, 83.0, rowCost.ActualCost, 1e-9)
+			t.Logf("%s base catalog input cost=%g", spelling, rowCost.ActualCost)
 		}
 	})
 	t.Run("industry-cache-rows", func(t *testing.T) {
@@ -557,7 +546,7 @@ func TestQwenPriceSyncLedgerManualBeforeFirstSyncPostgres(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(catalog.Stop)
 		history := repository.NewModelPricingSyncHistoryRepository(db)
-		publisher, err := service.ProvideModelPricingSyncService(cfg, catalog, history, nil, nil, repository.ProvidePriceSyncPublishStore(db, cfg))
+		publisher, err := service.ProvideModelPricingSyncService(cfg, catalog, history, nil, nil, repository.ProvidePriceSyncPublishStore(db, cfg), nil)
 		require.NoError(t, err)
 		h := admin.NewModelPricingSyncHandler(publisher, history)
 		router := gin.New()
@@ -692,7 +681,7 @@ func TestQwenPriceSyncLedgerLegacyCardUpgradePostgres(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(catalog.Stop)
 		history := repository.NewModelPricingSyncHistoryRepository(db)
-		publisher, err := service.ProvideModelPricingSyncService(cfg, catalog, history, nil, nil, repository.ProvidePriceSyncPublishStore(db, cfg))
+		publisher, err := service.ProvideModelPricingSyncService(cfg, catalog, history, nil, nil, repository.ProvidePriceSyncPublishStore(db, cfg), nil)
 		require.NoError(t, err)
 		h := admin.NewModelPricingSyncHandler(publisher, history)
 		router := gin.New()
