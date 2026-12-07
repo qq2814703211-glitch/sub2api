@@ -77,12 +77,12 @@ func priceSyncUnavailableForModel(model string, collection PriceSyncCollection) 
 	}
 	labels := make([]string, 0, len(collection.SourceErrors))
 	for label := range collection.SourceErrors {
-		switch {
-		case label == "models.dev":
+		switch label {
+		case "models.dev":
 			if !native {
 				labels = append(labels, label)
 			}
-		case label == "basellm":
+		case "basellm":
 			if native {
 				labels = append(labels, label)
 			}

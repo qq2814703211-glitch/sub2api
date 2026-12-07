@@ -124,7 +124,7 @@ func TestKeyDailyRollupMatchesRawAcrossDayBoundary(t *testing.T) {
 	loc, err := time.LoadLocation("Asia/Shanghai")
 	require.NoError(t, err)
 	day := time.Date(2026, 10, 15, 0, 0, 0, 0, loc)
-	early := day.Add(30 * time.Minute)    // 本地 00:30
+	early := day.Add(30 * time.Minute)             // 本地 00:30
 	late := day.Add(23*time.Hour + 30*time.Minute) // 本地 23:30
 	future := day.Add(48*time.Hour + 5*time.Minute)
 

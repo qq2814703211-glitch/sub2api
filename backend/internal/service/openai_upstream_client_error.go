@@ -40,10 +40,6 @@ func writeOpenAIContextLengthExceededError(c *gin.Context, statusCode int, messa
 	})
 }
 
-func writeOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte, upstreamMsg string) {
-	WriteOpenAIUpstreamClientError(c, statusCode, body, upstreamMsg, nil)
-}
-
 // WriteOpenAIUpstreamClientError 以 OpenAI 错误体形状回写确定性客户端错误。
 //
 // 保留上游的 type/code/param：客户端靠 param 定位是哪个字段非法（上游会给出形如

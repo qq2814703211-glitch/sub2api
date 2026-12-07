@@ -484,6 +484,7 @@ func TestCompositeAmbiguousModelChatCompletionsForwardedViaOpenAIGatewayUpstream
 		nil,
 		compositeResolver,
 		cfg,
+		nil, // This fixture does not use inflight tracking.
 	)
 
 	requestBody := `{"model":"` + compositeDispatchPublicModel + `","messages":[{"role":"user","content":"hi"}],"stream":false}`

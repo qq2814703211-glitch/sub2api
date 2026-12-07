@@ -710,8 +710,8 @@ func TestListPlazaGroups_AllowlistFiltersCards(t *testing.T) {
 	channels := []Channel{{
 		ID: 1, Name: "grok", Status: StatusActive, GroupIDs: []int64{17},
 		ModelPricing: []ChannelModelPricing{{
-			Platform: PlatformGrok,
-			Models:   []string{"grok-4.3", "grok-4.5", "grok-4.6", "grok-4.7", "grok-4.7-build-fast"},
+			Platform:    PlatformGrok,
+			Models:      []string{"grok-4.3", "grok-4.5", "grok-4.6", "grok-4.7", "grok-4.7-build-fast"},
 			BillingMode: BillingModeToken, InputPrice: testPtrFloat64(2e-6),
 		}},
 	}}
@@ -719,8 +719,8 @@ func TestListPlazaGroups_AllowlistFiltersCards(t *testing.T) {
 		ID: 17, Name: "Grok Ultra", Platform: PlatformGrok, RateMultiplier: 1,
 		ModelPlazaEnabled: true,
 		ModelPricing: []ChannelModelPricing{{
-			Platform: PlatformGrok,
-			Models:   []string{"grok-4.3", "grok-4.5", "grok-4.6", "grok-4.7", "grok-4.7-build-fast"},
+			Platform:    PlatformGrok,
+			Models:      []string{"grok-4.3", "grok-4.5", "grok-4.6", "grok-4.7", "grok-4.7-build-fast"},
 			BillingMode: BillingModeToken, InputPrice: testPtrFloat64(1e-6),
 		}},
 		ModelAllowlist: GroupModelAllowlist{

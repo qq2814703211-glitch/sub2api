@@ -140,7 +140,7 @@ func TestGrokResponsesGenericInvalidArgumentKeepsShape(t *testing.T) {
 	// 与没有这条识别时一样：通用写法、不补上下文窗口头。
 	want := httptest.NewRecorder()
 	wantCtx, _ := gin.CreateTestContext(want)
-	writeOpenAIUpstreamClientError(wantCtx, http.StatusBadRequest, []byte(grokGenericInvalidArgumentBody), "Failed to start sampling: invalid tool schema")
+	WriteOpenAIUpstreamClientError(wantCtx, http.StatusBadRequest, []byte(grokGenericInvalidArgumentBody), "Failed to start sampling: invalid tool schema", nil)
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.JSONEq(t, want.Body.String(), rec.Body.String())
 	require.NotEqual(t, "context_length_exceeded", gjson.Get(rec.Body.String(), "error.code").String())

@@ -146,11 +146,11 @@ func (c *stickyMemoryGatewayCache) GetGrokVideoPendingBilling(context.Context, s
 	return nil, nil
 }
 
-func (c *stickyMemoryGatewayCache) ClaimGrokVideoBilled(context.Context, string, time.Duration) (bool, error) {
+func (c *stickyMemoryGatewayCache) ClaimGrokVideoBilled(context.Context, string, string, time.Duration) (bool, error) {
 	return true, nil
 }
 
-func (c *stickyMemoryGatewayCache) ReleaseGrokVideoBilled(context.Context, string) error {
+func (c *stickyMemoryGatewayCache) ReleaseGrokVideoBilled(context.Context, string, string) error {
 	return nil
 }
 
@@ -324,6 +324,7 @@ func newCompositePoolPolicyTestRouter(t *testing.T, in poolPolicyRouterInput) (*
 		nil,
 		compositeResolver,
 		cfg,
+		nil, // This fixture does not use inflight tracking.
 	)
 	return router, openAIGateway
 }

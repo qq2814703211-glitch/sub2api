@@ -281,11 +281,11 @@ func (c *attemptPolicyStickyCache) GetGrokVideoPendingBilling(context.Context, s
 	return nil, nil
 }
 
-func (c *attemptPolicyStickyCache) ClaimGrokVideoBilled(context.Context, string, time.Duration) (bool, error) {
+func (c *attemptPolicyStickyCache) ClaimGrokVideoBilled(context.Context, string, string, time.Duration) (bool, error) {
 	return true, nil
 }
 
-func (c *attemptPolicyStickyCache) ReleaseGrokVideoBilled(context.Context, string) error {
+func (c *attemptPolicyStickyCache) ReleaseGrokVideoBilled(context.Context, string, string) error {
 	return nil
 }
 
@@ -461,6 +461,7 @@ func newCompositePoolAttemptPolicyRouter(t *testing.T, in attemptPolicyRouterInp
 		nil,
 		compositeResolver,
 		cfg,
+		nil, // This fixture does not use inflight tracking.
 	)
 	return router
 }

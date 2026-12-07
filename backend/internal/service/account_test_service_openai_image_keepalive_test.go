@@ -260,8 +260,8 @@ func newImageTestAccount() *Account {
 func newImageTestServer(t *testing.T, up *gatedImageUpstream) (*httptest.Server, *http.Client) {
 	t.Helper()
 	svc := &AccountTestService{
-		httpUpstream:                    up,
-		cfg:                             &config.Config{},
+		httpUpstream:                     up,
+		cfg:                              &config.Config{},
 		openAIImageTestKeepaliveInterval: testImageKeepaliveInterval,
 	}
 	router := gin.New()
@@ -336,7 +336,11 @@ func TestAccountTestImageAPIKeyKeepaliveCoversUpstreamSilence(t *testing.T) {
 			require.NoError(t, err)
 			resp, err := client.Do(req)
 			require.NoError(t, err)
-			defer resp.Body.Close()
+			defer func() {
+				if err := resp.Body.Close(); err != nil {
+					t.Errorf("close response body: %v", err)
+				}
+			}()
 			require.Equal(t, http.StatusOK, resp.StatusCode)
 			require.Equal(t, "text/event-stream", resp.Header.Get("Content-Type"))
 
@@ -405,7 +409,11 @@ func TestAccountTestImageAPIKeyKeepaliveKeepsStreamAliveOnUpstreamError(t *testi
 	require.NoError(t, err)
 	resp, err := client.Do(req)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			t.Errorf("close response body: %v", err)
+		}
+	}()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
 	stream := openSSEStream(resp.Body)
@@ -442,8 +450,8 @@ func TestAccountTestImageAPIKeyKeepaliveStopsOnClientCancel(t *testing.T) {
 
 	handlerDone := make(chan struct{})
 	svc := &AccountTestService{
-		httpUpstream:                    up,
-		cfg:                             &config.Config{},
+		httpUpstream:                     up,
+		cfg:                              &config.Config{},
 		openAIImageTestKeepaliveInterval: testImageKeepaliveInterval,
 	}
 	router := gin.New()

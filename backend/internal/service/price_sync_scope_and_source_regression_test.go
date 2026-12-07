@@ -23,6 +23,13 @@ func (f scopeRegressionFetcher) FetchPricingJSON(_ context.Context, endpoint str
 	return nil, fmt.Errorf("no fixture for %s", endpoint)
 }
 
+func requireScopeRegressionStore(t *testing.T, s *ModelPricingSyncService) *publishTestStore {
+	t.Helper()
+	store, ok := s.cfg.Store.(*publishTestStore)
+	require.True(t, ok, "expected *publishTestStore, got %T", s.cfg.Store)
+	return store
+}
+
 // 需求 B 的三条边界回归：范围同步的删除边界、来源故障与缺价的分界、无报价占位
 // 的失效条件。三条都是「看起来同步成功、实际改了不该改的东西」这一类缺陷，必须
 // 用真实发布链与真实计费断言钉住，不能只验响应结构。
@@ -35,7 +42,7 @@ func TestPriceSyncScopedRunKeepsHistoricalOutsideCaseRows(t *testing.T) {
 	ctx := context.Background()
 	s, _, _ := manualSyncFixture(t)
 	enableCNY(t, s)
-	store := s.cfg.Store.(*publishTestStore)
+	store := requireScopeRegressionStore(t, s)
 	var legacy priceSyncRevision
 	require.NoError(t, json.Unmarshal(store.raw, &legacy))
 	legacy.Revision = "legacy-with-distinct-case-rows"
@@ -218,7 +225,7 @@ func TestPriceSyncReplaysAndRetiresRecordedAuthority(t *testing.T) {
 
 	// A historical revision can carry a contradiction beside an old projection.
 	// Its case variant must also survive folding into the priced row.
-	store := s.cfg.Store.(*publishTestStore)
+	store := requireScopeRegressionStore(t, s)
 	var history priceSyncRevision
 	require.NoError(t, json.Unmarshal(store.raw, &history))
 	history.Revision = "recorded-authority-with-old-projection"
@@ -351,7 +358,7 @@ func TestPriceSyncSourceOutageKeepsBillablePlaceholder(t *testing.T) {
 			require.Empty(t, f.problem)
 
 			var persisted priceSyncRevision
-			require.NoError(t, json.Unmarshal(s.cfg.Store.(*publishTestStore).raw, &persisted))
+			require.NoError(t, json.Unmarshal(requireScopeRegressionStore(t, s).raw, &persisted))
 			row := persisted.Models[model]
 			require.NotNil(t, row)
 			if fault == "registry_outage" {
@@ -421,7 +428,7 @@ func TestPriceSyncExistingAutoReportsSourceOutage(t *testing.T) {
 			require.Len(t, third.Results, 1)
 
 			var readback priceSyncRevision
-			require.NoError(t, json.Unmarshal(s.cfg.Store.(*publishTestStore).raw, &readback))
+			require.NoError(t, json.Unmarshal(requireScopeRegressionStore(t, s).raw, &readback))
 			row := readback.Models[model]
 			require.NotNil(t, row)
 			require.NotNil(t, row.Auto, "故障轮不得清掉旧 Auto")
@@ -487,7 +494,7 @@ func TestPriceSyncFirstScopedSyncKeepsBillableCatalogRate(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, report.Results, 1)
 			var persisted priceSyncRevision
-			require.NoError(t, json.Unmarshal(s.cfg.Store.(*publishTestStore).raw, &persisted))
+			require.NoError(t, json.Unmarshal(requireScopeRegressionStore(t, s).raw, &persisted))
 
 			if fault == "registry_outage" {
 				require.NotEmpty(t, f.basellmErr, "故障组必须真的读到 basellm 故障")
@@ -575,7 +582,7 @@ func TestPriceSyncOfficialDiagnosticKeepsSourceOutageVisible(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, report.Results, 1)
 			var stored priceSyncRevision
-			require.NoError(t, json.Unmarshal(s.cfg.Store.(*publishTestStore).raw, &stored))
+			require.NoError(t, json.Unmarshal(requireScopeRegressionStore(t, s).raw, &stored))
 			row := stored.Models[model]
 			require.NotNil(t, row)
 

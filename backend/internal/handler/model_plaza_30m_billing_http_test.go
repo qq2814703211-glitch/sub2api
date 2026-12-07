@@ -53,10 +53,10 @@ func TestModelPlazaHTTP30mBillingMatchesPage(t *testing.T) {
 	var out struct {
 		Data struct {
 			Groups []struct {
-				ID           int64            `json:"id"`
-				Rate         float64          `json:"rate_multiplier"`
-				UserRate     *float64         `json:"user_rate_multiplier"`
-				Models       []map[string]any `json:"models"`
+				ID       int64            `json:"id"`
+				Rate     float64          `json:"rate_multiplier"`
+				UserRate *float64         `json:"user_rate_multiplier"`
+				Models   []map[string]any `json:"models"`
 			} `json:"groups"`
 		} `json:"data"`
 	}

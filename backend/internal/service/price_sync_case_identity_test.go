@@ -94,7 +94,7 @@ func TestPriceSyncManualCaseRewriteRenamesRowInPlace(t *testing.T) {
 	// 运营把写法改成上游真实大小写：同一行，只改显示名。
 	delete(cfg.ManualOverrides, "minimax-m2.1")
 	cfg.ManualOverrides["MiniMax-M2.1"] = publishManual(t, `{"input":2,"output":8}`)
-	cfg = publishSet(t, s, cfg)
+	publishSet(t, s, cfg)
 
 	require.Contains(t, s.active.Models, "MiniMax-M2.1", "应以运营写法存在")
 	require.NotContains(t, s.active.Models, "minimax-m2.1",

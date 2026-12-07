@@ -68,8 +68,8 @@ func TestListPlazaGroups_UnboundGroupHiddenWhenFlagOff(t *testing.T) {
 // TestListPlazaGroups_BoundGroupOwnPriceBeatsChannel 确认已绑定渠道的分组在开启
 // 开关后，展示的是分组自己的价，而不是渠道那套共用价。
 func TestListPlazaGroups_BoundGroupOwnPriceBeatsChannel(t *testing.T) {
-	channelPrice := 0.2  // 渠道价（7 个分组共用）
-	groupPrice := 0.05   // 该分组自己的价
+	channelPrice := 0.2 // 渠道价（7 个分组共用）
+	groupPrice := 0.05  // 该分组自己的价
 	channels := []Channel{{
 		ID: 30, Name: "ch-openai", Status: StatusActive, GroupIDs: []int64{20},
 		ModelPricing: []ChannelModelPricing{{
