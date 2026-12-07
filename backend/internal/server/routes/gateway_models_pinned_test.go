@@ -159,7 +159,7 @@ func TestGatewayRoutesAutomaticCodexCatalogTracksCanonicalIdentity(t *testing.T)
 		}
 		c.Set(string(servermiddleware.ContextKeyAPIKey), &service.APIKey{GroupID: &group.ID, Group: group})
 		c.Next()
-	}), nil, nil, nil, nil, nil, cfg)
+	}), nil, nil, nil, nil, nil, cfg, nil)
 	request := func(path, key string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, path, nil)

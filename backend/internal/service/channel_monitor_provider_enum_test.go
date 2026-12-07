@@ -16,7 +16,7 @@ import (
 //  1. ent schema（ent/schema/channel_monitor.go、channel_monitor_request_template.go）
 //  2. ent 生成物 ProviderValidator（线上 500 的直接来源）
 //  3. service 层 monitorProviders / probeCapableProviders（validateProvider）
-//  4. 迁移 925 的 CHECK 约束（channel_monitors_provider_check /
+//  4. 迁移 931 的 CHECK 约束（channel_monitors_provider_check /
 //     channel_monitor_request_templates_provider_check）
 //
 // 历史上 minimax 与 qwen 都曾只在部分层出现：handler oneof 与 service 白名单放行，
@@ -30,7 +30,7 @@ var monitorProviderEnumValues = []string{
 	MonitorProviderOpenAI, MonitorProviderAnthropic, MonitorProviderGemini,
 	MonitorProviderGrok, MonitorProviderAntigravity, MonitorProviderKimi,
 	MonitorProviderZhipu, MonitorProviderDeepseek, MonitorProviderMiniMax,
-	MonitorProviderQwen, MonitorProviderOpenCodeGo,
+	MonitorProviderQwen, MonitorProviderOpenCodeGo, MonitorProviderOllamaCloud,
 }
 
 func TestMonitorProvidersAllowlistComplete(t *testing.T) {
@@ -78,13 +78,13 @@ func TestQwenProviderUsableEndToEndAtServiceLayer(t *testing.T) {
 	require.ErrorIs(t, validateAPIMode(MonitorProviderQwen, MonitorAPIModeResponses), ErrChannelMonitorInvalidAPIMode)
 }
 
-// TestMigration925ProviderCheckMatchesServiceAllowlist 校验迁移 925 的两个具名 CHECK
+// TestMigration931ProviderCheckMatchesServiceAllowlist 校验迁移 931 的两个具名 CHECK
 // 约束各自与 service 白名单一致：DB 层不接受 qwen 时，即使 Go 层放行，落库仍会失败。
 //
 // 必须按约束逐个解析 IN 列表，不能对整份 SQL 查字符串：该文件里两次 ALTER 的白名单
 // 内容相同，整文件匹配会让任意一处漏项被另一处掩盖。
-func TestMigration925ProviderCheckMatchesServiceAllowlist(t *testing.T) {
-	body, err := readMigrationFile("925_channel_monitor_qwen_provider_v2_defaults.sql")
+func TestMigration931ProviderCheckMatchesServiceAllowlist(t *testing.T) {
+	body, err := readMigrationFile("931_channel_monitor_provider_qwen_ollama_cloud.sql")
 	require.NoError(t, err)
 
 	const (
@@ -122,7 +122,7 @@ func migrationProviderCheckValues(t *testing.T, body, constraint string) []strin
 
 	marker := "ADD CONSTRAINT " + constraint + " CHECK (provider IN"
 	start := strings.Index(body, marker)
-	require.GreaterOrEqual(t, start, 0, "migration 925 should define constraint %q", constraint)
+	require.GreaterOrEqual(t, start, 0, "provider migration should define constraint %q", constraint)
 
 	rest := strings.TrimLeft(body[start+len(marker):], " 	\r\n")
 	require.True(t, strings.HasPrefix(rest, "("),

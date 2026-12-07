@@ -259,7 +259,7 @@ func TestMonitorProviderValuesIncludesOpenCodeGo(t *testing.T) {
 	require.Len(t, values, len(monitorProviders))
 	require.Equal(t, []string{
 		"anthropic", "antigravity", "deepseek", "gemini", "grok",
-		"kimi", "minimax", "openai", "opencode_go", "qwen", "zhipu",
+		"kimi", "minimax", "ollama_cloud", "openai", "opencode_go", "qwen", "zhipu",
 	}, values, "MonitorProviderValues must stay sorted and carry every provider")
 }
 

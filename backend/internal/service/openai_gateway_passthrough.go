@@ -468,6 +468,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		// 普通成功响应不落盘，也不为不会发生的 retry 留整包。
 		serviceTier = extractOpenAIServiceTierFromBody(body)
 		if !isExplicitOpenAICompactContext(c) {
+			// No response-body retry can return to this loop for a regular request.
+			rejectedFieldRetryState.initialBody = nil
 			body = nil
 		} else {
 			replay, parkErr := s.parkOpenAIPassthroughCompactReplay(body)
