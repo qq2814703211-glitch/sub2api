@@ -20,7 +20,7 @@ import (
 // 本测试钉住"ent schema 枚举必须包含 qwen"，防止再次回退。
 var channelMonitorProviderValues = []string{
 	"openai", "anthropic", "gemini", "grok", "antigravity",
-	"kimi", "zhipu", "deepseek", "minimax", "opencode_go", "qwen",
+	"kimi", "zhipu", "deepseek", "minimax", "opencode_go", "qwen", "ollama_cloud",
 }
 
 // TestChannelMonitorProviderEnumIncludesQwen 校验 schema 声明层的枚举集合。

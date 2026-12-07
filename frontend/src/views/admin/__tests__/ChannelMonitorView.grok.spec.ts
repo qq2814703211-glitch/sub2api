@@ -100,8 +100,11 @@ describe('channel monitor Grok provider', () => {
     await flushPromises()
 
     expect(PROVIDERS).toContain(PROVIDER_GROK)
+    // The grid includes the custom Qwen and upstream Ollama Cloud providers.
     const providerButtons = wrapper.findAll('[data-testid^="monitor-provider-"]')
     expect(providerButtons).toHaveLength(PROVIDERS.length)
+    expect(wrapper.find('[data-testid="monitor-provider-qwen"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="monitor-provider-ollama_cloud"]').exists()).toBe(true)
     expect(providerButtons[0].element.parentElement?.className).toContain('grid-cols-2')
     expect(providerButtons[0].element.parentElement?.className).toContain('sm:grid-cols-4')
 

@@ -14,6 +14,7 @@ import (
 )
 
 type openAIImagesForceResponsesContextKey struct{}
+type openAIImagesForceUnifiedGenerationsContextKey struct{}
 
 func withOpenAIImagesForceResponses(ctx context.Context) context.Context {
 	return context.WithValue(ctx, openAIImagesForceResponsesContextKey{}, true)
@@ -27,31 +28,50 @@ func isOpenAIImagesForceResponses(ctx context.Context) bool {
 	return forced
 }
 
-// 显式列出已接入的模型，不把未来模型或未知快照自动送到直调端点。
+func withOpenAIImagesForceUnifiedGenerations(ctx context.Context) context.Context {
+	return context.WithValue(ctx, openAIImagesForceUnifiedGenerationsContextKey{}, true)
+}
+
+func isOpenAIImagesForceUnifiedGenerations(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	forced, _ := ctx.Value(openAIImagesForceUnifiedGenerationsContextKey{}).(bool)
+	return forced
+}
+
+func isGPTImage26Model(model string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(model))
+	return normalized == "gpt-image-2.6" || strings.HasPrefix(normalized, "gpt-image-2.6-")
+}
+
+// GPT Image 2.6 及其快照走直调，其他模型须显式启用。
 func usesCodexDirectImages(model string) bool {
+	if isGPTImage26Model(model) {
+		return true
+	}
 	switch strings.TrimSpace(model) {
 	case "gpt-image-1.5", "gpt-image-2",
 		"gpt-image-2.5-flare", "gpt-image-2.5-sunburst",
-		"gpt-image-2.5-flare-2026-09-08", "gpt-image-2.5-sunburst-2026-09-08",
-		"gpt-image-2.6", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst":
+		"gpt-image-2.5-flare-2026-09-08", "gpt-image-2.5-sunburst-2026-09-08":
 		return true
 	default:
 		return false
 	}
 }
 
-// 2.6 must not fall back to the Responses image tool on endpoint errors.
-func isGPTImage26Model(model string) bool {
-	switch strings.TrimSpace(model) {
-	case "gpt-image-2.6", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst":
-		return true
-	default:
-		return false
-	}
+// Codex Responses binds image_generation to an internal model and cannot
+// preserve the requested 2.6 model. Do not fall back to that bridge for 2.6.
+func requiresCodexDirectImages(model string) bool {
+	return isGPTImage26Model(model)
 }
 
 // 正式转发与后台测试共用同一份端点选择和请求构造。
 func buildOpenAIImagesOAuthPayload(parsed *OpenAIImagesRequest, model string) ([]byte, string, error) {
+	return buildOpenAIImagesOAuthPayloadForContext(context.Background(), parsed, model)
+}
+
+func buildOpenAIImagesOAuthPayloadForContext(ctx context.Context, parsed *OpenAIImagesRequest, model string) ([]byte, string, error) {
 	if parsed == nil {
 		return nil, "", fmt.Errorf("parsed images request is required")
 	}
@@ -117,9 +137,11 @@ func buildOpenAIImagesOAuthPayload(parsed *OpenAIImagesRequest, model string) ([
 	}
 
 	endpoint := "/images/generations"
-	if parsed.IsEdits() {
+	if parsed.IsEdits() && !isOpenAIImagesForceUnifiedGenerations(ctx) {
 		endpoint = "/images/edits"
-		if (parsed.MarkupUpload != nil || parsed.Markup != "") && parsed.HasMask {
+	}
+	if parsed.IsEdits() || parsed.HasImageInputs() {
+		if parsed.IsEdits() && (parsed.MarkupUpload != nil || parsed.Markup != "") && parsed.HasMask {
 			return nil, "", fmt.Errorf("markup cannot be combined with mask")
 		}
 		images := make([]map[string]string, 0, len(parsed.InputImageURLs)+len(parsed.Uploads))
@@ -135,13 +157,7 @@ func buildOpenAIImagesOAuthPayload(parsed *OpenAIImagesRequest, model string) ([
 			}
 			images = append(images, map[string]string{"image_url": url})
 		}
-		if parsed.MarkupUpload != nil {
-			markup, err := openAIImageUploadToDataURL(*parsed.MarkupUpload)
-			if err != nil {
-				return nil, "", err
-			}
-			payload["markup"] = map[string]string{"image_url": markup}
-		} else if strings.TrimSpace(parsed.Markup) != "" {
+		if parsed.IsEdits() && parsed.MarkupUpload == nil && parsed.MarkupImageURL == "" && parsed.MarkupFileID == "" && strings.TrimSpace(parsed.Markup) != "" {
 			markup := gjson.Parse(parsed.Markup)
 			if !gjson.Valid(parsed.Markup) || !markup.IsObject() {
 				return nil, "", fmt.Errorf("markup must be an image reference object or uploaded PNG")
@@ -181,6 +197,8 @@ func buildOpenAIImagesOAuthPayload(parsed *OpenAIImagesRequest, model string) ([
 		}
 		if markup != "" {
 			payload["markup"] = map[string]string{"image_url": markup}
+		} else if parsed.MarkupFileID != "" {
+			payload["markup"] = map[string]string{"file_id": parsed.MarkupFileID}
 		}
 	}
 	body, err := json.Marshal(payload)

@@ -1637,6 +1637,36 @@ func TestNormalizeGLMOpenAIReasoningEffort(t *testing.T) {
 			input: `{"model":"glm-5.3","reasoning_effort":"low","messages":[]}`,
 		},
 		{
+			name:  "glm 5.3-flash native low unchanged",
+			model: "glm-5.3-flash",
+			input: `{"model":"glm-5.3-flash","reasoning_effort":"low","messages":[]}`,
+		},
+		{
+			name:  "glm 5.3-flashx native low unchanged",
+			model: "glm-5.3-flashx",
+			input: `{"model":"glm-5.3-flashx","reasoning_effort":"low","messages":[]}`,
+		},
+		{
+			name:  "glm 5.4 native low unchanged",
+			model: "glm-5.4",
+			input: `{"model":"glm-5.4","reasoning_effort":"low","messages":[]}`,
+		},
+		{
+			name:  "glm 5.4 uppercase LOW unchanged",
+			model: "glm-5.4",
+			input: `{"model":"glm-5.4","reasoning_effort":"LOW","messages":[]}`,
+		},
+		{
+			name:  "glm 5.4 medium unchanged",
+			model: "glm-5.4",
+			input: `{"model":"glm-5.4","reasoning_effort":"medium","messages":[]}`,
+		},
+		{
+			name:  "glm 5.4 xhigh unchanged",
+			model: "glm-5.4",
+			input: `{"model":"glm-5.4","reasoning_effort":"xhigh","messages":[]}`,
+		},
+		{
 			name:  "native max unchanged",
 			model: "glm-5.2",
 			input: `{"model":"glm-5.2","reasoning_effort":"max","messages":[]}`,
@@ -1667,6 +1697,57 @@ func TestNormalizeGLMOpenAIReasoningEffort(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got, applied := NormalizeGLMOpenAIReasoningEffort([]byte(tt.input), tt.model)
 			require.False(t, applied, "gateway must not rewrite the requested effort")
+			require.Equal(t, tt.input, string(got))
+		})
+	}
+}
+
+func TestNormalizeGLM53AnthropicThinking(t *testing.T) {
+	tests := []struct {
+		name  string
+		model string
+		input string
+	}{
+		{
+			name:  "glm 5.3 preserves disabled thinking",
+			model: "glm-5.3",
+			input: `{"model":"glm-5.3","thinking":{"type":"disabled"},"messages":[]}`,
+		},
+		{
+			name:  "glm 5.3-flash preserves low effort",
+			model: "glm-5.3-flash",
+			input: `{"model":"glm-5.3-flash","output_config":{"effort":"low"},"messages":[]}`,
+		},
+		{
+			name:  "glm 5.3-flashx preserves disabled thinking",
+			model: "glm-5.3-flashx",
+			input: `{"model":"glm-5.3-flashx","thinking":{"type":"disabled"},"messages":[]}`,
+		},
+		{
+			name:  "glm 5.4 preserves disabled thinking",
+			model: "glm-5.4",
+			input: `{"model":"glm-5.4","thinking":{"type":"disabled"},"messages":[]}`,
+		},
+		{
+			name:  "glm 5.4 preserves medium effort",
+			model: "glm-5.4",
+			input: `{"model":"glm-5.4","output_config":{"effort":"medium"},"messages":[]}`,
+		},
+		{
+			name:  "glm 5.4 preserves xhigh effort",
+			model: "glm-5.4",
+			input: `{"model":"glm-5.4","output_config":{"effort":"xhigh"},"messages":[]}`,
+		},
+		{
+			name:  "glm 5.2 preserves disabled thinking",
+			model: "glm-5.2",
+			input: `{"model":"glm-5.2","thinking":{"type":"disabled"},"messages":[]}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, applied := NormalizeGLM53AnthropicThinking([]byte(tt.input), tt.model)
+			require.False(t, applied, "gateway must not rewrite the requested thinking preference")
 			require.Equal(t, tt.input, string(got))
 		})
 	}

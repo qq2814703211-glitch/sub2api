@@ -9,6 +9,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // retryAfter parses the Retry-After response header (delta-seconds or HTTP
@@ -160,6 +161,51 @@ func parseStrictNonNegativeInteger(raw string) (int64, bool) {
 		return 0, false
 	}
 	return int64(value), true
+}
+
+// parseUpstreamRetryAfterDelay reads the first usable retry hint from the
+// response headers, then from the response body (some OpenAI-compatible
+// upstreams only expose it there). Both second and millisecond variants are
+// supported.
+func parseUpstreamRetryAfterDelay(headers http.Header, body []byte) (time.Duration, bool) {
+	type retryAfterValue struct {
+		raw          string
+		milliseconds bool
+	}
+	values := make([]retryAfterValue, 0, 6)
+	if headers != nil {
+		values = append(values,
+			retryAfterValue{raw: headers.Get("Retry-After")},
+			retryAfterValue{raw: headers.Get("Retry-After-Ms"), milliseconds: true},
+		)
+	}
+	values = append(values,
+		retryAfterValue{raw: gjson.GetBytes(body, "error.headers.retry-after").String()},
+		retryAfterValue{raw: gjson.GetBytes(body, "response.error.headers.retry-after").String()},
+		retryAfterValue{raw: gjson.GetBytes(body, "error.headers.retry-after-ms").String(), milliseconds: true},
+		retryAfterValue{raw: gjson.GetBytes(body, "response.error.headers.retry-after-ms").String(), milliseconds: true},
+	)
+	for _, value := range values {
+		raw := strings.TrimSpace(value.raw)
+		if raw == "" {
+			continue
+		}
+		if value.milliseconds {
+			if millis, err := strconv.ParseFloat(raw, 64); err == nil && millis > 0 {
+				return time.Duration(millis * float64(time.Millisecond)), true
+			}
+			continue
+		}
+		if seconds, err := strconv.ParseFloat(raw, 64); err == nil && seconds > 0 {
+			return time.Duration(seconds * float64(time.Second)), true
+		}
+		if resetAt, err := http.ParseTime(raw); err == nil {
+			if delay := time.Until(resetAt); delay > 0 {
+				return delay, true
+			}
+		}
+	}
+	return 0, false
 }
 
 // ceilRetryAfterSeconds converts a recovery duration into whole seconds,

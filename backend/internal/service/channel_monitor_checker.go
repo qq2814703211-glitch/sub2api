@@ -221,6 +221,10 @@ var providerAdapters = map[string]providerAdapter{
 	// OpenCode Go（zen/go）同样是 OpenAI 兼容 Chat Completions；base 自带 /v1，
 	// 路径见 providerOpenCodeGoPath（adapter 为 providerOpenCodeGoChatAdapter）。
 	MonitorProviderOpenCodeGo: providerOpenCodeGoChatAdapter,
+	// ollama_cloud：官方 OpenAI 兼容 Chat Completions（/v1/chat/completions），
+	// 与国产 3 家同构；api_mode 仍只支持 chat_completions（responses 探活
+	// 仅 openai，见 validateAPIMode）。
+	MonitorProviderOllamaCloud: providerOllamaCloudChatAdapter,
 	MonitorProviderAnthropic: {
 		buildPath: func(string) string { return providerAnthropicPath },
 		buildBody: func(model, prompt string) ([]byte, error) {
@@ -277,6 +281,7 @@ var providerMiniMaxChatAdapter = newOpenAICompatibleChatAdapter(providerOpenAIPa
 
 //nolint:gochecknoglobals // 适配器表是只读静态数据，初始化后不变更。
 var providerOpenCodeGoChatAdapter = newOpenAICompatibleChatAdapter(providerOpenCodeGoPath)
+var providerOllamaCloudChatAdapter = newOpenAICompatibleChatAdapter(providerOpenAIPath)
 
 func newOpenAICompatibleChatAdapter(path string) providerAdapter {
 	return providerAdapter{
@@ -547,6 +552,8 @@ var bodyMergeKeyDenyList = map[string]map[string]bool{
 	MonitorProviderQwen:     {"model": true, "messages": true, "stream": true},
 	// OpenCode Go 与 OpenAI Chat Completions 同构（base 自带 /v1）。
 	MonitorProviderOpenCodeGo: {"model": true, "messages": true, "stream": true},
+	// ollama_cloud 同为 OpenAI Chat Completions 同构。
+	MonitorProviderOllamaCloud: {"model": true, "messages": true, "stream": true},
 }
 
 func checkAPIMode(opts *CheckOptions) string {
@@ -569,7 +576,7 @@ func isOpenAICompatibleChatProvider(provider string) bool {
 	switch provider {
 	case MonitorProviderOpenAI, MonitorProviderGrok,
 		MonitorProviderKimi, MonitorProviderZhipu, MonitorProviderDeepseek, MonitorProviderMiniMax, MonitorProviderQwen,
-		MonitorProviderOpenCodeGo:
+		MonitorProviderOpenCodeGo, MonitorProviderOllamaCloud:
 		return true
 	default:
 		return false

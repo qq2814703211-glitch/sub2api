@@ -1917,40 +1917,14 @@ func ApplyThinkingEnabledFallback(effort *string, body []byte, mappedModel strin
 	return DefaultEffortForThinkingEnabled(mappedModel)
 }
 
-// NormalizeGLMOpenAIReasoningEffort used to collapse the client's reasoning
-// effort onto the z.ai two-level scale (low/medium/high -> high,
-// xhigh/max -> max). That rewrite is gone: the upstream accepts low, medium,
-// high, xhigh and max, and answers a precise 400 listing the allowed levels
-// when a request asks for something it cannot do (verified against the
-// production GLM channels: `none` and `minimal` return
-// "该模型始终思考，不支持关闭思考；请使用 low、high 或 max。").
-//
-// Rewriting hid that answer behind a 200 that produced different thinking than
-// requested, so the gateway now forwards the caller's value unchanged. The
-// function is kept (and still gated to glm-* models) because callers rely on
-// the bool to know whether the body changed.
-func NormalizeGLMOpenAIReasoningEffort(body []byte, mappedModel string) ([]byte, bool) {
-	_ = body
-	_ = mappedModel
+// NormalizeGLMOpenAIReasoningEffort preserves the caller's reasoning effort.
+// GLM can return a provider error for an unsupported value.
+func NormalizeGLMOpenAIReasoningEffort(body []byte, _ string) ([]byte, bool) {
 	return body, false
 }
 
-// NormalizeGLM53AnthropicThinking used to collapse the caller's thinking
-// preference onto GLM-5.3's Anthropic-compatible scale: none/minimal/low ->
-// low, medium/high -> high, xhigh/max/ultra -> max, and it forced
-// thinking.type=enabled in every one of those cases (turning an explicit
-// "disabled" into an enabled request). That rewrite is gone.
-//
-// The gateway now forwards thinking.type and output_config.effort verbatim on
-// every provider. When GLM-5.3 cannot serve a requested level it answers with
-// its own 400 naming the levels it accepts, and that answer reaches the caller
-// unchanged — the caller can see the real reason instead of silently getting a
-// different amount of thinking than it asked (and paid) for.
-//
-// The function stays because callers use the bool to know whether the body was
-// rewritten; it now always reports no change.
-func NormalizeGLM53AnthropicThinking(body []byte, mappedModel string) ([]byte, bool) {
-	_ = mappedModel
+// NormalizeGLM53AnthropicThinking preserves thinking.type and output_config.effort.
+func NormalizeGLM53AnthropicThinking(body []byte, _ string) ([]byte, bool) {
 	return body, false
 }
 

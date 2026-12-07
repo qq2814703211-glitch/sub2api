@@ -22,5 +22,6 @@ func TestAllPlatformsIncludesEveryConcretePlatform(t *testing.T) {
 		"command_code",
 		"qwen",
 		"cline",
+		"ollama_cloud",
 	}, AllPlatforms())
 }
