@@ -122,9 +122,23 @@ func TestPricePublishAdminPostgres(t *testing.T) {
 	}
 	rev := requireJSONValue[string](t, v["revision"])
 	require.NotEmpty(t, rev)
-	payload := fmt.Sprintf(`{"revision":%q,"enabled":false,"manual_overrides":{"sample-text":{"input":13,"output":68,"cache_write_30m":0,"cache_write_12h":37,"auto_restore":false},"img":{"billing_mode":"per_image","image_output_per_image":0}}}`, rev)
+	manualPayload := func(revision string, output int) string {
+		return fmt.Sprintf(`{"revision":%q,"enabled":false,"manual_overrides":{"sample-text":{"input":13,"output":%d,"cache_write_30m":0,"cache_write_12h":37,"auto_restore":false},"img":{"billing_mode":"per_image","image_output_per_image":0}}}`, revision, output)
+	}
+	initial := call("PUT", url, manualPayload(rev, 60), 200)
+	initialRevision := requireJSONValue[string](t, initial["revision"])
+	payload := manualPayload(initialRevision, 68)
 	saved := call("PUT", url, payload, 200)
 	revision := requireJSONValue[string](t, saved["revision"])
+	require.NotEqual(t, initialRevision, revision)
+	var oldOutput, newOutput, sourceName, reason string
+	require.NoError(t, db.QueryRow(`SELECT old_value, new_value, source, reason FROM model_pricing_sync_history
+		WHERE model='sample-text' AND field='output_cost_per_token' ORDER BY applied_at DESC, id DESC LIMIT 1`).Scan(&oldOutput, &newOutput, &sourceName, &reason))
+	t.Logf("model_pricing_sync_history sample-text output_cost_per_token old_value=%s new_value=%s source=%s reason=%q", oldOutput, newOutput, sourceName, reason)
+	require.Equal(t, "0.00006000000000", oldOutput)
+	require.Equal(t, "0.00006800000000", newOutput)
+	require.Equal(t, "v2-manual", sourceName)
+	require.Equal(t, "price revision "+revision+"（运营手配）", reason)
 	require.NotEqual(t, rev, revision)
 	require.Equal(t, revision, saved["active_revision"])
 	require.Equal(t, revision, call("PUT", url, payload, 200)["revision"])
@@ -143,7 +157,7 @@ func TestPricePublishAdminPostgres(t *testing.T) {
 	require.NotContains(t, head.Entries["img"], "input_cost_per_token")
 	require.Equal(t, "retain", head.Entries["external"]["metadata"])
 	require.NoError(t, db.QueryRow(`SELECT count(*) FROM price_sync_revisions`).Scan(&n))
-	require.Equal(t, 2, n)
+	require.Equal(t, 3, n)
 	actual, e := os.ReadFile(cfg.Pricing.OverrideFile)
 	require.NoError(t, e)
 	require.Equal(t, legacy, actual)

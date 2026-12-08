@@ -171,10 +171,43 @@ func TestPriceSyncOfficialAliyunBeijingCache(t *testing.T) {
 	require.Equal(t, map[string]float64{officialInput: 12e-6, officialOutput: 36e-6}, got.Quotes["qwen3.7-max-2026-05-17"].Rates)
 }
 
-func TestPriceSyncOfficialAliyunFixedImplicitHit(t *testing.T) {
+func TestPriceSyncOfficialAliyunRetiredOmniIsExpectedGap(t *testing.T) {
 	const sku = "qwen3.8-omni-flash"
+	price := officialFixture(t, "aliyun-current.mdx")
+	cache := officialFixture(t, "aliyun-context-cache.mdx")
+	retiredRows := regexp.MustCompile("(?m)^\\| `" + regexp.QuoteMeta(sku) + "`[^\\n]*\\n")
+	withoutOmni := retiredRows.ReplaceAll(price, nil)
+	require.NotEqual(t, price, withoutOmni)
+	require.Contains(t, string(withoutOmni), "qwen3.8-omni-flash-realtime")
+
+	got := collectAliyunFixtures(t, withoutOmni, cache)
+	require.Empty(t, got.SourceErrors[officialAliyunURL])
+	require.NotContains(t, got.Quotes, sku)
+	require.Regexp(t, `^expected gap:`, got.Problems[sku])
+	require.Equal(t, map[string]float64{officialInput: .5e-6, officialOutput: 2e-6}, got.Quotes["qwen-long"].Rates)
+	require.Equal(t, map[string]float64{officialInput: 12e-6, officialOutput: 36e-6}, got.Quotes["qwen3.7-max-preview"].Rates)
+
+	withoutLong := mutateAliyunTable(t, string(withoutOmni), "千问Long", func(table string) string {
+		row := regexp.MustCompile(`(?s)<tr>\s*<td[^>]*>\s*qwen-long\s.*?</tr>`)
+		return row.ReplaceAllString(table, "")
+	})
+	got = collectAliyunFixtures(t, withoutLong, cache)
+	require.NotContains(t, got.Quotes, "qwen-long")
+	require.Contains(t, got.SourceErrors[officialAliyunURL], "incomplete official document: qwen-long:")
+}
+
+func TestPriceSyncOfficialAliyunFixedImplicitHit(t *testing.T) {
 	price, cache := officialFixture(t, "aliyun-current.mdx"), officialFixture(t, "aliyun-context-cache.mdx")
-	q := collectAliyunFixtures(t, price, cache).Quotes[sku]
+	parseOmni := func(price, cache []byte) (PriceSyncQuote, error) {
+		doc := string(price)
+		policy := aliyunCachePolicy{
+			explicit: parseAliyunCacheMode(string(cache), "显式缓存", true),
+			implicit: parseAliyunCacheMode(string(cache), "隐式缓存", false),
+		}
+		return officialAliyunOmniQuote(doc, officialAliyunSections(doc)["千问Omni"], policy)
+	}
+	q, err := parseOmni(price, cache)
+	require.NoError(t, err)
 	require.Equal(t, "CNY", q.Currency)
 	require.Equal(t, "token", q.BillingMode)
 	require.Equal(t, map[string]float64{officialInput: .8e-6, officialCacheRead: .1e-6, officialOutput: 2.7e-6}, q.Rates)
@@ -189,17 +222,16 @@ func TestPriceSyncOfficialAliyunFixedImplicitHit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mutated := mutateAliyunTable(t, string(price), "千问Omni", func(s string) string { return strings.Replace(s, tc.old, tc.new, 1) })
-			got := collectAliyunFixtures(t, mutated, cache)
-			require.NotContains(t, got.Quotes, sku)
-			require.NotEmpty(t, got.Problems[sku])
-			require.Contains(t, got.Quotes, "qwen-long")
+			q, err := parseOmni(mutated, cache)
+			require.Error(t, err)
+			require.Empty(t, q.Model)
 		})
 	}
 	mutated := strings.Replace(string(cache), "模型价格](/zh/model-studio/model-pricing#4c2e910ce4pcq)", "模型价格](/zh/model-studio/model-pricing#another-model)", 1)
 	require.NotEqual(t, string(cache), mutated)
-	got := collectAliyunFixtures(t, price, []byte(mutated))
-	require.NotContains(t, got.Quotes, sku)
-	require.Contains(t, got.Problems[sku], "implicit")
+	q, err = parseOmni(price, []byte(mutated))
+	require.ErrorContains(t, err, "implicit")
+	require.Empty(t, q.Model)
 }
 
 func TestPriceSyncOfficialAliyunRegistryFallback(t *testing.T) {

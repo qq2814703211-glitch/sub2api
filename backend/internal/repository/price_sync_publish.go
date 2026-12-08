@@ -159,4 +159,4 @@ events AS (SELECT model,mode,newq,field,COALESCE((oldq->'rates'->>field)::numeri
  UNION ALL SELECT model,mode,newq,'revision',0,0 FROM changed c WHERE NOT EXISTS (SELECT 1 FROM rates r WHERE r.model=c.model))
 INSERT INTO model_pricing_sync_history(model,field,old_value,new_value,source,applied_at,reason)
  SELECT LEFT(model,200),LEFT(field,80),prev,next,CASE WHEN mode='manual' THEN 'v2-manual' ELSE 'v2-auto-' || lower(newq->>'currency') END,
- now(), 'price revision ' || $3 FROM events`
+ now(), CASE WHEN mode='manual' THEN 'price revision ' || $3 || '（运营手配）' ELSE 'price revision ' || $3 END FROM events`

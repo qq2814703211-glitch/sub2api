@@ -82,6 +82,51 @@ func TestPricePublishLegacyMigration(t *testing.T) {
 	t.Logf("protected %d manual cards, %d override rows", len(wantCfg.ManualOverrides), len(wantRows))
 }
 
+func TestPriceSyncManualOverrideTakesOwnershipOfLegacyRow(t *testing.T) {
+	ctx := t.Context()
+	store := &publishTestStore{}
+	s, _ := publishFixture(t, store)
+	const taken, untouched = "glm-5.1", "glm-5"
+	legacy := []byte(`{"glm-5.1":{"input_cost_per_token":0.000007,"output_cost_per_token":0.000026},"glm-5":{"input_cost_per_token":0.000006,"output_cost_per_token":0.000022}}`)
+	require.NoError(t, os.WriteFile(s.cfg.LegacyOverrideFile, legacy, 0600))
+	cfg := publishConfig(t, s)
+	for _, sku := range []string{taken, untouched} {
+		require.True(t, s.active.Models[sku].External, sku)
+		require.NotEmpty(t, s.active.Models[sku].Issue, sku)
+	}
+
+	cfg.ManualOverrides[taken] = publishManual(t, `{"input":8,"output":28,"cache_read":2}`)
+	saved, err := s.SavePublishedSettingsWithDeletions(ctx, cfg, nil)
+	require.NoError(t, err)
+	require.Contains(t, saved.ManualOverrides, taken)
+	require.NotContains(t, saved.ManualOverrides, untouched)
+
+	var head priceSyncRevision
+	require.NoError(t, json.Unmarshal(store.raw, &head))
+	require.Equal(t, saved.Revision, head.Revision)
+	assertTaken := func() {
+		t.Helper()
+		model := head.Models[taken]
+		require.False(t, model.External)
+		require.Empty(t, model.Issue)
+		require.Equal(t, "manual", model.Mode)
+	}
+	assertTaken()
+	_, err = s.reconcileLegacyPrices(ctx, &head, nil)
+	require.NoError(t, err)
+	assertTaken()
+	require.True(t, head.Models[untouched].External)
+
+	// Replay the legacy projection to exercise the manual override check even
+	// without the provenance that the publisher adds to the new projection.
+	require.NoError(t, json.Unmarshal(legacy, &head.Entries))
+	_, err = s.reconcileLegacyPrices(ctx, &head, nil)
+	require.NoError(t, err)
+	assertTaken()
+	require.True(t, head.Models[untouched].External)
+	require.NotEmpty(t, head.Models[untouched].Issue)
+}
+
 func TestPricePublishDeleteManualOverride(t *testing.T) {
 	store := &publishTestStore{}
 	s, _ := publishFixture(t, store)

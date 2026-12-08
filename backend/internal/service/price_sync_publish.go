@@ -599,9 +599,11 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 				m = &priceSyncModel{}
 				h.Models[k] = m
 			}
-			if m.External {
-				return false, fmt.Errorf("%w: %s 已由外部文件手配", ErrPriceSyncConflict, k)
-			}
+			// An explicit operator edit takes ownership of the SKU's pricing.
+			// Clear the unverified legacy ownership flag and diagnosis so the
+			// next edit can proceed and the UI drops the obsolete explanation.
+			m.External = false
+			m.Issue = ""
 			m.Mode = "manual"
 			m.PreserveRestoreProjection = false
 			// A card created before the first automatic collection has no

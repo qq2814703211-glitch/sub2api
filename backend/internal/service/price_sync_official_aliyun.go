@@ -123,6 +123,7 @@ var officialAliyunGaps = map[string]string{
 	"qwen3.5-omni-flash":                     aliyunMultimodalInputGap,
 	"qwen3.5-omni-flash-2026-03-15":          aliyunMultimodalInputGap,
 	"qwen3-omni-flash":                       aliyunMultimodalInputGap,
+	"qwen3.8-omni-flash":                     aliyunUnlisted + "qwen3.8-omni-flash; Alibaba publishes only the realtime variant under Beijing 千问Omni",
 	"qwen3.8-omni-flash-realtime":            aliyunMultimodalRealtimeGap,
 	"qwen3.5-omni-plus-realtime":             aliyunMultimodalRealtimeGap,
 	"qwen3.5-omni-plus-realtime-2026-03-15":  aliyunMultimodalRealtimeGap,
@@ -309,10 +310,12 @@ func parseOfficialAliyun(body, cache []byte) (map[string]PriceSyncQuote, map[str
 			problems[model] = problem
 		}
 	}
-	if q, err := officialAliyunOmniQuote(doc, sections["千问Omni"], policy); err != nil {
-		problems[aliyunOmniSKU] = err.Error()
-	} else {
-		quotes[aliyunOmniSKU] = q
+	if _, declared := officialAliyunGaps[aliyunOmniSKU]; !declared {
+		if q, err := officialAliyunOmniQuote(doc, sections["千问Omni"], policy); err != nil {
+			problems[aliyunOmniSKU] = err.Error()
+		} else {
+			quotes[aliyunOmniSKU] = q
+		}
 	}
 	return quotes, problems
 }

@@ -26,27 +26,25 @@ func TestPriceSyncOfficialAliyunPublishesRealtimeTariffs(t *testing.T) {
 	}}
 	_, err := sync.Sync(ctx)
 	require.NoError(t, err)
-	for _, tc := range []struct {
-		model        string
-		tokens       UsageTokens
-		cache, total float64
-	}{
-		{"qwen-long", UsageTokens{InputTokens: 10000, OutputTokens: 1000}, 0, .007},
-		{"qwen3.8-omni-flash", UsageTokens{InputTokens: 9000, OutputTokens: 1000, CacheReadTokens: 1000}, .0001, .01},
-	} {
-		state := sync.active.Models[tc.model]
-		require.NotNil(t, state, tc.model)
-		require.Empty(t, state.Issue)
-		require.NotNil(t, state.Effective)
-		require.Equal(t, officialAliyunURL, state.Effective.SourceURL)
-		require.Equal(t, "CNY", state.Effective.Currency)
-		require.Contains(t, sync.active.Entries, tc.model)
-		cost, err := billing.CalculateCost(tc.model, tc.tokens, 1)
-		require.NoError(t, err)
-		require.InDelta(t, tc.cache, cost.CacheReadCost, 1e-12)
-		require.InDelta(t, tc.total, cost.ActualCost, 1e-12)
-		t.Logf("%s activated CNY tariff, cache hit cost=%g, total=%g", tc.model, cost.CacheReadCost, cost.ActualCost)
-	}
+	const long = "qwen-long"
+	longPrice := sync.active.Models[long]
+	require.NotNil(t, longPrice)
+	require.Empty(t, longPrice.Issue)
+	require.NotNil(t, longPrice.Effective)
+	require.Equal(t, officialAliyunURL, longPrice.Effective.SourceURL)
+	require.Equal(t, "CNY", longPrice.Effective.Currency)
+	require.Contains(t, sync.active.Entries, long)
+	cost, err := billing.CalculateCost(long, UsageTokens{InputTokens: 10000, OutputTokens: 1000}, 1)
+	require.NoError(t, err)
+	require.InDelta(t, 0, cost.CacheReadCost, 1e-12)
+	require.InDelta(t, .007, cost.ActualCost, 1e-12)
+	t.Logf("%s activated CNY tariff, cache hit cost=%g, total=%g", long, cost.CacheReadCost, cost.ActualCost)
+	const retired = "qwen3.8-omni-flash"
+	state := sync.active.Models[retired]
+	require.NotNil(t, state)
+	require.Regexp(t, `^expected gap:`, state.Issue)
+	require.Nil(t, state.Effective)
+	require.NotContains(t, sync.active.Entries, retired)
 	for _, id := range officialAliyunTextModels {
 		model := sync.active.Models[id]
 		require.NotNil(t, model, id)
