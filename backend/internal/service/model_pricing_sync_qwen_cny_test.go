@@ -231,7 +231,9 @@ func TestModelPricingSyncQwenCNYV2ManualAndDeletedProjection(t *testing.T) {
 	_, err = syncService.SavePublishedSettings(ctx, cfg)
 	require.ErrorIs(t, err, ErrPriceSyncConflict, "withdrawal without an exact safe CNY quote must be blocked")
 	require.Contains(t, err.Error(), "qwen-flash")
-	require.Equal(t, manual.Revision, publishConfig(t, syncService).Revision)
+	// 基准是拒绝前刚读到的 head revision（第 229 行 cfg.Revision），不是手配发布
+	// 那次（manual.Revision）：第 224 行的 Sync 已按采集结果推进过一次 revision。
+	require.Equal(t, cfg.Revision, publishConfig(t, syncService).Revision)
 	require.JSONEq(t, string(manualEntry), string(syncService.active.Entries["qwen-flash"]))
 
 	deleted, err := syncService.SavePublishedSettingsWithDeletions(ctx, cfg, []string{" qwen-flash "})
