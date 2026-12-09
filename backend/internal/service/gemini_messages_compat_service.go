@@ -2249,9 +2249,20 @@ func (s *GeminiMessagesCompatService) handleStreamingResponseWithAntigravity(c *
 	if err != nil {
 		return nil, err
 	}
-	// 与 handleStreamingResponse 一致：客户端断开前没有可计费输出时按读取失败返回，不记零用量。
+	// 与 handleStreamingResponse 一致：客户端断开前没有可计费输出时按读取失败返回。
+	// 但仍把已观测到的（可能为空的）usage 包成 result 交给上层：上游可能已按
+	// prompt 计费，丢掉 result 会让这条请求在 usage_logs 里整条消失、无法对账。
+	// 上层据此落一条 usage_incomplete 收尾行，不估算也不伪造 token。
 	if streamRes.clientDisconnect && !usage.hasObservedTokens() && observedGeminiImageOutputs(c) == 0 {
-		return nil, fmt.Errorf("stream read error: %w", context.Canceled)
+		if usage == nil {
+			usage = &ClaudeUsage{}
+		}
+		return &geminiStreamResult{
+			usage:            usage,
+			firstTokenMs:     streamRes.firstTokenMs,
+			clientDisconnect: true,
+			finished:         finished,
+		}, fmt.Errorf("stream read error: %w", context.Canceled)
 	}
 	if usage == nil {
 		usage = &ClaudeUsage{}
@@ -2326,7 +2337,14 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					finished:         finishReason != "",
 				}, nil
 			}
-			return nil, fmt.Errorf("stream read error: %w", err)
+			// 客户端断开但还没有可计费输出：仍返回 result 让上层落一条
+			// usage_incomplete 收尾行（上游可能已按 prompt 计费），不估算 token。
+			return &geminiStreamResult{
+				usage:            &usage,
+				firstTokenMs:     firstTokenMs,
+				clientDisconnect: true,
+				finished:         finishReason != "",
+			}, fmt.Errorf("stream read error: %w", err)
 		}
 
 		if !strings.HasPrefix(line, "data:") {
@@ -3108,7 +3126,16 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 		}
 		if err != nil {
 			if !geminiStreamAbortedWithBillableOutput(c, err, usage) {
-				return nil, err
+				// 客户端断开但还没有可计费输出：仍返回 result 让上层落一条
+				// usage_incomplete 收尾行（上游可能已按 prompt 计费），不估算 token。
+				if usage == nil {
+					usage = &ClaudeUsage{}
+				}
+				return &geminiNativeStreamResult{
+					usage:            usage,
+					firstTokenMs:     firstTokenMs,
+					clientDisconnect: true,
+				}, err
 			}
 			clientDisconnect = true
 			logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during native stream (account=%d), billing collected usage: %v", account.ID, err)

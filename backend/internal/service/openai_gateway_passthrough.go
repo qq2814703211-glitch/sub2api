@@ -364,6 +364,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	var resp *http.Response
 	var usage *OpenAIUsage
 	var firstTokenMs *int
+	var partialStreamErr error
 	responseID := ""
 	imageCount := 0
 	var imageOutputSizes []string
@@ -500,11 +501,21 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			result, handleErr := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel)
 			if handleErr != nil {
 				retry, err := readErr(handleErr)
-				if err != nil {
-					return nil, err
-				}
 				if retry {
 					continue
+				}
+				if err != nil {
+					// failover 错误原样返回 nil 让外层换号；非 failover（客户端断开 /
+					// 流中断）时上游已按整段生成计费，且 handleStreamingResponsePassthrough
+					// 已把期间观测到的 usage 收集在 result 里。丢弃 result 会让这条请求
+					// 在 usage_logs 里整条消失，只剩上游一份账单无法对账（与 Grok、
+					// 非 Grok /v1/responses、Anthropic 路径同一语义）。继续走下面的
+					// 计费组装并带上错误返回。
+					var partialFailoverErr *UpstreamFailoverError
+					if errors.As(err, &partialFailoverErr) || result == nil {
+						return nil, err
+					}
+					partialStreamErr = err
 				}
 			}
 			usage = result.usage
@@ -576,7 +587,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		forwardResult.ImageOutputSizes = imageOutputSizes
 		forwardResult.BillingModel = imageBillingModel
 	}
-	return forwardResult, nil
+	return forwardResult, partialStreamErr
 }
 
 func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(

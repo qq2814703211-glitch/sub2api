@@ -270,10 +270,19 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	var firstTokenMs *int
 	clientDisconnect := false
 	streamFinished := false
+	var partialStreamErr error
 	if clientStream {
 		streamRes, err := s.handleOpenAIStreamingResponseFromGemini(ctx, c, resp, startTime, originalModel, account.Type == AccountTypeOAuth, opts)
 		if err != nil {
-			return nil, err
+			// failover 错误原样返回 nil 让外层换号；非 failover（客户端断开 /
+			// 流中断）时上游已按整段生成计费，且 handleOpenAIStreamingResponseFromGemini
+			// 已把期间观测到的 usage 收集在 streamRes 里。丢弃 result 会让这条请求
+			// 在 usage_logs 里整条消失，只剩上游一份账单无法对账。
+			var partialFailoverErr *UpstreamFailoverError
+			if errors.As(err, &partialFailoverErr) || streamRes == nil {
+				return nil, err
+			}
+			partialStreamErr = err
 		}
 		usage = streamRes.usage
 		firstTokenMs = streamRes.firstTokenMs
@@ -340,7 +349,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 		ClientDisconnect:  clientDisconnect,
 
 		UpstreamPriceMultiplier: VertexUpstreamPriceMultiplier(account, mappedModel, ""),
-	}, nil
+	}, partialStreamErr
 }
 
 func (s *GeminiMessagesCompatService) buildGeminiChatCompletionsUpstreamRequestFunc(

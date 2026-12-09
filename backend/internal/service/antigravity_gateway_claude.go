@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -453,12 +454,21 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 	var usage *ClaudeUsage
 	var firstTokenMs *int
 	var clientDisconnect bool
+	var partialStreamErr error
 	if claudeReq.Stream {
 		// 客户端要求流式，直接透传转换
 		streamRes, err := s.handleClaudeStreamingResponse(c, resp, startTime, originalModel)
 		if err != nil {
 			logger.LegacyPrintf("service.antigravity_gateway", "%s status=stream_error error=%v", prefix, err)
-			return nil, err
+			// failover 错误原样返回 nil 让外层换号；非 failover（客户端断开 /
+			// 流中断）时上游已按整段生成计费，且 handleClaudeStreamingResponse
+			// 已把期间观测到的 usage 收集在 streamRes 里。丢弃 result 会让这条
+			// 请求在 usage_logs 里整条消失，只剩上游一份账单无法对账。
+			var partialFailoverErr *UpstreamFailoverError
+			if errors.As(err, &partialFailoverErr) || streamRes == nil {
+				return nil, err
+			}
+			partialStreamErr = err
 		}
 		usage = streamRes.usage
 		firstTokenMs = streamRes.firstTokenMs
@@ -486,7 +496,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 		Duration:                      time.Since(startTime),
 		FirstTokenMs:                  firstTokenMs,
 		ClientDisconnect:              clientDisconnect,
-	}, nil
+	}, partialStreamErr
 }
 
 func isSignatureRelatedError(respBody []byte) bool {
