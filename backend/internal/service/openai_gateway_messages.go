@@ -851,6 +851,93 @@ func (a openAICompatPriorModelAudit) apply(observer *upstreamResponseModelObserv
 	}
 }
 
+// openAICompatBufferedTerminalDetail 是一次缓冲读取的完整结果。
+//
+// response / usage / acc / prior 是既有裁决、计费与还原链使用的结构化视图；
+// rawResponse 是终态事件里 response 对象的原始字节，供必须保真回写给客户端的
+// 路径使用：apicompat.ResponsesResponse 只建模网关自用的字段，
+// image_generation_call.result/size、instructions、metadata、store、temperature、
+// tools 等未建模字段会在反序列化时丢失，直接 marshal 结构体等于把客户端可见
+// 字段裁掉。它只保留终态这一帧，大小受 SSE 单行上限约束，不随流长度增长。
+type openAICompatBufferedTerminalDetail struct {
+	response *apicompat.ResponsesResponse
+	// rawResponse 是终态事件里 response 对象的原始字节（仅终态那一帧）。
+	rawResponse []byte
+	usage       OpenAIUsage
+	acc         *apicompat.BufferedResponseAccumulator
+	prior       openAICompatPriorModelAudit
+	// sink 是读取期按原始 SSE 载荷采集的旁路统计（图片输出计数与尺寸）。
+	// 只有需要图片计费保真的路径才启用（sink 非 nil）。
+	sink *openAICompatBufferedTerminalSink
+	err  error
+}
+
+// openAICompatBufferedTerminalSink 收集只能从原始 SSE 载荷得到、无法从
+// apicompat.ResponsesResponse 反推出的信息：
+//   - images：图片输出的计数与尺寸（image_generation_call 的 result/size 未建模）
+//   - rawItems：output_item.added/done 事件的原始 item JSON，按 item id 索引，
+//     供终态 output 为空、从头重建 output 时把未建模字段原样带回来
+//
+// 两者都按 item id 去重，占用只与本次响应产出的条目数相关，不随 delta 增长。
+type openAICompatBufferedTerminalSink struct {
+	images   *openAIImageOutputCounter
+	rawItems map[string][]byte
+}
+
+func (s *openAICompatBufferedTerminalSink) observe(payload []byte) {
+	if s == nil || len(payload) == 0 {
+		return
+	}
+	if s.images != nil {
+		s.images.AddSSEData(payload)
+	}
+	switch strings.TrimSpace(gjson.GetBytes(payload, "type").String()) {
+	case "response.output_item.added", "response.output_item.done":
+	default:
+		return
+	}
+	item := gjson.GetBytes(payload, "item")
+	if !item.IsObject() {
+		return
+	}
+	id := strings.TrimSpace(item.Get("id").String())
+	if id == "" {
+		return
+	}
+	if s.rawItems == nil {
+		s.rawItems = make(map[string][]byte)
+	}
+	s.rawItems[id] = []byte(item.Raw)
+}
+
+// newOpenAICompatBufferedTerminalDetail 组装一次读取结果。payload 只在拿到终态
+// 结构化视图时传入，其余分支传空串，rawResponse 保持为空。
+func newOpenAICompatBufferedTerminalDetail(
+	payload string,
+	response *apicompat.ResponsesResponse,
+	usage OpenAIUsage,
+	acc *apicompat.BufferedResponseAccumulator,
+	prior openAICompatPriorModelAudit,
+	sink *openAICompatBufferedTerminalSink,
+	err error,
+) openAICompatBufferedTerminalDetail {
+	detail := openAICompatBufferedTerminalDetail{
+		response: response,
+		usage:    usage,
+		acc:      acc,
+		prior:    prior,
+		sink:     sink,
+		err:      err,
+	}
+	if response == nil || payload == "" {
+		return detail
+	}
+	if raw := gjson.GetBytes([]byte(payload), "response"); raw.IsObject() {
+		detail.rawResponse = []byte(raw.Raw)
+	}
+	return detail
+}
+
 func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	resp *http.Response,
 	c *gin.Context,
@@ -858,12 +945,31 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	logPrefix string,
 	requestID string,
 ) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, openAICompatPriorModelAudit, error) {
+	detail := s.readOpenAICompatBufferedTerminalDetail(resp, c, account, logPrefix, requestID, nil)
+	return detail.response, detail.usage, detail.acc, detail.prior, detail.err
+}
+
+// readOpenAICompatBufferedTerminalDetail 是 readOpenAICompatBufferedTerminal 的
+// 完整形态：除既有的结构化视图外，还带回终态事件的原始字节，并可按需把流内
+// 原始 SSE 载荷喂给 sink（sink 非 nil 时启用，供需要保真回写/图片计费的路径在
+// 聚合前统计，避免从被裁剪的结构体反推）。
+func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalDetail(
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	logPrefix string,
+	requestID string,
+	sink *openAICompatBufferedTerminalSink,
+) openAICompatBufferedTerminalDetail {
 	acc := apicompat.NewBufferedResponseAccumulator()
 	acc.XAIServerSideSearch = account != nil && account.IsGrok()
 	outputSlots := &openAICompatOutputSlots{xaiServerSideSearch: acc.XAIServerSideSearch}
 	var usage OpenAIUsage
 	if resp == nil || resp.Body == nil {
-		return nil, usage, acc, openAICompatPriorModelAudit{}, errors.New("upstream response body is nil")
+		return newOpenAICompatBufferedTerminalDetail("", nil, usage, acc, openAICompatPriorModelAudit{}, sink, errors.New("upstream response body is nil"))
+	}
+	observeSink := func(payload string) {
+		sink.observe([]byte(payload))
 	}
 	prior := newOpenAICompatPriorModelAudit(account)
 	recordPrior := func(event *apicompat.ResponsesStreamEvent) {
@@ -950,6 +1056,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 					payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
 					payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
 					outputSlots.Observe([]byte(payload))
+					observeSink(payload)
 					var event apicompat.ResponsesStreamEvent
 					if err := json.Unmarshal([]byte(payload), &event); err == nil {
 						s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
@@ -966,11 +1073,11 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 								usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
 							}
 							outputSlots.fillTerminalOutput(event.Type, response)
-							return response, usage, acc, prior, nil
+							return newOpenAICompatBufferedTerminalDetail(payload, response, usage, acc, prior, sink, nil)
 						}
 					}
 				}
-				return nil, usage, acc, prior, nil
+				return newOpenAICompatBufferedTerminalDetail("", nil, usage, acc, prior, sink, nil)
 			}
 			resetTimeout()
 			if ev.err != nil {
@@ -980,11 +1087,11 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 						zap.String("request_id", requestID),
 					)
 				}
-				return nil, usage, acc, prior, &openAICompatBufferedReadError{cause: ev.err}
+				return newOpenAICompatBufferedTerminalDetail("", nil, usage, acc, prior, sink, &openAICompatBufferedReadError{cause: ev.err})
 			}
 
 			if isOpenAICompatDoneSentinelLine(ev.line) {
-				return nil, usage, acc, prior, nil
+				return newOpenAICompatBufferedTerminalDetail("", nil, usage, acc, prior, sink, nil)
 			}
 			frame, ok := parser.AddLine(ev.line)
 			if !ok {
@@ -993,6 +1100,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 			payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
 			payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
 			outputSlots.Observe([]byte(payload))
+			observeSink(payload)
 
 			var event apicompat.ResponsesStreamEvent
 			if err := json.Unmarshal([]byte(payload), &event); err != nil {
@@ -1018,7 +1126,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 					usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
 				}
 				outputSlots.fillTerminalOutput(event.Type, response)
-				return response, usage, acc, prior, nil
+				return newOpenAICompatBufferedTerminalDetail(payload, response, usage, acc, prior, sink, nil)
 			}
 
 		case <-timeoutCh:
@@ -1027,7 +1135,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				zap.String("request_id", requestID),
 				zap.Duration("interval", streamInterval),
 			)
-			return nil, usage, acc, prior, fmt.Errorf("stream data interval timeout")
+			return newOpenAICompatBufferedTerminalDetail("", nil, usage, acc, prior, sink, fmt.Errorf("stream data interval timeout"))
 		}
 	}
 }

@@ -8,11 +8,20 @@ package service
 // body 的 stream 改成 true（客户端可见语义仍是 stream=false），这里负责把上游
 // SSE 读完、取终态 response 对象、按非流式 Responses 语义回写 JSON。
 //
-// 读取与聚合复用既有组件，不再自造 SSE 解析器：
-//   - readOpenAICompatBufferedTerminal：有界读取 + BufferedResponseAccumulator
+// 读取与裁决复用既有组件，不再自造 SSE 解析器：
+//   - readOpenAICompatBufferedTerminalDetail：有界读取 + BufferedResponseAccumulator，
+//     并额外带回终态事件的原始字节
 //   - nonStreamingTerminalFailureFailover / newOpenAIStreamFailoverErrorWithModel：
 //     与流式、非流式终态裁决同一套 failover 语义
 //   - restore*/correctToolCalls/ensureCreatedAt：与非流式 Responses 同一套还原链
+//
+// 回写底座是终态事件的原始 response 字节（detail.rawResponse），不是
+// apicompat.ResponsesResponse 的 marshal 结果：该结构体只建模网关自用的字段，
+// image_generation_call.result/size、instructions、metadata、store、temperature、
+// tools 等客户端可见字段未建模，直接 marshal 结构体等于把它们裁掉（会导致丢图、
+// 图片计费归零、instructions 回显丢失）。结构体只用于状态裁决与累加补齐。
+//
+// 图片计数/尺寸在聚合之前从原始 SSE 载荷统计（detail.sink），不从回写体反推。
 
 import (
 	"encoding/json"
@@ -20,8 +29,11 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // handleResponsesBufferedStreamingResponse 读取上游 SSE、取终态 response 对象，
@@ -39,13 +51,17 @@ func (s *OpenAIGatewayService) handleResponsesBufferedStreamingResponse(
 ) (*openaiNonStreamingResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
-	finalResponse, usage, acc, priorModels, err := s.readOpenAICompatBufferedTerminal(
-		resp, c, account, "openai responses buffered", requestID,
+	// 图片计数/尺寸在聚合之前从原始 SSE 载荷统计；只有原生 Responses 图片请求
+	// 才需要，其余路径不额外开销。
+	sink := &openAICompatBufferedTerminalSink{images: newOpenAIImageOutputCounter()}
+	detail := s.readOpenAICompatBufferedTerminalDetail(
+		resp, c, account, "openai responses buffered", requestID, sink,
 	)
-	if err != nil {
+	finalResponse, usage, acc := detail.response, detail.usage, detail.acc
+	if detail.err != nil {
 		// 读错误按既有 buffered 读失败分类：可分类的传输故障转成 failover，
 		// 这样 handler 在尚未写出任何字节时仍可换号。
-		return nil, s.newOpenAICompatBufferedReadFailoverError(c, account, resp, requestID, err)
+		return nil, s.newOpenAICompatBufferedReadFailoverError(c, account, resp, requestID, detail.err)
 	}
 	if finalResponse == nil {
 		// 上游流在终止事件前结束：客户端一个字节都还没收到，按既有文案回 502。
@@ -58,7 +74,7 @@ func (s *OpenAIGatewayService) handleResponsesBufferedStreamingResponse(
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
 	}
-	priorModels.apply(observer)
+	detail.prior.apply(observer)
 	observer.Observe(finalResponse.Model, true)
 	observer.ObserveServiceTier(finalResponse.ServiceTier, true)
 
@@ -108,12 +124,9 @@ func (s *OpenAIGatewayService) handleResponsesBufferedStreamingResponse(
 		logOpenAISuccessMissingUsage(c.Request.Context(), c, account, resp, &usage, "response.completed", false)
 	}
 
-	// 终止事件的 output 可能为空（只发了 delta）或消息没有可用文本；用累加器补齐。
-	acc.SupplementResponseOutput(finalResponse)
-
-	body, marshalErr := json.Marshal(finalResponse)
-	if marshalErr != nil {
-		return nil, fmt.Errorf("marshal buffered responses body: %w", marshalErr)
+	body, err := assembleBufferedResponsesBody(detail, acc, finalResponse)
+	if err != nil {
+		return nil, err
 	}
 	if originalModel != upstreamModel {
 		body = s.replaceModelInResponseBody(body, upstreamModel, originalModel)
@@ -152,8 +165,81 @@ func (s *OpenAIGatewayService) handleResponsesBufferedStreamingResponse(
 		OpenAIUsage:      &usage,
 		usage:            &usage,
 		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
-		imageCount:       countOpenAIResponseImageOutputsFromJSONBytes(body),
-		imageOutputSizes: collectOpenAIResponseImageOutputSizesFromJSONBytes(body),
+		imageCount:       sink.images.Count(),
+		imageOutputSizes: sink.images.Sizes(),
 		searchCount:      countGrokNativeSearchCallsFromJSONBytes(body),
 	}, nil
+}
+
+// assembleBufferedResponsesBody 装配回写给客户端的响应体。
+//
+// 底座是终态事件的原始 response 字节，保证未建模字段（image_generation_call 的
+// result/size、instructions、metadata、store、temperature、tools 等）原样透出。
+// 只有终态 output 为空（上游只发了 delta）时才用累加器补齐 output；其余情况
+// output 原样采用上游终态，与非流式路径「上游 JSON 直接透出」的口径一致。
+func assembleBufferedResponsesBody(
+	detail openAICompatBufferedTerminalDetail,
+	acc *apicompat.BufferedResponseAccumulator,
+	finalResponse *apicompat.ResponsesResponse,
+) ([]byte, error) {
+	raw := detail.rawResponse
+	if len(raw) == 0 || !gjson.ValidBytes(raw) || finalResponse == nil {
+		// 无法取到原始 response（如上游把终态放在顶层 error 事件里）时退回
+		// 结构体视图的 marshal，保证仍然回一份合法 JSON。
+		if finalResponse == nil {
+			return nil, fmt.Errorf("buffered responses body: terminal response is nil")
+		}
+		marshaled, err := json.Marshal(finalResponse)
+		if err != nil {
+			return nil, fmt.Errorf("marshal buffered responses body: %w", err)
+		}
+		return marshaled, nil
+	}
+
+	// 终止事件的 output 可能为空（只发了 delta）；用累加器补齐。
+	// outputSlots.fillTerminalOutput 已先按 output_item 事件重建过一次，
+	// 这里再走共享的 SupplementResponseOutput 补齐文本类内容。
+	if len(gjson.GetBytes(raw, "output").Array()) == 0 {
+		acc.SupplementResponseOutput(finalResponse)
+		if len(finalResponse.Output) > 0 {
+			outputJSON, err := marshalBufferedResponsesOutput(finalResponse.Output, detail.sink)
+			if err != nil {
+				return nil, fmt.Errorf("marshal buffered responses output: %w", err)
+			}
+			patched, err := sjson.SetRawBytes(raw, "output", outputJSON)
+			if err != nil {
+				return nil, fmt.Errorf("patch buffered responses output: %w", err)
+			}
+			raw = patched
+		}
+	}
+	return raw, nil
+}
+
+// marshalBufferedResponsesOutput 把结构体视图重建出的 output 序列化成 JSON。
+//
+// 结构体视图按设计只建模网关自用字段，image_generation_call 的 result/size 等
+// 客户端可见字段在反序列化时已丢失。这里按 item id 用流内原始 item JSON 顶替，
+// 保证「终态 output 为空、从流重建」时图片等未建模输出项仍然保真；id 匹配不上
+// （或上游没给 id）时退回结构体编码，行为不减。
+func marshalBufferedResponsesOutput(
+	output []apicompat.ResponsesOutput,
+	sink *openAICompatBufferedTerminalSink,
+) ([]byte, error) {
+	encoded := make([]json.RawMessage, 0, len(output))
+	for i := range output {
+		item := output[i]
+		if sink != nil && item.ID != "" {
+			if rawItem, ok := sink.rawItems[item.ID]; ok && gjson.ValidBytes(rawItem) {
+				encoded = append(encoded, json.RawMessage(rawItem))
+				continue
+			}
+		}
+		marshaled, err := json.Marshal(item)
+		if err != nil {
+			return nil, err
+		}
+		encoded = append(encoded, marshaled)
+	}
+	return json.Marshal(encoded)
 }
