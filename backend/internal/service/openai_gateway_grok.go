@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -232,7 +233,18 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		}
 		streamResult, err := s.handleStreamingResponse(ctx, resp, c, account, startTime, originalModel, upstreamModel)
 		if err != nil {
-			return nil, err
+			// failover 错误必须原样返回 nil：外层会换号重试，这里落库会造成重复计费。
+			// 但「客户端断开 / 流中断」不是 failover —— 上游已经把这段生成跑完并按其
+			// 全量 usage 计费，而 handleStreamingResponse 已经把期间收到的 usage 收集
+			// 在 streamResult 里。丢掉这份 result 会让这条请求在 usage_logs 里整条消失，
+			// 只剩上游一份账单无法对账（2026-12-10 00:47~00:59 的 29 笔即此形态）。
+			// 因此只要不是 failover，就继续走下面的计费落库：收到了 token 就按真实值记，
+			// 一个都没收到则由 usageIncompleteWithoutAnyUsage 标 usage_incomplete 后落行，
+			// 保证「上游有账、本站也有行」——不估算、不伪造 token。
+			var failoverErr *UpstreamFailoverError
+			if errors.As(err, &failoverErr) || streamResult == nil {
+				return nil, err
+			}
 		}
 		usage = streamResult.usage
 		firstTokenMs = streamResult.firstTokenMs
