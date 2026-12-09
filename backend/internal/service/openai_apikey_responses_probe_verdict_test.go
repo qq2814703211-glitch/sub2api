@@ -26,8 +26,22 @@ func newResponsesProbeAccount(id int64) Account {
 	}
 }
 
-// runResponsesProbe 跑一次探测，返回落库的 extra 更新；未落库时返回 nil。
-func runResponsesProbe(t *testing.T, status int, body string) map[string]any {
+// newResponsesProbeHTTPResponse 构造一份独立的探测响应。
+//
+// 每次调用都新建 body reader：探测可能对同一上游连发两次（非流式首探 + 流式补探），
+// 复用同一个 *http.Response 会让第二次读到已被消费并 Close 的 body，测出来的
+// 就不是上游形态而是测试夹具的缺陷。
+func newResponsesProbeHTTPResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+// runResponsesProbeSequence 跑一次探测，上游按 responses 顺序逐次返回。
+// 返回落库的 extra 更新（未落库时 nil）与上游 recorder（用于断言请求次数/载荷）。
+func runResponsesProbeSequence(t *testing.T, responses ...*http.Response) (map[string]any, *httpUpstreamRecorder) {
 	t.Helper()
 	account := newResponsesProbeAccount(4200)
 	// 带缓冲且不阻塞：探测决定不落标时通道应保持为空。
@@ -36,24 +50,34 @@ func runResponsesProbe(t *testing.T, status int, body string) map[string]any {
 		stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{account}},
 		updateExtraCalls:      updateCalls,
 	}
+	upstream := &httpUpstreamRecorder{responses: responses}
 	svc := &AccountTestService{
-		accountRepo: repo,
-		httpUpstream: &httpUpstreamRecorder{resp: &http.Response{
-			StatusCode: status,
-			Header:     make(http.Header),
-			Body:       io.NopCloser(strings.NewReader(body)),
-		}},
-		cfg: &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}},
+		accountRepo:  repo,
+		httpUpstream: upstream,
+		cfg:          &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}},
 	}
 
 	svc.ProbeOpenAIAPIKeyResponsesSupport(context.Background(), account.ID)
 
 	select {
 	case updates := <-updateCalls:
-		return updates
+		return updates, upstream
 	default:
-		return nil
+		return nil, upstream
 	}
+}
+
+// runResponsesProbe 跑一次探测，返回落库的 extra 更新；未落库时返回 nil。
+//
+// 首探与（可能触发的）流式补探各喂一份独立响应：默认两份内容相同，测试可用
+// runResponsesProbeSequence 显式给两条不同的上游形态。
+func runResponsesProbe(t *testing.T, status int, body string) map[string]any {
+	t.Helper()
+	updates, _ := runResponsesProbeSequence(t,
+		newResponsesProbeHTTPResponse(status, body),
+		newResponsesProbeHTTPResponse(status, body),
+	)
+	return updates
 }
 
 // issue #5371：账号一旦被落标为「不支持 Responses」，网关就长期改走
