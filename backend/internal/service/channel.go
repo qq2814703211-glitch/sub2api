@@ -13,6 +13,9 @@ type BillingMode string
 
 const (
 	BillingModeToken      BillingMode = "token"       // 按 token 区间计费
+	// BillingModeUsageIncomplete 标记「上游已计费但本站一个 token 都没读到」的收尾
+	// 行：token 列保持真实零值，billing_mode 让对账能把它与正常零用量请求区分开。
+	BillingModeUsageIncomplete BillingMode = "usage_incomplete"
 	BillingModePerRequest BillingMode = "per_request" // 按次计费（支持上下文窗口分层）
 	BillingModeImage      BillingMode = "image"       // 图片计费（当前按次，预留 token 计费）
 	BillingModeVideo      BillingMode = "video"       // 既有视频分辨率价卡

@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
 )
 
 // openAIRawStreamTruncatedUpstreamMessage 是 raw CC 直转路径上游截断的 ops 消息。
@@ -97,6 +99,80 @@ func newOpenAIRawStreamTruncatedFailoverError(
 		ResponseBody:    openAIRawStreamTruncatedErrorBody(cause),
 		ResponseHeaders: headers,
 	}
+}
+
+// openAIRawStreamUsageMissingMessage 是「客户端断开且整条流没拿到任何用量」的
+// ops 消息：上游照常按其全量 usage 计费，而站内只剩 0/0/0。
+const openAIRawStreamUsageMissingMessage = "Upstream Chat Completions stream ended without usage after client disconnect"
+
+// recordOpenAIRawStreamUsageMissing 标记一条「客户端已断开、尾部 usage 缺失」的
+// 收尾：用量按已收到的（本分支为零）落库，但这行在 upstream usage 侧是有全量
+// 计费的，必须留下可对账的痕迹而不是伪装成一次正常零用量请求。
+//
+// 只记指标，不伪造 token：Kind 用 usage_missing 与真正的上游故障区分开，
+// UpstreamRequestID 供按上游 usage 回填时定位。
+func recordOpenAIRawStreamUsageMissing(
+	c *gin.Context,
+	account *Account,
+	upstreamRequestID string,
+	upstreamModel string,
+	clientDisconnected bool,
+	sawDataLine bool,
+) {
+	message := openAIRawStreamUsageMissingMessage
+	if upstreamModel != "" {
+		message += " for " + upstreamModel
+	}
+	recordOpenAIRawStreamUsageGap(c, account, upstreamRequestID, "usage_missing", message, map[string]any{
+		"client_disconnected": clientDisconnected,
+		"saw_sse_data":        sawDataLine,
+	})
+}
+
+// recordOpenAIRawStreamUsageGap 把「用量缺口」记入 ops 上下文与告警日志。
+func recordOpenAIRawStreamUsageGap(
+	c *gin.Context,
+	account *Account,
+	upstreamRequestID string,
+	kind string,
+	message string,
+	extra map[string]any,
+) {
+	platform := PlatformOpenAI
+	accountID := int64(0)
+	accountName := ""
+	if account != nil {
+		platform = account.Platform
+		accountID = account.ID
+		accountName = account.Name
+	}
+
+	if c != nil {
+		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+			ProxyID:            opsUpstreamProxyID(account),
+			ProxyName:          opsUpstreamProxyName(account),
+			Platform:           platform,
+			AccountID:          accountID,
+			AccountName:        accountName,
+			UpstreamStatusCode: http.StatusOK,
+			UpstreamRequestID:  strings.TrimSpace(upstreamRequestID),
+			Kind:               kind,
+			Message:            message,
+		})
+	}
+
+	fields := []zap.Field{
+		zap.String("component", "service.openai_chat_completions_raw"),
+		zap.String("kind", kind),
+		zap.String("platform", platform),
+		zap.Int64("account_id", accountID),
+		zap.String("upstream_request_id", strings.TrimSpace(upstreamRequestID)),
+		zap.String("message", message),
+	}
+	for key, value := range extra {
+		fields = append(fields, zap.Any(key, value))
+	}
+	logger.L().Warn("openai chat_completions raw: "+kind, fields...)
 }
 
 // recordOpenAIRawStreamTruncation 把上游截断记入 ops 上下文，使其在错误日志与

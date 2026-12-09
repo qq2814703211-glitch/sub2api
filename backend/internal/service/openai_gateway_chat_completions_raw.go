@@ -430,6 +430,14 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		errors.Is(scanErr, context.Canceled) ||
 		errors.Is(scanErr, context.DeadlineExceeded)
 
+	// 客户端断开且整条流没拿到任何用量：上游仍会在服务端把这段生成跑完并按其
+	// 全量 usage 计费，而这里只剩 0/0/0。禁止把它当成正常收尾静默写库——记一条
+	// 明确的 usage-missing 事件并带上上游请求标识，供按 upstream usage 对账回填。
+	// 不发明 token：已收到的用量原样保留（本分支即为零用量，故不做任何估算）。
+	if clientAborted && !terminal.sawUsage && !usage.hasBillableTokens() {
+		recordOpenAIRawStreamUsageMissing(c, account, requestID, upstreamModel, clientDisconnected, terminal.sawDataLine)
+	}
+
 	// 上游在任何终止信号之前结束：连接被 reset（scanErr != nil）或干净 EOF。
 	// 两者都不能再记成功——此前统一返回 nil error，把上游截断伪装成
 	// `HTTP 200 + usage 0/0`，客户端收到半截回答且 Ops 侧完全无感。
@@ -519,6 +527,13 @@ func extractCCStreamUsage(payload string) *OpenAIUsage {
 }
 
 // bufferRawChatCompletions 透传上游 CC 非流式 JSON 响应。
+//
+// 非流式响应体是一整块 JSON，只有在上游生成完毕才结束，中途没有任何 SSE 载荷。
+// 客户端断开后，排空预算按静默计时在固定偏移处取消上游读取，ReadAll 因此必然
+// 报错。此时绝不能 `return nil, err`：那会让 handler 拿到 nil result、整条请求
+// 在 usage_logs 里一条行都没有，而上游已把这次生成跑完并计费（2026-12-08
+// grok-4.6 的 426 笔 / 2.11 亿输出 token 就是这个形态）。改为一律返回带
+// usage_incomplete 标记的 result，让计费链落一行可对账的记录。
 func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	c *gin.Context,
 	resp *http.Response,
@@ -534,10 +549,21 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 
 	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
-		if !errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
+		if errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
+			return nil, fmt.Errorf("read upstream body: %w", err)
+		}
+		// 读整块 JSON 失败：上游已经为这次生成计费，而这里拿不到任何 usage。
+		// 落一条 usage_incomplete 记录（token 全为真实值 0，不估算、不伪造），
+		// 把上游请求标识与失败原因带给对账回填；不要 return nil，否则整条
+		// 请求在 usage_logs 里彻底消失。
+		recordOpenAIRawStreamUsageGap(c, account, firstNonEmpty(requestID, resp.Header.Get("xai-request-id")),
+			"usage_incomplete", "non-stream response body unreadable after client disconnect", map[string]any{
+				"read_error": err.Error(),
+			})
+		if !c.Writer.Written() {
 			writeChatCompletionsError(c, http.StatusBadGateway, "api_error", "Failed to read upstream response")
 		}
-		return nil, fmt.Errorf("read upstream body: %w", err)
+		return s.incompleteRawChatCompletionsResult(c, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime), nil
 	}
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -583,6 +609,42 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		Stream:                        false,
 		Duration:                      time.Since(startTime),
 	}, nil
+}
+
+// incompleteRawChatCompletionsResult 为「非流式响应体读取失败」构造一个可入账的
+// result：token 保持零值（真实值为「一个都没收到」，不做估算），Stream=false，
+// 带上真实耗时与上游请求标识。handler 拿到非 nil result 就会走 OpenAI 计费链，
+// 于是 usage_logs 至少有一行可对账，而不是整条请求凭空消失。
+func (s *OpenAIGatewayService) incompleteRawChatCompletionsResult(
+	c *gin.Context,
+	resp *http.Response,
+	account *Account,
+	originalModel string,
+	billingModel string,
+	upstreamModel string,
+	reasoningEffort *string,
+	serviceTier *string,
+	startTime time.Time,
+) *OpenAIForwardResult {
+	upstreamRequestID := ""
+	if resp != nil {
+		upstreamRequestID = firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id"))
+	}
+	result := &OpenAIForwardResult{
+		RequestID:       upstreamRequestID,
+		Usage:           OpenAIUsage{},
+		Model:           originalModel,
+		BillingModel:    billingModel,
+		UpstreamModel:   upstreamModel,
+		ReasoningEffort: reasoningEffort,
+		ServiceTier:     resolvedOpenAIUpstreamServiceTier(c, serviceTier),
+		Stream:          false,
+		Duration:        time.Since(startTime),
+	}
+	if resp != nil {
+		result.UpstreamHeaders = resp.Header
+	}
+	return result
 }
 
 // buildOpenAIChatCompletionsURL 拼接上游 Chat Completions 端点 URL。
