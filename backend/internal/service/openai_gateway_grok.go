@@ -218,6 +218,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 
 	var usage *OpenAIUsage
 	var firstTokenMs *int
+	var partialStreamErr error
 	responseID := ""
 	searchCount := 0
 	imageCount := 0
@@ -240,11 +241,13 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			// 只剩上游一份账单无法对账（2026-12-10 00:47~00:59 的 29 笔即此形态）。
 			// 因此只要不是 failover，就继续走下面的计费落库：收到了 token 就按真实值记，
 			// 一个都没收到则由 usageIncompleteWithoutAnyUsage 标 usage_incomplete 后落行，
-			// 保证「上游有账、本站也有行」——不估算、不伪造 token。
+			// 保证「上游有账、本站也有行」——不估算、不伪造 token。错误本身一并带出，
+			// handler 会把它计入失败请求。
 			var failoverErr *UpstreamFailoverError
 			if errors.As(err, &failoverErr) || streamResult == nil {
 				return nil, err
 			}
+			partialStreamErr = err
 		}
 		usage = streamResult.usage
 		firstTokenMs = streamResult.firstTokenMs
@@ -292,7 +295,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		result.ImageCount = imageCount
 		result.ImageOutputSizes = imageOutputSizes
 	}
-	return result, nil
+	return result, partialStreamErr
 }
 
 func isGrokInvalidEncryptedContentResponse(statusCode int, body []byte) bool {

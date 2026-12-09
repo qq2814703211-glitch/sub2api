@@ -1110,6 +1110,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] compact replay cleanup failed: %v", relErr)
 		}
 	}()
+	var partialStreamErr error
 	for {
 		// Build upstream request
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
@@ -1407,7 +1408,19 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					}
 					return s.handleErrorResponse(ctx, compactResp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 				}
-				return nil, err
+				// failover 错误必须原样返回 nil：外层会换号重试，这里落库会造成重复计费。
+				// 非 failover（客户端断开 / 流中断）时上游已按整段生成计费，而
+				// handleStreamingResponseWithReasoning 已把期间观测到的 usage 收集在
+				// streamResult 里。丢弃 result 会让这条请求在 usage_logs 里整条消失，
+				// 只剩上游一份账单无法对账——grok 与 Anthropic 路径均已按此语义处理
+				// （见 partialStreamUsageResult / #5148）。继续走下面的计费组装并带上
+				// 错误返回，handler 会把它计入失败请求；零用量收尾由
+				// usageIncompleteWithoutAnyUsage 标 usage_incomplete，不估算 token。
+				var partialFailoverErr *UpstreamFailoverError
+				if errors.As(err, &partialFailoverErr) || streamResult == nil {
+					return nil, err
+				}
+				partialStreamErr = err
 			}
 			usage = streamResult.usage
 			firstTokenMs = streamResult.firstTokenMs
@@ -1492,7 +1505,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			forwardResult.SearchCount = searchCount
 		}
 		stampOpenAIResponsesUpstreamEndpoint(c, forwardResult)
-		return forwardResult, nil
+		return forwardResult, partialStreamErr
 	}
 }
 

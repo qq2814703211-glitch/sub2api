@@ -1027,6 +1027,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	var firstTokenMs *int
 	clientDisconnect := false
 	streamFinished := false
+	var partialStreamErr error
 	if req.Stream {
 		var streamRes *geminiStreamResult
 		if renderWithAntigravity {
@@ -1035,7 +1036,16 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 			streamRes, err = s.handleStreamingResponse(c, resp, startTime, originalModel)
 		}
 		if err != nil {
-			return nil, err
+			// failover 错误原样返回 nil 交给外层换号；非 failover（客户端断开 /
+			// 流中断）时上游已按整段生成计费，且 handleStreamingResponse 已把期间
+			// 观测到的 usage 收集在 streamRes 里。丢弃 result 会让这条请求在
+			// usage_logs 里整条消失（与 Grok、OpenAI /v1/responses、Anthropic 路径
+			// 同一语义）。继续走下面的计费组装并带上错误返回。
+			var partialFailoverErr *UpstreamFailoverError
+			if errors.As(err, &partialFailoverErr) || streamRes == nil {
+				return nil, err
+			}
+			partialStreamErr = err
 		}
 		usage = streamRes.usage
 		firstTokenMs = streamRes.firstTokenMs
@@ -1093,7 +1103,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		ImageSize:                     imageSize,
 		ImageInputSize:                imageInputSize,
 		UpstreamPriceMultiplier:       VertexUpstreamPriceMultiplier(account, mappedModel, ""),
-	}, nil
+	}, partialStreamErr
 }
 
 func isGeminiSignatureRelatedError(respBody []byte) bool {
