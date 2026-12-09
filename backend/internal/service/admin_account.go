@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 )
 
@@ -130,6 +131,9 @@ var duplicateAccountDiscardedExtraKeys = map[string]struct{}{
 	"openai_compact_checked_at":              {},
 	"openai_compact_last_status":             {},
 	"openai_compact_last_error":              {},
+	// 「非流式 Responses 强制上游流式」是账号级人工开关，不是探测结果：
+	// 复制账号时按新账号的流量形态重新决定，不能继承源账号的取值。
+	openai_compat.ExtraKeyResponsesForceStream: {},
 	"antigravity_credits_overages":           {},
 	"antigravity_force_token_refresh":        {},
 	"antigravity_force_token_refresh_at":     {},
@@ -760,6 +764,13 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		} {
 			if v, ok := account.Extra[key]; ok {
 				normalizedExtra[key] = v
+			}
+		}
+		// 人工开关的保留语义与上面不同：只在本次提交**没有**该键时沿用旧值。
+		// 无条件按清单覆盖会把运营显式提交的 false 吃掉，开关永远关不掉。
+		if _, provided := input.Extra[openai_compat.ExtraKeyResponsesForceStream]; !provided {
+			if v, ok := account.Extra[openai_compat.ExtraKeyResponsesForceStream]; ok {
+				normalizedExtra[openai_compat.ExtraKeyResponsesForceStream] = v
 			}
 		}
 		normalizedExtra = prepareCodexFingerprintExtraForUpdate(account, normalizedExtra)

@@ -775,6 +775,21 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 
+	// 上游强制流式（账号级开关 openai_responses_force_stream）：
+	// 客户端仍是 stream=false，但出站 body 的 stream 改成 true，读回 SSE 后由
+	// handleResponsesBufferedStreamingResponse 聚合成非流式 JSON。仅在普通
+	// Responses 路径生效：compact 上游是 unary JSON 协议，input_tokens 不是生成
+	// 端点，两者都不能被改写成流式。
+	forceUpstreamStream := !reqStream && !compactPath &&
+		!IsOpenAIResponsesInputTokensRequestPath(c) &&
+		openai_compat.ResponsesForceStreamEnabled(account.Extra)
+	// upstreamStream 决定出站请求形态与首字节超时门；reqStream 继续表示客户端
+	// 可见语义，响应分支据 upstreamStream 决定读取方式、据 reqStream 决定回写形态。
+	upstreamStream := reqStream || forceUpstreamStream
+	if forceUpstreamStream {
+		markPatchSet("stream", true)
+	}
+
 	if bodyModified {
 		if err := flushPatches(); err != nil {
 			return nil, err
@@ -1091,7 +1106,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		reasoningEffortValue = *reasoningEffort
 	}
 	firstOutputTimeout := time.Duration(0)
-	if reqStream && account.Platform == PlatformOpenAI {
+	if upstreamStream && account.Platform == PlatformOpenAI {
 		firstOutputTimeout = s.openAIFirstOutputTimeout(reasoningEffortValue)
 	}
 
@@ -1121,7 +1136,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			)
 		}
 		syncOpenAIResponsesInstructionsEchoRaw(c, requestView.HasInstructions, requestView.InstructionsRaw)
-		upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, body, token, reqStream, promptCacheKey, isCodexCLI)
+		upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, body, token, upstreamStream, promptCacheKey, isCodexCLI)
 		if headerGuard == nil {
 			releaseUpstreamCtx()
 		}
@@ -1349,7 +1364,38 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		imageCount := 0
 		searchCount := 0
 		var imageOutputSizes []string
-		if reqStream {
+		if !reqStream && upstreamStream {
+			// 客户端 stream=false，上游被强制流式：读完 SSE 后把终态 response
+			// 聚合成非流式 JSON 回写。失败/cyber/failover 语义由该处理函数
+			// 按流式终态裁决，回写形态仍是 JSON。
+			bufferedResult, err := s.handleResponsesBufferedStreamingResponse(resp, c, account, originalModel, upstreamModel)
+			if err != nil {
+				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
+					var restoreErr error
+					body, restoreErr = restoreOpenAICompactReplayForReadError(ctx, responseReplay, err)
+					if restoreErr != nil {
+						return nil, restoreErr
+					}
+					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
+						c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, compactModelFallbackRetried,
+					); retry {
+						s.appendOpenAICompactFallbackRetryOps(c, account, resp, signal.payload, signal.message, false)
+						body = retryBody
+						requestView = newOpenAIRequestView(body)
+						upstreamModel = fallbackModel
+						compactModelFallbackRetried = true
+						SetOpsUpstreamModel(c, fallbackModel)
+						continue
+					}
+				}
+				return nil, err
+			}
+			usage = bufferedResult.usage
+			responseID = strings.TrimSpace(bufferedResult.responseID)
+			imageCount = bufferedResult.imageCount
+			imageOutputSizes = bufferedResult.imageOutputSizes
+			searchCount = bufferedResult.searchCount
+		} else if reqStream {
 			streamResult, err := s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue)
 			if err != nil {
 				// #8933: the upstream stream was reset after the connection was
