@@ -308,7 +308,10 @@ func doUpstreamRequest(client *http.Client, req *http.Request, drainTimeouts ...
 	if len(drainTimeouts) > 0 {
 		drainTimeout = drainTimeouts[0]
 	}
-	ctx, cancel := pkghttputil.NewUpstreamAttemptContext(req.Context(), drainTimeout)
+	// 客户端离开后的排空预算按「无数据」计量，而非总时长：长生成在客户端断开后
+	// 仍持续出流时，尾部 usage chunk 必须读到，否则上游按全量计费而站内只能写
+	// 已收用量（正在生产的 Grok 长请求即为此形态）。
+	ctx, cancel, notePayload := pkghttputil.NewPayloadExtendedUpstreamAttemptContext(req.Context(), drainTimeout)
 	req = req.WithContext(ctx)
 	resp, err := servertiming.Do(client, req)
 	if err != nil {
@@ -316,17 +319,24 @@ func doUpstreamRequest(client *http.Client, req *http.Request, drainTimeouts ...
 		return resp, err
 	}
 	decompressResponseBody(resp)
-	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
+	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel, notePayload: notePayload, atLineStart: true}
 	return resp, nil
 }
 
 type cancelOnCloseBody struct {
 	io.ReadCloser
 	cancel context.CancelFunc
-	once   sync.Once
-	err    error
-	readMu sync.Mutex
-	closed bool
+	// notePayload 在本次读取含真实 SSE data: 载荷时重置客户端断开后的排空空闲计时；
+	// nil 表示本次尝试没有客户端信号可跟踪。keep-alive 注释帧不得重置，否则死流
+	// 能靠空转 ping 无限占用容量租约。
+	notePayload func()
+	// atLineStart/markerMatch 是跨读取边界的 SSE 行首状态机，用于识别 data: 载荷帧。
+	atLineStart bool
+	markerMatch int
+	once        sync.Once
+	err         error
+	readMu      sync.Mutex
+	closed      bool
 }
 
 func (b *cancelOnCloseBody) Read(p []byte) (int, error) {
@@ -335,7 +345,44 @@ func (b *cancelOnCloseBody) Read(p []byte) (int, error) {
 	if b.closed {
 		return 0, http.ErrBodyReadAfterClose
 	}
-	return b.ReadCloser.Read(p)
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 && b.notePayload != nil && b.observeSSEPayload(p[:n]) {
+		b.notePayload()
+	}
+	return n, err
+}
+
+// sseDataMarker 是 SSE 载荷帧的行首标记；注释/keep-alive 帧（": ping"）不匹配，
+// 因此不会延长客户端离开后的排空预算。
+var sseDataMarker = []byte("data:")
+
+// observeSSEPayload 报告本次读取的字节里是否出现了新的 SSE data: 载荷帧行首，
+// 并完整推进行首状态机（命中后不提前返回，否则同一缓冲里后续字节的位置信息会丢，
+// 跨读取边界的下一个 data: 可能被漏判）。
+// 匹配状态跨读取边界保留，避免 "da" + "ta:" 这种切分被漏判。
+func (b *cancelOnCloseBody) observeSSEPayload(p []byte) bool {
+	found := false
+	for _, c := range p {
+		if b.markerMatch > 0 {
+			if c == sseDataMarker[b.markerMatch] {
+				b.markerMatch++
+				if b.markerMatch == len(sseDataMarker) {
+					b.markerMatch = 0
+					b.atLineStart = false
+					found = true
+				}
+				continue
+			}
+			// 匹配中断：本行不是 data: 帧，重新按行首规则处理当前字节。
+			b.markerMatch = 0
+		} else if b.atLineStart && c == sseDataMarker[0] {
+			b.markerMatch = 1
+			b.atLineStart = false
+			continue
+		}
+		b.atLineStart = c == '\n'
+	}
+	return found
 }
 
 func (b *cancelOnCloseBody) Close() error {

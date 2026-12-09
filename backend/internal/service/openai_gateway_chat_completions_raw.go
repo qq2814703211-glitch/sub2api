@@ -430,6 +430,14 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		errors.Is(scanErr, context.Canceled) ||
 		errors.Is(scanErr, context.DeadlineExceeded)
 
+	// 客户端断开且整条流没拿到任何用量：上游仍会在服务端把这段生成跑完并按其
+	// 全量 usage 计费，而这里只剩 0/0/0。禁止把它当成正常收尾静默写库——记一条
+	// 明确的 usage-missing 事件并带上上游请求标识，供按 upstream usage 对账回填。
+	// 不发明 token：已收到的用量原样保留（本分支即为零用量，故不做任何估算）。
+	if clientAborted && !terminal.sawUsage && !usage.hasBillableTokens() {
+		recordOpenAIRawStreamUsageMissing(c, account, requestID, upstreamModel, clientDisconnected, terminal.sawDataLine)
+	}
+
 	// 上游在任何终止信号之前结束：连接被 reset（scanErr != nil）或干净 EOF。
 	// 两者都不能再记成功——此前统一返回 nil error，把上游截断伪装成
 	// `HTTP 200 + usage 0/0`，客户端收到半截回答且 Ops 侧完全无感。

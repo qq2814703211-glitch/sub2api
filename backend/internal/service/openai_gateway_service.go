@@ -239,6 +239,15 @@ type OpenAIUsage struct {
 	cacheCreationInputTokensPresent bool
 }
 
+// hasBillableTokens 报告这份用量是否带有任何可计费 token。
+func (u OpenAIUsage) hasBillableTokens() bool {
+	return u.InputTokens > 0 || u.ImageInputTokens > 0 || u.OutputTokens > 0 ||
+		u.CacheReadInputTokens > 0 || u.ImageCacheReadTokens > 0 || u.ImageOutputTokens > 0 ||
+		u.CacheCreationInputTokens > 0 || u.CacheCreation5mTokens > 0 ||
+		u.CacheCreation1hTokens > 0 || u.CacheCreation30mInputTokens > 0 ||
+		u.CacheCreation12hInputTokens > 0
+}
+
 // OpenAIForwardResult represents the result of forwarding
 type OpenAIForwardResult struct {
 	FrozenVideoQuote        *CatalogVideoQuote `json:"-"` // populated only from the owner-bound task snapshot
