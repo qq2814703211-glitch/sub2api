@@ -675,7 +675,8 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	// 读不到，或非流式响应体被取消读取）：显式标记 billing_mode=usage_incomplete，
 	// 让这条请求在 usage_logs 里有行可对账，而不是静默变成 0/0/0 或整条消失。
 	// token 列保持真实零值，不估算、不伪造；对账侧按 upstream_request_id 回填。
-	if usageIncompleteWithoutAnyUsage(result, isVideoUsage, usageLog.BillingMode) {
+	if usageIncompleteWithoutAnyUsage(result, isVideoUsage, usageLog.BillingMode) ||
+		usageIncompleteWithMissingInput(result, isVideoUsage, usageLog.BillingMode) {
 		incompleteMode := string(BillingModeUsageIncomplete)
 		usageLog.BillingMode = &incompleteMode
 	}
@@ -1578,6 +1579,32 @@ func usageIncompleteWithoutAnyUsage(result *OpenAIForwardResult, isVideoUsage bo
 		switch BillingMode(strings.TrimSpace(*resolvedBillingMode)) {
 		case "", BillingModeToken:
 			// token 口径才可能有「本该有 token 但一个都没读到」的缺口。
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// usageIncompleteWithMissingInput 判断这条收尾是否「输出读到了、输入一个都没读到」：
+// output > 0 而 input == 0。输入 token 只在上游的 terminal usage 帧（流式）或整包
+// 响应体的 usage.prompt_tokens（非流式）里出现；流在 terminal 帧前被切断、或响应体
+// 只带回了部分 usage 字段时，输出可以从增量累计，输入永远拿不到，落库就是 0 输入
+// 的非零输出行。这类行同样标记 usage_incomplete 供对账按 upstream_request_id 回填，
+// token 列仍保持真实值，不估算。
+func usageIncompleteWithMissingInput(result *OpenAIForwardResult, isVideoUsage bool, resolvedBillingMode *string) bool {
+	if result == nil || isVideoUsage {
+		return false
+	}
+	if result.Usage.InputTokens > 0 || result.Usage.OutputTokens <= 0 {
+		return false
+	}
+	if result.ImageCount > 0 || result.SearchCount > 0 || result.WebSearchCalls > 0 || result.AudioUsage != nil {
+		return false
+	}
+	if resolvedBillingMode != nil {
+		switch BillingMode(strings.TrimSpace(*resolvedBillingMode)) {
+		case "", BillingModeToken:
 		default:
 			return false
 		}

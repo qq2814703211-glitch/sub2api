@@ -903,7 +903,12 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		s.chargeGrokViolationFeeForRefusal(c.Request.Context(), c, account, resp.StatusCode, body, requestedModel...)
 		MarkResponseCommitted(c)
 		writeError(c, http.StatusForbidden, "invalid_request_error", clientMsg, "")
-		return nil, fmt.Errorf("grok content policy rejection: %s", clientMsg)
+		// 上游已经为这次生成读过 prompt 并计费，直接 return nil 会让整条请求在
+		// usage_logs 里一行都没有（实测出现过 112,671 输入 token 的单子凭空消失）。
+		// 这里返回一条空用量 result：token 保持真实零值，由计费链打
+		// usage_incomplete 标记，让对账按 upstream_request_id 回填。
+		return s.incompleteCompatErrorResult(c, resp, account, requestedModel...),
+			fmt.Errorf("grok content policy rejection: %s", clientMsg)
 	}
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessageForAccount(account, body))
