@@ -671,6 +671,15 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if cost != nil && cost.catalogUnitMode.isCatalogUnit() && recordFailedCatalogAttempt(ctx, s.usageLogRepo, usageLog, cost, result.catalogUsage().success, "service.openai_gateway") {
 		return nil
 	}
+	// 「上游已计费、本站一个 token 都没读到」的收尾（客户端断开后尾部 usage 再也
+	// 读不到，或非流式响应体被取消读取）：显式标记 billing_mode=usage_incomplete，
+	// 让这条请求在 usage_logs 里有行可对账，而不是静默变成 0/0/0 或整条消失。
+	// token 列保持真实零值，不估算、不伪造；对账侧按 upstream_request_id 回填。
+	if usageIncompleteWithoutAnyUsage(result, isVideoUsage, usageLog.BillingMode) {
+		incompleteMode := string(BillingModeUsageIncomplete)
+		usageLog.BillingMode = &incompleteMode
+	}
+
 	// 计算账号统计定价费用（使用最终上游模型匹配自定义规则）
 	var statsErr error
 	if apiKey.GroupID != nil {
@@ -1546,4 +1555,32 @@ func cloneImageSizeBreakdown(input map[string]int) map[string]int {
 		output[key] = value
 	}
 	return output
+}
+
+// usageIncompleteWithoutAnyUsage 判断这条收尾是否「上游已计费但本站一个 token 都
+// 没读到」：无 token、无生图/视频/搜索/语音等按次或按媒体计费的用量，且最终计费
+// 模式仍是 token 口径。此类收尾必须显式标记 usage_incomplete，让对账能把它与正常
+// 零用量请求区分开；token 列保持真实零值，不做估算也不伪造。
+//
+// 按次 / 图片 / 视频 / per_second 等模式不参与：那些请求本来就以「次数/媒体单位」
+// 而非 token 计量，标成 incomplete 会把正常计费行误判成待回填行。
+func usageIncompleteWithoutAnyUsage(result *OpenAIForwardResult, isVideoUsage bool, resolvedBillingMode *string) bool {
+	if result == nil || isVideoUsage {
+		return false
+	}
+	if result.Usage.hasBillableTokens() {
+		return false
+	}
+	if result.ImageCount > 0 || result.SearchCount > 0 || result.WebSearchCalls > 0 || result.AudioUsage != nil {
+		return false
+	}
+	if resolvedBillingMode != nil {
+		switch BillingMode(strings.TrimSpace(*resolvedBillingMode)) {
+		case "", BillingModeToken:
+			// token 口径才可能有「本该有 token 但一个都没读到」的缺口。
+		default:
+			return false
+		}
+	}
+	return true
 }

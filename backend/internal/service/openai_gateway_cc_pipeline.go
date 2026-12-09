@@ -14,6 +14,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -239,6 +240,12 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		upstreamReq.Header.Set("Accept", "text/event-stream")
 	} else {
 		upstreamReq.Header.Set("Accept", "application/json")
+		// 客户端离开后继续读到上游正常结束，而不是按排空窗口截断。
+		// 非流式整块 JSON 只有生成完毕才可读，而我们取消本地读取并不能让上游停止生成：
+		// 2026-12-08 实测 273 笔非流式在站内被 180s 窗口截断（15,168 行 duration_ms
+		// 上限恒为 1,355,412，无一例外），同批上游却全部跑满 2,700–3,300s、最长
+		// 6,348s，按 1.32 亿输出 token 照常计费。读完才能拿到真实 usage。
+		upstreamReq = upstreamReq.WithContext(pkghttputil.WithUpstreamCompletionWait(upstreamReq.Context(), 0))
 	}
 
 	// 透传白名单中的客户端 header。详见 openaiCCRawAllowedHeaders 的设计说明。
