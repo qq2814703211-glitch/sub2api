@@ -512,7 +512,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 					// 非 Grok /v1/responses、Anthropic 路径同一语义）。继续走下面的
 					// 计费组装并带上错误返回。
 					var partialFailoverErr *UpstreamFailoverError
-					if errors.As(err, &partialFailoverErr) || result == nil {
+					if errors.As(err, &partialFailoverErr) || result == nil || !openAIUsageHasTokens(result.usage) {
 						return nil, err
 					}
 					partialStreamErr = err

@@ -422,7 +422,7 @@ handleSuccess:
 			// 已把期间观测到的 usage 收集在 streamRes 里。丢弃 result 会让这条
 			// 请求在 usage_logs 里整条消失，只剩上游一份账单无法对账。
 			var partialFailoverErr *UpstreamFailoverError
-			if errors.As(err, &partialFailoverErr) || streamRes == nil {
+			if errors.As(err, &partialFailoverErr) || streamRes == nil || streamRes.usage == nil || !streamRes.usage.hasObservedTokens() {
 				return nil, err
 			}
 			partialStreamErr = err

@@ -1463,7 +1463,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				// 错误返回，handler 会把它计入失败请求；零用量收尾由
 				// usageIncompleteWithoutAnyUsage 标 usage_incomplete，不估算 token。
 				var partialFailoverErr *UpstreamFailoverError
-				if errors.As(err, &partialFailoverErr) || streamResult == nil {
+				if errors.As(err, &partialFailoverErr) || streamResult == nil || !openAIUsageHasTokens(streamResult.usage) {
 					return nil, err
 				}
 				partialStreamErr = err

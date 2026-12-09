@@ -1042,7 +1042,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 			// usage_logs 里整条消失（与 Grok、OpenAI /v1/responses、Anthropic 路径
 			// 同一语义）。继续走下面的计费组装并带上错误返回。
 			var partialFailoverErr *UpstreamFailoverError
-			if errors.As(err, &partialFailoverErr) || streamRes == nil {
+			if errors.As(err, &partialFailoverErr) || streamRes == nil || streamRes.usage == nil || !streamRes.usage.hasObservedTokens() {
 				return nil, err
 			}
 			partialStreamErr = err

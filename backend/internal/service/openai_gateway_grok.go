@@ -244,7 +244,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			// 保证「上游有账、本站也有行」——不估算、不伪造 token。错误本身一并带出，
 			// handler 会把它计入失败请求。
 			var failoverErr *UpstreamFailoverError
-			if errors.As(err, &failoverErr) || streamResult == nil {
+			if errors.As(err, &failoverErr) || streamResult == nil || !openAIUsageHasTokens(streamResult.usage) {
 				return nil, err
 			}
 			partialStreamErr = err
