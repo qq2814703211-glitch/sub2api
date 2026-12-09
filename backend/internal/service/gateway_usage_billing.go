@@ -1613,6 +1613,11 @@ func (s *GatewayService) buildRecordUsageLog(
 		SubscriptionID:           optionalSubscriptionID(subscription),
 		CreatedAt:                time.Now(),
 	}
+	if usageLog.BillingMode != nil && *usageLog.BillingMode == string(BillingModeToken) &&
+		claudeUsageIncompleteForBackfill(result) {
+		incompleteMode := string(BillingModeUsageIncomplete)
+		usageLog.BillingMode = &incompleteMode
+	}
 	if cost != nil && cost.catalogUnitMode.isCatalogUnit() {
 		usageLog.RateMultiplier = cost.catalogUnitMultiplier
 		usageLog.BillingUnits = mediaCopyPtr(&cost.catalogUnits)
@@ -1632,6 +1637,25 @@ func (s *GatewayService) buildRecordUsageLog(
 	}
 
 	return usageLog
+}
+
+// claudeUsageIncompleteForBackfill 判断 Anthropic 口径收尾是否缺了本可读到的 token：
+// 零 token，或 output>0 而 input=0（流在写入 input 的 message_start 之前中断，或只
+// 读回了部分 usage 字段）。无媒体/按次/缓存存储用量时成立；只在 token 计费模式下调用。
+// 命中的行标记 usage_incomplete，供对账按上游真实记录回填，token 列保持真实值。
+func claudeUsageIncompleteForBackfill(result *ForwardResult) bool {
+	if result == nil {
+		return false
+	}
+	if result.ImageCount > 0 || result.SearchCount > 0 || result.AudioUsage != nil || result.CacheStorageTokenHours > 0 {
+		return false
+	}
+	usage := result.Usage
+	if usage.InputTokens == 0 && usage.OutputTokens > 0 {
+		return true
+	}
+	return usage.InputTokens == 0 && usage.OutputTokens == 0 &&
+		usage.CacheCreationInputTokens == 0 && usage.CacheReadInputTokens == 0
 }
 
 // resolveBillingMode 根据计费结果和请求类型确定计费模式。
