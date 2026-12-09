@@ -24,6 +24,7 @@ import (
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -310,13 +311,54 @@ func openAIResponsesRequiredCapability(imageIntent bool, platform string) servic
 }
 
 // openAIResponsesRequiredCapabilityForRequest returns the endpoint capability
-// required by an image or Responses request. needsResponses includes both the
-// legacy /responses/compact endpoint and native remote compaction v2.
+// required by an image or Responses request. needsResponses includes the
+// legacy /responses/compact endpoint, native remote compaction v2, and
+// /v1/responses requests whose tools would force the transport-layer guard
+// (a chat-only account cannot serve them at all).
 func openAIResponsesRequiredCapabilityForRequest(imageIntent bool, needsResponses bool, platform string) service.OpenAIEndpointCapability {
 	if needsResponses && platform == service.PlatformOpenAI {
 		return service.OpenAIEndpointCapabilityResponses
 	}
 	return openAIResponsesRequiredCapability(imageIntent, platform)
+}
+
+// openAIRequestBodyRequiresResponsesForTools reports whether an inbound
+// /v1/responses body carries tool definitions that only the Responses API can
+// serve for the routing model.
+//
+// It mirrors the transport-layer guards in
+// forwardResponsesViaRawChatCompletions / forwardAsRawChatCompletions /
+// forwardMessagesViaRawChatCompletions, which reject
+// openai.RequiresResponsesForToolCalls(model) + tools with a 400 because the
+// account only supports Chat Completions. Selecting such an account only to
+// have it downgraded and rejected is pure waste: the account must be excluded
+// during scheduling instead.
+//
+// model must be the mapped/forward model the request will actually be routed
+// with (after channel mapping), not the raw client model.
+func openAIRequestBodyRequiresResponsesForTools(body []byte, model string) bool {
+	if len(body) == 0 {
+		return false
+	}
+	if !openai.RequiresResponsesForToolCalls(model) {
+		return false
+	}
+	return openAIRequestBodyHasToolDefinitions(body)
+}
+
+// openAIRequestBodyHasToolDefinitions reports whether the request body carries
+// a non-empty top-level tools or functions array.
+func openAIRequestBodyHasToolDefinitions(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	if root := gjson.GetBytes(body, "tools"); root.IsArray() && len(root.Array()) > 0 {
+		return true
+	}
+	if root := gjson.GetBytes(body, "functions"); root.IsArray() && len(root.Array()) > 0 {
+		return true
+	}
+	return false
 }
 
 func allowOpenAICompatibleMessagesDispatch(c *gin.Context, apiKey *service.APIKey) bool {
@@ -741,6 +783,18 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 复用前置权限与并发阶段在未修改 body 上确认的显式生图意图，避免大 tools 请求重复扫描。
 	// 该判断已排除 Codex 被动 image_gen namespace，避免 CC-only 账号被误过滤（#4476）。
 	needsResponses := nativeV2 || legacyCompact
+	// /v1/responses + 顶层 tools/functions + 「工具调用只能用 Responses」的模型：
+	// 必须在选号阶段就要求 Responses 能力。否则会选到 chat-only 账号，转发层
+	// 降级到 Chat Completions 后被守卫直接 400
+	//（openai_gateway_responses_chat_fallback.go / openai_gateway_chat_completions_raw.go）。
+	// 模型取 channel mapping 后的 forwardModel，与转发层的上游模型判定一致。
+	if !needsResponses && openAIRequestBodyRequiresResponsesForTools(forwardBody, forwardModel) {
+		needsResponses = true
+		reqLog.Info("openai.responses_tools_require_responses_capability",
+			zap.String("routing_model", forwardModel),
+			zap.String("platform", requestPlatform),
+		)
+	}
 	requiredCapability := openAIResponsesRequiredCapabilityForRequest(imageIntent, needsResponses, requestPlatform)
 	imageSizeRouted := imageIntent && requestPlatform == service.PlatformOpenAI
 	imageSize := ""

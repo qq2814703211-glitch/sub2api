@@ -443,6 +443,12 @@ func openAICompactSupportTier(account *Account) int {
 	return 0
 }
 
+// capabilityMismatchReason names a candidate rejected solely because it does not
+// support the endpoint capability the request requires (e.g. a /v1/responses +
+// tools request that only matches chat-only accounts). It surfaces in scheduling
+// diagnostics so "no available accounts" failures stay diagnosable.
+const capabilityMismatchReason = "capability_mismatch"
+
 // isOpenAICompatibleAccountEligibleForRequest 判断 OpenAI 兼容账号是否满足本次请求的调度条件。
 // 检查内容包括：平台匹配、账号可用性、quota 自动暂停、spark 路由限制、模型支持及端点能力。
 //
@@ -532,7 +538,7 @@ func openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx context.Con
 			_, reason := account.GrokMediaGenerationEligibility()
 			slog.Debug("grok_media_account_ineligible", "account_id", account.ID, "reason", reason)
 		}
-		return "capability_mismatch"
+		return capabilityMismatchReason
 	}
 	if requireCompact && openAICompactSupportTier(account) == 0 {
 		return "compact_unsupported"
@@ -1137,7 +1143,15 @@ func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *i
 
 		fresh := s.resolveFreshSchedulableOpenAIAccountBeforeProfit(ctx, acc, platform, requestedModel, false, requiredCapability)
 		if fresh == nil {
-			filterStats.exclude("ineligible")
+			// A capability-only veto gets its own name so "no available accounts"
+			// stays diagnosable (e.g. a /v1/responses + tools request whose only
+			// candidates are chat-only). Every other veto keeps the legacy
+			// "ineligible" bucket so existing diagnostics stay byte-identical.
+			if reason := openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx, acc, platform, requestedModel, false, requiredCapability); reason == capabilityMismatchReason {
+				filterStats.exclude(reason)
+			} else {
+				filterStats.exclude("ineligible")
+			}
 			continue
 		}
 		fresh = s.recheckSelectedOpenAIAccountFromDBBeforeProfit(ctx, fresh, groupID, platform, requestedModel, false, requiredCapability)
