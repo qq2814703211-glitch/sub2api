@@ -3,8 +3,10 @@
 package service
 
 import (
+	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -124,4 +126,37 @@ func TestGrokContentPolicy403ReturnsUsageResult(t *testing.T) {
 	require.Zero(t, result.Usage.OutputTokens)
 	require.True(t, usageIncompleteWithoutAnyUsage(result, false, nil),
 		"空用量 result 必须被识别为 usage_incomplete，供对账回填")
+}
+
+// TestRecordUsage_MarksIncompleteWhenInputMissing 端到端锁定第二类缺口的落库：
+// 一条 output 已读到、input 一个都没读到的收尾（流在 terminal usage 帧前被切断），
+// 写进 usage_logs 的行必须以 usage_incomplete 落库，token 列保持真实值。
+func TestRecordUsage_MarksIncompleteWhenInputMissing(t *testing.T) {
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	svc := newOpenAIRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	apiKey := openAIRecordUsageAPIKeyWithGroup(svc, 1, false)
+	apiKey.GroupID = i64p(1)
+
+	err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			RequestID: "req_gc0311_input_missing_554",
+			Model:     "grok-4.5",
+			Duration:  27 * time.Second,
+			// 生产形态：output 与 cache_read 有值，input 缺 0（terminal usage 帧没到）。
+			Usage:  OpenAIUsage{OutputTokens: 378, CacheReadInputTokens: 166},
+			Stream: false,
+		},
+		APIKey:  apiKey,
+		User:    &User{ID: 2},
+		Account: &Account{ID: 554, Platform: PlatformGrok, Type: AccountTypeAPIKey},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog, "input 缺失的收尾也必须落一行")
+	log := usageRepo.lastLog
+	require.NotNil(t, log.BillingMode)
+	require.Equal(t, string(BillingModeUsageIncomplete), *log.BillingMode,
+		"input=0 且 output>0 的 token 口径行必须标 usage_incomplete，供对账回填")
+	require.Equal(t, 0, log.InputTokens)
+	require.Equal(t, 378, log.OutputTokens, "已读到的 output 必须原样保留，不重算")
+	require.Equal(t, 166, log.CacheReadTokens)
 }
