@@ -61,9 +61,10 @@ type PlazaModel struct {
 
 // PlazaGroup 模型广场中以分组为顶层的条目。
 //
-// 与 AvailableGroupRef 相比多了 Description 与 Models；Models 来自该分组关联渠道的
-// 支持模型（普通分组按分组平台隔离，Composite 分组展开关联渠道已配置的
-// 具体平台），与「可用渠道」页口径一致。
+// 与 AvailableGroupRef 相比多了 Description 与 Models；Models 是该分组的
+// 「可用模型」：渠道枚举（普通分组按分组平台隔离，Composite 分组展开关联渠道
+// 已配置的具体平台）∪ 账号 model_mapping 声明的模型 ∪ 分组价卡，白名单开启时
+// 收敛到白名单条目。
 type PlazaGroup struct {
 	ID                 int64
 	Name               string
@@ -94,9 +95,12 @@ type PlazaGroup struct {
 // accountMappingLister 是 GroupRepository 的可选能力：按分组枚举其绑定账号
 // 声明的上游模型名。实现方返回 nil,nil 表示该分组没有可用账号映射。
 //
+// 它是广场模型集合的常规来源之一（与渠道枚举、分组价卡并列并入），不再只是
+// 「三层来源全空时的兜底」。
+//
 // 刻意定义为私有可选接口而不是往 GroupRepository 里加方法：现有 GroupRepository
-// 有大量测试替身，加方法会波及所有 mock；而这条能力只有模型广场的展示兜底用得上，
-// 用类型断言探测即可，没有实现的仓储自动退回三层来源的既有行为。
+// 有大量测试替身，加方法会波及所有 mock；用类型断言探测即可，没有实现的仓储
+// 自动跳过这一层来源。
 type accountMappingLister interface {
 	ListAccountMappingModelsByGroup(ctx context.Context, groupID int64) ([]string, error)
 }
@@ -132,15 +136,23 @@ func NewModelPlazaService(
 
 // ListGroups 返回模型广场数据：每个活跃分组附带其可用模型与定价。
 //
-// 模型枚举口径与 ListAvailable 一致（Active 渠道、SupportedModels ∪ 全局定价回落、
-// 平台隔离），仅把顶层从渠道换成分组：
-//   - 渠道按 lower(name) 排序后遍历，保证同名模型去重结果确定；
-//   - 同分组同名模型「先见者胜」，仅当已存条目无定价而新条目有定价时升级替换；
+// 模型枚举口径（辉 2026-12-12 定稿）：「分组可用模型」。
+//   - 白名单关闭：展示 渠道枚举 ∪ 账号映射 ∪ 分组价卡 的并集，不做任何裁剪；
+//   - 白名单开启：白名单优先，最终只保留白名单条目（裁剪在所有来源 append 之后）。
+//
+// 平台隔离与去重沿用既有规则：普通分组只接受与自身平台相同的模型，composite
+// 分组展开具体可请求平台；去重按 (platform, lower(name))，同名「先见者胜」，
+// 仅当已存条目无定价而新条目有定价时升级替换。
+//
+// 定价合成：
 //   - token 模型的单价与阶梯按实收口径合成（见 ResolveContextPricingSchedule），
 //     图片计费模型的档位价按实收口径合成（见 plazaImageDisplayPricing）；
-//   - 每个模型附带官方参考价（查不到为 nil）；
-//   - 只返回 Models 非空的分组；分组按 RateMultiplier 升序（同倍率按名称），
-//     组内模型按名称排序。
+//   - 价卡模型的价格来自价卡；价卡外的模型走计费解析链路，查不到就为空，
+//     由官方参考价兜底；
+//   - 每个模型附带官方参考价（查不到为 nil）。
+//
+// 输出：只返回 Models 非空的分组；分组按 RateMultiplier 升序（同倍率按名称），
+// 组内模型按名称排序。
 //
 // 可见性过滤（专属分组）不在此层做，由 handler 按登录态裁剪。
 func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error) {
@@ -193,10 +205,6 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 	}
 	// modelIdx[groupID][platform+modelName] = index into byGroup[groupID].Models
 	modelIdx := make(map[int64]map[modelKey]int, len(groups))
-	// channelBound 记录「该分组确实绑定了 active 渠道」。第四层兜底只认来源配置，
-	// 而「绑定过渠道」本身就是一种来源配置：哪怕渠道枚举出来的模型被平台过滤到空，
-	// 也不该拿账号映射去补 —— 那会把本平台以外的模型硬塞进这个分组。
-	channelBound := make(map[int64]bool, len(order))
 	for i := range channels {
 		ch := &channels[i]
 		if ch.Status != StatusActive {
@@ -211,7 +219,6 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 			if !ok {
 				continue
 			}
-			channelBound[gid] = true
 			idx := modelIdx[gid]
 			if idx == nil {
 				idx = make(map[modelKey]int, len(supported))
@@ -254,77 +261,72 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 	out := make([]PlazaGroup, 0, len(order))
 	for _, gid := range order {
 		pg := byGroup[gid]
-		// 分组开启「独立展示」后，用分组自身配置确定模型清单：
-		//   * 已绑定渠道的分组：模型清单以分组价卡为准，渠道枚举只用来补价格；
-		//   * 未绑定任何渠道的分组（视频 / Image 这类 composite 分组）：
-		//     模型清单直接来自分组自己的 model_pricing。
-		// 两种情况都不再需要渠道级价卡才能显示价格。
 		g := groupEnt[gid]
+
+		// 展示口径（辉 2026-12-12 定稿）：
+		//   分组开启白名单（enabled=true）→ 白名单优先，最终只展示白名单条目；
+		//   白名单关闭 → 展示「分组可用模型」= 渠道枚举 ∪ 账号映射 ∪ 分组价卡，
+		//   不做任何裁剪。
+		//
+		// 因此这里按「先并集、后收敛」两段走：把所有来源 append 完，
+		// 最后才在白名单开启时收敛到白名单。价卡不再作为收敛依据——
+		// 价卡只是「这个分组声明了哪些模型、以及它们的售价」，不是可用模型的上界。
+
+		// 1) 分组自身配置：ModelPlazaEnabled 打开时用 model_pricing 声明模型
+		//    （composite 视频/Image 分组没有渠道，模型清单只能来自价卡）。
 		if g.ModelPlazaEnabled {
 			appendSelfDeclaredModels(ctx, pg, g)
 		}
-		// 分组开启了模型白名单时，白名单就是「这个分组对外卖哪些模型」的权威清单：
-		// 只有被勾选的模型才出现在广场上。未勾选的模型即使渠道支持、价卡里也有价，
-		// 也不展示（典型：Grok Ultra 只勾了 4 个模型，价卡外的 grok-4.3 等不显示）。
-		//
-		// 白名单未开启的分组完全不受影响，仍按价卡/渠道枚举。
+		// 2) 白名单条目补充：确保「勾了但渠道/价卡都没枚举到」的模型也进入集合。
+		//    通配条目无法展开，只补精确条目。
 		if g.ModelAllowlist.Enabled {
-			pruneToGroupAllowlist(pg, g)
 			appendAllowlistedModels(pg, g)
 		}
-		// 关键（无条件生效，不受「独立展示」开关控制）：只要分组有自己的价卡，
-		// 模型集就必须收敛到价卡本身。渠道枚举给出的是「渠道支持哪些模型」，
-		// 不是「这个分组卖哪些模型」；把两者并集会让绑定了同一渠道的所有分组
-		// 都显示该渠道的全部模型（典型：国产之光 混入 gpt-*/grok-*，
-		// 视频分组的白名单把整套 claude/gemini 都显示出来）。
+		// 3) 账号映射：分组绑定 active 账号的 credentials.model_mapping 键名。
+		//    无条件并入——不看价卡/白名单/渠道绑定是否存在，也不被 channelBound 阻断。
+		//    只影响展示：不写库、不参与计费与路由解析（Pricing 仍由 fillDisplayPricing
+		//    按原有链路给出，查不到就为空，由官方参考价兜底）。错误静默跳过：
+		//    展示层降级，不能让广场接口因此变成 5xx。
 		//
-		// 这条属于数据归属的不变量，不交给开关决定：否则管理员一旦关掉
-		// 「独立展示」，串味立刻复发。开关只影响「没有价卡时是否用白名单兜底」。
-		if countGroupCardModels(g) > 0 && !g.ModelAllowlist.Enabled {
-			fromChannels := append([]PlazaModel(nil), pg.Models...)
-			pruneToGroupCards(pg, g)
-			if len(pg.Models) == 0 && len(fromChannels) > 0 {
-				pg.Models = fromChannels
-			}
-		}
-		// Native tool endpoints route through the group's allowed chat models;
-		// the tool SKUs need not appear on those models' price cards or allowlist.
-		if g.Platform == PlatformDeepseek {
-			appendPlazaDeepSeekTools(pg)
-		}
-		// 第四层模型来源（兜底）：分组自身价卡、已启用的白名单、渠道绑定这三层
-		// 「来源配置」一个都不存在时，从该分组绑定的 active 账号的
-		// credentials.model_mapping 键名推导展示模型。
-		//
-		// 只影响展示：不写库、不参与计费与路由解析（Pricing 仍由 fillDisplayPricing
-		// 按原有链路给出，查不到就为空，由官方参考价兜底）。错误静默跳过：
-		// 展示层降级，不能让广场接口因此变成 5xx。
-		//
-		// 判据是「来源是否配置」，不是「结果是否为空」。这两者不等价：
-		// 价卡 / 白名单 / 渠道枚举都可能给出非空来源、却被原有规则过滤成空
-		// （白名单勾了但渠道没有、价卡模型被平台过滤、渠道只有别平台的模型），
-		// 此时必须保留原有的空结果让分组隐藏，否则会把名单外 / 价卡外的模型
-		// 泄漏到广场上。注意白名单只看 Enabled：生产 145 就是 Enabled=false
-		// 却残留 16 条 claude-* 条目，若按「条目非空」判断，它永远走不到兜底。
-		hasSourceConfig := countGroupCardModels(g) > 0 || g.ModelAllowlist.Enabled || channelBound[gid]
-		if len(pg.Models) == 0 && !hasSourceConfig {
-			if lister, ok := s.groupRepo.(accountMappingLister); ok {
-				if names, err := lister.ListAccountMappingModelsByGroup(ctx, gid); err == nil {
-					seen := make(map[string]struct{}, len(names))
-					for _, name := range names {
-						name = strings.TrimSpace(name)
-						if name == "" {
-							continue
-						}
-						if _, dup := seen[name]; dup {
-							continue
-						}
-						seen[name] = struct{}{}
-						pg.Models = append(pg.Models, PlazaModel{Name: name, Platform: g.Platform})
+		//    平台标记沿用既有兜底写法（普通分组取 g.Platform）。因此这里无需再做
+		//    平台过滤：模型名本身不带平台信息，归属平台就是分组平台，天然满足
+		//    「普通分组只接受与自身平台相同的模型」；渠道枚举侧的平台隔离仍在
+		//    上游 append 循环里完成。
+		if lister, ok := s.groupRepo.(accountMappingLister); ok {
+			if names, err := lister.ListAccountMappingModelsByGroup(ctx, gid); err == nil {
+				// 去重必须对齐既有 modelKey 语义 (platform, lower(name))，
+				// 且不能只看映射内部：映射里常出现价卡/渠道已经给出的同名模型，
+				// 只按映射内部去重会让它们重复出现在广场上。
+				seen := make(map[modelKey]struct{}, len(pg.Models)+len(names))
+				for i := range pg.Models {
+					seen[modelKey{platform: pg.Models[i].Platform, name: strings.ToLower(pg.Models[i].Name)}] = struct{}{}
+				}
+				for _, name := range names {
+					name = strings.TrimSpace(name)
+					if name == "" {
+						continue
 					}
+					key := modelKey{platform: g.Platform, name: strings.ToLower(name)}
+					if _, dup := seen[key]; dup {
+						continue
+					}
+					seen[key] = struct{}{}
+					pg.Models = append(pg.Models, PlazaModel{Name: name, Platform: g.Platform})
 				}
 			}
 		}
+		// 4) 白名单优先：所有来源都 append 完之后才收敛。
+		//    白名单开启时它就是「这个分组对外卖哪些模型」的权威清单，渠道/账号映射/
+		//    价卡多出来的模型在此被裁掉；白名单关闭时本函数直接返回，集合保持并集。
+		pruneToGroupAllowlist(pg, g)
+		// 5) Native tool endpoints route through the group's allowed chat models;
+		//    the tool SKUs need not appear on those models' price cards or allowlist.
+		//    必须在白名单收敛之后追加：工具 SKU（deepseek-tools-*）不是对话模型，
+		//    永远不在白名单里，放在收敛之前会被白名单裁剪掉。
+		if g.Platform == PlatformDeepseek {
+			appendPlazaDeepSeekTools(pg)
+		}
+
 		if len(pg.Models) == 0 {
 			continue
 		}
@@ -383,59 +385,20 @@ func (s *ModelPlazaService) fillPlazaToolPricing(ctx context.Context, m *PlazaMo
 	}
 }
 
-// countGroupCardModels 返回分组价卡声明的模型名总数（去重后）。
-// 大于 0 表示这个分组通过价卡显式声明了自己卖哪些模型，此时广场模型集
-// 必须收敛到这份清单，不能掺入渠道额外支持的模型。
-func countGroupCardModels(g *Group) int {
-	if g == nil || len(g.ModelPricing) == 0 {
-		return 0
-	}
-	seen := make(map[string]struct{})
-	for i := range g.ModelPricing {
-		for _, name := range g.ModelPricing[i].Models {
-			name = strings.ToLower(strings.TrimSpace(name))
-			if name != "" {
-				seen[name] = struct{}{}
-			}
-		}
-	}
-	return len(seen)
-}
-
-// pruneToGroupCards 把 pg.Models 收敛到分组价卡声明的模型集合。
-//
-// 平台维度必须一起考虑：同名模型可能挂在别的平台下（composite 分组尤其如此），
-// 因此允许的条件是「名字出现在价卡里」，同时保留原本通过平台过滤的条目——
-// 平台过滤在上游 appendSelfDeclaredModels 的 add 里已经做过，这里只按名字裁剪。
-func pruneToGroupCards(pg *PlazaGroup, g *Group) {
-	if pg == nil || g == nil {
-		return
-	}
-	allowed := make(map[string]struct{})
-	for i := range g.ModelPricing {
-		for _, name := range g.ModelPricing[i].Models {
-			name = strings.ToLower(strings.TrimSpace(name))
-			if name != "" {
-				allowed[name] = struct{}{}
-			}
-		}
-	}
-	if len(allowed) == 0 {
-		return
-	}
-	kept := pg.Models[:0]
-	for _, m := range pg.Models {
-		if _, ok := allowed[strings.ToLower(strings.TrimSpace(m.Name))]; ok {
-			kept = append(kept, m)
-		}
-	}
-	pg.Models = kept
-}
-
 // pruneToGroupAllowlist 把 pg.Models 收敛到分组白名单勾选的模型。
 //
-// 白名单条目支持通配（claude-*、gpt-*），用与服务端准入相同的匹配规则判定，
-// 保证「广场看到的 = 实际能调的」。
+// 白名单开启时它是「这个分组对外卖哪些模型」的权威清单，调用点必须在所有
+// 来源（渠道枚举 / 价卡 / 账号映射 / 白名单补充）都 append 完成之后执行，
+// 否则先裁剪会把后来补进来的条目再放行一遍，等价于没裁。
+//
+// 匹配口径刻意不使用 GroupModelAllowlist.Allows：那是请求侧的准入语义，
+// 会把模型名归一化（去掉 -thinking 后缀、models/ 前缀、OpenAI 兼容别名）后
+// 再比对，因此白名单里只有 claude-opus-5-5 时，claude-opus-5-5-thinking 也算
+// 放行。准入这样处理是对的（thinking 变体走同一个上游模型），但展示层若照抄，
+// 分组展示的模型数会超过白名单条目数，与「白名单优先」的口径不符。
+//
+// 展示层只认字面：精确条目按 (lower) 全等，通配条目只支持 * 且锚定匹配，
+// 与 groupAllowlistPatternMatches 的 * 语义一致。
 func pruneToGroupAllowlist(pg *PlazaGroup, g *Group) {
 	if pg == nil || g == nil || !g.ModelAllowlist.Enabled {
 		return
@@ -448,18 +411,38 @@ func pruneToGroupAllowlist(pg *PlazaGroup, g *Group) {
 	}
 	kept := pg.Models[:0]
 	for _, m := range pg.Models {
-		if g.ModelAllowlist.Allows(m.Name) {
+		if plazaAllowlistEntryMatches(g.ModelAllowlist.Models, m.Name) {
 			kept = append(kept, m)
 		}
 	}
 	pg.Models = kept
 }
 
+// plazaAllowlistEntryMatches 判断模型名是否被白名单条目字面命中。
+// 只做大小写归一与 * 通配展开，不做 -thinking / models/ 前缀等准入归一化。
+func plazaAllowlistEntryMatches(entries []string, name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return false
+	}
+	for _, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if groupAllowlistPatternMatches(entry, name) {
+			return true
+		}
+	}
+	return false
+}
+
 // appendAllowlistedModels 把白名单勾选、但当前模型集里还没有的模型补进来。
 //
-// 白名单是售卖清单：勾了就代表对外提供，即使渠道枚举没列出、价卡也没写价，
-// 也要出现在广场上（价格列可以为空，由官方参考价兜底展示）。这样 GLM、Kimi
-// 这类「勾了但还没配价卡」的分组不会整个消失。
+// 白名单开启时它是「这个分组对外卖哪些模型」的权威清单：勾了就代表对外提供，
+// 即使渠道枚举没列出、价卡也没写价，也要先进入集合（价格列可以为空，由官方
+// 参考价兜底展示），再由调用点的 pruneToGroupAllowlist 统一收敛。
+// 这样 GLM、Kimi 这类「勾了但还没配价卡」的分组不会整个消失。
 func appendAllowlistedModels(pg *PlazaGroup, g *Group) {
 	if pg == nil || g == nil || !g.ModelAllowlist.Enabled {
 		return
@@ -511,12 +494,10 @@ func plazaModelPlatformForKey(groupPlatform string, g *Group, name string) strin
 //
 // 口径（重要）：广场展示的是「这个分组对外提供哪些模型」，不是「这个分组
 // 允许请求哪些模型」。二者语义不同：
-//   - model_pricing 的 models 是本分组真正对外售卖的模型清单 —— 唯一依据；
-//   - model_allowlist 只是请求许可（gate），历史上被塞进大量跨分组的
-//     「全家桶」条目（例如 Image / 视频分组的白名单里混着一百多个 gpt/
-//     claude/grok 文本模型，国产之光的白名单里混着 grok-4.5/4.6/4.7），
-//     若把白名单也当作模型清单，广场就会把别的分组的模型显示到这个分组下。
-//     因此白名单不再参与广场模型枚举。
+//   - model_pricing 的 models 是本分组自己声明售卖的模型清单；
+//   - model_allowlist 是请求许可（gate），同时也作为白名单开启时广场展示的
+//     权威清单（由调用点的 pruneToGroupAllowlist 收敛），但它不能反向充当
+//     「这个分组没有的模型」的排除依据。
 //
 // 一个分组只有价卡、没有渠道时（视频 / Image 这类 composite 分组）同样
 // 由价卡给出模型清单，所以这里不再依赖渠道是否绑定。

@@ -584,13 +584,12 @@ func TestListGroups_TimePricingPassthrough(t *testing.T) {
 	require.InDelta(t, 0.28e-6, *m.Pricing.InputPrice, 1e-15)
 }
 
-// TestListPlazaGroups_GroupCardsBoundModelSet 是「分组只展示自己卖的模型」的
-// 回归测试。场景：同一个渠道同时绑定了 openai 分组和国产分组，渠道声称支持
-// 两边的模型；国产分组的价卡只声明了国产模型，国产分组历史上被塞进跨组模型的
-// 白名单。
+// TestListPlazaGroups_GroupCardsBoundModelSet 钉死本次口径：白名单关闭时，
+// 同一渠道绑定的多个分组各自展示「本分组可用模型」的并集（价卡 ∪ 渠道枚举），
+// 不再被价卡裁剪，也互不影响。
 //
-// 期望：国产分组只出现自己价卡里的模型——既不因渠道枚举而拿到 gpt-*，
-// 也不因白名单而拿到别的分组模型。这条规则不受「独立展示」开关影响。
+// 白名单开关打开的分组走白名单优先（见 allowlist 系列用例），本用例只覆盖
+// 白名单关闭的默认形态。
 func TestListPlazaGroups_GroupCardsBoundModelSet(t *testing.T) {
 	for _, switchOn := range []bool{true, false} {
 		ch := Channel{
@@ -613,10 +612,10 @@ func TestListPlazaGroups_GroupCardsBoundModelSet(t *testing.T) {
 				InputPrice:  testPtrFloat64(0.1e-6),
 				OutputPrice: testPtrFloat64(0.2e-6),
 			}},
-			// 历史污染：白名单里有别的分组的模型。
+			// 白名单关闭：历史残留条目不再是裁剪依据。
 			ModelAllowlist: GroupModelAllowlist{
-				Enabled: true,
-				Models:  []string{"glm-5.3", "kimi-k3", "gpt-6", "grok-4.7"},
+				Enabled: false,
+				Models:  []string{"glm-5.3", "kimi-k3"},
 			},
 		}
 		usGroup := Group{
@@ -644,17 +643,18 @@ func TestListPlazaGroups_GroupCardsBoundModelSet(t *testing.T) {
 			got[g.Name] = names
 		}
 
-		// 白名单开启时它就是售卖清单：勾选的四个都要出现，即使其中两个
-		// （gpt-6 / grok-4.7）不在这张价卡里、价格由官方参考价兜底。
-		require.ElementsMatch(t, []string{"glm-5.3", "kimi-k3", "gpt-6", "grok-4.7"}, got["cn"],
-			"switch=%v: 白名单勾选的模型必须全部展示", switchOn)
-		require.ElementsMatch(t, []string{"gpt-6", "grok-4.7"}, got["us"],
-			"switch=%v: 另一分组不受影响", switchOn)
+		// 价卡 ∪ 渠道枚举：两个分组都拿到渠道的四个模型，价卡声明的模型
+		// （price 更优）也在其中，集合相同。
+		require.ElementsMatch(t, []string{"gpt-6", "grok-4.7", "glm-5.3", "kimi-k3"}, got["cn"],
+			"switch=%v: 白名单关闭时展示价卡 ∪ 渠道枚举", switchOn)
+		require.ElementsMatch(t, []string{"gpt-6", "grok-4.7", "glm-5.3", "kimi-k3"}, got["us"],
+			"switch=%v: 同一渠道绑定的分组各自并集", switchOn)
 	}
 }
 
-// TestListPlazaGroups_AllowlistOnlyWhenNoCards 验证白名单只在分组没有价卡时
-// 作为兜底：未定价的分组不能凭空从广场消失，但已定价的分组不得再参考白名单。
+// TestListPlazaGroups_AllowlistOnlyWhenNoCards 验证白名单在两种价卡形态下的行为：
+// 白名单开启时它就是权威清单，价卡与渠道枚举多出来的模型都被收敛掉；
+// 没有价卡的分组也不会因为「没定价」而从广场消失。
 func TestListPlazaGroups_AllowlistOnlyWhenNoCards(t *testing.T) {
 	channels := []Channel{{
 		ID: 1, Name: "ch", Status: StatusActive, GroupIDs: []int64{10, 20},
@@ -767,6 +767,93 @@ func TestListPlazaGroups_AllowlistWildcardStillFilters(t *testing.T) {
 	require.Equal(t, []string{"claude-opus-5"}, names, "通配白名单只放行匹配的模型")
 }
 
+// 白名单字面收敛：准入语义会把 claude-opus-5-5-thinking 归一化成
+// claude-opus-5-5 而放行，展示层必须只认字面——白名单里没写 -thinking 变体，
+// 它就不能出现在广场上。生产分组 140 / 5 / 129 / 144 就是靠这条收敛，
+// 否则白名单开启分组的展示数会超过白名单条目数。
+func TestListPlazaGroupsAllowlistPrunesThinkingVariants(t *testing.T) {
+	channels := []Channel{{
+		ID: 1, Name: "claude", Status: StatusActive, GroupIDs: []int64{140},
+		ModelPricing: []ChannelModelPricing{{
+			Platform: PlatformAnthropic,
+			Models: []string{
+				"claude-opus-5-5", "claude-opus-5-5-thinking",
+				"claude-sonnet-5-5", "claude-sonnet-5-5-thinking",
+			},
+			BillingMode: BillingModeToken,
+			InputPrice:  testPtrFloat64(1e-6),
+		}},
+	}}
+	groups := []Group{{
+		ID: 140, Name: "Claude_Cursor", Platform: PlatformAnthropic, RateMultiplier: 1,
+		ModelPlazaEnabled: true,
+		ModelAllowlist:    GroupModelAllowlist{Enabled: true, Models: []string{"claude-opus-5-5", "claude-sonnet-5-5"}},
+	}}
+
+	out, err := newPlazaService(channels, groups, nil).ListGroups(context.Background())
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	names := make([]string, 0, len(out[0].Models))
+	for _, m := range out[0].Models {
+		names = append(names, m.Name)
+	}
+	require.ElementsMatch(t, []string{"claude-opus-5-5", "claude-sonnet-5-5"}, names,
+		"白名单开启时展示集合必须等于白名单条目，-thinking 变体不得被准入归一化放行")
+}
+
+// 白名单字面收敛对通配同样生效：claude-* 放行所有 claude 系（含 -thinking），
+// 因为通配条目本身就覆盖了它们。
+func TestListPlazaGroupsAllowlistWildcardKeepsThinkingVariants(t *testing.T) {
+	channels := []Channel{{
+		ID: 1, Name: "claude", Status: StatusActive, GroupIDs: []int64{140},
+		ModelPricing: []ChannelModelPricing{{
+			Platform:    PlatformAnthropic,
+			Models:      []string{"claude-opus-5-5", "claude-opus-5-5-thinking"},
+			BillingMode: BillingModeToken, InputPrice: testPtrFloat64(1e-6),
+		}},
+	}}
+	groups := []Group{{
+		ID: 140, Name: "Claude_Cursor", Platform: PlatformAnthropic, RateMultiplier: 1,
+		ModelPlazaEnabled: true,
+		ModelAllowlist:    GroupModelAllowlist{Enabled: true, Models: []string{"claude-*"}},
+	}}
+
+	out, err := newPlazaService(channels, groups, nil).ListGroups(context.Background())
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	require.Len(t, out[0].Models, 2, "通配条目覆盖的变体必须保留")
+}
+
+// DeepSeek 工具 SKU 不受白名单裁剪：deepseek-tools-* 不是对话模型，
+// 永远不在白名单里，必须在白名单收敛之后追加。生产分组 133 白名单 4 条
+// 但展示 9 条（4 个对话模型 + 5 个工具 SKU），改动前后一致。
+func TestListPlazaGroupsDeepSeekToolSKUsSurviveAllowlist(t *testing.T) {
+	groups := []Group{{
+		ID: 133, Name: "DeepSeek", Platform: PlatformDeepseek, RateMultiplier: 1,
+		ModelPlazaEnabled: true,
+		ModelAllowlist: GroupModelAllowlist{
+			Enabled: true,
+			Models:  []string{"deepseek-chat", "deepseek-reasoner"},
+		},
+	}}
+	channels := []Channel{plazaPricedChannel(1, "ds", []int64{133}, PlatformDeepseek, "deepseek-chat", "deepseek-reasoner")}
+
+	out, err := newPlazaService(channels, groups, nil).ListGroups(context.Background())
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+
+	names := make([]string, 0, len(out[0].Models))
+	for _, m := range out[0].Models {
+		names = append(names, m.Name)
+	}
+	require.Contains(t, names, "deepseek-chat")
+	require.Contains(t, names, "deepseek-reasoner")
+	for _, tool := range []string{"deepseek-tools-search", "deepseek-tools-fetch", "deepseek-tools-ocr", "deepseek-tools-asr", "deepseek-tools-tts"} {
+		require.Contains(t, names, tool, "工具 SKU 必须在白名单收敛之后保留")
+	}
+	require.Len(t, names, 7, "2 个白名单对话模型 + 5 个工具 SKU")
+}
+
 func TestPlazaCacheWrite30mFromSchedule(t *testing.T) {
 	// 整表没有 30m 价：保持缺项，不合成 0。
 	require.Nil(t, plazaCacheWrite30mFromSchedule(nil))
@@ -869,7 +956,7 @@ func TestListPlazaGroups_QwenCNYCatalogReferenceIsSeparateFromSellingPrice(t *te
 	require.Equal(t, testPtrFloat64(1.434e-6), m.OfficialPricing.OutputPrice)
 }
 
-func TestListPlazaGroups_QwenWildcardAllowlistWithoutPriceOrChannelIsOmitted(t *testing.T) {
+func TestListPlazaGroups_AllowlistWildcardWithoutPriceOrChannelIsOmitted(t *testing.T) {
 	groups := []Group{{
 		ID: 10, Name: "qwen-cny", Platform: PlatformQwen, RateMultiplier: 1, ModelPlazaEnabled: true,
 		ModelAllowlist: GroupModelAllowlist{Enabled: true, Models: []string{"qwen*"}},
