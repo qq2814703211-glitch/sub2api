@@ -227,11 +227,18 @@ func TestModelPricingSyncQwenCNYV2ManualAndDeletedProjection(t *testing.T) {
 	require.Equal(t, "manual", syncService.active.Models["qwen-flash"].Mode)
 
 	cfg = publishConfig(t, syncService)
+	// The Sync above legitimately advanced the revision: the V2 collection
+	// attached a no-quote diagnostic to models["qwen-flash"].issue, which is
+	// part of the published revision on purpose (operators must see it).
+	// Anchor this assertion to the revision the blocked save actually starts
+	// from, otherwise it compares against a revision that predates that Sync.
+	beforeWithdraw := cfg.Revision
 	delete(cfg.ManualOverrides, "qwen-flash")
 	_, err = syncService.SavePublishedSettings(ctx, cfg)
 	require.ErrorIs(t, err, ErrPriceSyncConflict, "withdrawal without an exact safe CNY quote must be blocked")
 	require.Contains(t, err.Error(), "qwen-flash")
-	require.Equal(t, manual.Revision, publishConfig(t, syncService).Revision)
+	require.Equal(t, beforeWithdraw, publishConfig(t, syncService).Revision,
+		"a blocked withdrawal must not advance the price revision")
 	require.JSONEq(t, string(manualEntry), string(syncService.active.Entries["qwen-flash"]))
 
 	deleted, err := syncService.SavePublishedSettingsWithDeletions(ctx, cfg, []string{" qwen-flash "})
