@@ -1130,7 +1130,9 @@ func (r *groupRepository) GetAccountIDsByGroupIDs(ctx context.Context, groupIDs 
 // ListAccountMappingModelsByGroup 枚举分组绑定账号在 credentials.model_mapping
 // 里声明的上游模型名（键名，去重升序）。
 //
-// 仅用于模型广场的展示兜底：明文只读投影，不解密、不写库、不参与路由。
+// 仅用于模型广场的展示：明文只读投影，不解密、不写库、不参与路由。
+// 它是广场「分组可用模型」的常规来源之一（与渠道枚举、分组价卡并列），
+// 不再只是价卡/渠道都为空时的兜底。
 // accounts.credentials 是明文 JSONB（ent/schema/account.go 的 field.JSON +
 // SchemaType jsonb，写入路径 normalizeJSONMap 不做加解密），因此直接用
 // jsonb_object_keys 取键名。model_mapping 缺失或不是 object 的账号被过滤掉，

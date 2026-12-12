@@ -138,7 +138,9 @@ func NewModelPlazaService(
 //
 // 模型枚举口径（辉 2026-12-12 定稿）：「分组可用模型」。
 //   - 白名单关闭：展示 渠道枚举 ∪ 账号映射 ∪ 分组价卡 的并集，不做任何裁剪；
-//   - 白名单开启：白名单优先，最终只保留白名单条目（裁剪在所有来源 append 之后）。
+//   - 白名单开启：白名单优先，对话模型最终收敛到白名单条目（裁剪在所有来源
+//     append 之后）；deepseek 分组的工具 SKU（deepseek-tools-*）是既有例外，
+//     在白名单收敛之后追加，不计入白名单条目。
 //
 // 平台隔离与去重沿用既有规则：普通分组只接受与自身平台相同的模型，composite
 // 分组展开具体可请求平台；去重按 (platform, lower(name))，同名「先见者胜」，
@@ -288,10 +290,12 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 		//    按原有链路给出，查不到就为空，由官方参考价兜底）。错误静默跳过：
 		//    展示层降级，不能让广场接口因此变成 5xx。
 		//
-		//    平台标记沿用既有兜底写法（普通分组取 g.Platform）。因此这里无需再做
-		//    平台过滤：模型名本身不带平台信息，归属平台就是分组平台，天然满足
-		//    「普通分组只接受与自身平台相同的模型」；渠道枚举侧的平台隔离仍在
-		//    上游 append 循环里完成。
+		//    平台过滤：普通分组只展示与自身平台相同的模型。模型名本身不带平台字段，
+		//    所以先用 DetectModelPlatform 识别名字归属的平台；识别成功且与分组平台
+		//    不一致时跳过（否则 openai 分组会把账号映射里的 claude-* 以 openai 标签
+		//    展示）。未识别的名字（如 qwen3.8-*、extra-openai 这类私有别名）保留，
+		//    按分组平台展示——它们在映射里出现说明本分组确实能调。composite 分组
+		//    不按名字过滤，沿用 composite 平台标记（目标平台由 composite 路由决定）。
 		if lister, ok := s.groupRepo.(accountMappingLister); ok {
 			if names, err := lister.ListAccountMappingModelsByGroup(ctx, gid); err == nil {
 				// 去重必须对齐既有 modelKey 语义 (platform, lower(name))，
@@ -305,6 +309,11 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 					name = strings.TrimSpace(name)
 					if name == "" {
 						continue
+					}
+					if g.Platform != PlatformComposite {
+						if detected, ok := DetectModelPlatform(name); ok && detected != g.Platform {
+							continue
+						}
 					}
 					key := modelKey{platform: g.Platform, name: strings.ToLower(name)}
 					if _, dup := seen[key]; dup {
@@ -557,7 +566,9 @@ func appendSelfDeclaredModels(ctx context.Context, pg *PlazaGroup, g *Group) {
 		return cardPlatform
 	}
 
-	// 1) 分组价卡：本分组对外提供的模型清单（唯一权威来源）。
+	// 1) 分组价卡：本分组声明售卖的模型与售价。它是展示来源之一，不是可用模型
+	//    的上界——渠道枚举与账号映射给出的模型同样展示（白名单开启时才由调用点
+	//    的 pruneToGroupAllowlist 统一收敛）。
 	hasCards := false
 	for i := range g.ModelPricing {
 		card := &g.ModelPricing[i]
@@ -567,12 +578,14 @@ func appendSelfDeclaredModels(ctx context.Context, pg *PlazaGroup, g *Group) {
 		}
 	}
 
-	// 2) 白名单：仅在该分组还没有任何价卡时作为退化的模型声明。
-	//    有价卡的分组一律不信白名单——它是请求许可，不是售卖清单。
+	// 2) 白名单条目：白名单是请求侧准入清单，开启时同时充当广场展示的权威清单
+	//    （由调用点在所有来源 append 完成后 pruneToGroupAllowlist 收敛）；这里
+	//    不再用它做「有没有价卡」的判断，只是把精确条目补进集合，与调用点的
+	//    appendAllowlistedModels 一致（通配条目无法展开，交给渠道枚举与价卡）。
 	if !hasCards && g.ModelAllowlist.Enabled {
 		for _, name := range g.ModelAllowlist.Models {
 			if strings.Contains(name, "*") {
-				continue // 通配条目无法展开成具体模型名，交给价卡覆盖
+				continue // 通配条目无法展开成具体模型名，交给渠道枚举/价卡覆盖
 			}
 			add(platformFor(""), name)
 		}

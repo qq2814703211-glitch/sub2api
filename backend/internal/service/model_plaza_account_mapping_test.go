@@ -85,7 +85,56 @@ func TestListPlazaGroupsAccountMappingDedupesAndTrims(t *testing.T) {
 	require.Equal(t, []string{"qwen3.8-flash", "qwen4-max"}, names)
 }
 
-// 阴性对照：账号侧没有任何 model_mapping，且价卡/白名单/渠道全空 →
+// 平台过滤（卡面测试要求 4）：普通分组只展示与自身平台相同的模型。
+// openai 分组：映射里的 claude-*（DetectModelPlatform 识别为 anthropic）必须跳过；
+// 未识别的私有别名（qwen3.8-* / extra-openai）保留并挂分组平台。
+func TestListPlazaGroupsAccountMappingSkipsDetectedForeignPlatform(t *testing.T) {
+	repo := &accountMappingGroupRepo{
+		stubGroupRepoForAvailable: stubGroupRepoForAvailable{activeGroups: []Group{{
+			ID: 7, Name: "GPT", Platform: PlatformOpenAI, RateMultiplier: 1,
+			ModelPlazaEnabled: true,
+		}}},
+		mappingModels: []string{
+			"gpt-6",
+			"claude-opus-5-5", // 识别为 anthropic → 必须跳过
+			"claude-sonnet-4-5",
+			"gemini-3-pro",  // 识别为 gemini → 必须跳过
+			"qwen3.8-flash", // 未识别 → 保留
+			"extra-openai",  // 未识别 → 保留
+		},
+	}
+	out, err := newAccountMappingPlazaService(repo).ListGroups(context.Background())
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+
+	require.Equal(t, []string{"7/extra-openai@openai", "7/gpt-6@openai", "7/qwen3.8-flash@openai"},
+		plazaModelSet(out), "异平台（已识别）模型不得以 openai 标签展示；未识别名保留")
+	require.Len(t, out[0].Models, 3)
+	for _, m := range out[0].Models {
+		require.Equal(t, PlatformOpenAI, m.Platform)
+	}
+}
+
+// 平台过滤：composite 分组不按名字过滤，全部保留 composite 平台标记
+// （目标平台由 composite 路由决定，展示侧不改 platform chip）。
+func TestListPlazaGroupsAccountMappingCompositeKeepsAllPlatforms(t *testing.T) {
+	repo := &accountMappingGroupRepo{
+		stubGroupRepoForAvailable: stubGroupRepoForAvailable{activeGroups: []Group{{
+			ID: 30, Name: "视频分组", Platform: PlatformComposite, RateMultiplier: 1,
+			ModelPlazaEnabled: true,
+		}}},
+		mappingModels: []string{"gpt-6", "claude-opus-5-5", "gemini-3-pro", "qwen3.8-flash"},
+	}
+	out, err := newAccountMappingPlazaService(repo).ListGroups(context.Background())
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	require.Len(t, out[0].Models, 4, "composite 分组不过滤映射模型")
+	for _, m := range out[0].Models {
+		require.Equal(t, PlatformComposite, m.Platform, "composite 分组的 mapping 模型沿用 composite 标记")
+	}
+}
+
+// 阴性对照：账号映射为空，且价卡/白名单/渠道全空 →
 // 没有任何可用模型来源，分组必须隐藏（不能凭空造模型）。
 func TestListPlazaGroupsAccountMappingEmptyKeepsGroupHidden(t *testing.T) {
 	repo := &accountMappingGroupRepo{
