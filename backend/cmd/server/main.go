@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -187,14 +188,22 @@ func runMainServer() {
 		}
 	}
 
-	// 启动服务器
+	listener, err := net.Listen("tcp", app.Server.Addr)
+	if err != nil {
+		log.Fatalf("Failed to start server: %v", err)
+	}
+	app.ChannelMonitorV3Prober.BindGateway(listener.Addr().(*net.TCPAddr))
+	if backgroundJobsEnabled() {
+		app.ChannelMonitorV3Runner.Start()
+		defer app.ChannelMonitorV3Runner.Stop()
+	}
 	go func() {
-		if err := app.Server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("Failed to start server: %v", err)
+		if err := app.Server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("Failed to serve gateway: %v", err)
 		}
 	}()
 
-	log.Printf("Server started on %s", app.Server.Addr)
+	log.Printf("Server started on %s", listener.Addr())
 
 	// 等待中断信号
 	quit := make(chan os.Signal, 1)
@@ -202,6 +211,7 @@ func runMainServer() {
 	<-quit
 
 	log.Println("Shutting down server...")
+	app.ChannelMonitorV3Runner.Stop()
 	if app.Concurrency != nil {
 		app.Concurrency.StopAPIKeyQueue()
 	}

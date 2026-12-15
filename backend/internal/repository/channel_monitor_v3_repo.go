@@ -174,11 +174,13 @@ func (r *channelMonitorV3Repository) InsertProbeSamples(ctx context.Context, sam
 		return nil
 	}
 	groupIDs := make([]int64, 0, len(samples))
+	models := make([]string, 0, len(samples))
 	statuses := make([]string, 0, len(samples))
 	ttfts := make([]sql.NullInt64, 0, len(samples))
 	checkedAt := make([]time.Time, 0, len(samples))
 	for _, sample := range samples {
 		groupIDs = append(groupIDs, sample.GroupID)
+		models = append(models, sample.Model)
 		status := service.MonitorStatusFailed
 		if sample.Success {
 			status = service.MonitorStatusOperational
@@ -196,10 +198,10 @@ func (r *channelMonitorV3Repository) InsertProbeSamples(ctx context.Context, sam
 		checkedAt = append(checkedAt, at)
 	}
 	const q = `
-		INSERT INTO channel_monitor_v3_probe_samples (group_id, status, ttft_ms, checked_at)
-		SELECT * FROM unnest($1::bigint[], $2::varchar[], $3::bigint[], $4::timestamptz[])
+		INSERT INTO channel_monitor_v3_probe_samples (group_id, model, status, ttft_ms, checked_at)
+		SELECT * FROM unnest($1::bigint[], $2::text[], $3::varchar[], $4::bigint[], $5::timestamptz[])
 	`
-	if _, err := r.db.ExecContext(ctx, q, pq.Array(groupIDs), pq.Array(statuses), pq.Array(ttfts), pq.Array(checkedAt)); err != nil {
+	if _, err := r.db.ExecContext(ctx, q, pq.Array(groupIDs), pq.Array(models), pq.Array(statuses), pq.Array(ttfts), pq.Array(checkedAt)); err != nil {
 		return fmt.Errorf("insert channel monitor v3 probe samples: %w", err)
 	}
 	return nil
@@ -214,7 +216,7 @@ func (r *channelMonitorV3Repository) ListProbeSamples(
 		return out, nil
 	}
 	const q = `
-		SELECT group_id, status, ttft_ms, checked_at
+		SELECT group_id, model, status, ttft_ms, checked_at
 		FROM channel_monitor_v3_probe_samples
 		WHERE checked_at >= $1 AND checked_at < $2
 		ORDER BY checked_at ASC
@@ -228,7 +230,7 @@ func (r *channelMonitorV3Repository) ListProbeSamples(
 		var sample service.ChannelMonitorV3ProbeSample
 		var status string
 		var ttft sql.NullInt64
-		if err := rows.Scan(&sample.GroupID, &status, &ttft, &sample.CheckedAt); err != nil {
+		if err := rows.Scan(&sample.GroupID, &sample.Model, &status, &ttft, &sample.CheckedAt); err != nil {
 			return nil, fmt.Errorf("scan channel monitor v3 probe sample: %w", err)
 		}
 		sample.Success = status == service.MonitorStatusOperational || status == service.MonitorStatusDegraded
@@ -384,13 +386,11 @@ func (r *channelMonitorV3Repository) GroupCacheRates(
 	return out, rows.Err()
 }
 
-// GroupHasOrganicTrafficSince 报告分组自 since 起是否有真实用户流量。
-//
-// 有真实流量的分组不需要探针填桶（矩阵里已有真实样本），探针跳过可以省上游配额。
-func (r *channelMonitorV3Repository) GroupHasOrganicTrafficSince(
+// GroupHasOrganicTraffic reads only the current fixed bucket.
+func (r *channelMonitorV3Repository) GroupHasOrganicTraffic(
 	ctx context.Context,
 	groupID int64,
-	since time.Time,
+	start, end time.Time,
 ) (bool, error) {
 	if groupID <= 0 {
 		return false, nil
@@ -399,14 +399,22 @@ func (r *channelMonitorV3Repository) GroupHasOrganicTrafficSince(
 		SELECT EXISTS (
 			SELECT 1 FROM usage_logs ul
 			WHERE ul.group_id = $1
-			  AND ul.created_at >= $2
+			  AND ul.created_at >= $2 AND ul.created_at < $3
 			  AND ` + usageLogProbeExcludeUL + `
 			LIMIT 1
 		)
 	`
 	var exists bool
-	if err := r.db.QueryRowContext(ctx, q, groupID, since).Scan(&exists); err != nil {
+	if err := r.db.QueryRowContext(ctx, q, groupID, start, end).Scan(&exists); err != nil {
 		return false, fmt.Errorf("query channel monitor v3 organic traffic for group %d: %w", groupID, err)
 	}
 	return exists, nil
+}
+
+func (r *channelMonitorV3Repository) GroupHasProbeSample(ctx context.Context, groupID int64, start, end time.Time) (bool, error) {
+	var exists bool
+	err := r.db.QueryRowContext(ctx, `SELECT EXISTS (
+  SELECT 1 FROM channel_monitor_v3_probe_samples WHERE group_id = $1 AND checked_at >= $2 AND checked_at < $3
+ )`, groupID, start, end).Scan(&exists)
+	return exists, err
 }

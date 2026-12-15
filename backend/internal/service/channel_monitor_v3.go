@@ -211,35 +211,13 @@ func (c ChannelMonitorV3Config) ProbeGroups() []ChannelMonitorV3Group {
 	return out
 }
 
-// ProbeModels 返回探针要打的模型列表：primary 在前，extra 去重追加。
-func (p ChannelMonitorV3Probe) ProbeModels() []string {
-	models := make([]string, 0, 1+len(p.ExtraModels))
-	seen := make(map[string]struct{}, 1+len(p.ExtraModels))
-	primary := strings.TrimSpace(p.PrimaryModel)
-	if primary != "" {
-		models = append(models, primary)
-		seen[primary] = struct{}{}
-	}
-	for _, raw := range p.ExtraModels {
-		model := strings.TrimSpace(raw)
-		if model == "" {
-			continue
-		}
-		if _, ok := seen[model]; ok {
-			continue
-		}
-		seen[model] = struct{}{}
-		models = append(models, model)
-	}
-	return models
-}
-
 // ChannelMonitorV3ProbeSample 是一次 V3 探针结果（写入 channel_monitor_v3_probe_samples）。
 //
 // 只保留矩阵兜底需要的字段：分组、成功与否、首字延迟、时间。缓存率不在这里 ——
 // 探针请求本身几乎不用缓存（ADR 0009），缓存率由分组历史真实流量均值填充。
 type ChannelMonitorV3ProbeSample struct {
 	GroupID   int64
+	Model     string
 	Success   bool
 	TTFTMs    *int
 	CheckedAt time.Time
@@ -278,9 +256,8 @@ type ChannelMonitorV3Repository interface {
 	// 实现必须据此在「日汇总快路径」与「usage_logs 直扫」之间选路。
 	GroupCacheRates(ctx context.Context, groupIDs []int64, windowMinutes int) (map[int64]float64, error)
 
-	// GroupHasOrganicTrafficSince 报告分组自 since 起是否有真实用户流量（探针不计）。
-	// 有真实流量的分组不需要探针填桶，探针省下上游配额。
-	GroupHasOrganicTrafficSince(ctx context.Context, groupID int64, since time.Time) (bool, error)
+	GroupHasOrganicTraffic(ctx context.Context, groupID int64, start, end time.Time) (bool, error)
+	GroupHasProbeSample(ctx context.Context, groupID int64, start, end time.Time) (bool, error)
 }
 
 // ChannelMonitorV3MonitorableGroup 是设置页候选分组（含是否已在 V3 名单里的原始信息不上这里）。

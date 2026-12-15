@@ -1258,16 +1258,8 @@ func ProvideChannelMonitorV3Service(repo ChannelMonitorV3Repository) *ChannelMon
 	return NewChannelMonitorV3Service(repo)
 }
 
-// ProvideChannelMonitorV3ProbeRunner 创建并启动 V3 探针执行器。
-//
-// 只受 channel_monitor_v3_config.enabled 控制：不读 channel_monitor_enabled /
-// channel_monitor_mode，也不查 channel_monitors 表（ADR 0008）。
-func ProvideChannelMonitorV3ProbeRunner(svc *ChannelMonitorV3Service, prober ChannelMonitorV3Prober) *ChannelMonitorV3ProbeRunner {
-	runner := NewChannelMonitorV3ProbeRunner(svc, prober)
-	if BackgroundJobsEnabled() {
-		runner.Start()
-	}
-	return runner
+func ProvideChannelMonitorV3ProbeRunner(svc *ChannelMonitorV3Service, prober *ChannelMonitorV3GatewayProber, locks LeaderLockCache) *ChannelMonitorV3ProbeRunner {
+	return NewChannelMonitorV3ProbeRunner(svc, prober, locks)
 }
 
 // ProvideClaudeResetCreditService wires the Claude reset query and, with the

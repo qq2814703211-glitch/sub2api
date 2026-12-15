@@ -127,28 +127,26 @@ func ensureChannelMonitorV3GroupKey(ctx context.Context, tx *sql.Tx, userID, gro
 }
 
 func ensureChannelMonitorV3ProbeUser(ctx context.Context, tx *sql.Tx) (int64, error) {
-	var userID, activeID sql.NullInt64
-	err := tx.QueryRowContext(ctx, `SELECT i.user_id, u.id
+	var activeID sql.NullInt64
+	err := tx.QueryRowContext(ctx, `SELECT u.id
 		FROM channel_monitor_v3_probe_identity i
 		LEFT JOIN users u ON u.id = i.user_id AND u.deleted_at IS NULL AND u.status = 'active'
 		  AND u.role = 'admin' AND u.password_hash = '!' AND u.signup_source = 'channel_monitor_v3'
-		WHERE i.id = 1 FOR UPDATE OF i`).Scan(&userID, &activeID)
+		WHERE i.id = 1 FOR UPDATE OF i`).Scan(&activeID)
 	if err != nil {
 		return 0, fmt.Errorf("read channel monitor v3 identity: %w", err)
 	}
 	if activeID.Valid {
 		return activeID.Int64, nil
 	}
-	if userID.Valid {
-		if _, err := tx.ExecContext(ctx, `UPDATE users SET status = 'disabled', updated_at = NOW()
-			WHERE id = $1 AND signup_source = 'channel_monitor_v3' AND status = 'active'`, userID.Int64); err != nil {
-			return 0, fmt.Errorf("disable previous monitor identity: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE api_keys k SET status = 'disabled', updated_at = NOW()
-			FROM users u WHERE k.user_id = u.id AND u.id = $1 AND u.signup_source = 'channel_monitor_v3'
-			AND k.deleted_at IS NULL AND k.status <> 'disabled'`, userID.Int64); err != nil {
-			return 0, fmt.Errorf("revoke previous monitor identity keys: %w", err)
-		}
+	if _, err := tx.ExecContext(ctx, `UPDATE users SET status = 'disabled', updated_at = NOW()
+		WHERE signup_source = 'channel_monitor_v3' AND status = 'active'`); err != nil {
+		return 0, fmt.Errorf("disable previous monitor identity: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE api_keys k SET status = 'disabled', updated_at = NOW()
+		FROM users u WHERE k.user_id = u.id AND u.signup_source = 'channel_monitor_v3'
+		AND k.deleted_at IS NULL AND k.status <> 'disabled'`); err != nil {
+		return 0, fmt.Errorf("revoke previous monitor identity keys: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM channel_monitor_v3_probe_keys`); err != nil {
 		return 0, fmt.Errorf("detach invalid monitor identity: %w", err)

@@ -73,7 +73,11 @@ func (r *v3HandlerRepoStub) GroupCacheRates(context.Context, []int64, int) (map[
 	return map[int64]float64{}, nil
 }
 
-func (r *v3HandlerRepoStub) GroupHasOrganicTrafficSince(context.Context, int64, time.Time) (bool, error) {
+func (r *v3HandlerRepoStub) GroupHasProbeSample(context.Context, int64, time.Time, time.Time) (bool, error) {
+	return false, nil
+}
+
+func (r *v3HandlerRepoStub) GroupHasOrganicTraffic(context.Context, int64, time.Time, time.Time) (bool, error) {
 	return false, nil
 }
 

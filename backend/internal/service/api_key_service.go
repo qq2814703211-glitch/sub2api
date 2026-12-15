@@ -777,7 +777,14 @@ func (s *APIKeyService) GetByKey(ctx context.Context, key string) (*APIKey, erro
 	if err != nil || apiKey == nil || !apiKey.User.IsChannelMonitorV3SystemAccount() {
 		return apiKey, err
 	}
-	return s.GetByKeyUncached(ctx, key)
+	verified, err := s.GetByKeyUncached(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	if !verified.IsChannelMonitorV3Probe() {
+		return nil, ErrAPIKeyNotFound
+	}
+	return verified, nil
 }
 
 func (s *APIKeyService) getByKeyCached(ctx context.Context, key string) (*APIKey, error) {

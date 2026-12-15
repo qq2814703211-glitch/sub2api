@@ -60,7 +60,11 @@ func (r *channelMonitorV3RouteRepoStub) GroupCacheRates(context.Context, []int64
 	return map[int64]float64{}, nil
 }
 
-func (r *channelMonitorV3RouteRepoStub) GroupHasOrganicTrafficSince(context.Context, int64, time.Time) (bool, error) {
+func (r *channelMonitorV3RouteRepoStub) GroupHasProbeSample(context.Context, int64, time.Time, time.Time) (bool, error) {
+	return false, nil
+}
+
+func (r *channelMonitorV3RouteRepoStub) GroupHasOrganicTraffic(context.Context, int64, time.Time, time.Time) (bool, error) {
 	return false, nil
 }
 

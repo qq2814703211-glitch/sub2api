@@ -110,20 +110,23 @@ func TestChannelMonitorV2QwenMigrationPreservesCustomPlatforms(t *testing.T) {
 	}
 }
 func TestChannelMonitorV3QwenProbePersistencePostgres(t *testing.T) {
-	db, _ := newIsolatedIntegrationDB(t)
+	db, client := newIsolatedIntegrationDB(t)
 	repo := NewChannelMonitorV3Repository(db)
-	svc := service.NewChannelMonitorV3Service(repo, &AESEncryptor{key: make([]byte, 32)})
+	svc := service.NewChannelMonitorV3Service(repo)
 	ctx := t.Context()
 	cfg, err := svc.GetConfig(ctx)
 	require.NoError(t, err)
-	cfg.Groups = []service.ChannelMonitorV3Group{{GroupID: 41, Enabled: true, ProbeEnabled: true, Probe: service.ChannelMonitorV3Probe{Provider: "qwen", Endpoint: "https://coding.dashscope.aliyuncs.com/v1", PrimaryModel: "qwen-plus", IntervalSeconds: 120}}}
-	_, err = svc.UpdateConfig(ctx, *cfg, map[int64]string{41: "fixture"}, cfg.Version, 1)
+	group := mustCreateGroup(t, client, &service.Group{Name: "v3-qwen", Platform: service.PlatformQwen, RateMultiplier: 1})
+	cfg.Enabled = true
+	cfg.Groups = []service.ChannelMonitorV3Group{{GroupID: group.ID, Enabled: true, ProbeEnabled: true, Probe: service.ChannelMonitorV3Probe{Provider: "qwen", Endpoint: "https://coding.dashscope.aliyuncs.com/v1", PrimaryModel: "qwen-plus", IntervalSeconds: 120}}}
+	_, err = svc.UpdateConfig(ctx, *cfg, cfg.Version, 1)
 	require.NoError(t, err)
 	got, err := svc.GetConfig(ctx)
 	require.NoError(t, err)
 	require.Len(t, got.Groups, 1)
 	g := got.Groups[0]
-	require.Equal(t, "qwen", g.Probe.Provider)
+	require.Empty(t, g.Probe.Provider)
+	require.Equal(t, service.PlatformQwen, g.Platform)
 	require.Equal(t, "qwen-plus", g.Probe.PrimaryModel)
 	require.True(t, g.APIKeySet)
 	require.Empty(t, g.Probe.APIKeyEncrypted)
