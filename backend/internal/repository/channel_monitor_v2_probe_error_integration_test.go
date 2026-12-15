@@ -35,13 +35,13 @@ func TestChannelMonitorV2ErrorAggregationExcludesProbeFailures(t *testing.T) {
 			RETURNING id`, at, group.Platform, group.ID, user.ID, account.ID, requestID, agent, status).Scan(&id))
 		require.Positive(t, id)
 	}
-	insertSuccess := func(at time.Time, id, agent string) {
+	insertSuccess := func(at time.Time, id, agent string, cacheRead int) {
 		t.Helper()
 		_, err := db.ExecContext(ctx, `
 			INSERT INTO usage_logs (user_id, api_key_id, account_id, group_id, model, request_id, created_at,
 				user_agent, actual_cost, input_tokens, cache_read_tokens, first_token_ms, duration_ms)
-			VALUES ($1, $2, $3, $4, 'probe-error-model', $5, $6, $7, 1, 70, 30, 90, 450)`,
-			user.ID, key.ID, account.ID, group.ID, id, at, agent)
+			VALUES ($1, $2, $3, $4, 'probe-error-model', $5, $6, $7, 1, 100 - $8, $8, 90, 450)`,
+			user.ID, key.ID, account.ID, group.ID, id, at, agent, cacheRead)
 		require.NoError(t, err)
 	}
 	readBucket := func(start time.Time) service.ChannelMonitorV2TrendPoint {
@@ -70,7 +70,7 @@ func TestChannelMonitorV2ErrorAggregationExcludesProbeFailures(t *testing.T) {
 	insertError(start.Add(time.Minute), "probe-only", service.ProbeUserAgent, 502)
 	insertError(start.Add(time.Minute), "", service.ProbeUserAgent, 502)
 	insertError(start.Add(time.Minute), nil, service.ProbeUserAgent, 502)
-	insertSuccess(start.Add(time.Minute), "probe-usage", service.ProbeUserAgent)
+	insertSuccess(start.Add(time.Minute), "probe-usage", service.ProbeUserAgent, 100)
 	require.NoError(t, v3.InsertProbeSamples(ctx, []service.ChannelMonitorV3ProbeSample{
 		{GroupID: group.ID, CheckedAt: start.Add(time.Minute)},
 		{GroupID: group.ID, CheckedAt: mixed.Add(time.Minute)},
@@ -93,7 +93,7 @@ func TestChannelMonitorV2ErrorAggregationExcludesProbeFailures(t *testing.T) {
 	insertError(mixed.Add(2*time.Minute), "shared", service.ProbeUserAgent, 502)
 	insertError(mixed.Add(2*time.Minute), "", service.ProbeUserAgent, 502)
 	insertError(mixed.Add(2*time.Minute), "", "", 502)
-	insertSuccess(mixed.Add(3*time.Minute), "organic-usage", "client")
+	insertSuccess(mixed.Add(3*time.Minute), "organic-usage", "client", 30)
 	live := readBucket(mixed)
 	require.Equal(t, service.ChannelMonitorBucketSourceReal, live.Source)
 	require.EqualValues(t, 3, live.Metrics.RequestCount)
@@ -107,6 +107,12 @@ func TestChannelMonitorV2ErrorAggregationExcludesProbeFailures(t *testing.T) {
 	aggregated := readBucket(mixed)
 	require.Equal(t, live.Metrics, aggregated.Metrics)
 	require.Equal(t, live.Health, aggregated.Health)
+	probeWithAverage := readBucket(start)
+	require.Equal(t, service.ChannelMonitorBucketSourceProbe, probeWithAverage.Source)
+	require.EqualValues(t, 1, probeWithAverage.Metrics.ErrorRequests)
+	require.NotNil(t, probeWithAverage.Metrics.CacheRateKnown)
+	require.True(t, *probeWithAverage.Metrics.CacheRateKnown)
+	require.InDelta(t, 0.3, probeWithAverage.Metrics.CacheRate, 1e-9)
 	var rateLimited, upstream5xx int64
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT
 		COALESCE(SUM(error_requests) FILTER (WHERE error_category = 'rate_or_capacity'), 0),
@@ -123,5 +129,5 @@ func TestChannelMonitorV2ErrorAggregationExcludesProbeFailures(t *testing.T) {
 	for _, sample := range probes {
 		require.False(t, sample.Success)
 	}
-	t.Logf("probe-only aggregate errors=%v probe count=1; mixed aggregate errors=%v organic requests=%d; stored probe samples=%d ops audit rows=%d", probeCounts, mixedCounts, aggregated.Metrics.RequestCount, len(probes), auditRows)
+	t.Logf("probe-only aggregate errors=%v probe count=1; mixed aggregate errors=%v organic requests=%d; stored probe samples=%d ops audit rows=%d probe cache average=%.2f", probeCounts, mixedCounts, aggregated.Metrics.RequestCount, len(probes), auditRows, probeWithAverage.Metrics.CacheRate)
 }

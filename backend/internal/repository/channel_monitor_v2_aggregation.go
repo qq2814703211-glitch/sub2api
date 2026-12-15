@@ -263,6 +263,8 @@ ELSE 2147483647 END`
 const channelMonitorV2RawErrorPlatformSQL = `lower(COALESCE(NULLIF(TRIM(current_error.platform), ''), 'unknown'))`
 
 const channelMonitorV2ErrorProbeExcludeSQL = `COALESCE(current_error.user_agent, '') <> '` + service.ProbeUserAgent + `'`
+const channelMonitorV2ErrorRequestKeySQL = `COALESCE(NULLIF(current_error.request_id, ''), 'error:' || current_error.id::text)`
+const channelMonitorV2ErrorModelSQL = `COALESCE(NULLIF(TRIM(current_error.requested_model), ''), NULLIF(TRIM(current_error.model), ''), 'unknown')`
 
 // In a composite group, use the concrete account platform to match the usage
 // facts. Fall back to the recorded provider when the account is unavailable.
@@ -279,6 +281,17 @@ const channelMonitorV2ErrorPlatformJoinsSQL = `
 // Match supported DashScope spellings and normalize underscore aliases
 // to the existing classification keys.
 const channelMonitorV2DashScopeCodeSQL = `replace(substring(lower(concat_ws(' ', current_error.upstream_error_detail, current_error.error_body, current_error.upstream_error_message, current_error.error_message)) from '"code"[[:space:]]*:[[:space:]]*"(datainspectionfailed|data_inspection_failed|arrearage|throttling|invalidapikey|invalid_api_key|modelnotfound|model_not_found)"'), '_', '')`
+
+// The V3 live query uses the same classification and upstream-effort inputs as
+// the minute aggregation, so a bucket keeps the same rates across handoff.
+const channelMonitorV2ErrorClassificationFieldsSQL = `
+    current_error.error_type, current_error.error_owner, COALESCE(current_error.status_code, 0) AS status_code,
+    COALESCE(current_error.upstream_status_code, 0) AS upstream_status_code,
+    CASE WHEN error_scope.platform = 'qwen' THEN ` + channelMonitorV2DashScopeCodeSQL + ` END AS vendor_code,
+    lower(CONCAT_WS(' ', current_error.error_type, current_error.error_source, current_error.error_message, current_error.upstream_error_message, current_error.upstream_error_detail, current_error.error_body)) AS text,
+    (CASE WHEN jsonb_typeof(current_error.upstream_errors) = 'array' THEN jsonb_array_length(current_error.upstream_errors) > 0 ELSE FALSE END
+      OR current_error.error_owner = 'provider' OR current_error.upstream_status_code IS NOT NULL) AS upstream_affected,
+    CASE WHEN jsonb_typeof(current_error.upstream_errors) = 'array' THEN jsonb_array_length(current_error.upstream_errors) ELSE 0 END AS upstream_attempts`
 
 // Error dedup lookback: request_id branch is bounded by chunk start minus 90
 // minutes so candidate_ids never forces a full-history scan of ops_error_logs.
@@ -306,18 +319,12 @@ WITH candidate_ids AS MATERIALIZED (
   WHERE created_at >= $1 AND created_at < $2 AND NULLIF(request_id, '') IS NOT NULL
     AND ` + channelMonitorV2ErrorProbeExcludeSQL + `
 ), dedup AS (
-  SELECT DISTINCT ON (COALESCE(NULLIF(current_error.request_id, ''), 'error:' || current_error.id::text))
+  SELECT DISTINCT ON (` + channelMonitorV2ErrorRequestKeySQL + `)
     date_trunc('minute', current_error.created_at) AS bucket_start,
     error_scope.platform,
     COALESCE(current_error.group_id, 0) AS group_id,
-    COALESCE(NULLIF(TRIM(current_error.requested_model), ''), NULLIF(TRIM(current_error.model), ''), 'unknown') AS model,
-    current_error.user_id, current_error.error_type, current_error.error_owner, COALESCE(current_error.status_code, 0) AS status_code,
-    COALESCE(current_error.upstream_status_code, 0) AS upstream_status_code,
-    CASE WHEN error_scope.platform = 'qwen' THEN ` + channelMonitorV2DashScopeCodeSQL + ` END AS vendor_code,
-    lower(CONCAT_WS(' ', current_error.error_type, current_error.error_source, current_error.error_message, current_error.upstream_error_message, current_error.upstream_error_detail, current_error.error_body)) AS text,
-    (CASE WHEN jsonb_typeof(current_error.upstream_errors) = 'array' THEN jsonb_array_length(current_error.upstream_errors) > 0 ELSE FALSE END
-      OR current_error.error_owner = 'provider' OR current_error.upstream_status_code IS NOT NULL) AS upstream_affected,
-    CASE WHEN jsonb_typeof(current_error.upstream_errors) = 'array' THEN jsonb_array_length(current_error.upstream_errors) ELSE 0 END AS upstream_attempts
+    ` + channelMonitorV2ErrorModelSQL + ` AS model,
+    current_error.user_id, ` + channelMonitorV2ErrorClassificationFieldsSQL + `
   -- The two branches of the original OR are disjoint (empty/NULL request_id vs.
   -- a request_id present in candidate_ids), so splitting them into UNION ALL
   -- keeps the row set identical while turning the candidate lookup into a real
@@ -340,10 +347,32 @@ WITH candidate_ids AS MATERIALIZED (
       AND NOT candidate_error.is_count_tokens
       AND (COALESCE(candidate_error.status_code, 0) >= 400 OR candidate_error.error_type = 'cyber_policy')
   ) current_error ` + channelMonitorV2ErrorPlatformJoinsSQL + `
+  -- Filter both branches before DISTINCT ON so a probe cannot hide an organic error.
   WHERE ` + channelMonitorV2ErrorProbeExcludeSQL + `
-  ORDER BY COALESCE(NULLIF(current_error.request_id, ''), 'error:' || current_error.id::text), current_error.created_at DESC, current_error.id DESC
+  ORDER BY ` + channelMonitorV2ErrorRequestKeySQL + `, current_error.created_at DESC, current_error.id DESC
 ), classified AS (
-  SELECT *, CASE
+  SELECT *, ` + channelMonitorV2ErrorCategorySQL + ` AS category
+  FROM dedup
+  WHERE bucket_start >= $1 AND bucket_start < $2
+), metric_rows AS (
+  INSERT INTO channel_monitor_v2_metrics_1m (bucket_start, platform, group_id, model, error_requests, upstream_affected_requests, upstream_attempt_count, computed_at)
+  SELECT bucket_start, platform, group_id, model, COUNT(*), COUNT(*) FILTER (WHERE upstream_affected), SUM(upstream_attempts), NOW()
+  FROM classified GROUP BY 1,2,3,4
+  ON CONFLICT (bucket_start, platform, group_id, model) DO UPDATE SET
+    error_requests = EXCLUDED.error_requests, upstream_affected_requests = EXCLUDED.upstream_affected_requests,
+    upstream_attempt_count = EXCLUDED.upstream_attempt_count, computed_at = NOW()
+), user_rows AS (
+  INSERT INTO channel_monitor_v2_user_metrics_1m (bucket_start, platform, group_id, model, user_id, error_requests, computed_at)
+  SELECT bucket_start, platform, group_id, model, user_id, COUNT(*), NOW()
+  FROM classified WHERE user_id IS NOT NULL GROUP BY 1,2,3,4,5
+  ON CONFLICT (bucket_start, platform, group_id, model, user_id) DO UPDATE SET error_requests = EXCLUDED.error_requests, computed_at = NOW()
+)
+INSERT INTO channel_monitor_v2_error_metrics_1m (bucket_start, platform, group_id, model, error_category, taxonomy_version, error_requests)
+SELECT bucket_start, platform, group_id, model, category, 2, COUNT(*) FROM classified GROUP BY 1,2,3,4,5
+ON CONFLICT (bucket_start, platform, group_id, model, error_category, taxonomy_version)
+DO UPDATE SET error_requests = EXCLUDED.error_requests`
+
+const channelMonitorV2ErrorCategorySQL = `CASE
     -- Keep in lockstep with service.ClassifyChannelMonitorV2Error needles.
     WHEN status_code = 403 OR upstream_status_code = 403 THEN 'upstream_forbidden'
     WHEN status_code = 429 OR upstream_status_code = 429 THEN 'rate_or_capacity'
@@ -368,26 +397,7 @@ WITH candidate_ids AS MATERIALIZED (
     WHEN status_code = 499 OR text LIKE ANY(ARRAY['%client cancelled%','%client canceled%','%context canceled%']) THEN 'client_cancelled'
     WHEN upstream_status_code >= 500 OR (error_owner = 'provider' AND status_code >= 500) THEN 'upstream_5xx'
     WHEN status_code >= 500 OR error_type = 'internal' OR error_owner = 'system' THEN 'internal'
-    ELSE 'other' END AS category
-  FROM dedup
-  WHERE bucket_start >= $1 AND bucket_start < $2
-), metric_rows AS (
-  INSERT INTO channel_monitor_v2_metrics_1m (bucket_start, platform, group_id, model, error_requests, upstream_affected_requests, upstream_attempt_count, computed_at)
-  SELECT bucket_start, platform, group_id, model, COUNT(*), COUNT(*) FILTER (WHERE upstream_affected), SUM(upstream_attempts), NOW()
-  FROM classified GROUP BY 1,2,3,4
-  ON CONFLICT (bucket_start, platform, group_id, model) DO UPDATE SET
-    error_requests = EXCLUDED.error_requests, upstream_affected_requests = EXCLUDED.upstream_affected_requests,
-    upstream_attempt_count = EXCLUDED.upstream_attempt_count, computed_at = NOW()
-), user_rows AS (
-  INSERT INTO channel_monitor_v2_user_metrics_1m (bucket_start, platform, group_id, model, user_id, error_requests, computed_at)
-  SELECT bucket_start, platform, group_id, model, user_id, COUNT(*), NOW()
-  FROM classified WHERE user_id IS NOT NULL GROUP BY 1,2,3,4,5
-  ON CONFLICT (bucket_start, platform, group_id, model, user_id) DO UPDATE SET error_requests = EXCLUDED.error_requests, computed_at = NOW()
-)
-INSERT INTO channel_monitor_v2_error_metrics_1m (bucket_start, platform, group_id, model, error_category, taxonomy_version, error_requests)
-SELECT bucket_start, platform, group_id, model, category, 2, COUNT(*) FROM classified GROUP BY 1,2,3,4,5
-ON CONFLICT (bucket_start, platform, group_id, model, error_category, taxonomy_version)
-DO UPDATE SET error_requests = EXCLUDED.error_requests`
+    ELSE 'other' END`
 
 // Floor matches channelMonitorV2RetentionMax (90d). Keep the INTERVAL literal in
 // sync when changing channelMonitorV2RetentionRollup1d.

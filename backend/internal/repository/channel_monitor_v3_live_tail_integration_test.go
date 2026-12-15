@@ -95,3 +95,177 @@ func TestChannelMonitorV3LiveTailLateRequest(t *testing.T) {
 		through.Format("15:04:05"), end.Format("15:04:05"), storedAt.In(zone).Format("15:04:05"), bucket.Format("15:04:05"),
 		*probe.Metrics.TTFT.P50Ms, live.Metrics.RequestCount, aggregated.Metrics.RequestCount, rollupSuccess, live.Metrics.CacheRate)
 }
+
+func TestChannelMonitorV3LiveTailCompletesPartialBucket(t *testing.T) {
+	db, client := newIsolatedIntegrationDB(t)
+	ctx := t.Context()
+	v2 := &channelMonitorV2Repository{db: db}
+	v3 := &channelMonitorV3Repository{db: db, v2: v2}
+	group := mustCreateGroup(t, client, &service.Group{Name: "partial group", Platform: service.PlatformOpenAI})
+	denied := mustCreateGroup(t, client, &service.Group{Name: "denied group", Platform: group.Platform})
+	user := mustCreateUser(t, client, &service.User{})
+	key := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, GroupID: &group.ID})
+	deniedKey := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, GroupID: &denied.ID})
+	account := mustCreateAccount(t, client, &service.Account{Name: "partial account", Platform: group.Platform})
+	end := time.Now().UTC().Truncate(5 * time.Minute)
+	bucket := end.Add(-5 * time.Minute)
+	through := bucket.Add(2 * time.Minute)
+	filter := service.ChannelMonitorV2Filter{
+		Range: "90m", Start: end.Add(-90 * time.Minute), End: end, Bucket: 5 * time.Minute,
+		Models: []string{"selected-model"}, Platforms: []string{group.Platform},
+		RestrictGroups: true, AllowedGroupIDs: []int64{group.ID},
+	}
+	scope := service.ChannelMonitorV3BoardScope{
+		GroupIDs: []int64{group.ID, denied.ID}, Platforms: []string{group.Platform, service.PlatformAnthropic},
+	}
+	fallback := channelMonitorV3ProbeFallback{repo: v3, scope: scope}
+	insertUsage := func(at time.Time, key *service.APIKey, id, model string, input, cache, ttft int64) {
+		t.Helper()
+		_, err := db.ExecContext(ctx, `
+			INSERT INTO usage_logs (user_id, api_key_id, account_id, group_id, request_id, model, requested_model,
+				created_at, actual_cost, input_tokens, cache_read_tokens, first_token_ms, duration_ms)
+			VALUES ($1, $2, $3, $4, $5, 'upstream-model', $6, $7, 1, $8, $9, $10, 2500)`,
+			user.ID, key.ID, account.ID, *key.GroupID, id, model, at, input, cache, ttft)
+		require.NoError(t, err)
+	}
+	insertError := func(at time.Time, groupID int64, platform, id string, status int) {
+		t.Helper()
+		_, err := db.ExecContext(ctx, `
+			INSERT INTO ops_error_logs (created_at, platform, group_id, user_id, request_id, model, requested_model,
+				error_phase, error_type, error_owner, status_code, error_message, upstream_errors)
+			VALUES ($1, $2, $3, $4, $5, 'upstream-model', 'selected-model', 'upstream', 'api_error', 'provider', $6,
+				'test error', '[{},{}]')`, at, platform, groupID, user.ID, id, status)
+		require.NoError(t, err)
+	}
+	readMatrix := func(admin bool) *service.ChannelMonitorV2Matrix {
+		t.Helper()
+		matrix, err := v2.getMatrix(ctx, filter, v3BoardConfig(scope), service.ChannelMonitorV2GroupByPlatformGroupModel, admin, nil)
+		require.NoError(t, err)
+		return matrix
+	}
+	lastPoint := func(matrix *service.ChannelMonitorV2Matrix) service.ChannelMonitorV2TrendPoint {
+		t.Helper()
+		require.Len(t, matrix.Items, 1)
+		row := matrix.Items[0]
+		require.Equal(t, &group.ID, row.GroupID)
+		require.Equal(t, "selected-model", row.Model)
+		require.Len(t, row.Buckets, 2)
+		require.True(t, row.Buckets[1].BucketStart.Equal(bucket))
+		return row.Buckets[1]
+	}
+	insertUsage(bucket.Add(-time.Minute), key, "previous", "selected-model", 100, 0, 90)
+	insertUsage(bucket.Add(30*time.Second), key, "before-watermark", "selected-model", 100, 0, 90)
+	insertError(bucket.Add(time.Minute), group.ID, group.Platform, "retried-error", 429)
+	require.NoError(t, v2.RecomputeScheduledRange(ctx, filter.Start, through))
+	partial := readMatrix(true)
+	require.EqualValues(t, 2, lastPoint(partial).Metrics.RequestCount)
+	previous := partial.Items[0].Buckets[0]
+	var storedSuccess, storedErrors int64
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT SUM(success_requests), SUM(error_requests)
+		FROM channel_monitor_v2_metrics_1m WHERE group_id = $1 AND bucket_start >= $2 AND bucket_start < $3`,
+		group.ID, bucket, through).Scan(&storedSuccess, &storedErrors))
+	require.EqualValues(t, 1, storedSuccess)
+	require.EqualValues(t, 1, storedErrors)
+
+	insertUsage(through, key, "at-watermark", "selected-model", 20, 80, 2400)
+	insertError(through.Add(30*time.Second), group.ID, group.Platform, "retried-error", 502)
+	insertError(through.Add(time.Minute), group.ID, group.Platform, "ignored-403", 403)
+	insertUsage(through, key, "other-model", "other-model", 1000, 0, 50)
+	insertUsage(through, deniedKey, "denied-usage", "selected-model", 1000, 0, 50)
+	insertError(through, denied.ID, group.Platform, "denied-error", 502)
+	insertError(through, group.ID, service.PlatformAnthropic, "wrong-platform", 502)
+
+	require.NoError(t, fallback.applyLiveTail(ctx, partial, filter, 5, true))
+	live := lastPoint(partial)
+	require.Equal(t, previous, partial.Items[0].Buckets[0])
+	require.Equal(t, service.ChannelMonitorBucketSourceReal, live.Source)
+	require.EqualValues(t, 4, live.Metrics.RequestCount)
+	require.EqualValues(t, 2, live.Metrics.ErrorRequests)
+	require.EqualValues(t, 2, live.Metrics.SuccessRequests)
+	require.EqualValues(t, 200, live.Metrics.CacheRateDenominator)
+	require.InDelta(t, 0.4, live.Metrics.CacheRate, 1e-9)
+	require.InDelta(t, 1.0/3, live.Metrics.ErrorRate, 1e-9)
+	require.EqualValues(t, 100, *live.Metrics.TTFT.P50Ms)
+	require.EqualValues(t, 3000, *live.Metrics.TTFT.P95Ms)
+	require.EqualValues(t, 4, *live.Metrics.UpstreamAttemptCount)
+	require.NoError(t, fallback.applyLiveTail(ctx, partial, filter, 5, true))
+	require.Equal(t, live, lastPoint(partial))
+
+	viewer := readMatrix(false)
+	require.NoError(t, fallback.applyLiveTail(ctx, viewer, filter, 5, false))
+	viewerPoint := lastPoint(viewer)
+	require.Nil(t, viewerPoint.Metrics.UpstreamAttemptCount)
+	require.Nil(t, viewerPoint.Metrics.UpstreamAffectedRequests)
+	require.Equal(t, live.Health, viewerPoint.Health)
+
+	require.NoError(t, v2.RecomputeScheduledRange(ctx, bucket, end))
+	aggregated := readMatrix(true)
+	require.NoError(t, fallback.applyLiveTail(ctx, aggregated, filter, 5, true))
+	require.Equal(t, live.Metrics, lastPoint(aggregated).Metrics)
+	require.Equal(t, live.Health, lastPoint(aggregated).Health)
+	t.Logf("partial aggregate success=%d error=%d; whole bucket requests=%d errors=%d cache=%.2f ttft_p50=%d ttft_p95=%d; aggregate handoff requests=%d",
+		storedSuccess, storedErrors, live.Metrics.RequestCount, live.Metrics.ErrorRequests, live.Metrics.CacheRate,
+		*live.Metrics.TTFT.P50Ms, *live.Metrics.TTFT.P95Ms, lastPoint(aggregated).Metrics.RequestCount)
+}
+
+func TestChannelMonitorV3LiveTailBoundsAndFailure(t *testing.T) {
+	db, client := newIsolatedIntegrationDB(t)
+	ctx := t.Context()
+	v3 := &channelMonitorV3Repository{db: db}
+	group := mustCreateGroup(t, client, &service.Group{Name: "live bounds", Platform: service.PlatformOpenAI})
+	user := mustCreateUser(t, client, &service.User{})
+	key := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, GroupID: &group.ID})
+	account := mustCreateAccount(t, client, &service.Account{Name: "bounds account", Platform: group.Platform})
+	fallback := channelMonitorV3ProbeFallback{repo: v3, scope: service.ChannelMonitorV3BoardScope{GroupIDs: []int64{group.ID}, Platforms: []string{group.Platform}}}
+	now := time.Now().UTC()
+	current := now.Truncate(5 * time.Minute)
+	end := current.Add(10 * time.Minute)
+	filter := service.ChannelMonitorV2Filter{Start: end.Add(-24 * time.Hour), End: end, Bucket: 5 * time.Minute}
+	for _, event := range []struct {
+		id string
+		at time.Time
+	}{
+		{"outside-live-window", end.Add(-90*time.Minute - time.Microsecond)},
+		{"current-bucket", now.Truncate(time.Microsecond)},
+		{"future-in-window", end.Add(-time.Second)},
+		{"end-exclusive", end},
+	} {
+		_, err := db.ExecContext(ctx, `
+			INSERT INTO usage_logs (user_id, api_key_id, account_id, group_id, model, request_id, created_at, actual_cost)
+			VALUES ($1, $2, $3, $4, 'live-model', $5, $6, 1)`, user.ID, key.ID, account.ID, group.ID, event.id, event.at)
+		require.NoError(t, err)
+	}
+	_, err := db.ExecContext(ctx, `
+		INSERT INTO ops_error_logs (created_at, platform, group_id, model, error_phase, error_type, error_owner, status_code, error_message)
+		VALUES ($1, $2, $3, 'failure-only', 'upstream', 'api_error', 'provider', 502, 'test error')`, now, group.Platform, group.ID)
+	require.NoError(t, err)
+
+	matrix := &service.ChannelMonitorV2Matrix{GroupBy: service.ChannelMonitorV2GroupByPlatformGroupModel}
+	require.NoError(t, fallback.applyLiveTail(ctx, matrix, filter, 5, true))
+	require.Len(t, matrix.Items, 2)
+	failure := matrix.Items[0]
+	require.Equal(t, "failure-only", failure.Model)
+	require.Len(t, failure.Buckets, 1)
+	require.True(t, failure.Buckets[0].BucketStart.Equal(current))
+	require.EqualValues(t, 1, failure.Buckets[0].Metrics.ErrorRequests)
+	require.EqualValues(t, 1, failure.Buckets[0].Metrics.ErrorRate)
+	actual := matrix.Items[1]
+	require.Equal(t, "live-model", actual.Model)
+	require.Len(t, actual.Buckets, 1)
+	require.True(t, actual.Buckets[0].BucketStart.Equal(current))
+	require.EqualValues(t, 1, actual.Buckets[0].Metrics.RequestCount)
+	t.Logf("bounded raw reads returned only current bucket %s, one success and one model with failures only", current.Format(time.RFC3339))
+
+	// PostgreSQL rejects the error query after usage has been read. A partial
+	// overlay would cause probe fallback to skip these buckets on retry.
+	_, err = db.ExecContext(ctx, `ALTER TABLE ops_error_logs RENAME TO unavailable_ops_error_logs`)
+	require.NoError(t, err)
+	unchanged := &service.ChannelMonitorV2Matrix{GroupBy: matrix.GroupBy}
+	require.ErrorContains(t, fallback.applyLiveTail(ctx, unchanged, filter, 5, true), `relation "ops_error_logs" does not exist`)
+	require.Empty(t, unchanged.Items)
+
+	filter.RestrictGroups = true
+	filter.AllowedGroupIDs = []int64{group.ID + 1}
+	require.NoError(t, fallback.applyLiveTail(ctx, unchanged, filter, 5, false))
+	require.Empty(t, unchanged.Items)
+}
