@@ -44,6 +44,6 @@ func TestRedeemExportSortDefaults(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 
 	require.Equal(t, 1, adminSvc.lastListRedeemCodes.calls)
-	require.Equal(t, "id", adminSvc.lastListRedeemCodes.sortBy)
+	require.Equal(t, "used_at", adminSvc.lastListRedeemCodes.sortBy)
 	require.Equal(t, "desc", adminSvc.lastListRedeemCodes.sortOrder)
 }

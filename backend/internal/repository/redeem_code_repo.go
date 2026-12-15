@@ -165,9 +165,30 @@ func (r *redeemCodeRepository) ListWithFilters(ctx context.Context, params pagin
 	return outCodes, paginationResultFromTotal(int64(total), params), nil
 }
 
+// redeemCodeListOrder builds the ORDER BY terms applied before pagination.
+//
+// With no explicit sort_by the list is ordered by used_at DESC NULLS LAST,
+// id DESC: recently redeemed codes (including old codes redeemed today) come
+// first, while unused codes (used_at IS NULL) stay at the end instead of
+// PostgreSQL's DESC default NULLS FIRST. An explicit used_at sort keeps
+// NULLS LAST in both directions so unused codes never jump ahead of redeemed
+// ones. Other explicit sorts keep the previous field + id tie-break.
 func redeemCodeListOrder(params pagination.PaginationParams) []func(*entsql.Selector) {
 	sortBy := strings.ToLower(strings.TrimSpace(params.SortBy))
 	sortOrder := params.NormalizedSortOrder(pagination.SortOrderDesc)
+
+	if sortBy == "" || sortBy == "used_at" {
+		if sortOrder == pagination.SortOrderAsc {
+			return []func(*entsql.Selector){
+				redeemcode.ByUsedAt(entsql.OrderAsc(), entsql.OrderNullsLast()),
+				dbent.Asc(redeemcode.FieldID),
+			}
+		}
+		return []func(*entsql.Selector){
+			redeemcode.ByUsedAt(entsql.OrderDesc(), entsql.OrderNullsLast()),
+			dbent.Desc(redeemcode.FieldID),
+		}
+	}
 
 	var field string
 	switch sortBy {
@@ -177,8 +198,6 @@ func redeemCodeListOrder(params pagination.PaginationParams) []func(*entsql.Sele
 		field = redeemcode.FieldValue
 	case "status":
 		field = redeemcode.FieldStatus
-	case "used_at":
-		field = redeemcode.FieldUsedAt
 	case "created_at":
 		field = redeemcode.FieldCreatedAt
 	case "expires_at":
