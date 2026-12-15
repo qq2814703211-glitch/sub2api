@@ -74,6 +74,15 @@ const latestBucket = computed(() => [...props.row.buckets]
   .at(-1))
 const latestMetrics = computed(() => latestBucket.value?.metrics ?? props.row.metrics)
 const latestHealth = computed(() => latestBucket.value?.health ?? props.row.health)
+const latestSampleCount = computed(() => {
+  const metrics = latestMetrics.value
+  const direct = Number(metrics?.request_count)
+  if (Number.isFinite(direct) && direct >= 0) return direct
+  const success = Number(metrics?.success_requests ?? 0)
+  const error = Number(metrics?.error_requests ?? 0)
+  return (Number.isFinite(success) ? success : 0) + (Number.isFinite(error) ? error : 0)
+})
+const hasLatestSamples = computed(() => latestSampleCount.value > 0)
 // The cards show the newest completed monitoring bucket, not the selected-range aggregate.
 // Probe-filled buckets carry no cache reading of their own; they borrow the group's
 // real-traffic average, and show "—" when there is none (ADR 0009).
@@ -82,10 +91,16 @@ const cacheRate = computed(() => formatMonitorCacheRate(
   latestMetrics.value.cache_rate_known,
 ))
 const availabilityPercent = computed(() => (1 - latestMetrics.value.error_rate) * 100)
-const successRate = computed(() => formatMonitorPercent(availabilityPercent.value / 100))
-const availabilityClass = computed(() => availabilityTextClass(availabilityPercent.value))
+// A zero-sample bucket has no availability to report: show "—" rather than 100%.
+const successRate = computed(() => hasLatestSamples.value
+  ? formatMonitorPercent(availabilityPercent.value / 100)
+  : '—')
+const availabilityClass = computed(() => availabilityTextClass(
+  hasLatestSamples.value ? availabilityPercent.value : null,
+))
 const ttft = computed(() => formatMonitorMs(latestMetrics.value.ttft.p50_ms))
 const showInsufficientSample = computed(() => {
+  if (!hasLatestSamples.value) return true
   const overall = latestHealth.value.overall
   return overall !== 'healthy' && overall !== 'warning' && overall !== 'critical'
 })

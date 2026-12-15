@@ -7,16 +7,17 @@ import type { MonitorFilter, MonitorMatrixGroupBy, MonitorMatrixResponse, Monito
  *
  * V3 is a standalone product, not a V1/V2 mode (ADR 0008): its board and its
  * settings live on their own endpoints and are gated only by
- * `channel_monitor_v3_config.enabled`. Nothing here reads `channel_monitor_enabled`
- * or `channel_monitor_mode`.
+ * `channel_monitor_v3_config.enabled`. Which settings page is displayed is
+ * selected solely by the system setting `channel_monitor_mode`; nothing here
+ * reads `channel_monitor_enabled` or `channel_monitor_mode`.
  */
 
 export interface ChannelMonitorV3ProbeConfig {
-  endpoint: string
-  provider: string
+  /** The single model this group is probed with. */
   primary_model: string
-  extra_models: string[]
   interval_seconds: number
+  /** Read-only derived platform returned by the server; never submitted. */
+  platform?: string
 }
 
 /** Cache-window units accepted by the backend. */
@@ -25,12 +26,15 @@ export type ChannelMonitorV3WindowUnit = 'minute' | 'day'
 export interface ChannelMonitorV3GroupConfig {
   group_id: number
   enabled: boolean
-  models: string[]
-  probe_enabled: boolean
-  /** Only used by this group. */
-  probe?: ChannelMonitorV3ProbeConfig
-  /** Derived: this group has its own stored key. The key itself is never sent. */
+  /**
+   * Backend-compatible probe switch. The UI has no separate toggle: it follows
+   * the group's monitoring switch and is submitted as `true` for monitored groups.
+   */
+  probe_enabled?: boolean
+  /** Read-only server flag: whether the system-owned probe key exists. */
   api_key_set?: boolean
+  /** Only the user-editable probe parameters; identity and key are server-owned. */
+  probe?: ChannelMonitorV3ProbeConfig
 }
 
 export interface ChannelMonitorV3Config {
@@ -50,9 +54,13 @@ export interface ChannelMonitorV3Config {
   updated_by?: number
 }
 
-export interface ChannelMonitorV3ConfigPayload extends ChannelMonitorV3Config {
-  /** Per-group plain keys keyed by group id; empty/missing means "keep stored". */
-  group_api_keys?: Record<string, string>
+export interface ChannelMonitorV3ConfigPayload {
+  version: number
+  enabled: boolean
+  groups: ChannelMonitorV3GroupConfig[]
+  cache_average_window_days: number
+  cache_average_window_value?: number
+  cache_average_window_unit?: ChannelMonitorV3WindowUnit
 }
 
 export interface ChannelMonitorV3MonitorableGroup {

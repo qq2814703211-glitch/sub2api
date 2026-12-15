@@ -2,8 +2,8 @@ import { beforeAll, describe, expect, it, vi } from 'vitest'
 import type { RouteRecordRaw } from 'vue-router'
 
 /**
- * V3 配置页已并入 /admin/channels/monitor。旧路径必须留成重定向（带 tab=v3），
- * 否则老书签会掉到 404。
+ * 渠道监控只有一个版本选择入口：系统设置里的 channel_monitor_mode。
+ * 监控设置页只挂载该版本；旧路径重定向不再补 tab，页内也没有页签切换。
  */
 
 const captured = vi.hoisted(() => ({ routes: [] as unknown[] }))
@@ -60,7 +60,7 @@ describe('channel monitor routes', () => {
     expect(monitorRoutes[0].name).toBe('AdminChannelMonitor')
   })
 
-  it('redirects the retired V3 page to the monitor page with tab=v3', () => {
+  it('redirects the retired V3 page to the monitor page without selecting a version', () => {
     const legacy = routes().find((route) => route.path === '/admin/channel-monitor-v3')
     expect(legacy).toBeDefined()
     expect(legacy!.component).toBeUndefined()
@@ -68,11 +68,18 @@ describe('channel monitor routes', () => {
 
     const redirect = legacy!.redirect as RedirectFn
     expect(typeof redirect).toBe('function')
-    expect(redirect({ query: {} })).toMatchObject({
+    expect(redirect({ query: {} })).toEqual({
       path: '/admin/channels/monitor',
-      query: { tab: 'v3' },
+      query: {},
     })
-    // 保留原有 query（如 range / platform），只补 tab。
-    expect(redirect({ query: { range: '24h' } }).query).toEqual({ range: '24h', tab: 'v3' })
+    // 保留其他 query，但不补 tab；旧链接带来的 tab=v3 也要剥掉，不能覆盖系统设置。
+    expect(redirect({ query: { range: '24h' } })).toEqual({
+      path: '/admin/channels/monitor',
+      query: { range: '24h' },
+    })
+    expect(redirect({ query: { tab: 'v3', range: '24h' } })).toEqual({
+      path: '/admin/channels/monitor',
+      query: { range: '24h' },
+    })
   })
 })

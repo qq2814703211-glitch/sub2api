@@ -26,8 +26,8 @@
       </div>
     </header>
 
-    <!-- V3 keeps its own switch: this banner exists so an operator never mistakes
-         the global V1/V2 switches for V3's (ADR 0008). -->
+    <!-- Which version this page shows is decided only by the system setting;
+         this banner explains that V3 keeps its own switch. -->
     <div
       class="rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-3 text-sm text-indigo-900 dark:border-indigo-900/50 dark:bg-indigo-950/40 dark:text-indigo-100"
       role="status"
@@ -68,7 +68,7 @@
                 :aria-label="t('channelMonitorV3.admin.cacheWindowTitle')"
                 :aria-invalid="!windowValid"
               />
-              <!-- Unit is a separate选择 rather than one number that silently changes
+              <!-- Unit is a separate selection rather than one number that silently changes
                    meaning: a minute window has to reach SQL as minutes. -->
               <Select v-model="windowUnit" class="w-24" :options="windowUnitOptions" />
             </div>
@@ -90,15 +90,15 @@
             <p class="mt-0.5 text-xs text-gray-500 dark:text-dark-400">{{ t('channelMonitorV3.admin.groupsHint') }}</p>
           </div>
           <span class="text-xs text-gray-500 dark:text-dark-400">
-            {{ t('channelMonitorV3.admin.groupsSelected', { selected: selectedGroupCount, total: groupRows.length }) }}
+            {{ t('channelMonitorV3.admin.groupsSelected', { selected: selectedGroupCount, total: visibleRows.length }) }}
           </span>
         </div>
-        <div v-if="groupRows.length === 0" class="px-5 py-6 text-sm text-gray-500 dark:text-dark-400">
+        <div v-if="visibleRows.length === 0" class="px-5 py-6 text-sm text-gray-500 dark:text-dark-400">
           {{ t('channelMonitorV3.admin.groupsEmpty') }}
         </div>
         <ul v-else class="divide-y divide-gray-100 dark:divide-dark-700">
           <li
-            v-for="row in groupRows"
+            v-for="row in visibleRows"
             :key="row.id"
             class="px-5 py-3"
             :class="row.deleted ? 'bg-red-50/60 dark:bg-red-950/20' : ''"
@@ -133,23 +133,8 @@
                   </span>
                 </div>
               </div>
-              <template v-if="!row.deleted">
-                <label class="flex items-center gap-1.5 text-xs text-gray-600 dark:text-dark-300">
-                  <input v-model="row.entry.probe_enabled" type="checkbox" class="h-3.5 w-3.5" />
-                  {{ t('channelMonitorV3.admin.probeEnabled') }}
-                </label>
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-sm"
-                  :aria-expanded="expandedGroups.has(row.id)"
-                  :data-group-probe-toggle="row.id"
-                  @click="toggleGroupProbe(row.id)"
-                >
-                  {{ expandedGroups.has(row.id) ? t('channelMonitorV3.admin.groupProbeCollapse') : t('channelMonitorV3.admin.groupProbeExpand') }}
-                </button>
-              </template>
               <button
-                v-else
+                v-if="row.deleted"
                 type="button"
                 class="btn btn-secondary btn-sm"
                 :data-group-remove="row.id"
@@ -160,81 +145,37 @@
               </button>
             </div>
 
+            <!-- Selected groups only need the single probe model and the interval. -->
             <div
-              v-if="!row.deleted && expandedGroups.has(row.id)"
-              class="mt-3 rounded-xl border border-gray-200 bg-gray-50/60 px-4 py-3 dark:border-dark-600 dark:bg-dark-900/40"
-              :data-group-probe-panel="row.id"
+              v-if="!row.deleted && row.entry.enabled"
+              class="mt-3 grid gap-3 rounded-xl border border-gray-200 bg-gray-50/60 px-4 py-3 dark:border-dark-600 dark:bg-dark-900/40 sm:grid-cols-2"
+              :data-group-probe-fields="row.id"
             >
-              <div class="grid gap-3 sm:grid-cols-2">
-                <label class="block">
-                  <span class="text-[11px] font-medium text-gray-600 dark:text-dark-300">{{ t('channelMonitorV3.admin.endpoint') }}</span>
-                  <input
-                    v-model.trim="row.entry.probe!.endpoint"
-                    type="url"
-                    class="input mt-1 w-full text-sm"
-                    placeholder="https://api.example.com"
-                  />
-                </label>
-                <label class="block">
-                  <span class="text-[11px] font-medium text-gray-600 dark:text-dark-300">{{ t('channelMonitorV3.admin.provider') }}</span>
-                  <Select
-                    v-model="row.entry.probe!.provider"
-                    class="mt-1 w-full"
-                    :options="providerOptions"
-                  />
-                </label>
-                <label class="block">
-                  <span class="text-[11px] font-medium text-gray-600 dark:text-dark-300">{{ t('channelMonitorV3.admin.primaryModel') }}</span>
-                  <input
-                    v-model.trim="row.entry.probe!.primary_model"
-                    type="text"
-                    class="input mt-1 w-full text-sm"
-                    placeholder="claude-sonnet-4"
-                  />
-                </label>
-                <label class="block">
-                  <span class="text-[11px] font-medium text-gray-600 dark:text-dark-300">{{ t('channelMonitorV3.admin.interval') }}</span>
-                  <input
-                    v-model.number="row.entry.probe!.interval_seconds"
-                    type="number"
-                    min="15"
-                    max="3600"
-                    class="input mt-1 w-full text-sm"
-                    placeholder="300"
-                  />
-                  <span class="mt-0.5 block text-[11px] text-gray-500 dark:text-dark-400">
-                    {{ t('channelMonitorV3.admin.groupIntervalHint') }}
-                  </span>
-                </label>
-                <label class="block sm:col-span-2">
-                  <span class="text-[11px] font-medium text-gray-600 dark:text-dark-300">{{ t('channelMonitorV3.admin.extraModels') }}</span>
-                  <input v-model.trim="groupExtraModelsText[row.id]" type="text" class="input mt-1 w-full text-sm" :placeholder="t('channelMonitorV3.admin.extraModelsPlaceholder')" />
-                </label>
-                <label class="block sm:col-span-2">
-                  <span class="text-[11px] font-medium text-gray-600 dark:text-dark-300">{{ t('channelMonitorV3.admin.groupModels') }}</span>
-                  <input
-                    v-model.trim="groupModelsText[row.id]"
-                    type="text"
-                    class="input mt-1 w-full text-sm"
-                    :placeholder="t('channelMonitorV3.admin.groupModelsPlaceholder')"
-                  />
-                </label>
-                <label class="block sm:col-span-2">
-                  <span class="text-[11px] font-medium text-gray-600 dark:text-dark-300">{{ t('channelMonitorV3.admin.groupApiKey') }}</span>
-                  <input
-                    v-model.trim="groupKeyInputs[row.id]"
-                    type="password"
-                    autocomplete="new-password"
-                    class="input mt-1 w-full text-sm"
-                    :placeholder="row.entry.api_key_set
-                      ? t('channelMonitorV3.admin.groupApiKeyKeep')
-                      : t('channelMonitorV3.admin.groupApiKeyMissing')"
-                  />
-                  <span class="mt-0.5 block text-[11px] text-gray-500 dark:text-dark-400">
-                    {{ row.entry.api_key_set ? t('channelMonitorV3.admin.groupApiKeyStored') : t('channelMonitorV3.admin.groupApiKeyMissing') }}
-                  </span>
-                </label>
-              </div>
+              <label class="block">
+                <span class="text-[11px] font-medium text-gray-600 dark:text-dark-300">{{ t('channelMonitorV3.admin.primaryModel') }}</span>
+                <input
+                  v-model.trim="row.entry.probe.primary_model"
+                  type="text"
+                  class="input mt-1 w-full text-sm"
+                  :placeholder="t('channelMonitorV3.admin.primaryModelPlaceholder')"
+                  :data-group-primary-model="row.id"
+                />
+              </label>
+              <label class="block">
+                <span class="text-[11px] font-medium text-gray-600 dark:text-dark-300">{{ t('channelMonitorV3.admin.interval') }}</span>
+                <input
+                  v-model.number="row.entry.probe.interval_seconds"
+                  type="number"
+                  min="15"
+                  max="3600"
+                  class="input mt-1 w-full text-sm"
+                  placeholder="300"
+                  :data-group-interval="row.id"
+                />
+                <span class="mt-0.5 block text-[11px] text-gray-500 dark:text-dark-400">
+                  {{ t('channelMonitorV3.admin.groupIntervalHint') }}
+                </span>
+              </label>
             </div>
           </li>
         </ul>
@@ -244,14 +185,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
 import Toggle from '@/components/common/Toggle.vue'
 import Select from '@/components/common/Select.vue'
 import { useAppStore } from '@/stores/app'
 import { extractApiErrorMessage } from '@/utils/apiError'
-import { PROVIDERS, QUOTA_ONLY_PROVIDERS } from '@/constants/channelMonitor'
 import {
   getV3Config,
   listV3Groups,
@@ -260,6 +200,7 @@ import {
 } from '@/api/channelMonitorV3'
 import type {
   ChannelMonitorV3Config,
+  ChannelMonitorV3ConfigPayload,
   ChannelMonitorV3GroupConfig,
   ChannelMonitorV3MonitorableGroup,
   ChannelMonitorV3ProbeConfig,
@@ -269,10 +210,10 @@ import type {
 /**
  * Channel Monitor V3 configuration surface.
  *
- * Rendered as the V3 tab of `/admin/channels/monitor`. It is a panel, not a page:
- * the shared monitor view owns `<AppLayout>` and the tab chrome. V3 still owns its
- * switch, its group list and its probe identity, and saving here writes
- * `channel_monitor_v3_config` only.
+ * The monitor page mounts this panel only when the system setting
+ * `channel_monitor_mode` is `v3`. Each selected group submits only its
+ * `primary_model` and `interval_seconds`; the server owns probe identity and
+ * keys. The global cache-average window and the V3 switch are kept here.
  */
 
 const { t } = useI18n()
@@ -288,15 +229,8 @@ const probing = ref(false)
 const draft = ref<ChannelMonitorV3Config | null>(null)
 const original = ref('')
 const candidates = ref<ChannelMonitorV3MonitorableGroup[]>([])
-const groupExtraModelsText = reactive<Record<number, string>>({})
 const windowValue = ref(30)
 const windowUnit = ref<ChannelMonitorV3WindowUnit>('day')
-/** Groups whose probe block is expanded. */
-const expandedGroups = ref(new Set<number>())
-/** Per-group plain keys (write-only; never echoed back). */
-const groupKeyInputs = reactive<Record<number, string>>({})
-/** Per-group model list as text, so commas survive typing. */
-const groupModelsText = reactive<Record<number, string>>({})
 /** Sticky list of deleted group ids the operator has not removed yet. */
 const removedDangling = ref(new Set<number>())
 
@@ -309,15 +243,6 @@ const removedDangling = ref(new Set<number>())
  * would silently discard it. One array, mutated in place.
  */
 const rows = ref<GroupRow[]>([])
-
-// Probe-capable providers only: antigravity has no probe adapter, and the backend
-// rejects it, so offering it here would only produce a 400 on save.
-const providerOptions = computed(() =>
-  PROVIDERS.filter((provider) => !QUOTA_ONLY_PROVIDERS.includes(provider)).map((provider) => ({
-    value: provider,
-    label: t(`monitorCommon.providers.${provider}`),
-  })),
-)
 
 const windowUnitOptions = computed(() => [
   { value: 'minute', label: t('channelMonitorV3.admin.windowUnitMinute') },
@@ -341,35 +266,32 @@ const windowValid = computed(() => {
   return Number.isFinite(value) && value >= 1 && value <= windowMax.value
 })
 
-const dirty = computed(() => draft.value !== null && (
-  serialize(draft.value) !== original.value ||
-  groupRows.value.some((row) => row.entry.enabled && !!groupKeyInputs[row.id]?.trim())
-))
+const dirty = computed(() => draft.value !== null && serialize(draft.value) !== original.value)
 
 interface GroupRow {
   id: number
   name: string
   platform: string
-  entry: ChannelMonitorV3GroupConfig
+  entry: ChannelMonitorV3GroupConfig & { probe: ChannelMonitorV3ProbeConfig }
   /** True when the group is only in the config, not in the candidate list. */
   deleted: boolean
 }
 
-function emptyProbe(): ChannelMonitorV3ProbeConfig {
-  return {
-    endpoint: '',
-    provider: 'anthropic',
-    primary_model: '',
-    extra_models: [],
-    interval_seconds: 300,
-  }
+function normalizeInterval(value: unknown): number {
+  const numeric = Number(value)
+  return Number.isFinite(numeric) && numeric > 0 ? Math.round(numeric) : 300
 }
 
-function toggleGroupProbe(groupID: number) {
-  const next = new Set(expandedGroups.value)
-  if (next.has(groupID)) next.delete(groupID)
-  else next.add(groupID)
-  expandedGroups.value = next
+function emptyProbe(): ChannelMonitorV3ProbeConfig {
+  return { primary_model: '', interval_seconds: 300 }
+}
+
+function rowProbe(stored?: ChannelMonitorV3ProbeConfig): ChannelMonitorV3ProbeConfig {
+  if (!stored) return emptyProbe()
+  return {
+    primary_model: stored.primary_model ?? '',
+    interval_seconds: normalizeInterval(stored.interval_seconds),
+  }
 }
 
 /**
@@ -396,10 +318,9 @@ function buildRows(config: ChannelMonitorV3Config, available: ChannelMonitorV3Mo
       entry: {
         group_id: candidate.id,
         enabled: stored?.enabled ?? false,
-        models: [...(stored?.models ?? [])],
-        probe_enabled: stored?.probe_enabled ?? true,
-        probe: stored?.probe ? { ...stored.probe, extra_models: [...(stored.probe.extra_models ?? [])] } : emptyProbe(),
-        api_key_set: stored?.api_key_set ?? false,
+        // Frontend owns no probe checkbox: probing follows the monitoring switch.
+        probe_enabled: stored?.enabled ?? false,
+        probe: rowProbe(stored?.probe),
       },
     })
     seen.add(candidate.id)
@@ -416,10 +337,8 @@ function buildRows(config: ChannelMonitorV3Config, available: ChannelMonitorV3Mo
         // Force it off: the group is gone, so an enabled stale entry would claim
         // to be monitored while probing nothing.
         enabled: false,
-        models: [...(stored.models ?? [])],
         probe_enabled: false,
-        probe: stored.probe ? { ...stored.probe, extra_models: [...(stored.probe.extra_models ?? [])] } : emptyProbe(),
-        api_key_set: stored.api_key_set ?? false,
+        probe: rowProbe(stored.probe),
       },
     })
   }
@@ -431,11 +350,11 @@ function buildRows(config: ChannelMonitorV3Config, available: ChannelMonitorV3Mo
 }
 
 /** Visible rows: removed dangling entries drop out immediately. */
-const groupRows = computed<GroupRow[]>(() =>
+const visibleRows = computed<GroupRow[]>(() =>
   rows.value.filter((row) => !row.deleted || !removedDangling.value.has(row.id)),
 )
 
-const selectedGroupCount = computed(() => groupRows.value.filter((row) => row.entry.enabled).length)
+const selectedGroupCount = computed(() => visibleRows.value.filter((row) => row.entry.enabled).length)
 
 function removeDeletedGroup(groupID: number) {
   const next = new Set(removedDangling.value)
@@ -453,30 +372,19 @@ function serialize(config: ChannelMonitorV3Config): string {
     dangling: [...removedDangling.value].sort((a, b) => a - b),
     // Snapshot the live rows, not the response object: editing a group before it
     // has ever been saved only exists on the row.
-    groups: groupRows.value
+    groups: visibleRows.value
       .filter((row) => !row.deleted)
       .map((row) => ({
         group_id: row.id,
         enabled: row.entry.enabled,
-        models: splitModels(groupModelsText[row.id]),
-        probe_enabled: row.entry.probe_enabled,
+        probe_enabled: row.entry.enabled,
         probe: {
-          endpoint: row.entry.probe?.endpoint ?? '',
-          provider: row.entry.probe?.provider ?? '',
-          primary_model: row.entry.probe?.primary_model ?? '',
-          extra_models: splitModels(groupExtraModelsText[row.id]),
-          interval_seconds: row.entry.probe?.interval_seconds ?? 0,
+          primary_model: (row.entry.probe?.primary_model ?? '').trim(),
+          interval_seconds: normalizeInterval(row.entry.probe?.interval_seconds),
         },
       }))
       .sort((a, b) => a.group_id - b.group_id),
   })
-}
-
-function splitModels(text: string | undefined): string[] {
-  return (text ?? '')
-    .split(',')
-    .map((model) => model.trim())
-    .filter(Boolean)
 }
 
 async function load() {
@@ -494,25 +402,12 @@ async function load() {
       windowValue.value = config.cache_average_window_days || 30
       windowUnit.value = 'day'
     }
-    resetRowInputs(config)
     rows.value = buildRows(config, groups)
     original.value = serialize(config)
   } catch (error) {
     appStore.showError(extractApiErrorMessage(error, t('channelMonitorV3.admin.loadFailed')))
   } finally {
     loading.value = false
-  }
-}
-
-/** Align the per-row text inputs with a freshly loaded/saved config. */
-function resetRowInputs(config: ChannelMonitorV3Config) {
-  for (const key of Object.keys(groupExtraModelsText)) delete groupExtraModelsText[Number(key)]
-  for (const key of Object.keys(groupModelsText)) delete groupModelsText[Number(key)]
-  for (const key of Object.keys(groupKeyInputs)) delete groupKeyInputs[Number(key)]
-  for (const group of config.groups ?? []) {
-    groupExtraModelsText[group.group_id] = (group.probe?.extra_models ?? []).join(', ')
-    groupModelsText[group.group_id] = (group.models ?? []).join(', ')
-    groupKeyInputs[group.group_id] = ''
   }
 }
 
@@ -525,43 +420,46 @@ async function save() {
     }))
     return
   }
-  const missing = groupRows.value.find(({ entry }) => entry.enabled && entry.probe_enabled &&
-    (!entry.probe?.endpoint || !entry.probe.primary_model))
+  const missing = visibleRows.value.find(row =>
+    !row.deleted && row.entry.enabled && !(row.entry.probe?.primary_model ?? '').trim(),
+  )
   if (missing) {
-    expandedGroups.value = new Set([...expandedGroups.value, missing.id])
     appStore.showError(t('channelMonitorV3.admin.groupProbeRequired', { group: missing.name }))
+    return
+  }
+  const invalidInterval = visibleRows.value.find((row) => {
+    if (row.deleted || !row.entry.enabled) return false
+    const interval = Number(row.entry.probe?.interval_seconds)
+    return !Number.isFinite(interval) || interval < 15 || interval > 3600
+  })
+  if (invalidInterval) {
+    appStore.showError(t('channelMonitorV3.admin.groupIntervalInvalid', { group: invalidInterval.name }))
     return
   }
   saving.value = true
   try {
-    const groupAPIKeys: Record<string, string> = {}
-    const payload = {
+    const payload: ChannelMonitorV3ConfigPayload = {
       version: draft.value.version,
       enabled: draft.value.enabled,
       cache_average_window_days: draft.value.cache_average_window_days,
       // Only enabled groups belong in the stored config, and deleted entries are
       // dropped: they are shown so the operator can act on them, not to persist.
-      groups: groupRows.value
+      // Each selected group submits only the two user-editable probe parameters.
+      groups: visibleRows.value
         .filter((row) => !row.deleted && row.entry.enabled)
         .map((row) => ({
           group_id: row.id,
           enabled: true,
-          models: splitModels(groupModelsText[row.id]),
-          probe_enabled: row.entry.probe_enabled,
+          // Backend keeps `probe_enabled` for compatibility; frontend enables it
+          // automatically whenever the group's monitoring switch is on.
+          probe_enabled: true,
           probe: {
-            ...row.entry.probe!,
-            extra_models: splitModels(groupExtraModelsText[row.id]),
-            interval_seconds: row.entry.probe!.interval_seconds || 300,
+            primary_model: (row.entry.probe?.primary_model ?? '').trim(),
+            interval_seconds: normalizeInterval(row.entry.probe?.interval_seconds),
           },
-        }))
-        .map((group) => {
-          const key = (groupKeyInputs[group.group_id] ?? '').trim()
-          if (key) groupAPIKeys[String(group.group_id)] = key
-          return group
-        }),
+        })),
       cache_average_window_value: windowValue.value,
       cache_average_window_unit: windowUnit.value,
-      group_api_keys: groupAPIKeys,
     }
     const updated = await updateV3Config(payload)
     draft.value = updated
@@ -570,7 +468,6 @@ async function save() {
       windowValue.value = updated.cache_average_window_value
       windowUnit.value = updated.cache_average_window_unit
     }
-    resetRowInputs(updated)
     rows.value = buildRows(updated, candidates.value)
     original.value = serialize(updated)
     appStore.showSuccess(t('channelMonitorV3.admin.saveSuccess'))
