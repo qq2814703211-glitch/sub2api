@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -82,18 +83,25 @@ func TestChannelMonitorQwenEndpoints(t *testing.T) {
 	}
 }
 
+type stubV3Encryptor struct{ prefix string }
+
+func (s stubV3Encryptor) Encrypt(plain string) (string, error) { return s.prefix + plain, nil }
+func (s stubV3Encryptor) Decrypt(cipher string) (string, error) {
+	return strings.TrimPrefix(cipher, s.prefix), nil
+}
+
 func TestChannelMonitorV3QwenProbe(t *testing.T) {
 	const model = "qwen-plus"
 	const key = "fixture"
 	repo := &channelMonitorV3RepoStub{}
-	svc := NewChannelMonitorV3Service(repo, stubV3Encryptor{prefix: "enc:"})
+	svc := NewChannelMonitorV3Service(repo)
 	cfg := defaultTestV3Config()
 	cfg.Groups = []ChannelMonitorV3Group{{GroupID: 41, Enabled: true, ProbeEnabled: true, Probe: ChannelMonitorV3Probe{Endpoint: "https://203.0.113.20/compatible-mode/v1", Provider: "qwen", PrimaryModel: model, IntervalSeconds: 120}}}
-	_, err := svc.UpdateConfig(t.Context(), *cfg, map[int64]string{41: key}, 1, 9)
+	_, err := svc.UpdateConfig(t.Context(), *cfg, 1, 9)
 	require.NoError(t, err)
 	got, err := svc.GetConfig(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, "qwen", got.Groups[0].Probe.Provider)
+	require.Empty(t, got.Groups[0].Probe.Provider)
 	require.Equal(t, model, got.Groups[0].Probe.PrimaryModel)
 	prober := NewChannelMonitorV3Prober(stubV3Encryptor{prefix: "enc:"})
 	swapMonitorHTTPClient(t)
@@ -135,6 +143,7 @@ func TestChannelMonitorV3QwenProbe(t *testing.T) {
 			}))
 			defer srv.Close()
 			probe := got.Groups[0].Probe
+			probe.Provider = MonitorProviderQwen
 			probe.Endpoint = srv.URL + tc.base
 			probe.APIKeyEncrypted = key
 			samples := prober.ProbeGroup(t.Context(), probe, 41, []string{model})

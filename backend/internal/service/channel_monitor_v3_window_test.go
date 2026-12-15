@@ -182,14 +182,14 @@ func TestChannelMonitorV3GroupProbeNormalization(t *testing.T) {
 		t.Fatalf("a complete group probe must normalize: %v", err)
 	}
 	probe := full.Groups[0].Probe
-	if probe.Endpoint != "https://api.openai.com" {
-		t.Fatalf("the endpoint must drop the trailing slash, got %q", probe.Endpoint)
+	if probe.Endpoint != "" {
+		t.Fatal("the old endpoint must be ignored")
 	}
 	if probe.PrimaryModel != "gpt-5" {
 		t.Fatalf("the model must be trimmed, got %q", probe.PrimaryModel)
 	}
-	if probe.Provider != MonitorProviderAnthropic {
-		t.Fatalf("a missing provider must default, got %q", probe.Provider)
+	if probe.Provider != "" {
+		t.Fatal("the provider must be derived from the selected group")
 	}
 	if probe.IntervalSeconds != ChannelMonitorV3DefaultIntervalSeconds {
 		t.Fatalf("a missing interval must default, got %d", probe.IntervalSeconds)
@@ -199,112 +199,13 @@ func TestChannelMonitorV3GroupProbeNormalization(t *testing.T) {
 	}
 }
 
-// 响应里不能回传任何密文；每组的 api_key_set 必须逐组给出。
-func TestChannelMonitorV3RedactHidesEveryGroupKey(t *testing.T) {
-	cfg := enabledV3Config()
-	cfg.Groups = []ChannelMonitorV3Group{
-		{
-			GroupID: 7, Enabled: true, ProbeEnabled: true,
-			Probe: ChannelMonitorV3Probe{
-				Endpoint: "https://api.openai.com", APIKeyEncrypted: "own-ciphertext",
-				PrimaryModel: "gpt-5", Provider: MonitorProviderOpenAI, IntervalSeconds: 300,
-			},
-		},
-		{GroupID: 9, Enabled: true, ProbeEnabled: true},
-	}
-	redacted := redactChannelMonitorV3Config(cfg)
-
-	for _, group := range redacted.Groups {
-		if group.Probe.APIKeyEncrypted != "" {
-			t.Fatalf("group %d ciphertext must never be returned, got %q",
-				group.GroupID, group.Probe.APIKeyEncrypted)
-		}
-	}
-	if !redacted.Groups[0].APIKeySet {
-		t.Fatal("a group with a stored key must report api_key_set=true")
-	}
-	if redacted.Groups[1].APIKeySet {
-		t.Fatal("a group without its own key must report api_key_set=false")
-	}
-}
-
-// 保存时：分组级明文 key 被加密写进该组，未提供 key 的分组保留原密文。
-func TestChannelMonitorV3UpdateConfigKeepsPerGroupKeys(t *testing.T) {
-	enc := stubV3Encryptor{prefix: "enc:"}
-	existing := enabledV3Config()
-	existing.Groups = []ChannelMonitorV3Group{
-		{
-			GroupID: 7, Enabled: true, ProbeEnabled: true,
-			Probe: ChannelMonitorV3Probe{
-				Endpoint: "https://api.openai.com", APIKeyEncrypted: "enc:old-group-key",
-				PrimaryModel: "gpt-5", Provider: MonitorProviderOpenAI, IntervalSeconds: 300,
-			},
-		},
-	}
-	repo := &channelMonitorV3RepoStub{cfg: existing}
-	svc := NewChannelMonitorV3Service(repo, enc)
-
-	// 只改间隔、不填 key：原密文必须保留。
-	next := *existing
-	next.Groups = []ChannelMonitorV3Group{
-		{
-			GroupID: 7, Enabled: true, ProbeEnabled: true,
-			Probe: ChannelMonitorV3Probe{
-				Endpoint: "https://api.openai.com", PrimaryModel: "gpt-5",
-				Provider: MonitorProviderOpenAI, IntervalSeconds: 600,
-			},
-		},
-	}
-	if _, err := svc.UpdateConfig(context.Background(), next, nil, existing.Version, 1); err != nil {
-		t.Fatalf("update without a new key: %v", err)
-	}
-	if got := repo.lastUpdate.Groups[0].Probe.APIKeyEncrypted; got != "enc:old-group-key" {
-		t.Fatalf("an unchanged group must keep its stored key, got %q", got)
-	}
-	if repo.lastUpdate.Groups[0].Probe.IntervalSeconds != 600 {
-		t.Fatalf("the new interval must be saved, got %d", repo.lastUpdate.Groups[0].Probe.IntervalSeconds)
-	}
-
-	// 填了新 key：加密后写进该组，不动其他分组的密文。
-	next2 := next
-	next2.Groups = []ChannelMonitorV3Group{
-		{
-			GroupID: 7, Enabled: true, ProbeEnabled: true,
-			Probe: ChannelMonitorV3Probe{
-				Endpoint: "https://api.openai.com", PrimaryModel: "gpt-5",
-				Provider: MonitorProviderOpenAI, IntervalSeconds: 600,
-			},
-		},
-	}
-	if _, err := svc.UpdateConfig(context.Background(), next2,
-		map[int64]string{7: "brand-new-key"}, repo.lastUpdate.Version, 1); err != nil {
-		t.Fatalf("update with a new group key: %v", err)
-	}
-	if got := repo.lastUpdate.Groups[0].Probe.APIKeyEncrypted; got != "enc:brand-new-key" {
-		t.Fatalf("the new group key must be encrypted and stored, got %q", got)
-	}
-}
-
-func TestChannelMonitorV3CannotClearActiveGroupIdentity(t *testing.T) {
+func TestChannelMonitorV3CannotClearActiveGroupModel(t *testing.T) {
 	existing := enabledV3Config()
 	repo := &channelMonitorV3RepoStub{cfg: existing}
 	next := *existing
 	next.Groups = []ChannelMonitorV3Group{{GroupID: 7, Enabled: true, ProbeEnabled: true}}
-	_, err := NewChannelMonitorV3Service(repo, nil).UpdateConfig(context.Background(), next, nil, existing.Version, 1)
+	_, err := NewChannelMonitorV3Service(repo).UpdateConfig(context.Background(), next, existing.Version, 1)
 	if !errors.Is(err, ErrChannelMonitorV3InvalidConfig) || repo.updates != 0 {
 		t.Fatalf("missing active probe must not overwrite stored config: %v", err)
 	}
-}
-
-// stubV3Encryptor 让 service 测试能看清「哪条明文被加密进了哪一格」。
-type stubV3Encryptor struct {
-	prefix string
-}
-
-func (e stubV3Encryptor) Encrypt(plain string) (string, error) {
-	return e.prefix + plain, nil
-}
-
-func (e stubV3Encryptor) Decrypt(ciphertext string) (string, error) {
-	return strings.TrimPrefix(ciphertext, e.prefix), nil
 }

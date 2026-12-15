@@ -116,6 +116,9 @@ func (s *AuthService) loginOrRegisterVerifiedEmailOAuth(
 		}
 	}
 
+	if user.IsChannelMonitorV3SystemAccount() {
+		return nil, nil, ErrInvalidCredentials
+	}
 	if !user.IsActive() {
 		return nil, nil, ErrUserNotActive
 	}

@@ -1254,8 +1254,8 @@ func ProvideChannelMonitorV2Aggregator(repo ChannelMonitorV2Repository, db *sql.
 }
 
 // ProvideChannelMonitorV3Service 创建 V3 配置服务（独立于 V1/V2 的门控）。
-func ProvideChannelMonitorV3Service(repo ChannelMonitorV3Repository, encryptor SecretEncryptor) *ChannelMonitorV3Service {
-	return NewChannelMonitorV3Service(repo, encryptor)
+func ProvideChannelMonitorV3Service(repo ChannelMonitorV3Repository) *ChannelMonitorV3Service {
+	return NewChannelMonitorV3Service(repo)
 }
 
 // ProvideChannelMonitorV3ProbeRunner 创建并启动 V3 探针执行器。

@@ -25,6 +25,13 @@ type channelMonitorV3RepoStub struct {
 	conflict    bool
 }
 
+func (r *channelMonitorV3RepoStub) ProbeKeyGroups(context.Context, []int64) (map[int64]bool, error) {
+	return nil, nil
+}
+func (r *channelMonitorV3RepoStub) EnsureProbeKey(context.Context, int64) (ChannelMonitorV3ProbeCredential, error) {
+	return ChannelMonitorV3ProbeCredential{}, nil
+}
+
 func (r *channelMonitorV3RepoStub) GetConfig(context.Context) (*ChannelMonitorV3Config, error) {
 	if r.cfg == nil {
 		return defaultTestV3Config(), nil
@@ -176,7 +183,7 @@ func TestChannelMonitorV3ProbeRunnerIgnoresGlobalMonitorSwitches(t *testing.T) {
 		key:    "plain-key",
 		result: []ChannelMonitorV3ProbeSample{{GroupID: 7, Success: true, CheckedAt: time.Now().UTC()}},
 	}
-	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo, nil), prober)
+	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo), prober)
 
 	// The global V1 feature switch is off and the mode is v1. V3 must not care.
 	if err := runner.ProbeOnce(context.Background()); err != nil {
@@ -201,7 +208,7 @@ func TestChannelMonitorV3ProbeRunnerIgnoresGlobalMonitorSwitches(t *testing.T) {
 
 func TestChannelMonitorV3ServicePublicStatusTracksOnlyItsOwnSwitch(t *testing.T) {
 	repo := &channelMonitorV3RepoStub{cfg: defaultTestV3Config()}
-	svc := NewChannelMonitorV3Service(repo, nil)
+	svc := NewChannelMonitorV3Service(repo)
 
 	status, err := svc.PublicStatus(context.Background())
 	if err != nil {
@@ -267,7 +274,7 @@ func TestChannelMonitorV3DeriveScopeKeepsGroupsWithoutAllowlistOrPricing(t *test
 // must not fall back to V1/V2 data to fill the gap.
 func TestChannelMonitorV3BoardRequiresItsOwnSwitch(t *testing.T) {
 	repo := &channelMonitorV3RepoStub{cfg: defaultTestV3Config()}
-	svc := NewChannelMonitorV3Service(repo, nil)
+	svc := NewChannelMonitorV3Service(repo)
 
 	if _, err := svc.Snapshot(context.Background(), ChannelMonitorV2Filter{}, true); !errors.Is(err, ErrChannelMonitorDisabled) {
 		t.Fatalf("snapshot must be refused while V3 is off, got %v", err)
@@ -292,7 +299,7 @@ func TestChannelMonitorV3ProbeRunnerSkipsGroupsWithOrganicTraffic(t *testing.T) 
 		key:    "plain-key",
 		result: []ChannelMonitorV3ProbeSample{{GroupID: 9, Success: true, CheckedAt: time.Now().UTC()}},
 	}
-	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo, nil), prober)
+	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo), prober)
 
 	if err := runner.ProbeOnce(context.Background()); err != nil {
 		t.Fatalf("probe once: %v", err)
@@ -314,7 +321,7 @@ func TestChannelMonitorV3GroupModelsOverrideProbeIdentity(t *testing.T) {
 	repo := &channelMonitorV3RepoStub{cfg: cfg}
 	prober := &channelMonitorV3ProberStub{key: "plain-key",
 		result: []ChannelMonitorV3ProbeSample{{GroupID: 7, Success: true, CheckedAt: time.Now().UTC()}}}
-	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo, nil), prober)
+	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo), prober)
 
 	if err := runner.ProbeOnce(context.Background()); err != nil {
 		t.Fatalf("probe once: %v", err)
@@ -327,7 +334,7 @@ func TestChannelMonitorV3GroupModelsOverrideProbeIdentity(t *testing.T) {
 func TestChannelMonitorV3ProbeRunnerNeedsAKey(t *testing.T) {
 	repo := &channelMonitorV3RepoStub{cfg: enabledV3Config()}
 	prober := &channelMonitorV3ProberStub{keyErr: errors.New("no key")}
-	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo, nil), prober)
+	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo), prober)
 
 	if err := runner.ProbeOnce(context.Background()); err == nil {
 		t.Fatal("a probe round without a usable key must not silently succeed")
@@ -341,7 +348,7 @@ func TestChannelMonitorV3MissingGroupProbeNeverBorrowsIdentity(t *testing.T) {
 	cfg := enabledV3Config()
 	cfg.Groups = append(cfg.Groups, ChannelMonitorV3Group{GroupID: 9, Enabled: true, ProbeEnabled: true})
 	prober := &channelMonitorV3ProberStub{key: "group-key"}
-	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(&channelMonitorV3RepoStub{cfg: cfg}, nil), prober)
+	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(&channelMonitorV3RepoStub{cfg: cfg}), prober)
 	if err := runner.ProbeOnce(context.Background()); err != nil || prober.calls != 1 || prober.groupID != 7 {
 		t.Fatalf("expected only the configured group to run: calls=%v err=%v", prober.callsByGroup, err)
 	}
@@ -374,7 +381,7 @@ func TestChannelMonitorV3GroupsUseSeparateIdentities(t *testing.T) {
 		},
 		result: []ChannelMonitorV3ProbeSample{{Success: true, CheckedAt: time.Now().UTC()}},
 	}
-	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo, nil), prober)
+	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo), prober)
 
 	if err := runner.ProbeOnce(context.Background()); err != nil {
 		t.Fatalf("probe once: %v", err)
@@ -437,7 +444,7 @@ func TestChannelMonitorV3BrokenGroupKeyDoesNotStopOtherGroups(t *testing.T) {
 		},
 		result: []ChannelMonitorV3ProbeSample{{Success: true, CheckedAt: time.Now().UTC()}},
 	}
-	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo, nil), prober)
+	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo), prober)
 
 	if err := runner.ProbeOnce(context.Background()); err != nil {
 		t.Fatalf("one broken group must not fail the whole round, got %v", err)
@@ -477,7 +484,7 @@ func TestChannelMonitorV3RoundsHonourPerGroupIntervals(t *testing.T) {
 		key:    "plain-key",
 		result: []ChannelMonitorV3ProbeSample{{Success: true, CheckedAt: time.Now().UTC()}},
 	}
-	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo, nil), prober)
+	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo), prober)
 
 	// 轮询周期必须是两组里最小的那个，不是最后一组的。
 	if got := runner.roundInterval(cfg); got != 60*time.Second {

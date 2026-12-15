@@ -1,11 +1,9 @@
 package admin
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
-	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -35,24 +33,55 @@ func (h *ChannelMonitorV3Handler) GetConfig(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	response.Success(c, cfg)
+	response.Success(c, channelMonitorV3ConfigResponse(cfg))
+}
+
+type channelMonitorV3ProbeSettings struct {
+	PrimaryModel    string `json:"primary_model"`
+	IntervalSeconds int    `json:"interval_seconds"`
+	Platform        string `json:"platform,omitempty"`
+}
+
+type channelMonitorV3GroupSettings struct {
+	GroupID      int64                         `json:"group_id"`
+	Enabled      bool                          `json:"enabled"`
+	ProbeEnabled bool                          `json:"probe_enabled"`
+	Probe        channelMonitorV3ProbeSettings `json:"probe"`
+	APIKeySet    bool                          `json:"api_key_set"`
 }
 
 type channelMonitorV3UpdateRequest struct {
 	Version                 int                             `json:"version"`
 	Enabled                 bool                            `json:"enabled"`
-	Groups                  []service.ChannelMonitorV3Group `json:"groups"`
-	Probe                   json.RawMessage                 `json:"probe"`
-	APIKey                  string                          `json:"api_key"`
-	GroupAPIKeys            map[string]string               `json:"group_api_keys"`
+	Groups                  []channelMonitorV3GroupSettings `json:"groups"`
 	CacheAverageWindowDays  int                             `json:"cache_average_window_days"`
 	CacheAverageWindowValue int                             `json:"cache_average_window_value"`
 	CacheAverageWindowUnit  string                          `json:"cache_average_window_unit"`
 }
 
+func channelMonitorV3ConfigResponse(cfg *service.ChannelMonitorV3Config) any {
+	groups := make([]channelMonitorV3GroupSettings, 0, len(cfg.Groups))
+	for _, group := range cfg.Groups {
+		groups = append(groups, channelMonitorV3GroupSettings{
+			GroupID: group.GroupID, Enabled: group.Enabled, ProbeEnabled: group.ProbeEnabled, APIKeySet: group.APIKeySet,
+			Probe: channelMonitorV3ProbeSettings{PrimaryModel: group.Probe.PrimaryModel, IntervalSeconds: group.EffectiveIntervalSeconds(), Platform: group.Platform},
+		})
+	}
+	return struct {
+		channelMonitorV3UpdateRequest
+		UpdatedAt time.Time `json:"updated_at"`
+		UpdatedBy *int64    `json:"updated_by,omitempty"`
+	}{
+		channelMonitorV3UpdateRequest: channelMonitorV3UpdateRequest{
+			Version: cfg.Version, Enabled: cfg.Enabled, Groups: groups,
+			CacheAverageWindowDays: cfg.CacheAverageWindowDays, CacheAverageWindowValue: cfg.CacheAverageWindowValue,
+			CacheAverageWindowUnit: cfg.CacheAverageWindowUnit,
+		},
+		UpdatedAt: cfg.UpdatedAt, UpdatedBy: cfg.UpdatedBy,
+	}
+}
+
 // UpdateConfig PUT /admin/channel-monitor-v3/config
-//
-// group_api_keys 为空表示保留已存的 key；非空则加密覆盖。响应里永远不回传密文。
 func (h *ChannelMonitorV3Handler) UpdateConfig(c *gin.Context) {
 	var input channelMonitorV3UpdateRequest
 	if err := c.ShouldBindJSON(&input); err != nil {
@@ -64,26 +93,21 @@ func (h *ChannelMonitorV3Handler) UpdateConfig(c *gin.Context) {
 		response.Unauthorized(c, "user not found in context")
 		return
 	}
-	if len(input.Probe) != 0 || input.APIKey != "" {
-		response.BadRequest(c, "shared probe settings are no longer supported; configure the probe and key for each group")
-		return
-	}
-	groupKeys := make(map[int64]string, len(input.GroupAPIKeys))
-	for rawID, key := range input.GroupAPIKeys {
-		id, parseErr := strconv.ParseInt(strings.TrimSpace(rawID), 10, 64)
-		if parseErr != nil || id <= 0 {
-			continue
-		}
-		groupKeys[id] = key
+	groups := make([]service.ChannelMonitorV3Group, 0, len(input.Groups))
+	for _, group := range input.Groups {
+		groups = append(groups, service.ChannelMonitorV3Group{
+			GroupID: group.GroupID, Enabled: group.Enabled, ProbeEnabled: group.ProbeEnabled,
+			Probe: service.ChannelMonitorV3Probe{PrimaryModel: group.Probe.PrimaryModel, IntervalSeconds: group.Probe.IntervalSeconds},
+		})
 	}
 	updated, err := h.service.UpdateConfig(c.Request.Context(), service.ChannelMonitorV3Config{
 		Version:                 input.Version,
 		Enabled:                 input.Enabled,
-		Groups:                  input.Groups,
+		Groups:                  groups,
 		CacheAverageWindowDays:  input.CacheAverageWindowDays,
 		CacheAverageWindowValue: input.CacheAverageWindowValue,
 		CacheAverageWindowUnit:  input.CacheAverageWindowUnit,
-	}, groupKeys, input.Version, subject.UserID)
+	}, input.Version, subject.UserID)
 	if err != nil {
 		switch {
 		case errors.Is(err, service.ErrChannelMonitorV3ConfigConflict):
@@ -95,7 +119,7 @@ func (h *ChannelMonitorV3Handler) UpdateConfig(c *gin.Context) {
 		}
 		return
 	}
-	response.Success(c, updated)
+	response.Success(c, channelMonitorV3ConfigResponse(updated))
 }
 
 // ListGroups GET /admin/channel-monitor-v3/groups

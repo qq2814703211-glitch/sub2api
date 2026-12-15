@@ -446,7 +446,7 @@ func (r *apiKeyRepository) deleteWithTombstone(ctx context.Context, exec *dbent.
 }
 
 func (r *apiKeyRepository) apiKeyListByUserIDQuery(userID int64, filters service.APIKeyListFilters) *dbent.APIKeyQuery {
-	q := r.activeQuery().Where(apikey.UserIDEQ(userID))
+	q := r.activeQuery().Where(apikey.UserIDEQ(userID), apikey.Not(apikey.HasUserWith(user.SignupSourceEQ(service.ChannelMonitorV3ProbeSignupSource))))
 
 	if filters.Search != "" {
 		q = q.Where(apikey.Or(
@@ -636,7 +636,7 @@ func (r *apiKeyRepository) ExistsByKey(ctx context.Context, key string) (bool, e
 }
 
 func (r *apiKeyRepository) ListByGroupID(ctx context.Context, groupID int64, params pagination.PaginationParams) ([]service.APIKey, *pagination.PaginationResult, error) {
-	q := r.activeQuery().Where(apiKeyInGroup(groupID))
+	q := r.activeQuery().Where(apiKeyInGroup(groupID), apikey.Not(apikey.HasUserWith(user.SignupSourceEQ(service.ChannelMonitorV3ProbeSignupSource))))
 
 	total, err := q.Count(ctx)
 	if err != nil {

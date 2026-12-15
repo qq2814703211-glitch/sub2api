@@ -1578,6 +1578,7 @@ func (r *userRepository) GetFirstAdmin(ctx context.Context) (*service.User, erro
 		Where(
 			dbuser.RoleEQ(service.RoleAdmin),
 			dbuser.StatusEQ(service.StatusActive),
+			dbuser.SignupSourceNEQ(service.ChannelMonitorV3ProbeSignupSource),
 		).
 		Order(dbent.Asc(dbuser.FieldID)).
 		First(ctx)

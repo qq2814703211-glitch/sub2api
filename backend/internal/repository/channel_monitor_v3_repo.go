@@ -4,8 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -90,7 +90,12 @@ func (r *channelMonitorV3Repository) UpdateConfig(
 	var updated service.ChannelMonitorV3Config
 	var rawGroups []byte
 	var windowUnit string
-	err = r.db.QueryRowContext(ctx, `
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	err = tx.QueryRowContext(ctx, `
 		UPDATE channel_monitor_v3_config
 		SET version = version + 1, enabled = $1, groups = $2,
 		    cache_average_window_days = $3, cache_average_window_value = $4,
@@ -113,6 +118,24 @@ func (r *channelMonitorV3Repository) UpdateConfig(
 	if err := decodeChannelMonitorV3ConfigPayload(&updated, rawGroups); err != nil {
 		return nil, err
 	}
+	var monitorUserID int64
+	for _, group := range updated.ProbeGroups() {
+		if !updated.Enabled || !group.HasOwnProbe() {
+			continue
+		}
+		if monitorUserID == 0 {
+			monitorUserID, err = ensureChannelMonitorV3ProbeUser(ctx, tx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if _, err := ensureChannelMonitorV3GroupKey(ctx, tx, monitorUserID, group.GroupID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit channel monitor v3 config: %w", err)
+	}
 	return &updated, nil
 }
 
@@ -131,7 +154,6 @@ func decodeChannelMonitorV3ConfigPayload(cfg *service.ChannelMonitorV3Config, gr
 		if group.Probe.ExtraModels == nil {
 			group.Probe.ExtraModels = []string{}
 		}
-		group.APIKeySet = strings.TrimSpace(group.Probe.APIKeyEncrypted) != ""
 	}
 	return nil
 }

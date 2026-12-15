@@ -24,6 +24,13 @@ type channelMonitorV3RouteRepoStub struct {
 	cfg *service.ChannelMonitorV3Config
 }
 
+func (*channelMonitorV3RouteRepoStub) ProbeKeyGroups(context.Context, []int64) (map[int64]bool, error) {
+	return nil, nil
+}
+func (*channelMonitorV3RouteRepoStub) EnsureProbeKey(context.Context, int64) (service.ChannelMonitorV3ProbeCredential, error) {
+	return service.ChannelMonitorV3ProbeCredential{}, nil
+}
+
 func (r *channelMonitorV3RouteRepoStub) GetConfig(context.Context) (*service.ChannelMonitorV3Config, error) {
 	return r.cfg, nil
 }
@@ -67,7 +74,7 @@ func newChannelMonitorV3AdminRouter(t *testing.T, enabled bool) *gin.Engine {
 		Groups:                 []service.ChannelMonitorV3Group{},
 		CacheAverageWindowDays: 30,
 	}
-	svc := service.NewChannelMonitorV3Service(&channelMonitorV3RouteRepoStub{cfg: cfg}, nil)
+	svc := service.NewChannelMonitorV3Service(&channelMonitorV3RouteRepoStub{cfg: cfg})
 	handlers := &handler.Handlers{
 		Admin: &handler.AdminHandlers{ChannelMonitorV3: admin.NewChannelMonitorV3Handler(svc, nil)},
 	}
