@@ -132,7 +132,10 @@ const STATUS_STYLE = {
   healthy: { colorClass: 'bg-emerald-500', heightPct: 100 },
   warning: { colorClass: 'bg-amber-500', heightPct: 65 },
   critical: { colorClass: 'bg-red-500', heightPct: 35 },
-  unknown: { colorClass: 'bg-gray-300 dark:bg-dark-600', heightPct: 15 },
+  // Muted neutral state. The fill is owned by this component's scoped CSS
+  // (`v3-bar-unknown`) instead of a `bg-gray-*` utility: under the cosmos theme
+  // those utilities are flattened to the card surface and the bar disappears.
+  unknown: { colorClass: 'v3-bar-unknown', heightPct: 30 },
 } as const
 
 type TimelineState = 'healthy' | 'warning' | 'critical' | 'unknown' | 'no-samples' | 'empty'
@@ -211,7 +214,10 @@ const displayBars = computed<TimelineBar[]>(() => {
       ? overall
       : 'unknown'
     const availabilityPercent = (1 - bucket.metrics.error_rate) * 100
-    const style = state === 'unknown'
+    // A missing / non-numeric error rate has no availability colour either: use the
+    // same visible neutral bar instead of availabilityBarClass's neutral fallback.
+    const hasAvailability = Number.isFinite(availabilityPercent)
+    const style = state === 'unknown' || !hasAvailability
       ? { ...STATUS_STYLE.unknown }
       : {
           ...(STATUS_STYLE[state]),
@@ -220,7 +226,7 @@ const displayBars = computed<TimelineBar[]>(() => {
     // Availability below 30% is intentionally black. In dark mode a black fill on
     // a dark card needs an inset edge to stay visible; the fill colour itself is
     // never changed.
-    const extraClass = state !== 'unknown' && availabilityPercent < 30
+    const extraClass = state !== 'unknown' && hasAvailability && availabilityPercent < 30
       ? 'v3-bar-threshold-black'
       : undefined
     bars.push({
@@ -280,9 +286,14 @@ const tooltipStyle = computed(() => ({
 	box-shadow: none;
 }
 
-/* Zero-sample bucket: muted solid fill, distinct from both empty and failed bars. */
-.v3-soft-glass-bar.v3-bar-no-samples {
-	opacity: 0.9;
+/* Zero-sample / unknown buckets: a muted solid fill declared here rather than as a
+   neutral background utility. The cosmos theme rewrites every `bg-gray-*` /
+   `dark:bg-dark-*` utility to the card surface, which erased these bars (and made
+   zero-sample slots look blank next to the dashed empty slots). Colour and height
+   stay distinct from both the dashed empty slot and the black failure bar. */
+.v3-soft-glass-bar.v3-bar-unknown {
+	background-color: rgb(148 163 184 / 0.85);
+	opacity: 1;
 }
 
 /* Black band (<30% availability) stays black; this only adds an inset edge so the

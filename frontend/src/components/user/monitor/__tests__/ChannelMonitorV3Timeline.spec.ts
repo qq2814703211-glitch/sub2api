@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { mount, type DOMWrapper } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
 import ChannelMonitorV3Timeline from '../ChannelMonitorV3Timeline.vue'
@@ -164,10 +166,36 @@ describe('ChannelMonitorV3Timeline bucket alignment', () => {
     const label = slot.get('.v3-bar-hitbox').attributes('aria-label') ?? ''
     expect(label).toContain('无样本')
     expect(label).not.toContain('%')
-    expect(slot.get('.v3-soft-glass-bar').classes()).toContain('v3-bar-no-samples')
-    expect(slot.get('.v3-soft-glass-bar').classes()).not.toContain('bg-emerald-500')
+    const bar = slot.get('.v3-soft-glass-bar')
+    expect(bar.classes()).toContain('v3-bar-no-samples')
+    expect(bar.classes()).toContain('v3-bar-unknown')
+    expect(bar.classes()).not.toContain('bg-emerald-500')
+    // Cosmos 主题会把 bg-gray-* / dark:bg-dark-* 中性 utility 拍平成卡片底色，
+    // 所以零样本柱的填充必须由组件自有 class 提供，不能再带中性 utility。
+    expect(bar.classes()).not.toContain('bg-gray-300')
+    expect(bar.classes()).not.toContain('dark:bg-dark-600')
     // 真正的失败桶仍保留 critical 状态，两者可区分。
     expect(all[0].attributes('data-state')).toBe('healthy')
+  })
+
+  it('gives a sampled-but-unknown bucket the same component-owned visible fill', () => {
+    const unknown = bucket(15, { state: 'unknown', requestCount: 4, errorRate: 0.25 })
+    const wrapper = mountTimeline([unknown], 1)
+    const slot = slots(wrapper)[0]
+    expect(slot.attributes('data-state')).toBe('unknown')
+    const bar = slot.get('.v3-soft-glass-bar')
+    expect(bar.classes()).toContain('v3-bar-unknown')
+    expect(bar.classes()).not.toContain('bg-gray-300')
+    expect(bar.classes()).not.toContain('dark:bg-dark-600')
+    expect(bar.classes()).not.toContain('v3-bar-threshold-black')
+  })
+
+  it('declares the no-samples/unknown fill in scoped CSS rather than a neutral utility', () => {
+    const src = readFileSync(resolve(__dirname, '../ChannelMonitorV3Timeline.vue'), 'utf8')
+    expect(src).toContain('.v3-soft-glass-bar.v3-bar-unknown')
+    expect(src).toMatch(/\.v3-soft-glass-bar\.v3-bar-unknown\s*\{[^}]*background-color:\s*rgb\(148 163 184 \/ 0\.85\)/)
+    // 零样本柱仍使用 30% 高度（20px 轨道下 6px），不再退回 3px 细线。
+    expect(src).toMatch(/unknown:\s*\{\s*colorClass:\s*'v3-bar-unknown',\s*heightPct:\s*30\s*\}/)
   })
 
   it('does not disclose whether a bucket came from real traffic or a probe', () => {
