@@ -53,6 +53,7 @@ func (f channelMonitorV3ProbeFallback) applyLiveTail(
 	args := []any{start, end, pq.Array(groupIDs), pq.Array(platforms)}
 	tail := channelMonitorV3LiveTail{
 		filter: filter, cfg: cfg, groupBy: matrix.GroupBy,
+		start: start.UTC().Truncate(channelMonitorV3LiveBucketWidth), end: end,
 		rows: map[channelMonitorV2MatrixKey]map[time.Time]*channelMonitorV3LiveBucket{},
 	}
 	if err := tail.loadUsage(ctx, tx, args); err != nil {
@@ -93,6 +94,8 @@ type channelMonitorV3LiveTail struct {
 	filter  service.ChannelMonitorV2Filter
 	cfg     service.ChannelMonitorV2Config
 	groupBy service.ChannelMonitorV2GroupBy
+	start   time.Time
+	end     time.Time
 	rows    map[channelMonitorV2MatrixKey]map[time.Time]*channelMonitorV3LiveBucket
 }
 
@@ -230,6 +233,11 @@ func (tail channelMonitorV3LiveTail) apply(matrix *service.ChannelMonitorV2Matri
 			key.groupID = *row.GroupID
 		}
 		rowIndices[key] = i
+		// Deduplication can move the last real request out of a partial bucket.
+		// Remove every recomputed point so an empty result can use probe fallback.
+		matrix.Items[i].Buckets = slices.DeleteFunc(row.Buckets, func(point service.ChannelMonitorV2TrendPoint) bool {
+			return !point.BucketStart.Before(tail.start) && point.BucketStart.Before(tail.end)
+		})
 	}
 	for key, timeline := range tail.rows {
 		i, exists := rowIndices[key]

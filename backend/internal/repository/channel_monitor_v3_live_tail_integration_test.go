@@ -208,6 +208,117 @@ func TestChannelMonitorV3LiveTailCompletesPartialBucket(t *testing.T) {
 		*live.Metrics.TTFT.P50Ms, *live.Metrics.TTFT.P95Ms, lastPoint(aggregated).Metrics.RequestCount)
 }
 
+func TestChannelMonitorV3LiveTailCrossBucketDedup(t *testing.T) {
+	db, client := newIsolatedIntegrationDB(t)
+	ctx := t.Context()
+	v2 := &channelMonitorV2Repository{db: db}
+	v3 := &channelMonitorV3Repository{db: db, v2: v2}
+	group := mustCreateGroup(t, client, &service.Group{Name: "cross bucket", Platform: service.PlatformOpenAI})
+	user := mustCreateUser(t, client, &service.User{})
+	scope := service.ChannelMonitorV3BoardScope{GroupIDs: []int64{group.ID}, Platforms: []string{group.Platform}}
+	fallback := channelMonitorV3ProbeFallback{repo: v3, scope: scope}
+	start := time.Now().UTC().Truncate(5 * time.Minute).Add(-20 * time.Minute)
+	through := start.Add(2 * time.Minute)
+	end := start.Add(10 * time.Minute)
+	filter := service.ChannelMonitorV2Filter{Range: "90m", Bucket: 5 * time.Minute, Start: end.Add(-90 * time.Minute), End: end}
+	insert := func(at time.Time, id string) {
+		t.Helper()
+		var stored time.Time
+		require.NoError(t, db.QueryRowContext(ctx, `INSERT INTO ops_error_logs
+			(created_at, platform, group_id, user_id, request_id, model, error_phase, error_type, error_owner, status_code, error_message)
+			VALUES ($1, $2, $3, $4, $5, 'cross-bucket-model', 'upstream', 'api_error', 'provider', 502, 'cross bucket 502')
+			RETURNING created_at`, at, group.Platform, group.ID, user.ID, id).Scan(&stored))
+		require.True(t, stored.Equal(at))
+	}
+	read := func() *service.ChannelMonitorV2Matrix {
+		t.Helper()
+		matrix, err := v2.getMatrix(ctx, filter, v3BoardConfig(scope), service.ChannelMonitorV2GroupByPlatformGroup, true, nil)
+		require.NoError(t, err)
+		require.Len(t, matrix.Items, 1)
+		return matrix
+	}
+	counts := func(matrix *service.ChannelMonitorV2Matrix) [2]int64 {
+		var errors [2]int64
+		for _, point := range matrix.Items[0].Buckets {
+			if point.BucketStart.Equal(start) {
+				errors[0] = point.Metrics.ErrorRequests
+			}
+			if point.BucketStart.Equal(start.Add(5 * time.Minute)) {
+				errors[1] = point.Metrics.ErrorRequests
+			}
+		}
+		return errors
+	}
+	insert(start.Add(-4*time.Minute), "outside-recomputed-range")
+	insert(start.Add(time.Minute), "same-request")
+	require.NoError(t, v2.RecomputeScheduledRange(ctx, filter.Start, through))
+	partial := read()
+	require.True(t, partial.Coverage.DataThrough.Equal(through))
+	require.Equal(t, [2]int64{1, 0}, counts(partial))
+	require.Len(t, partial.Items[0].Buckets, 2)
+	previous := partial.Items[0].Buckets[0]
+	require.True(t, previous.BucketStart.Equal(start.Add(-5*time.Minute)))
+
+	insert(start.Add(6*time.Minute), "same-request")
+	insert(start.Add(7*time.Minute), "different-request")
+	_, err := db.ExecContext(ctx, `INSERT INTO channel_monitor_v3_probe_samples (group_id, status, ttft_ms, checked_at)
+		VALUES ($1, $2, 50, $3)`, group.ID, service.MonitorStatusOperational, start.Add(3*time.Minute))
+	require.NoError(t, err)
+
+	// Failed raw reads must preserve the old partial point until a retry succeeds.
+	_, err = db.ExecContext(ctx, `ALTER TABLE ops_error_logs RENAME TO unavailable_ops_error_logs`)
+	require.NoError(t, err)
+	require.ErrorContains(t, fallback.applyLiveTail(ctx, partial, filter, 5, true), `relation "ops_error_logs" does not exist`)
+	require.Equal(t, [2]int64{1, 0}, counts(partial))
+	require.Equal(t, previous, partial.Items[0].Buckets[0])
+	_, err = db.ExecContext(ctx, `ALTER TABLE unavailable_ops_error_logs RENAME TO ops_error_logs`)
+	require.NoError(t, err)
+
+	require.NoError(t, fallback.applyLiveTail(ctx, partial, filter, 5, true))
+	live := counts(partial)
+	require.True(t, partial.Coverage.DataThrough.Equal(through))
+	require.Equal(t, previous, partial.Items[0].Buckets[0])
+	t.Run("clears old partial point", func(t *testing.T) {
+		require.Equal(t, [2]int64{0, 2}, live)
+		require.Len(t, partial.Items[0].Buckets, 2)
+		require.True(t, partial.Items[0].Buckets[1].BucketStart.Equal(start.Add(5*time.Minute)))
+	})
+	t.Run("cleared point uses probe fallback", func(t *testing.T) {
+		matrix := read()
+		require.NoError(t, fallback.applyLiveTail(ctx, matrix, filter, 5, true))
+		fallback.applyProbeFallbackToMatrix(ctx, matrix, filter, 5, true)
+		require.Len(t, matrix.Items[0].Buckets, 3)
+		require.Equal(t, previous, matrix.Items[0].Buckets[0])
+		probe := matrix.Items[0].Buckets[1]
+		require.True(t, probe.BucketStart.Equal(start))
+		require.Equal(t, service.ChannelMonitorBucketSourceProbe, probe.Source)
+		require.EqualValues(t, 1, probe.Metrics.RequestCount)
+		require.EqualValues(t, 50, *probe.Metrics.TTFT.P50Ms)
+		require.Equal(t, partial.Items[0].Buckets[len(partial.Items[0].Buckets)-1], matrix.Items[0].Buckets[2])
+	})
+
+	require.NoError(t, v2.RecomputeScheduledRange(ctx, start, end))
+	aggregated := read()
+	require.True(t, aggregated.Coverage.DataThrough.Equal(end))
+	require.NoError(t, fallback.applyLiveTail(ctx, aggregated, filter, 5, true))
+	rollup := counts(aggregated)
+	var storedErrors, rawRows int64
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT COALESCE(SUM(error_requests), 0)
+		FROM channel_monitor_v2_metrics_1m WHERE group_id = $1 AND bucket_start >= $2 AND bucket_start < $3`,
+		group.ID, start, end).Scan(&storedErrors))
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ops_error_logs WHERE group_id = $1`, group.ID).Scan(&rawRows))
+	t.Logf("watermark=%s→%s errors live=%v rollup=%v stored=%d raw_rows=%d preserved_bucket=%s",
+		through.Format(time.RFC3339), end.Format(time.RFC3339), live, rollup, storedErrors, rawRows, previous.BucketStart.Format(time.RFC3339))
+	require.Equal(t, [2]int64{0, 2}, rollup)
+	require.Equal(t, rollup, live)
+	require.EqualValues(t, 2, storedErrors)
+	require.EqualValues(t, 4, rawRows)
+	require.Equal(t, previous, aggregated.Items[0].Buckets[0])
+	require.Len(t, aggregated.Items[0].Buckets, 2)
+	require.Equal(t, aggregated.Items[0].Buckets[1].Metrics, partial.Items[0].Buckets[1].Metrics)
+	require.Equal(t, aggregated.Items[0].Buckets[1].Health, partial.Items[0].Buckets[1].Health)
+}
+
 func TestChannelMonitorV3LiveTailBoundsAndFailure(t *testing.T) {
 	db, client := newIsolatedIntegrationDB(t)
 	ctx := t.Context()
