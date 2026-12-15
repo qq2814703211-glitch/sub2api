@@ -84,17 +84,28 @@ func TestChannelMonitorQwenEndpoints(t *testing.T) {
 }
 
 func TestChannelMonitorV3PlatformProbeProtocols(t *testing.T) {
-	for _, tc := range []struct{ platform, model, path, header, wire string }{
-		{PlatformQwen, "qwen-plus", "/v1/chat/completions", "Authorization", `data: {"choices":[{"delta":{"content":"1"}}]}`},
-		{PlatformAnthropic, "claude-sonnet-4", "/v1/messages", "X-Api-Key", `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"1"}}`},
-		{PlatformGemini, "gemini-2.5-flash", "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", "X-Goog-Api-Key", `data: {"candidates":[{"content":{"parts":[{"text":"1"}]}}]}`},
-		{PlatformAntigravity, "gemini-2.5-flash", "/antigravity/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", "X-Goog-Api-Key", `data: {"candidates":[{"content":{"parts":[{"text":"1"}]}}]}`},
-		{PlatformTypeSafe, "jev-latest", "/v1/systemone", "Authorization", `{"model":"jev-latest","answers":{"probe":{"type":"noul","answer":true}},"usage":{"input_tokens":2}}`},
+	for _, tc := range []struct {
+		platform, model, path, header, wire string
+		systemOne                           bool
+	}{
+		{platform: PlatformQwen, model: "qwen-plus", path: "/v1/chat/completions", header: "Authorization", wire: `data: {"choices":[{"delta":{"content":"1"}}]}`},
+		{platform: PlatformAnthropic, model: "claude-sonnet-4", path: "/v1/messages", header: "X-Api-Key", wire: `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"1"}}`},
+		{platform: PlatformGemini, model: "gemini-2.5-flash", path: "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", header: "X-Goog-Api-Key", wire: `data: {"candidates":[{"content":{"parts":[{"text":"1"}]}}]}`},
+		{platform: PlatformAntigravity, model: "gemini-2.5-flash", path: "/antigravity/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", header: "X-Goog-Api-Key", wire: `data: {"candidates":[{"content":{"parts":[{"text":"1"}]}}]}`},
+		{platform: PlatformOpenAI, model: "gpt-4o-mini", path: "/v1/chat/completions", header: "Authorization", wire: `data: {"choices":[{"delta":{"content":"1"}}]}`},
+		{platform: PlatformComposite, model: "gpt-4o-mini", path: "/v1/chat/completions", header: "Authorization", wire: `data: {"choices":[{"delta":{"content":"1"}}]}`},
+		{platform: PlatformTypeSafe, model: "jev-latest", path: "/v1/systemone", header: "Authorization", wire: `{"model":"jev-latest","answers":{"probe":{"type":"noul","answer":true}},"usage":{"input_tokens":2}}`, systemOne: true},
+		{platform: PlatformComposite, model: "jev-latest", path: "/v1/systemone", header: "Authorization", wire: `{"model":"jev-latest","answers":{"probe":{"type":"noul","answer":true}},"usage":{"input_tokens":2}}`, systemOne: true},
 	} {
-		t.Run(tc.platform, func(t *testing.T) {
+		t.Run(tc.platform+"/"+tc.model, func(t *testing.T) {
 			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				assert.Equal(t, tc.path, r.URL.RequestURI())
 				assert.Equal(t, ProbeUserAgent, r.UserAgent())
+				wantAccept := "text/event-stream"
+				if tc.systemOne {
+					wantAccept = "application/json"
+				}
+				assert.Equal(t, wantAccept, r.Header.Get("Accept"))
 				wantKey := "fixture"
 				if tc.header == "Authorization" {
 					wantKey = "Bearer " + wantKey
@@ -107,7 +118,7 @@ func TestChannelMonitorV3PlatformProbeProtocols(t *testing.T) {
 				} else {
 					assert.Equal(t, tc.model, body["model"])
 				}
-				if tc.platform == PlatformTypeSafe {
+				if tc.systemOne {
 					w.Header().Set("Content-Type", "application/json")
 				} else {
 					w.Header().Set("Content-Type", "text/event-stream")
@@ -119,7 +130,7 @@ func TestChannelMonitorV3PlatformProbeProtocols(t *testing.T) {
 			prober.BindGateway(endpoint.Listener.Addr().(*net.TCPAddr))
 			latency, err := prober.ProbeGroup(t.Context(), ChannelMonitorV3ProbeCredential{Platform: tc.platform, Key: "fixture"}, tc.model)
 			require.NoError(t, err)
-			if tc.platform == PlatformTypeSafe {
+			if tc.systemOne {
 				require.Nil(t, latency)
 			} else {
 				require.NotNil(t, latency)

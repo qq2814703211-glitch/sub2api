@@ -47,6 +47,19 @@ func (p *ChannelMonitorV3GatewayProber) BindGateway(address *net.TCPAddr) {
 	p.gateway = (&url.URL{Scheme: "http", Host: net.JoinHostPort(host, strconv.Itoa(address.Port))}).String()
 }
 
+// System One resolves Composite models with DetectModelPlatform. Use the same
+// platform decision for the probe request and response decoder.
+func usesSystemOneProbe(platform, model string) bool {
+	if platform == PlatformTypeSafe {
+		return true
+	}
+	if platform != PlatformComposite {
+		return false
+	}
+	targetPlatform, ok := DetectModelPlatform(model)
+	return ok && targetPlatform == PlatformTypeSafe
+}
+
 func (p *ChannelMonitorV3GatewayProber) ProbeGroup(ctx context.Context, key ChannelMonitorV3ProbeCredential, model string) (*int, error) {
 	if p.gateway == "" {
 		return nil, errors.New("local gateway listener is unavailable")
@@ -67,7 +80,7 @@ func (p *ChannelMonitorV3GatewayProber) ProbeGroup(ctx context.Context, key Chan
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("local gateway returned HTTP %d", resp.StatusCode)
 	}
-	if key.Platform == PlatformTypeSafe {
+	if usesSystemOneProbe(key.Platform, model) {
 		result, err := typesafe.DecodeSystemOneResponse(resp.Body)
 		if err != nil || !gjson.GetBytes(result.Body, "answers.probe").Exists() {
 			return nil, errors.New("System One probe produced no answer")
@@ -95,7 +108,7 @@ func (p *ChannelMonitorV3GatewayProber) request(ctx context.Context, key Channel
 	var headers map[string]string
 	var err error
 	switch platform := key.Platform; {
-	case platform == PlatformTypeSafe:
+	case usesSystemOneProbe(platform, model):
 		path = typesafe.SystemOnePath
 		body, err = json.Marshal(map[string]any{
 			"model": model, "state": "1", "questions": map[string]any{
@@ -132,7 +145,7 @@ func (p *ChannelMonitorV3GatewayProber) request(ctx context.Context, key Channel
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", ProbeUserAgent)
-	if key.Platform == PlatformTypeSafe {
+	if usesSystemOneProbe(key.Platform, model) {
 		req.Header.Set("Accept", "application/json")
 	} else {
 		req.Header.Set("Accept", "text/event-stream")
