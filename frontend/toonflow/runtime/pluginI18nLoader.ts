@@ -85,6 +85,24 @@ const trumanMapLocaleModules = import.meta.glob<CatalogModule>([
   "!../upstream/packages/nodes/trumanMap/i18n/zhCn.json",
 ]);
 
+
+const coreLocaleModules = import.meta.glob<CatalogModule>([
+  "../upstream/packages/i18n/src/locales/*.json",
+  "!../upstream/packages/i18n/src/locales/zhCn.json",
+]);
+
+const coreLocaleLoaders = new Map<NonDefaultLocale, () => Promise<CatalogModule>>();
+const CORE_LOCALE_PATH = /\/packages\/i18n\/src\/locales\/([^/]+)\.json$/;
+
+for (const [modulePath, loader] of Object.entries(coreLocaleModules)) {
+  const match = modulePath.replaceAll("\\", "/").match(CORE_LOCALE_PATH);
+  const fileName = match?.[1];
+  if (!fileName) continue;
+  const resolvedLocale = FILENAME_TO_LOCALE.get(fileName);
+  if (!resolvedLocale) continue;
+  coreLocaleLoaders.set(resolvedLocale, loader);
+}
+
 interface IndexedLoader {
   scope: PluginI18nScope;
   load: () => Promise<CatalogModule>;
@@ -145,6 +163,14 @@ export async function loadTrumanMapLocaleCatalog(
   targetLocale: NonDefaultLocale
 ): Promise<Record<string, string> | undefined> {
   const loader = trumanMapLoadersByLocale.get(targetLocale);
+  if (!loader) return undefined;
+  return extractDictionary(await loader());
+}
+
+export async function loadCoreLocaleCatalog(
+  targetLocale: NonDefaultLocale
+): Promise<Record<string, string> | undefined> {
+  const loader = coreLocaleLoaders.get(targetLocale);
   if (!loader) return undefined;
   return extractDictionary(await loader());
 }

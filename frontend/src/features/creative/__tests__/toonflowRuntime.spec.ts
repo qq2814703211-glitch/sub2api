@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { setLocale, supportedLocales, translate } from '../../../../toonflow/upstream/packages/i18n/src/index'
+import { ensureLocaleCatalog, registerCatalogLoader, setLocale, supportedLocales, translate } from '../../../../toonflow/upstream/packages/i18n/src/index'
+import { loadCoreLocaleCatalog } from '../../../../toonflow/runtime/pluginI18nLoader'
+
+registerCatalogLoader(loadCoreLocaleCatalog)
 import {
   createPluginTranslator,
   createScopedPluginTranslator,
@@ -80,14 +83,16 @@ describe('Toonflow browser-native local runtime', () => {
     vi.restoreAllMocks()
   })
 
-  it('includes all 22 upstream Toonflow interface languages including Japanese and Portuguese', () => {
+  it('includes all 22 upstream Toonflow interface languages including Japanese and Portuguese', async () => {
     expect(supportedLocales).toHaveLength(22)
     const names = supportedLocales.map((item) => item.name)
     expect(names).toEqual(
       expect.arrayContaining(['简体中文', '繁體中文', 'English', '日本語', 'Português (Brasil)', '한국어', 'العربية']),
     )
+    await ensureLocaleCatalog('ja')
     setLocale('ja')
     expect(translate('插件市场')).not.toBe('插件市场')
+    await ensureLocaleCatalog('pt')
     setLocale('pt')
     expect(translate('插件市场')).not.toBe('插件市场')
     setLocale('zh-CN')
@@ -95,6 +100,7 @@ describe('Toonflow browser-native local runtime', () => {
 
   it('loads and merges per-package 22-locale plugin dictionaries for imageNode, trumanMap, shared deps, and tools', async () => {
     try {
+      await ensureLocaleCatalog('ja')
       setLocale('ja')
       await ensurePluginI18nLoaded('imageNode', 'ja')
       await ensurePluginI18nLoaded('trumanMap', 'ja')
@@ -133,6 +139,7 @@ describe('Toonflow browser-native local runtime', () => {
 
       // Verify additional non-zh/en locales (pt & ar) also resolve node & trumanMap dictionaries
       for (const code of ['pt', 'ar', 'ko', 'ru'] as const) {
+        await ensureLocaleCatalog(code)
         setLocale(code)
         await ensurePluginI18nLoaded('trumanMap', code)
         expect(imageTranslator.translate('生成720°全景图')).not.toBe('生成720°全景图')
@@ -531,7 +538,7 @@ describe('Toonflow browser-native local runtime', () => {
     expect(localModels.items).toEqual([])
   })
 
-  it('sanitizes Toonflow branding and serves custom Studio i18n overrides across all 22 locales', () => {
+  it('sanitizes Toonflow branding and serves custom Studio i18n overrides across all 22 locales', async () => {
     try {
       setLocale('zh-CN')
       expect(sanitizeBrandText('登录 Toonflow 开始创作', 'zh-CN')).toBe('登录 创意广场 开始创作')
@@ -539,6 +546,7 @@ describe('Toonflow browser-native local runtime', () => {
       expect(translate('你好，我是 AI 助手')).toBe('你好，我是 AI 助手')
       expect(translate('扩展')).toBe('扩展')
 
+      await ensureLocaleCatalog('en')
       setLocale('en')
       expect(sanitizeBrandText('Welcome to Toonflow', 'en')).toBe('Welcome to Creative Plaza')
       expect(translate('快捷生图')).toBe('Quick Image')
@@ -552,6 +560,7 @@ describe('Toonflow browser-native local runtime', () => {
       expect(translate('宽度')).toBe('Width')
       expect(translate('高度')).toBe('Height')
 
+      await ensureLocaleCatalog('ja')
       setLocale('ja')
       expect(sanitizeBrandText('Toonflow の設定', 'ja')).toBe('クリエイティブ広場 の設定')
       expect(translate('快捷生图')).toBe('クイック画像生成')
@@ -588,6 +597,7 @@ describe('Toonflow browser-native local runtime', () => {
       ]
       for (const item of supportedLocales) {
         if (item.code === 'zh-CN' || item.code === 'zh-TW') continue
+        await ensureLocaleCatalog(item.code)
         setLocale(item.code)
         for (const key of criticalKeys) {
           const translated = translate(key)
@@ -814,6 +824,7 @@ describe('Toonflow browser-native local runtime', () => {
 
   it('localizes plugin market catalog, built-in nodes/tools/skills/agents, and retouch presets cleanly in EN and JA', async () => {
     try {
+      await ensureLocaleCatalog('en')
       setLocale('en')
       const [nodesEn, extsEn, toolsEn, skillsEn, marketEn, teamsEn, textProvidersEn, mediaProvidersEn] = await Promise.all([
         listInstalledNodes(),
@@ -914,6 +925,7 @@ describe('Toonflow browser-native local runtime', () => {
         }
       }
 
+      await ensureLocaleCatalog('ja')
       setLocale('ja')
       expect(translate('安装')).toBe('インストール')
       expect(translate('肤色瑕疵')).toBe('肌・美肌補正')

@@ -182,6 +182,11 @@ function buildTrumanMapLocalePayload(fileName: string): string {
   return JSON.stringify(JSON.parse(raw));
 }
 
+function buildHostCoreLocalePayload(fileName: string): string {
+  const raw = readFileSync(resolve(pkgsDir, "i18n/src/locales", `${fileName}.json`), "utf8");
+  return JSON.stringify(JSON.parse(raw));
+}
+
 function shortContentHash(content: string): string {
   return createHash("sha256").update(content).digest("hex").slice(0, 8);
 }
@@ -205,12 +210,14 @@ function detectPluginI18nScope(importer?: string): string | undefined {
 function toonflowPluginI18nPlugin(): Plugin {
   const hostVueI18nPath = resolve(pkgsDir, "i18n/src/vue.ts").replaceAll("\\", "/");
   const pluginI18nRuntimePath = resolve(rootDir, "runtime/pluginI18n.ts").replaceAll("\\", "/");
+  const coreLocaleRuntimePath = resolve(rootDir, "runtime/coreLocaleCatalogs.ts").replaceAll("\\", "/");
 
   let assetManifest:
     | {
         core: Record<string, string>;
         trumanMap: Record<string, string>;
-        byAssetPath: Map<string, { kind: "core" | "trumanMap"; fileName: string }>;
+        hostCore: Record<string, string>;
+        byAssetPath: Map<string, { kind: "core" | "trumanMap" | "hostCore"; fileName: string }>;
       }
     | undefined;
 
@@ -218,7 +225,8 @@ function toonflowPluginI18nPlugin(): Plugin {
     if (assetManifest) return assetManifest;
     const core: Record<string, string> = {};
     const trumanMap: Record<string, string> = {};
-    const byAssetPath = new Map<string, { kind: "core" | "trumanMap"; fileName: string }>();
+    const hostCore: Record<string, string> = {};
+    const byAssetPath = new Map<string, { kind: "core" | "trumanMap" | "hostCore"; fileName: string }>();
 
     for (const [localeCode, fileName] of NON_DEFAULT_LOCALE_FILES) {
       const corePayload = buildCoreLocalePayload(fileName);
@@ -230,9 +238,14 @@ function toonflowPluginI18nPlugin(): Plugin {
       const trumanAsset = `assets/i18n-trumanMap-${fileName}-${shortContentHash(trumanPayload)}.json`;
       trumanMap[localeCode] = trumanAsset;
       byAssetPath.set(trumanAsset, { kind: "trumanMap", fileName });
+
+      const hostCorePayload = buildHostCoreLocalePayload(fileName);
+      const hostCoreAsset = `assets/i18n-core-${fileName}-${shortContentHash(hostCorePayload)}.json`;
+      hostCore[localeCode] = hostCoreAsset;
+      byAssetPath.set(hostCoreAsset, { kind: "hostCore", fileName });
     }
 
-    assetManifest = { core, trumanMap, byAssetPath };
+    assetManifest = { core, trumanMap, hostCore, byAssetPath };
     return assetManifest;
   }
 
@@ -253,7 +266,11 @@ function toonflowPluginI18nPlugin(): Plugin {
           return;
         }
         const payload =
-          hit.kind === "core" ? buildCoreLocalePayload(hit.fileName) : buildTrumanMapLocalePayload(hit.fileName);
+          hit.kind === "core"
+            ? buildCoreLocalePayload(hit.fileName)
+            : hit.kind === "hostCore"
+              ? buildHostCoreLocalePayload(hit.fileName)
+              : buildTrumanMapLocalePayload(hit.fileName);
         res.setHeader("Content-Type", "application/json; charset=utf-8");
         res.end(payload);
       });
@@ -264,9 +281,10 @@ function toonflowPluginI18nPlugin(): Plugin {
         if (scope) return `${SCOPED_PLUGIN_I18N_PREFIX}${scope}`;
         return hostVueI18nPath;
       }
+      const normalizedImporter = importer?.replaceAll("\\", "/").split("?")[0];
       if (
         (id === "./pluginI18nLoader" || id === "./pluginI18nLoader.ts") &&
-        importer?.replaceAll("\\", "/").split("?")[0] === pluginI18nRuntimePath
+        (normalizedImporter === pluginI18nRuntimePath || normalizedImporter === coreLocaleRuntimePath)
       ) {
         return PLUGIN_I18N_LOADER_VIRTUAL_ID;
       }
@@ -278,6 +296,7 @@ function toonflowPluginI18nPlugin(): Plugin {
         return [
           `const CORE_ASSETS = ${JSON.stringify(manifest.core)};`,
           `const TRUMAN_MAP_ASSETS = ${JSON.stringify(manifest.trumanMap)};`,
+          `const HOST_CORE_LOCALE_ASSETS = ${JSON.stringify(manifest.hostCore)};`,
           `const base = (import.meta.env.BASE_URL || "/creative-studio/").replace(/\\/+$/, "") + "/";`,
           `async function fetchJson(relPath) {`,
           `  if (!relPath) return undefined;`,
@@ -292,6 +311,10 @@ function toonflowPluginI18nPlugin(): Plugin {
           `export async function loadTrumanMapLocaleCatalog(targetLocale) {`,
           `  const data = await fetchJson(TRUMAN_MAP_ASSETS[targetLocale]);`,
           `  return data && typeof data === "object" ? data : undefined;`,
+          `}`,
+          `export async function loadCoreLocaleCatalog(targetLocale) {`,
+          `  const data = await fetchJson(HOST_CORE_LOCALE_ASSETS[targetLocale]);`,
+          `  return data && typeof data === "object" && !Array.isArray(data) ? data : undefined;`,
           `}`,
         ].join("\n");
       }
@@ -308,7 +331,11 @@ function toonflowPluginI18nPlugin(): Plugin {
       const manifest = ensureAssetManifest();
       for (const [fileName, entry] of manifest.byAssetPath.entries()) {
         const source =
-          entry.kind === "core" ? buildCoreLocalePayload(entry.fileName) : buildTrumanMapLocalePayload(entry.fileName);
+          entry.kind === "core"
+            ? buildCoreLocalePayload(entry.fileName)
+            : entry.kind === "hostCore"
+              ? buildHostCoreLocalePayload(entry.fileName)
+              : buildTrumanMapLocalePayload(entry.fileName);
         this.emitFile({
           type: "asset",
           fileName,

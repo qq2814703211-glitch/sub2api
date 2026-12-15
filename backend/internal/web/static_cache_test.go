@@ -32,6 +32,15 @@ func TestIsFingerprintedEmbeddedAssetPath(t *testing.T) {
 		{name: "assets_prefix_only", path: "assets", want: false},
 		{name: "similar_name", path: "assets-backup/x.js", want: false},
 		{name: "empty", path: "", want: false},
+		{name: "creative_studio_fingerprinted_js", path: "creative-studio/assets/index-BA-C4jKI.js", want: true},
+		{name: "creative_studio_fingerprinted_css", path: "creative-studio/assets/index-CU8a8SVF.css", want: true},
+		{name: "creative_studio_fingerprinted_i18n_json", path: "creative-studio/assets/i18n-core-en-1a2b3c4d.json", want: true},
+		{name: "creative_studio_document_extension", path: "creative-studio/assets/ext/canvasNode-a1b2c3d4e5f6.ext.js", want: true},
+		{name: "creative_studio_document_extension_uppercase", path: "creative-studio/assets/ext/canvasNode-A1B2C3D4E5F6.ext.js", want: false},
+		{name: "creative_studio_document_extension_short_hash", path: "creative-studio/assets/ext/canvasNode-a1b2c3d4e5f.ext.js", want: false},
+		{name: "creative_studio_unhashed_asset", path: "creative-studio/assets/index.js", want: false},
+		{name: "creative_studio_index_html", path: "creative-studio/index.html", want: false},
+		{name: "creative_studio_root", path: "creative-studio/", want: false},
 	}
 
 	for _, tc := range cases {
@@ -52,7 +61,7 @@ func TestApplyStaticAssetCacheHeaders(t *testing.T) {
 		assert.Equal(t, staticAssetsCacheControl, header.Get("Cache-Control"))
 	})
 
-	for _, path := range []string{"assets/index.js", "logo.png", "favicon.ico", "index.html"} {
+	for _, path := range []string{"assets/index.js", "logo.png", "favicon.ico", "index.html", "creative-studio/index.html", "creative-studio/assets/index.js"} {
 		path := path
 		t.Run("skips_"+path, func(t *testing.T) {
 			t.Parallel()

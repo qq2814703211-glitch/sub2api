@@ -7,28 +7,6 @@ import {
   resolveStudioAlias,
   sanitizeBrandText,
 } from "../../../../custom/i18nOverrides.ts";
-import zhTw from "./locales/zhTw.json" with { type: "json" };
-import en from "./locales/en.json" with { type: "json" };
-import ja from "./locales/ja.json" with { type: "json" };
-import ru from "./locales/ru.json" with { type: "json" };
-import vi from "./locales/vi.json" with { type: "json" };
-import th from "./locales/th.json" with { type: "json" };
-import ko from "./locales/ko.json" with { type: "json" };
-import hi from "./locales/hi.json" with { type: "json" };
-import id from "./locales/id.json" with { type: "json" };
-import ms from "./locales/ms.json" with { type: "json" };
-import fil from "./locales/fil.json" with { type: "json" };
-import bn from "./locales/bn.json" with { type: "json" };
-import ur from "./locales/ur.json" with { type: "json" };
-import ta from "./locales/ta.json" with { type: "json" };
-import te from "./locales/te.json" with { type: "json" };
-import mr from "./locales/mr.json" with { type: "json" };
-import pa from "./locales/pa.json" with { type: "json" };
-import ar from "./locales/ar.json" with { type: "json" };
-import fa from "./locales/fa.json" with { type: "json" };
-import tr from "./locales/tr.json" with { type: "json" };
-import pt from "./locales/pt.json" with { type: "json" };
-
 export type Locale = "zh-CN" | "zh-TW" | "en" | "ja" | "ru" | "vi" | "th" | "ko" | "hi"
   | "id" | "ms" | "fil" | "bn" | "ur" | "ta" | "te" | "mr" | "pa" | "ar" | "fa" | "tr" | "pt";
 export interface MessageDescriptor { id: string; values?: Record<string, unknown> }
@@ -44,7 +22,53 @@ export const supportedLocales: { code: Locale; name: string }[] = [
   { code: "ar", name: "العربية" }, { code: "fa", name: "فارسی" }, { code: "tr", name: "Türkçe" },
   { code: "pt", name: "Português (Brasil)" },
 ];
-const catalogs: Catalogs = { "zh-TW": zhTw, en, ja, ru, vi, th, ko, hi, id, ms, fil, bn, ur, ta, te, mr, pa, ar, fa, tr, pt };
+const catalogs: Catalogs = {};
+export type NonDefaultLocale = Exclude<Locale, "zh-CN">;
+export type CatalogLoader = (locale: NonDefaultLocale) => Promise<Record<string, string> | undefined>;
+let catalogLoader: CatalogLoader | undefined;
+const pendingCatalogs = new Map<Locale, Promise<void>>();
+const catalogListeners = new Set<() => void>();
+
+export function registerCatalogLoader(loader: CatalogLoader): void {
+  catalogLoader = loader;
+}
+
+export function hasLocaleCatalog(language: Locale): boolean {
+  return language === "zh-CN" || (Object.hasOwn(catalogs, language) && Boolean(catalogs[language]));
+}
+
+export function subscribeCatalogChange(listener: () => void): () => void {
+  catalogListeners.add(listener);
+  return () => { catalogListeners.delete(listener); };
+}
+
+export function setLocaleCatalog(language: Locale, dictionary: Record<string, string>): void {
+  catalogs[language] = dictionary;
+  for (const listener of catalogListeners) listener();
+}
+
+/** Loads a non-default locale dictionary on demand; safe to call repeatedly and concurrently. */
+export async function ensureLocaleCatalog(language: Locale): Promise<void> {
+  if (hasLocaleCatalog(language)) return;
+  const inflight = pendingCatalogs.get(language);
+  if (inflight) return inflight;
+  if (!catalogLoader) return;
+  const task = catalogLoader(language as NonDefaultLocale)
+    .then((dictionary) => {
+      if (dictionary && typeof dictionary === "object" && !Array.isArray(dictionary)) {
+        catalogs[language] = dictionary;
+        for (const listener of catalogListeners) listener();
+      }
+    })
+    .catch((error) => {
+      console.warn(`[toonflow-i18n] 加载核心字典失败 (${language}):`, error);
+    })
+    .finally(() => {
+      pendingCatalogs.delete(language);
+    });
+  pendingCatalogs.set(language, task);
+  return task;
+}
 let activeLocale: Locale = "zh-CN";
 const listeners = new Set<(locale: Locale) => void>();
 const formatters = new Map<string, IntlMessageFormat>();
@@ -80,6 +104,7 @@ export function getLocale(): Locale { return activeLocale; }
 export function setLocale(locale: Locale) {
   if (locale === activeLocale) return;
   activeLocale = locale;
+  if (locale !== "zh-CN" && !hasLocaleCatalog(locale)) void ensureLocaleCatalog(locale);
   for (const listener of listeners) listener(locale);
 }
 export function subscribeLocale(listener: (locale: Locale) => void) {

@@ -1,4 +1,5 @@
 import { getBrandName } from "@custom/i18nOverrides";
+import { ensureLocaleCatalog } from "./coreLocaleCatalogs";
 import { installBrowserRuntimeInterceptor } from "./interceptor";
 import { initPluginI18n } from "./pluginI18n";
 import { getHostContext, initSub2ApiBridge, subscribeHostContext, subscribeIncomingMedia } from "./sub2apiBridge";
@@ -72,9 +73,11 @@ function applyDocumentTitle(locale: string) {
 function syncStudioLocaleFromHost(hostLocale: string) {
   const target = hostLocale === "en" ? "en" : "zh-CN";
   applyDocumentTitle(target);
-  void import("@toonflow/i18n/vue").then(({ setLocale }) => {
-    setLocale(target);
-  });
+  void ensureLocaleCatalog(target)
+    .then(() => import("@toonflow/i18n/vue"))
+    .then(({ setLocale }) => {
+      setLocale(target);
+    });
 }
 
 const initialCtx = getHostContext();
@@ -130,6 +133,8 @@ subscribeIncomingMedia(async (payload) => {
 
 // 3. Boot Creative Plaza web frontend
 void ensureSeeded().then(async () => {
+  const initialHostLocale = getHostContext().locale === "en" ? "en" : "zh-CN";
+  await ensureLocaleCatalog(initialHostLocale);
   await import("@toonflow-upstream/apps/web/src/main.ts");
   const ctx = getHostContext();
   applyHostTheme(ctx.theme, ctx.surface, ctx.accentColor);
