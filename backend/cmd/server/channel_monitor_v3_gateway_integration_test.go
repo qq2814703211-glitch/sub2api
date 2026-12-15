@@ -204,9 +204,12 @@ func TestChannelMonitorV3GatewayPostgres(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, code, response.StatusCode, "%s", out)
 	}
-	// Leave enough time to send and record real traffic in one bucket.
-	if remaining := time.Until(time.Now().Truncate(5 * time.Minute).Add(5 * time.Minute)); remaining < 3*time.Second {
+	// Leave enough time for HTTP and the separate billing and usage writes in one bucket.
+	const trafficBucketWidth = 5 * time.Minute
+	bucketStart := time.Now().UTC().Truncate(trafficBucketWidth)
+	if remaining := time.Until(bucketStart.Add(trafficBucketWidth)); remaining < 22*time.Second {
 		time.Sleep(remaining)
+		bucketStart = time.Now().UTC().Truncate(trafficBucketWidth)
 	}
 	post(standardKey, http.StatusOK)
 	post(subscriptionKey, http.StatusOK)
@@ -217,6 +220,17 @@ func TestChannelMonitorV3GatewayPostgres(t *testing.T) {
 			newBalance < 10 && dailyCost > 0
 	}, 5*time.Second, 50*time.Millisecond)
 	t.Logf("ordinary balance %.6f -> %.6f; ordinary subscription daily usage %.6f USD", 10.0, newBalance, dailyCost)
+	// Billing commits before usage_logs is written by the best-effort batcher.
+	// Assert the runner's real-traffic prerequisite directly in PostgreSQL.
+	var recordedGroups int
+	require.Eventually(t, func() bool {
+		return db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT group_id) FROM usage_logs
+			WHERE ((user_id=$1 AND group_id=$2) OR (user_id=$3 AND group_id=$4))
+			AND created_at >= $5 AND created_at < $6`, standard, standardGroup,
+			subscriber, subscriptionGroup, bucketStart, bucketStart.Add(trafficBucketWidth)).Scan(&recordedGroups) == nil && recordedGroups == 2
+	}, 5*time.Second, 10*time.Millisecond, "both ordinary requests must be visible in the current bucket before probing")
+	require.Equal(t, bucketStart, time.Now().UTC().Truncate(trafficBucketWidth), "busy check must run in the same bucket")
+	t.Logf("PostgreSQL usage_logs readback: ordinary traffic in %d groups for bucket %s", recordedGroups, bucketStart.Format(time.RFC3339))
 	standardBefore, subscriptionBefore := standardCalls.Load(), subscriptionCalls.Load()
 	require.NoError(t, app.ChannelMonitorV3Runner.ProbeOnce(ctx))
 	require.Equal(t, standardBefore, standardCalls.Load())
