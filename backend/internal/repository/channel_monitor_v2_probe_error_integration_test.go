@@ -49,8 +49,7 @@ func TestChannelMonitorV2ErrorAggregationExcludesProbeFailures(t *testing.T) {
 		filter := service.ChannelMonitorV2Filter{Range: "90m", Bucket: 5 * time.Minute, Start: start, End: start.Add(5 * time.Minute)}
 		matrix, err := v2.getMatrix(ctx, filter, v3BoardConfig(scope), service.ChannelMonitorV2GroupByPlatformGroup, true, nil)
 		require.NoError(t, err)
-		require.NoError(t, fallback.applyLiveTail(ctx, matrix, filter, 5, true))
-		fallback.applyProbeFallbackToMatrix(ctx, matrix, filter, 5, true)
+		require.NoError(t, fallback.applyProbeFallbackToMatrix(ctx, matrix, filter, 5, true))
 		require.Len(t, matrix.Items, 1)
 		require.Len(t, matrix.Items[0].Buckets, 1)
 		return matrix.Items[0].Buckets[0]

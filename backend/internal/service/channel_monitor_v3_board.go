@@ -84,6 +84,9 @@ func (s *ChannelMonitorV3Service) Snapshot(ctx context.Context, filter ChannelMo
 	}
 	if !admin && snap != nil {
 		redactChannelMonitorV2Snapshot(snap, false)
+		for i := range snap.Trend {
+			snap.Trend[i].Source = ""
+		}
 	}
 	return snap, nil
 }
@@ -110,9 +113,11 @@ func (s *ChannelMonitorV3Service) Matrix(ctx context.Context, filter ChannelMoni
 	}
 	if !admin && matrix != nil {
 		for i := range matrix.Items {
-			redactChannelMonitorV2Metric(&matrix.Items[i].Metrics, false)
-			for j := range matrix.Items[i].Buckets {
-				redactChannelMonitorV2Metric(&matrix.Items[i].Buckets[j].Metrics, false)
+			row := &matrix.Items[i]
+			redactChannelMonitorV2Metric(&row.Metrics, false)
+			for j := range row.Buckets {
+				redactChannelMonitorV2Metric(&row.Buckets[j].Metrics, false)
+				row.Buckets[j].Source = ""
 			}
 		}
 	}

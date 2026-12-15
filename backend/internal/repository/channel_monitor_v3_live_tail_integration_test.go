@@ -35,9 +35,10 @@ func TestChannelMonitorV3LiveTailLateRequest(t *testing.T) {
 		t.Helper()
 		matrix, err := repo.v2.getMatrix(ctx, filter, v3BoardConfig(scope), service.ChannelMonitorV2GroupByPlatformGroup, true, nil)
 		require.NoError(t, err)
-		require.NoError(t, fallback.applyLiveTail(ctx, matrix, filter, 5, true))
 		if withProbes {
-			fallback.applyProbeFallbackToMatrix(ctx, matrix, filter, 5, true)
+			require.NoError(t, fallback.applyProbeFallbackToMatrix(ctx, matrix, filter, 5, true))
+		} else {
+			require.NoError(t, fallback.applyLiveTail(ctx, matrix, filter, 5, true))
 		}
 		return matrix
 	}
