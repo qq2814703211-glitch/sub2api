@@ -386,7 +386,8 @@ func (r *channelMonitorV3Repository) GroupCacheRates(
 	return out, rows.Err()
 }
 
-// GroupHasOrganicTraffic reads only the current fixed bucket.
+// GroupHasOrganicTraffic checks successful and failed real requests in the
+// observed portion of the current bucket.
 func (r *channelMonitorV3Repository) GroupHasOrganicTraffic(
 	ctx context.Context,
 	groupID int64,
@@ -401,11 +402,17 @@ func (r *channelMonitorV3Repository) GroupHasOrganicTraffic(
 			WHERE ul.group_id = $1
 			  AND ul.created_at >= $2 AND ul.created_at < $3
 			  AND ` + usageLogProbeExcludeUL + `
-			LIMIT 1
+		) OR EXISTS (
+			SELECT 1 FROM ops_error_logs e
+			WHERE e.group_id = $1
+			  AND e.created_at >= $2 AND e.created_at < $3
+			  AND NOT e.is_count_tokens
+			  AND (e.status_code >= 400 OR e.error_type = 'cyber_policy')
+			  AND COALESCE(e.user_agent, '') <> $4
 		)
 	`
 	var exists bool
-	if err := r.db.QueryRowContext(ctx, q, groupID, start, end).Scan(&exists); err != nil {
+	if err := r.db.QueryRowContext(ctx, q, groupID, start, end, service.ProbeUserAgent).Scan(&exists); err != nil {
 		return false, fmt.Errorf("query channel monitor v3 organic traffic for group %d: %w", groupID, err)
 	}
 	return exists, nil

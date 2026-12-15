@@ -282,8 +282,8 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	channelMonitorRequestTemplateRepository := repository.NewChannelMonitorRequestTemplateRepository(client, db)
 	channelMonitorRequestTemplateService := service.NewChannelMonitorRequestTemplateService(channelMonitorRequestTemplateRepository)
 	channelMonitorRequestTemplateHandler := admin.NewChannelMonitorRequestTemplateHandler(channelMonitorRequestTemplateService)
-	channelMonitorV3Prober := service.NewChannelMonitorV3Prober()
-	channelMonitorV3ProbeRunner := service.ProvideChannelMonitorV3ProbeRunner(channelMonitorV3Service, channelMonitorV3Prober, leaderLockCache)
+	channelMonitorV3GatewayProber := service.NewChannelMonitorV3Prober()
+	channelMonitorV3ProbeRunner := service.ProvideChannelMonitorV3ProbeRunner(channelMonitorV3Service, channelMonitorV3GatewayProber, leaderLockCache)
 	adminChannelMonitorV3Handler := admin.NewChannelMonitorV3Handler(channelMonitorV3Service, channelMonitorV3ProbeRunner)
 	contentModerationRepository := repository.NewContentModerationRepository(db)
 	contentModerationHashCache := repository.NewContentModerationHashCache(redisClient)
@@ -393,7 +393,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 		Cleanup:                v,
 		Concurrency:            concurrencyService,
 		ChannelMonitorV3Runner: channelMonitorV3ProbeRunner,
-		ChannelMonitorV3Prober: channelMonitorV3Prober,
+		ChannelMonitorV3Prober: channelMonitorV3GatewayProber,
 	}
 	return application, nil
 }
