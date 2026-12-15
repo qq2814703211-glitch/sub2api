@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 // Platform is derived from group/account (usage_logs has no provider column on upstream schema).
@@ -260,6 +262,8 @@ ELSE 2147483647 END`
 
 const channelMonitorV2RawErrorPlatformSQL = `lower(COALESCE(NULLIF(TRIM(current_error.platform), ''), 'unknown'))`
 
+const channelMonitorV2ErrorProbeExcludeSQL = `COALESCE(current_error.user_agent, '') <> '` + service.ProbeUserAgent + `'`
+
 // In a composite group, use the concrete account platform to match the usage
 // facts. Fall back to the recorded provider when the account is unavailable.
 const channelMonitorV2ErrorPlatformJoinsSQL = `
@@ -298,8 +302,9 @@ const channelMonitorV2DashScopeCodeSQL = `replace(substring(lower(concat_ws(' ',
 const channelMonitorV2ErrorAggregationSQL = `
 WITH candidate_ids AS MATERIALIZED (
   SELECT DISTINCT request_id
-  FROM ops_error_logs
+  FROM ops_error_logs current_error
   WHERE created_at >= $1 AND created_at < $2 AND NULLIF(request_id, '') IS NOT NULL
+    AND ` + channelMonitorV2ErrorProbeExcludeSQL + `
 ), dedup AS (
   SELECT DISTINCT ON (COALESCE(NULLIF(current_error.request_id, ''), 'error:' || current_error.id::text))
     date_trunc('minute', current_error.created_at) AS bucket_start,
@@ -335,6 +340,7 @@ WITH candidate_ids AS MATERIALIZED (
       AND NOT candidate_error.is_count_tokens
       AND (COALESCE(candidate_error.status_code, 0) >= 400 OR candidate_error.error_type = 'cyber_policy')
   ) current_error ` + channelMonitorV2ErrorPlatformJoinsSQL + `
+  WHERE ` + channelMonitorV2ErrorProbeExcludeSQL + `
   ORDER BY COALESCE(NULLIF(current_error.request_id, ''), 'error:' || current_error.id::text), current_error.created_at DESC, current_error.id DESC
 ), classified AS (
   SELECT *, CASE

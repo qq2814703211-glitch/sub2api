@@ -183,7 +183,7 @@ WHERE current_error.created_at >= $1 AND current_error.created_at < $2 AND curre
   AND error_scope.platform = ANY($4::text[])
   AND NOT current_error.is_count_tokens
   AND (COALESCE(current_error.status_code, 0) >= 400 OR current_error.error_type = 'cyber_policy')
-  AND COALESCE(current_error.user_agent, '') <> '` + service.ProbeUserAgent + `'
+  AND ` + channelMonitorV2ErrorProbeExcludeSQL + `
 ORDER BY COALESCE(NULLIF(current_error.request_id, ''), 'error:' || current_error.id::text), current_error.created_at DESC, current_error.id DESC`
 
 func loadChannelMonitorV3LiveErrors(ctx context.Context, tx *sql.Tx, args []any, cfg service.ChannelMonitorV2Config, buckets channelMonitorV3LiveBuckets) error {
