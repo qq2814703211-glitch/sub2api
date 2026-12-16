@@ -23,7 +23,7 @@ func TestChannelMonitorV3BoardHTTPBuckets(t *testing.T) {
 	ctx := t.Context()
 	v3 := NewChannelMonitorV3Repository(db)
 	v2 := NewChannelMonitorV2Repository(db, nil)
-	svc := service.NewChannelMonitorV3Service(v3, nil)
+	svc := service.NewChannelMonitorV3Service(v3)
 	mixed := mustCreateGroup(t, client, &service.Group{Name: "mixed", Platform: service.PlatformOpenAI})
 	probe := mustCreateGroup(t, client, &service.Group{Name: "probe only", Platform: mixed.Platform})
 	empty := mustCreateGroup(t, client, &service.Group{Name: "empty", Platform: mixed.Platform})
