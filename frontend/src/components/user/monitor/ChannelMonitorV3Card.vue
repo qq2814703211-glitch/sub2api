@@ -74,15 +74,19 @@ const latestBucket = computed(() => [...props.row.buckets]
   .at(-1))
 const latestMetrics = computed(() => latestBucket.value?.metrics ?? props.row.metrics)
 const latestHealth = computed(() => latestBucket.value?.health ?? props.row.health)
-// The cards show the newest completed monitoring bucket, not the selected-range aggregate.
+// The cards show the newest position in the monitoring window.
 // Probe-filled buckets carry no cache reading of their own; they borrow the group's
 // real-traffic average, and show "—" when there is none (ADR 0009).
 const cacheRate = computed(() => formatMonitorCacheRate(
   latestMetrics.value.cache_rate,
   latestMetrics.value.cache_rate_known,
 ))
-const availabilityPercent = computed(() => (1 - latestMetrics.value.error_rate) * 100)
-const successRate = computed(() => formatMonitorPercent(availabilityPercent.value / 100))
+const availabilityPercent = computed(() => latestHealth.value.error_rate === 'unknown'
+  ? null
+  : (1 - latestMetrics.value.error_rate) * 100)
+const successRate = computed(() => availabilityPercent.value === null
+  ? '—'
+  : formatMonitorPercent(availabilityPercent.value / 100))
 const availabilityClass = computed(() => availabilityTextClass(availabilityPercent.value))
 const ttft = computed(() => formatMonitorMs(latestMetrics.value.ttft.p50_ms))
 const showInsufficientSample = computed(() => {

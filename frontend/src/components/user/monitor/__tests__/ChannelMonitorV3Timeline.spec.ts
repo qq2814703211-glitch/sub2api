@@ -20,14 +20,16 @@ const i18n = createI18n({
   },
 })
 
-function bucket(offsetMinutes: number) {
+function bucket(offsetMinutes: number, hasSamples = true) {
+  const health = hasSamples ? 'healthy' : 'unknown'
   return {
     bucket_start: new Date(Date.UTC(2026, 10, 7, 10, offsetMinutes, 0)).toISOString(),
-    health: { overall: 'healthy' },
+    health: { overall: health, error_rate: health },
     metrics: {
       error_rate: 0,
       cache_rate: 0.5,
-      ttft: { p50_ms: 200 },
+      cache_rate_known: hasSamples,
+      ttft: { p50_ms: hasSamples ? 200 : null },
     },
   }
 }
@@ -59,6 +61,16 @@ describe('ChannelMonitorV3Timeline bucket alignment', () => {
     const buckets = Array.from({ length: 18 }, (_, i) => bucket(i * 5))
     const wrapper = mountTimeline(buckets, 18)
     expect(slotKeys(wrapper).every(label => label !== '-')).toBe(true)
+  })
+
+  it('keeps a timed gap in place and displays unknown rates', () => {
+    const wrapper = mountTimeline([bucket(0), bucket(5, false), bucket(10)], 3)
+    const labels = slotKeys(wrapper)
+    expect(labels).toHaveLength(3)
+    expect(labels[0]).toContain('100.0%')
+    expect(labels[1]).toContain('— — -')
+    expect(labels[1]).not.toContain('%')
+    expect(labels[2]).toContain('100.0%')
   })
 
   it('trims to the newest buckets when more are supplied than the window', () => {

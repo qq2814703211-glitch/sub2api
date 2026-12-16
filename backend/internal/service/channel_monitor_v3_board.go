@@ -84,6 +84,9 @@ func (s *ChannelMonitorV3Service) Snapshot(ctx context.Context, filter ChannelMo
 	}
 	if !admin && snap != nil {
 		redactChannelMonitorV2Snapshot(snap, false)
+		for i := range snap.Trend {
+			snap.Trend[i].Source = ""
+		}
 	}
 	return snap, nil
 }
@@ -110,16 +113,19 @@ func (s *ChannelMonitorV3Service) Matrix(ctx context.Context, filter ChannelMoni
 	}
 	if !admin && matrix != nil {
 		for i := range matrix.Items {
-			redactChannelMonitorV2Metric(&matrix.Items[i].Metrics, false)
-			for j := range matrix.Items[i].Buckets {
-				redactChannelMonitorV2Metric(&matrix.Items[i].Buckets[j].Metrics, false)
+			row := &matrix.Items[i]
+			redactChannelMonitorV2Metric(&row.Metrics, false)
+			for j := range row.Buckets {
+				redactChannelMonitorV2Metric(&row.Buckets[j].Metrics, false)
+				row.Buckets[j].Source = ""
 			}
 		}
 	}
 	return matrix, nil
 }
 
-// ParseFilter 复用 V2 的时间窗解析：V3 的 90m/24h/7d/30d 语义与之完全一致。
+// ParseFilter 复用对齐后的时间窗。V3 默认 90m 截止于当前五分钟桶的末尾，
+// 因此包含当前桶在内的 18 个时段；24h、7d、30d 沿用共享解析。
 func (s *ChannelMonitorV3Service) ParseFilter(rangeValue string, platforms, models []string, groupIDs []int64) (ChannelMonitorV2Filter, error) {
 	return parseChannelMonitorRangeFilter(rangeValue, platforms, models, groupIDs, s.now)
 }

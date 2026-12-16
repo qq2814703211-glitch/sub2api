@@ -151,12 +151,8 @@ const displayBars = computed<TimelineBar[]>(() => {
   const real = [...props.buckets]
     .sort((a, b) => Date.parse(a.bucket_start) - Date.parse(b.bucket_start))
     .slice(-props.length)
-  // Missing slots sit at the LEFT (past) end. The axis under this component reads
-  // "past → now", so the newest bucket must stay flush against the right edge; if
-  // the gap were padded on the right (as it used to be), a channel with only a few
-  // filled buckets would render its newest bar somewhere in the middle of the card
-  // while the axis still claimed the right edge was now. A trailing empty slot can
-  // only be the current partial bucket, and the server supplies that as a real row.
+  // Sparse responses for longer ranges keep the previous left padding.
+  // The 90m response already includes every position, including the current bucket.
   const bars: TimelineBar[] = []
   const missing = Math.max(0, props.length - real.length)
   for (let index = 0; index < missing; index += 1) {
@@ -185,7 +181,9 @@ const displayBars = computed<TimelineBar[]>(() => {
       ...style,
       title: t('channelMonitorV3.timelineTooltip', {
         time: formatBucketTime(bucket.bucket_start),
-        availability: formatMonitorPercent(1 - bucket.metrics.error_rate, locale.value || 'zh-CN'),
+        availability: bucket.health.error_rate === 'unknown'
+          ? '—'
+          : formatMonitorPercent(1 - bucket.metrics.error_rate, locale.value || 'zh-CN'),
         cache: formatMonitorCacheRate(bucket.metrics.cache_rate, bucket.metrics.cache_rate_known, locale.value || 'zh-CN'),
         ttft: formatMonitorMs(bucket.metrics.ttft.p50_ms),
       }),

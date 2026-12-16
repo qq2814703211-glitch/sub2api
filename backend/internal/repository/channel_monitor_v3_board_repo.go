@@ -54,10 +54,48 @@ func (r *channelMonitorV3Repository) GetBoardMatrix(
 	groupBy service.ChannelMonitorV2GroupBy,
 	admin bool,
 ) (*service.ChannelMonitorV2Matrix, error) {
-	return r.v2.getMatrix(ctx, filter, v3BoardConfig(scope), groupBy, admin, channelMonitorV3ProbeFallback{
+	cfg := v3BoardConfig(scope)
+	if _, empty := channelMonitorV2ScopedGroupIDs(filter, cfg); empty {
+		return &service.ChannelMonitorV2Matrix{GroupBy: groupBy, Items: []service.ChannelMonitorV2MatrixRow{}}, nil
+	}
+	matrix, err := r.v2.getMatrix(ctx, filter, cfg, groupBy, admin, channelMonitorV3ProbeFallback{
 		repo:  r,
 		scope: scope,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if filter.Range == "90m" && filter.Bucket == channelMonitorV3LiveBucketWidth && filter.Start.Before(filter.End) {
+		alignV3MatrixBuckets(matrix, filter, cfg.HealthThresholds)
+	}
+	return matrix, nil
+}
+
+// alignV3MatrixBuckets preserves the requested positions after real and probe
+// data have been merged. Empty slots carry the time and unknown metrics.
+func alignV3MatrixBuckets(matrix *service.ChannelMonitorV2Matrix, filter service.ChannelMonitorV2Filter, thresholds service.ChannelMonitorV2HealthThresholds) {
+	cacheKnown := false
+	unknown := service.ChannelMonitorV2TrendPoint{
+		Metrics: service.ChannelMonitorV2Metric{CacheRateKnown: &cacheKnown},
+		Health:  service.ChannelMonitorV2HealthForWithThresholds(service.ChannelMonitorV2Metric{}, thresholds),
+	}
+	for i := range matrix.Items {
+		row := &matrix.Items[i]
+		byStart := make(map[time.Time]service.ChannelMonitorV2TrendPoint, len(row.Buckets))
+		for _, point := range row.Buckets {
+			byStart[point.BucketStart.UTC()] = point
+		}
+		timeline := make([]service.ChannelMonitorV2TrendPoint, 0, int(filter.End.Sub(filter.Start)/filter.Bucket))
+		for at := filter.Start.UTC(); at.Before(filter.End); at = at.Add(filter.Bucket) {
+			point, ok := byStart[at]
+			if !ok {
+				point = unknown
+				point.BucketStart = at
+			}
+			timeline = append(timeline, point)
+		}
+		row.Buckets = timeline
+	}
 }
 
 // channelMonitorV3ProbeFallback 用 V3 自己的探针样本填桶。
@@ -77,17 +115,23 @@ func (f channelMonitorV3ProbeFallback) applyProbeFallbackToMatrix(
 	filter service.ChannelMonitorV2Filter,
 	bucketMinutes int,
 	admin bool,
-) {
-	if matrix == nil || len(matrix.Items) == 0 || bucketMinutes <= 0 {
-		return
+) error {
+	if matrix == nil || bucketMinutes <= 0 {
+		return nil
+	}
+	if err := f.applyLiveTail(ctx, matrix, filter, bucketMinutes, admin); err != nil {
+		return err
+	}
+	if len(matrix.Items) == 0 {
+		return nil
 	}
 	start, end, ok := channelMonitorProbeFallbackWindow(matrix, filter)
 	if !ok {
-		return
+		return nil
 	}
 	samples, err := f.repo.ListProbeSamples(ctx, start, end)
 	if err != nil || len(samples) == 0 {
-		return
+		return nil
 	}
 	// Cache rates come from real traffic only. A query failure here degrades to
 	// "unknown" for every probe bucket rather than failing the whole board.
@@ -97,6 +141,7 @@ func (f channelMonitorV3ProbeFallback) applyProbeFallbackToMatrix(
 	}
 	byGroup := bucketV3ProbeSamplesByGroup(samples, bucketMinutes)
 	applyV3ProbeFallbackToMatrix(matrix, byGroup, cacheRates, bucketMinutes, admin)
+	return nil
 }
 
 // bucketV3ProbeSamplesByGroup 把探针样本按 (group_id, 桶起点) 分组。

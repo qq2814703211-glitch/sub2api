@@ -382,7 +382,7 @@ type channelMonitorProbeFallback interface {
 		filter service.ChannelMonitorV2Filter,
 		bucketMinutes int,
 		admin bool,
-	)
+	) error
 }
 
 func (r *channelMonitorV2Repository) getMatrix(
@@ -545,7 +545,9 @@ func (r *channelMonitorV2Repository) getMatrix(
 	if probe != nil {
 		bucketMinutes := int(filter.Bucket / time.Minute)
 		if bucketMinutes > 0 {
-			probe.applyProbeFallbackToMatrix(ctx, result, filter, bucketMinutes, admin)
+			if err := probe.applyProbeFallbackToMatrix(ctx, result, filter, bucketMinutes, admin); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -578,20 +580,21 @@ func (f channelMonitorHistoryProbeFallback) applyProbeFallbackToMatrix(
 	filter service.ChannelMonitorV2Filter,
 	bucketMinutes int,
 	admin bool,
-) {
+) error {
 	if matrix == nil || len(matrix.Items) == 0 || bucketMinutes <= 0 {
-		return
+		return nil
 	}
 	start, end, ok := channelMonitorProbeFallbackWindow(matrix, filter)
 	if !ok {
-		return
+		return nil
 	}
 	samples, err := f.history.ListHistoryInWindowByGroup(ctx, start, end)
 	if err != nil || len(samples) == 0 {
-		return
+		return nil
 	}
 	bucketed := bucketProbeSamplesByGroup(samples, bucketMinutes)
 	applyProbeFallbackToMatrix(matrix, bucketed, bucketMinutes, admin)
+	return nil
 }
 
 // channelMonitorProbeFallbackWindow derives the probe query window from the
