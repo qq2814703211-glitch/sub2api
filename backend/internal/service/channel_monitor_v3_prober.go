@@ -58,10 +58,12 @@ func (p *ChannelMonitorV3GatewayProber) usesSystemOneProbe(ctx context.Context, 
 		return key.Platform == PlatformTypeSafe, nil
 	}
 	decision, err := p.compositeResolver.Resolve(ctx, key.GroupID, model, CompositeRouteEndpointChatCompletions)
-	if err != nil {
+	if err != nil || !decision.Matched || decision.TargetPlatform != PlatformTypeSafe {
 		return false, err
 	}
-	return decision.Matched && decision.TargetPlatform == PlatformTypeSafe, nil
+	// /v1/systemone is resolved with endpoint=any at the gateway entrance.
+	decision, err = p.compositeResolver.Resolve(ctx, key.GroupID, model, CompositeRouteEndpointAny)
+	return decision.Matched && decision.TargetPlatform == PlatformTypeSafe, err
 }
 
 func (p *ChannelMonitorV3GatewayProber) ProbeGroup(ctx context.Context, key ChannelMonitorV3ProbeCredential, model string) (*int, error) {

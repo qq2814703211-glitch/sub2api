@@ -152,8 +152,8 @@ func TestChannelMonitorV3ExplicitProtocolReview(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Logf("probe group=%s public_model=%s target=%s upstream_calls=1->%d pg_status=%s pg_model=%s pg_ttft=%v", tc.name, tc.publicModel, tc.platform, tc.calls.Load(), status, model, ttft)
-		if status != "operational" || tc.calls.Load() != 2 {
-			t.Errorf("valid Composite route must probe successfully group=%s status=%s calls=%d", tc.name, status, tc.calls.Load())
+		if status != "operational" || tc.calls.Load() != 2 || model != tc.publicModel {
+			t.Errorf("valid Composite route must probe successfully group=%s status=%s model=%s calls=%d", tc.name, status, model, tc.calls.Load())
 		}
 	}
 	var systemUsage int

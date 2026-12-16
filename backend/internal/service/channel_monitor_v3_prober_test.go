@@ -136,6 +136,17 @@ func TestChannelMonitorV3CompositeProbeRoutes(t *testing.T) {
 	}
 }
 
+func TestChannelMonitorV3SystemOneProbeUsesNativeIngressRoute(t *testing.T) {
+	resolver := NewCompositeRouteResolver(compositeRouteRepoStub{routes: []CompositeModelRoute{
+		{GroupID: 7, PublicModel: "gpt-4o-mini", TargetPlatform: PlatformTypeSafe, Endpoint: CompositeRouteEndpointChatCompletions, Enabled: true},
+		{GroupID: 7, PublicModel: "gpt-4o-mini", TargetPlatform: PlatformOpenAI, Endpoint: CompositeRouteEndpointAny, Enabled: true},
+	}})
+	prober := NewChannelMonitorV3Prober(resolver)
+	systemOne, err := prober.usesSystemOneProbe(t.Context(), ChannelMonitorV3ProbeCredential{GroupID: 7, Platform: PlatformComposite}, "gpt-4o-mini")
+	require.NoError(t, err)
+	require.False(t, systemOne, "System One requires a TypeSafe route on its actual native ingress")
+}
+
 type monitorCompositeRouteErrorRepo struct {
 	CompositeModelRouteRepository
 	err error
