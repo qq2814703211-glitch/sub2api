@@ -16,6 +16,12 @@ const staticAssetsCacheControl = "public, max-age=31536000, immutable"
 // a Vite asset whose filename contains the default eight-character build hash.
 func isFingerprintedEmbeddedAssetPath(cleanPath string) bool {
 	cleanPath = strings.TrimPrefix(cleanPath, "/")
+	if strings.HasPrefix(cleanPath, "creative-studio/") {
+		cleanPath = strings.TrimPrefix(cleanPath, "creative-studio/")
+		if strings.HasPrefix(cleanPath, "assets/ext/") {
+			return isDocumentExtensionAssetPath(cleanPath)
+		}
+	}
 	if !strings.HasPrefix(cleanPath, "assets/") {
 		return false
 	}
@@ -50,4 +56,34 @@ func applyStaticAssetCacheHeaders(header http.Header, cleanPath string) {
 		return
 	}
 	header.Set("Cache-Control", staticAssetsCacheControl)
+}
+
+// isDocumentExtensionAssetPath matches the bundled document extensions emitted by
+// frontend/toonflow/plugins/documentExtensionAssets.ts as
+// assets/ext/<name>-<12 lowercase hex chars of sha256(source)>.ext.js.
+func isDocumentExtensionAssetPath(cleanPath string) bool {
+	const prefix = "assets/ext/"
+	if !strings.HasPrefix(cleanPath, prefix) {
+		return false
+	}
+	rest := strings.TrimPrefix(cleanPath, prefix)
+	if rest == "" || strings.Contains(rest, "/") || !strings.HasSuffix(rest, ".ext.js") {
+		return false
+	}
+	stem := strings.TrimSuffix(rest, ".ext.js")
+	delimiterIndex := strings.LastIndex(stem, "-")
+	if delimiterIndex <= 0 {
+		return false
+	}
+	fingerprint := stem[delimiterIndex+1:]
+	if len(fingerprint) != 12 {
+		return false
+	}
+	for _, char := range fingerprint {
+		if (char >= 'a' && char <= 'f') || (char >= '0' && char <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
 }

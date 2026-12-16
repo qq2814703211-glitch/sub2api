@@ -27,81 +27,22 @@ import {
   vfsRename,
   vfsWriteBytes,
 } from "./vfs";
-import {
-  cancelMediaTasks,
-  createNodeAiGenerateStreamResponse,
-  fetchRemoteProviderModels,
-  getMediaTaskStatuses,
-  listAiModels,
-  listMediaModelsByType,
-  listMediaProviders,
-  runSyncMediaGeneration,
-  startAsyncMediaTask,
-} from "./aiGateway";
-import {
-  connectRemoteA2aAgent,
-  createMcpControlSseResponse,
-  getA2aSettings,
-  getMcpSkillMarkdown,
-  handleMcpControlCall,
-  listAgentTeams,
-  listControlConnections,
-  listMcpServers,
-  removeMcpServer,
-  saveA2aSettings,
-  saveAgentTeam,
-  saveMcpServer,
-  setAgentTeamEnabled,
-  setMcpServerEnabled,
-  testMcpServer,
-  uninstallAgentTeam,
-  type StoredAgentTeam,
-} from "./mcpAndA2a";
-import {
-  getExploreProjectById,
-  getNodeSourceCode,
-  installFromMarketOrFile,
-  listAllSkills,
-  listExploreProjects,
-  listInstalledExtensions,
-  listInstalledNodes,
-  listInstalledTools,
-  listMarketPlugins,
-  publishLocalMarketPlugin,
-  savePluginConfig,
-  saveSkillContent,
-  setPluginEnabled,
-  toggleMarketCollection,
-  uninstallSkill,
-} from "./pluginMarketRuntime";
-import {
-  connectPluginServer,
-  createFfmpegEventsSse,
-  createLocalModelsSse,
-  createPluginServerEventsSse,
-  getBrowserFfmpegStatus,
-  getBrowserLocalModelsStatus,
-  handleBrowserFfmpegExecute,
-  handleLocalModelMediaProcess,
-  handlePluginServerMessage,
-} from "./browserMedia";
-import {
-  answerAgentQuestion,
-  applyAgentCommand,
-  branchAgentConversation,
-  controlSingleAgent,
-  createAgentConversation,
-  createSingleAgentSession,
-  deleteAgentMessages,
-  getAgentSession,
-  listAgentSessions,
-  renameAgentSession,
-  runSingleAgentStream,
-  runWorkspaceAgentMessage,
-  stopAgentRun,
-  submitAgentCanvasResult,
-  submitSingleAgentToolResult,
-} from "./agentRuntime";
+import type { StoredAgentTeam } from "./mcpAndA2a";
+
+// These browser-runtime domains carry large optional dependencies (zod, agent tools,
+// ffmpeg engine, plugin market assets). Keep them out of the entry chunk and load on
+// the first request that actually needs the domain.
+let aiGatewayPromise: Promise<typeof import("./aiGateway")> | undefined;
+let mcpAndA2aPromise: Promise<typeof import("./mcpAndA2a")> | undefined;
+let pluginMarketPromise: Promise<typeof import("./pluginMarketRuntime")> | undefined;
+let browserMediaPromise: Promise<typeof import("./browserMedia")> | undefined;
+let agentRuntimePromise: Promise<typeof import("./agentRuntime")> | undefined;
+
+function loadAiGateway() { return (aiGatewayPromise ??= import("./aiGateway")); }
+function loadMcpAndA2a() { return (mcpAndA2aPromise ??= import("./mcpAndA2a")); }
+function loadPluginMarket() { return (pluginMarketPromise ??= import("./pluginMarketRuntime")); }
+function loadBrowserMedia() { return (browserMediaPromise ??= import("./browserMedia")); }
+function loadAgentRuntime() { return (agentRuntimePromise ??= import("./agentRuntime")); }
 
 // The Vite build defines the immutable URLs for this release's bundled scripts.
 declare const __STUDIO_EXT_FILES__: Readonly<Record<string, string>>;
@@ -201,7 +142,7 @@ async function documentExtensionResponse(url: URL, method: string, rawBody: Body
   const path = url.pathname;
   if (path === "/api/ext/list") {
     if (method !== "GET") return fail(405, "请求方法不支持");
-    return ok(await listInstalledExtensions(), "ok", { "Cache-Control": "no-store" });
+    return ok(await (await loadPluginMarket()).listInstalledExtensions(), "ok", { "Cache-Control": "no-store" });
   }
   // Installed scripts ship with the site. The browser has no upstream installer or filesystem to mutate.
   if (path === "/api/ext/install" || path === "/api/ext/uninstall") {
@@ -217,16 +158,16 @@ async function documentExtensionResponse(url: URL, method: string, rawBody: Body
   if (typeof name !== "string" || name.length > 96 || !/^(?:ext-)?[a-z][a-zA-Z0-9]*$/.test(name)) return fail(400, "文件扩展名称无效");
 
   // The document host uses the full id; the market and existing KV keys use the short name.
-  const ext = (await listInstalledExtensions()).find(item => item.name === name || item.id === name);
+  const ext = (await (await loadPluginMarket()).listInstalledExtensions()).find(item => item.name === name || item.id === name);
   if (!ext) return fail(404, "文件扩展不存在");
   if (path === "/api/ext/save") {
     const config = body.config;
     if (!config || typeof config !== "object" || Array.isArray(config)) return fail(400, "文件扩展配置无效");
-    return ok(await savePluginConfig("ext", ext.name, config as Record<string, unknown>));
+    return ok(await (await loadPluginMarket()).savePluginConfig("ext", ext.name, config as Record<string, unknown>));
   }
   if (path === "/api/ext/setEnabled") {
     if (typeof body.enabled !== "boolean") return fail(400, "文件扩展状态无效");
-    await setPluginEnabled("ext", ext.name, body.enabled);
+    await (await loadPluginMarket()).setPluginEnabled("ext", ext.name, body.enabled);
     return ok({ name, enabled: body.enabled });
   }
 
@@ -319,7 +260,7 @@ async function routeToonflowApi(
           language: "system",
         },
         stores,
-        aiModels: await listAiModels(),
+        aiModels: await (await loadAiGateway()).listAiModels(),
       };
       return ok(merged, "ok", { "X-Toonflow-Settings-Revision": String(settingsRevision) });
     }
@@ -346,7 +287,7 @@ async function routeToonflowApi(
           mediaProviderConfigs: {},
           toonflowProvider: null,
           nodeMenu: nextSettings.nodeMenu ?? null,
-          aiModels: await listAiModels(),
+          aiModels: await (await loadAiGateway()).listAiModels(),
           multiTenantEnabled: false,
         },
         "设置已保存",
@@ -401,7 +342,7 @@ async function routeToonflowApi(
       const targetDir = joinPath(baseDir, name);
       await ensureDir(targetDir);
       const projId = String(body.url || "").replace(/^explore:\/\//, "");
-      const explore = getExploreProjectById(projId);
+      const explore = (await loadPluginMarket()).getExploreProjectById(projId);
       await vfsWriteBytes(
         joinPath(targetDir, "主画布.json"),
         JSON.stringify({ toonflowCanvas: true, ...explore.process, viewport: { x: 80, y: 60, zoom: 0.85 } }, null, 2)
@@ -554,45 +495,45 @@ async function routeToonflowApi(
     }
 
     // -------------------- Nodes, Extensions, Tools, Skills --------------------
-    if (path === "/api/nodes/get") return ok(await listInstalledNodes());
+    if (path === "/api/nodes/get") return ok(await (await loadPluginMarket()).listInstalledNodes());
     if (path === "/api/nodes/files") {
       const name = q.get("name") || "";
-      const code = await getNodeSourceCode(name);
+      const code = await (await loadPluginMarket()).getNodeSourceCode(name);
       if (code === null) return fail(404, `节点 ${name} 由浏览器 ESM 原生加载`);
       return new Response(code, { status: 200, headers: { "Content-Type": "text/javascript; charset=utf-8" } });
     }
     if (path === "/api/nodes/setEnabled") {
       const body = await readJsonBody(rawBody);
-      await setPluginEnabled("node", String(body.name || ""), Boolean(body.enabled));
+      await (await loadPluginMarket()).setPluginEnabled("node", String(body.name || ""), Boolean(body.enabled));
       return ok();
     }
     if (path === "/api/nodes/saveConfig" || path === "/api/nodes/save") {
       const body = await readJsonBody(rawBody);
-      const saved = await savePluginConfig("node", String(body.name || ""), (body.config as Record<string, unknown>) ?? {});
+      const saved = await (await loadPluginMarket()).savePluginConfig("node", String(body.name || ""), (body.config as Record<string, unknown>) ?? {});
       return ok(saved);
     }
     if (path.startsWith("/api/ext/")) return await documentExtensionResponse(url, m, rawBody, signal);
-    if (path === "/api/tools/get") return ok(await listInstalledTools());
+    if (path === "/api/tools/get") return ok(await (await loadPluginMarket()).listInstalledTools());
     if (path === "/api/tools/renderers") return ok([]);
     if (path === "/api/tools/setEnabled") {
       const body = await readJsonBody(rawBody);
-      await setPluginEnabled("tool", String(body.name || ""), Boolean(body.enabled));
+      await (await loadPluginMarket()).setPluginEnabled("tool", String(body.name || ""), Boolean(body.enabled));
       return ok();
     }
     if (path === "/api/tools/save" || path === "/api/tools/saveConfig") {
       const body = await readJsonBody(rawBody);
-      const saved = await savePluginConfig("tool", String(body.name || ""), (body.config as Record<string, unknown>) ?? {});
+      const saved = await (await loadPluginMarket()).savePluginConfig("tool", String(body.name || ""), (body.config as Record<string, unknown>) ?? {});
       return ok(saved);
     }
 
     if (path === "/api/agent/skills") {
-      const skills = (await listAllSkills()).filter((s) => s.enabled);
+      const skills = (await (await loadPluginMarket()).listAllSkills()).filter((s) => s.enabled);
       return ok(skills.map((s) => ({ name: s.name, displayName: s.displayName, description: s.description })));
     }
-    if (path === "/api/skills/get") return ok(await listAllSkills());
+    if (path === "/api/skills/get") return ok(await (await loadPluginMarket()).listAllSkills());
     if (path === "/api/skills/list") {
       const name = q.get("name") || "";
-      const skills = await listAllSkills();
+      const skills = await (await loadPluginMarket()).listAllSkills();
       const found = skills.find((s) => s.name === name);
       const files = Object.keys(found?.files ?? { "SKILL.md": "" });
       return ok({ mainPath: "SKILL.md", files: files.map((f) => ({ name: f, path: f, type: "file" })) });
@@ -600,7 +541,7 @@ async function routeToonflowApi(
     if (path === "/api/skills/read") {
       const name = q.get("name") || "";
       const relPath = (q.get("path") || "SKILL.md").replaceAll("\\", "/").replace(/^\/+/, "") || "SKILL.md";
-      const skills = await listAllSkills();
+      const skills = await (await loadPluginMarket()).listAllSkills();
       const found = skills.find((s) => s.name === name);
       if (!found) return fail(404, `未找到技能：${name}`);
       const fileContent =
@@ -611,7 +552,7 @@ async function routeToonflowApi(
     }
     if (path === "/api/skills/create" || path === "/api/skills/save") {
       const body = await readJsonBody(rawBody);
-      const saved = await saveSkillContent(
+      const saved = await (await loadPluginMarket()).saveSkillContent(
         String(body.name || `skill-${Date.now()}`),
         String(body.content || ""),
         typeof body.displayName === "string" ? body.displayName : undefined,
@@ -621,24 +562,24 @@ async function routeToonflowApi(
     }
     if (path === "/api/skills/setEnabled") {
       const body = await readJsonBody(rawBody);
-      await setPluginEnabled("skill", String(body.name || ""), Boolean(body.enabled));
+      await (await loadPluginMarket()).setPluginEnabled("skill", String(body.name || ""), Boolean(body.enabled));
       return ok();
     }
     if (path === "/api/skills/uninstall" || path === "/api/skills/remove") {
       const body = await readJsonBody(rawBody);
-      await uninstallSkill(String(body.name || q.get("name") || ""));
+      await (await loadPluginMarket()).uninstallSkill(String(body.name || q.get("name") || ""));
       return ok();
     }
 
     // -------------------- AI Models & Media Providers --------------------
-    if (path === "/api/ai/models") return ok(await listAiModels());
+    if (path === "/api/ai/models") return ok(await (await loadAiGateway()).listAiModels());
     if (path === "/api/ai/generate") {
       const body = await readJsonBody(rawBody);
-      return createNodeAiGenerateStreamResponse(nativeFetch, body as never, signal);
+      return (await loadAiGateway()).createNodeAiGenerateStreamResponse(nativeFetch, body as never, signal);
     }
     if (path === "/api/providers/models") {
       const body = await readJsonBody(rawBody);
-      return ok(await fetchRemoteProviderModels(nativeFetch, body as never));
+      return ok(await (await loadAiGateway()).fetchRemoteProviderModels(nativeFetch, body as never));
     }
     if (path === "/api/channel/provider/getSource") {
       return ok({ language: "site-gateway", media: "site-media" });
@@ -649,9 +590,9 @@ async function routeToonflowApi(
     if (path === "/api/providers/builtin/list") {
       return ok([]);
     }
-    if (path === "/api/providers/media/list") return ok(await listMediaProviders());
+    if (path === "/api/providers/media/list") return ok(await (await loadAiGateway()).listMediaProviders());
     if (path === "/api/providers/media/models" || path === "/api/ai/media/models") {
-      return ok(await listMediaModelsByType(q.get("mediaType") || q.get("type") || undefined));
+      return ok(await (await loadAiGateway()).listMediaModelsByType(q.get("mediaType") || q.get("type") || undefined));
     }
     if (path === "/api/providers/media/save" || path === "/api/providers/media/add") {
       return fail(403, translate("仅支持使用站内 API"));
@@ -678,34 +619,34 @@ async function routeToonflowApi(
     if (path === "/api/ai/media/generate") {
       const body = await readJsonBody(rawBody);
       if (body.taskId) {
-        return ok(startAsyncMediaTask(nativeFetch, body as never));
+        return ok((await loadAiGateway()).startAsyncMediaTask(nativeFetch, body as never));
       }
-      const files = await runSyncMediaGeneration(nativeFetch, body as never, signal);
+      const files = await (await loadAiGateway()).runSyncMediaGeneration(nativeFetch, body as never, signal);
       return ok(files);
     }
     if (path === "/api/ai/media/tasks/status") {
       const body = await readJsonBody(rawBody);
-      return ok(getMediaTaskStatuses(Array.isArray(body.taskIds) ? (body.taskIds as string[]) : []));
+      return ok((await loadAiGateway()).getMediaTaskStatuses(Array.isArray(body.taskIds) ? (body.taskIds as string[]) : []));
     }
     if (path === "/api/ai/media/tasks/cancel") {
       const body = await readJsonBody(rawBody);
-      cancelMediaTasks(Array.isArray(body.taskIds) ? (body.taskIds as string[]) : []);
+      (await loadAiGateway()).cancelMediaTasks(Array.isArray(body.taskIds) ? (body.taskIds as string[]) : []);
       return ok();
     }
 
     // -------------------- AI Assistant & SingleAgent (TrumanMap) --------------------
     if (path === "/api/agent" && m === "POST") {
       const body = await readJsonBody(rawBody);
-      return runWorkspaceAgentMessage(nativeFetch, body as never, signal);
+      return (await loadAgentRuntime()).runWorkspaceAgentMessage(nativeFetch, body as never, signal);
     }
     if (path === "/api/agent/create") {
       const body = await readJsonBody(rawBody);
-      return ok(await createAgentConversation(String(body.directory || DEFAULT_WORKSPACE_DIR)));
+      return ok(await (await loadAgentRuntime()).createAgentConversation(String(body.directory || DEFAULT_WORKSPACE_DIR)));
     }
     if (path === "/api/agent/branch") {
       const body = await readJsonBody(rawBody);
       return ok(
-        await branchAgentConversation(
+        await (await loadAgentRuntime()).branchAgentConversation(
           String(body.directory || DEFAULT_WORKSPACE_DIR),
           String(body.sessionFile || ""),
           typeof body.entryId === "string" ? body.entryId : undefined,
@@ -714,30 +655,30 @@ async function routeToonflowApi(
       );
     }
     if (path === "/api/agent/list") {
-      return ok(await listAgentSessions(q.get("directory") || DEFAULT_WORKSPACE_DIR));
+      return ok(await (await loadAgentRuntime()).listAgentSessions(q.get("directory") || DEFAULT_WORKSPACE_DIR));
     }
     if (path === "/api/agent/get") {
-      return ok(await getAgentSession(q.get("directory") || DEFAULT_WORKSPACE_DIR, q.get("sessionFile") || ""));
+      return ok(await (await loadAgentRuntime()).getAgentSession(q.get("directory") || DEFAULT_WORKSPACE_DIR, q.get("sessionFile") || ""));
     }
     if (path === "/api/agent/rename") {
       const body = await readJsonBody(rawBody);
-      return ok(await renameAgentSession(String(body.directory || DEFAULT_WORKSPACE_DIR), String(body.sessionFile || ""), String(body.name || "")));
+      return ok(await (await loadAgentRuntime()).renameAgentSession(String(body.directory || DEFAULT_WORKSPACE_DIR), String(body.sessionFile || ""), String(body.name || "")));
     }
     if (path === "/api/agent/message") {
       const body = await readJsonBody(rawBody);
       if (m === "DELETE") {
         return ok(
-          await deleteAgentMessages(String(body.directory || DEFAULT_WORKSPACE_DIR), String(body.sessionFile || ""), {
+          await (await loadAgentRuntime()).deleteAgentMessages(String(body.directory || DEFAULT_WORKSPACE_DIR), String(body.sessionFile || ""), {
             replyTo: typeof body.replyTo === "string" ? body.replyTo : undefined,
             entryIds: Array.isArray(body.entryIds) ? body.entryIds.map(String) : undefined,
           })
         );
       }
-      return runWorkspaceAgentMessage(nativeFetch, body as never, signal);
+      return (await loadAgentRuntime()).runWorkspaceAgentMessage(nativeFetch, body as never, signal);
     }
     if (path === "/api/agent/stop") {
       const body = await readJsonBody(rawBody);
-      stopAgentRun(
+      (await loadAgentRuntime()).stopAgentRun(
         String(body.directory || DEFAULT_WORKSPACE_DIR),
         typeof body.sessionFile === "string" ? body.sessionFile : undefined,
         Array.isArray(body.runIds) ? body.runIds.map(String) : undefined
@@ -746,16 +687,16 @@ async function routeToonflowApi(
     }
     if (path === "/api/agent/answer") {
       const body = await readJsonBody(rawBody);
-      return ok(answerAgentQuestion(String(body.callId || ""), body));
+      return ok((await loadAgentRuntime()).answerAgentQuestion(String(body.callId || ""), body));
     }
     if (path === "/api/agent/canvasResult") {
       const body = await readJsonBody(rawBody);
-      return ok(submitAgentCanvasResult(body as never));
+      return ok((await loadAgentRuntime()).submitAgentCanvasResult(body as never));
     }
     if (path === "/api/agent/command") {
       const body = await readJsonBody(rawBody);
       return ok(
-        await applyAgentCommand(
+        await (await loadAgentRuntime()).applyAgentCommand(
           String(body.directory || DEFAULT_WORKSPACE_DIR),
           String(body.sessionFile || ""),
           (body.command ?? {}) as never
@@ -771,23 +712,23 @@ async function routeToonflowApi(
 
     if (path === "/api/singleAgent/create") {
       const body = await readJsonBody(rawBody);
-      return ok(createSingleAgentSession(body as never));
+      return ok((await loadAgentRuntime()).createSingleAgentSession(body as never));
     }
     if (path === "/api/singleAgent/run") {
       const body = await readJsonBody(rawBody);
-      return runSingleAgentStream(nativeFetch, body as never, signal);
+      return (await loadAgentRuntime()).runSingleAgentStream(nativeFetch, body as never, signal);
     }
     if (path === "/api/singleAgent/toolResult") {
       const body = await readJsonBody(rawBody);
-      return ok(submitSingleAgentToolResult(body as never));
+      return ok((await loadAgentRuntime()).submitSingleAgentToolResult(body as never));
     }
     if (path === "/api/singleAgent/control") {
       const body = await readJsonBody(rawBody);
-      return ok(controlSingleAgent(body as never));
+      return ok((await loadAgentRuntime()).controlSingleAgent(body as never));
     }
     if (path === "/api/singleAgent/answer") {
       const body = await readJsonBody(rawBody);
-      return ok(answerAgentQuestion(String(body.callId || ""), body));
+      return ok((await loadAgentRuntime()).answerAgentQuestion(String(body.callId || ""), body));
     }
 
     // -------------------- MCP & A2A --------------------
@@ -802,71 +743,71 @@ async function routeToonflowApi(
         endpoint: `${window.location.origin}/mcp`,
         stdio: null,
         error: null,
-        connections: listControlConnections(),
+        connections: (await loadMcpAndA2a()).listControlConnections(),
         browserNative: true,
       });
     }
     if (path === "/api/mcp/skill") {
-      return new Response(getMcpSkillMarkdown(), {
+      return new Response((await loadMcpAndA2a()).getMcpSkillMarkdown(), {
         status: 200,
         headers: { "Content-Type": "text/markdown; charset=utf-8" },
       });
     }
     if (path === "/api/mcp/control/events") {
-      return createMcpControlSseResponse(q.get("connectionId") || crypto.randomUUID(), signal);
+      return (await loadMcpAndA2a()).createMcpControlSseResponse(q.get("connectionId") || crypto.randomUUID(), signal);
     }
     if (path.startsWith("/api/mcp/control/")) {
       const sub = path.slice("/api/mcp/control/".length);
       const body = await readJsonBody(rawBody);
-      return ok(handleMcpControlCall(sub, body));
+      return ok((await loadMcpAndA2a()).handleMcpControlCall(sub, body));
     }
     if (path === "/api/mcp/servers/list") {
       return ok({
-        servers: await listMcpServers(),
+        servers: await (await loadMcpAndA2a()).listMcpServers(),
         canManage: true,
         localSupported: false,
       });
     }
     if (path === "/api/mcp/servers/save") {
       const body = await readJsonBody(rawBody);
-      return ok(await saveMcpServer((body.server ?? body) as never), "MCP 配置已保存");
+      return ok(await (await loadMcpAndA2a()).saveMcpServer((body.server ?? body) as never), "MCP 配置已保存");
     }
     if (path === "/api/mcp/servers/remove") {
       const body = await readJsonBody(rawBody);
-      await removeMcpServer(String(body.id || q.get("id") || ""));
+      await (await loadMcpAndA2a()).removeMcpServer(String(body.id || q.get("id") || ""));
       return ok(null, "MCP 服务已移除");
     }
     if (path === "/api/mcp/servers/setEnabled") {
       const body = await readJsonBody(rawBody);
-      return ok(await setMcpServerEnabled(String(body.id || ""), Boolean(body.enabled)));
+      return ok(await (await loadMcpAndA2a()).setMcpServerEnabled(String(body.id || ""), Boolean(body.enabled)));
     }
     if (path === "/api/mcp/servers/test") {
       const body = await readJsonBody(rawBody);
-      return ok(await testMcpServer(nativeFetch, (body.server ?? body) as never), "MCP 连接成功");
+      return ok(await (await loadMcpAndA2a()).testMcpServer(nativeFetch, (body.server ?? body) as never), "MCP 连接成功");
     }
 
     if (path === "/api/agents/get") {
-      return ok({ agents: await listAgentTeams(), canManage: true });
+      return ok({ agents: await (await loadMcpAndA2a()).listAgentTeams(), canManage: true });
     }
-    if (path === "/api/agents/a2a/get") return ok(await getA2aSettings());
+    if (path === "/api/agents/a2a/get") return ok(await (await loadMcpAndA2a()).getA2aSettings());
     if (path === "/api/agents/a2a/save") {
       const body = await readJsonBody(rawBody);
-      return ok(await saveA2aSettings(body as never), "A2A 设置已保存");
+      return ok(await (await loadMcpAndA2a()).saveA2aSettings(body as never), "A2A 设置已保存");
     }
     if (path === "/api/agents/connect") {
       const body = await readJsonBody(rawBody);
-      return ok(await connectRemoteA2aAgent(nativeFetch, body as never), "远端团队已连接");
+      return ok(await (await loadMcpAndA2a()).connectRemoteA2aAgent(nativeFetch, body as never), "远端团队已连接");
     }
     if (path === "/api/agents/read") {
       const name = q.get("name") || "";
-      const list = await listAgentTeams();
+      const list = await (await loadMcpAndA2a()).listAgentTeams();
       const team = list.find((t) => t.name === name);
       if (!team) return fail(404, `未找到 Agent 团队：${name}`);
       return ok(team);
     }
     if (path === "/api/agents/save") {
       const body = await readJsonBody(rawBody);
-      const saved = await saveAgentTeam({
+      const saved = await (await loadMcpAndA2a()).saveAgentTeam({
         name: String(body.name || `agent-${Date.now()}`),
         displayName: String(body.displayName || body.name || "自定义团队"),
         description: String(body.description || ""),
@@ -881,19 +822,19 @@ async function routeToonflowApi(
     }
     if (path === "/api/agents/setEnabled") {
       const body = await readJsonBody(rawBody);
-      await setAgentTeamEnabled(String(body.name || ""), Boolean(body.enabled));
+      await (await loadMcpAndA2a()).setAgentTeamEnabled(String(body.name || ""), Boolean(body.enabled));
       return ok();
     }
     if (path === "/api/agents/uninstall") {
       const body = await readJsonBody(rawBody);
-      await uninstallAgentTeam(String(body.name || q.get("name") || ""));
+      await (await loadMcpAndA2a()).uninstallAgentTeam(String(body.name || q.get("name") || ""));
       return ok();
     }
 
     // -------------------- Plugin Market, Explore & Channel --------------------
     if (path === "/api/channel/plugin/getPlugins") {
       const body = m === "GET" ? Object.fromEntries(q.entries()) : await readJsonBody(rawBody);
-      return ok(await listMarketPlugins(body as never));
+      return ok(await (await loadPluginMarket()).listMarketPlugins(body as never));
     }
     if (path === "/api/channel/plugin/getPluginExistence") {
       const body = await readJsonBody(rawBody);
@@ -902,16 +843,16 @@ async function routeToonflowApi(
     }
     if (path === "/api/channel/plugin/toggleCollection") {
       const body = await readJsonBody(rawBody);
-      return ok(await toggleMarketCollection(Number(body.pluginId ?? body.id ?? 0)));
+      return ok(await (await loadPluginMarket()).toggleMarketCollection(Number(body.pluginId ?? body.id ?? 0)));
     }
     if (path === "/api/channel/plugin/uploadPlugin") {
       const body = await readJsonBody(rawBody);
-      return ok(await publishLocalMarketPlugin(body as never));
+      return ok(await (await loadPluginMarket()).publishLocalMarketPlugin(body as never));
     }
     if (path === "/api/channel/plugin/deletePlugin") return ok();
     if (path === "/api/desktop/plugins/install" || path === "/api/plugins/install") {
       const body = await readJsonBody(rawBody);
-      return ok(await installFromMarketOrFile(body as never), "插件已安装");
+      return ok(await (await loadPluginMarket()).installFromMarketOrFile(body as never), "插件已安装");
     }
     if (path === "/api/plugins/export") {
       const payload = JSON.stringify({ exportedAt: new Date().toISOString(), source: "toonflow-web" }, null, 2);
@@ -924,20 +865,20 @@ async function routeToonflowApi(
     if (path === "/api/channel/community/getSponsorList") return ok([]);
     if (path === "/api/channel/community/getExploreProjects") {
       const body = m === "GET" ? Object.fromEntries(q.entries()) : await readJsonBody(rawBody);
-      return ok(listExploreProjects(body as never));
+      return ok((await loadPluginMarket()).listExploreProjects(body as never));
     }
     if (path === "/api/channel/community/getExploreProject") {
       const body = await readJsonBody(rawBody);
-      return ok(getExploreProjectById(String(body.id || body.projectId || q.get("id") || "")));
+      return ok((await loadPluginMarket()).getExploreProjectById(String(body.id || body.projectId || q.get("id") || "")));
     }
     if (path === "/api/channel/community/getExploreProcess") {
       const body = await readJsonBody(rawBody);
-      const proj = getExploreProjectById(String(body.id || body.projectId || q.get("id") || ""));
+      const proj = (await loadPluginMarket()).getExploreProjectById(String(body.id || body.projectId || q.get("id") || ""));
       return ok({ canvases: proj.canvases });
     }
     if (path === "/api/channel/community/getExploreDownload") {
       const body = await readJsonBody(rawBody);
-      const p = getExploreProjectById(String(body.id || body.projectId || q.get("id") || ""));
+      const p = (await loadPluginMarket()).getExploreProjectById(String(body.id || body.projectId || q.get("id") || ""));
       return ok({ downloadUrl: `explore://${p.id}`, url: `explore://${p.id}`, name: p.title });
     }
     if (path === "/api/channel/account/getPreviewData") {
@@ -951,36 +892,36 @@ async function routeToonflowApi(
     if (path === "/api/channel/model/getModelData") return ok([]);
 
     // -------------------- Browser FFmpeg, LocalModels, PluginServer --------------------
-    if (path === "/api/ffmpeg/status") return ok(getBrowserFfmpegStatus());
-    if (path === "/api/ffmpeg/events") return createFfmpegEventsSse(signal);
+    if (path === "/api/ffmpeg/status") return ok((await loadBrowserMedia()).getBrowserFfmpegStatus());
+    if (path === "/api/ffmpeg/events") return (await loadBrowserMedia()).createFfmpegEventsSse(signal);
     if (path === "/api/ffmpeg/execute") {
       const body = await readJsonBody(rawBody);
-      return handleBrowserFfmpegExecute(body as unknown as BrowserFfmpegRequest, signal);
+      return (await loadBrowserMedia()).handleBrowserFfmpegExecute(body as unknown as BrowserFfmpegRequest, signal);
     }
-    if (path.startsWith("/api/ffmpeg/")) return ok(getBrowserFfmpegStatus());
+    if (path.startsWith("/api/ffmpeg/")) return ok((await loadBrowserMedia()).getBrowserFfmpegStatus());
 
     if (path === "/api/localModels/status") {
       if (headers.get("accept")?.includes("text/event-stream")) {
-        return createLocalModelsSse(signal);
+        return (await loadBrowserMedia()).createLocalModelsSse(signal);
       }
-      return ok(getBrowserLocalModelsStatus());
+      return ok((await loadBrowserMedia()).getBrowserLocalModelsStatus());
     }
     if (path === "/api/localModels/processImage") {
-      return handleLocalModelMediaProcess("image", (await readJsonBody(rawBody)) as never);
+      return (await loadBrowserMedia()).handleLocalModelMediaProcess("image", (await readJsonBody(rawBody)) as never);
     }
     if (path === "/api/localModels/processVideo") {
-      return handleLocalModelMediaProcess("video", (await readJsonBody(rawBody)) as never);
+      return (await loadBrowserMedia()).handleLocalModelMediaProcess("video", (await readJsonBody(rawBody)) as never);
     }
     if (path === "/api/localModels/processAudio") {
-      return handleLocalModelMediaProcess("audio", (await readJsonBody(rawBody)) as never);
+      return (await loadBrowserMedia()).handleLocalModelMediaProcess("audio", (await readJsonBody(rawBody)) as never);
     }
 
-    if (path === "/api/pluginServer/connect") return ok(connectPluginServer());
+    if (path === "/api/pluginServer/connect") return ok((await loadBrowserMedia()).connectPluginServer());
     if (path === "/api/pluginServer/events") {
-      return createPluginServerEventsSse(q.get("connectionId") || crypto.randomUUID(), signal);
+      return (await loadBrowserMedia()).createPluginServerEventsSse(q.get("connectionId") || crypto.randomUUID(), signal);
     }
     if (path === "/api/pluginServer/message") {
-      return ok(handlePluginServerMessage((await readJsonBody(rawBody)) as never));
+      return ok((await loadBrowserMedia()).handlePluginServerMessage((await readJsonBody(rawBody)) as never));
     }
 
     // -------------------- Graceful Desktop / Mobile / Telemetry Stubs --------------------

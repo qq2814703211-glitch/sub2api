@@ -2,6 +2,7 @@ import { shallowRef } from "vue";
 import {
   getLocale,
   msg,
+  subscribeCatalogChange,
   subscribeLocale,
   translate as coreTranslate,
   type Catalogs,
@@ -67,6 +68,7 @@ const SCOPE_LOOKUP_ORDER: Record<PluginI18nScope, readonly PluginI18nScope[]> = 
 };
 
 const catalogVersion = shallowRef(0);
+subscribeCatalogChange(() => { catalogVersion.value += 1; });
 const loadedCatalogs = new Map<PluginI18nScope, Map<NonDefaultLocale, LoadedCatalogEntry>>();
 const loadedCoreLocales = new Set<NonDefaultLocale>();
 const pendingCoreLocales = new Map<NonDefaultLocale, Promise<void>>();

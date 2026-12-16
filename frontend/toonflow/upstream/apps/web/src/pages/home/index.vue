@@ -28,7 +28,7 @@
         </button>
       </nav>
       <div class="sidebarFooter">
-        <homeAccount :collapsed="sidebarCollapsed" @openSettings="settingsVisible = true" @openApiKeys="settingsDialog?.openPanel('apiKeys')" />
+        <homeAccount :collapsed="sidebarCollapsed" @openSettings="openSettings()" @openApiKeys="openSettings('apiKeys')" />
       </div>
     </aside>
     <el-scrollbar v-show="activeSection !== 'assets'" ref="pageScroll" class="pageScroll" @scroll="backgroundScrollTop = $event.scrollTop">
@@ -36,7 +36,7 @@
         <el-main class="pageContent">
           <homePage v-show="activeSection === 'home'" :disabled="creating || opening" :loading="creating" @create="createProject" @open="openProject" @showSection="showSection" />
           <quickImagePage v-if="quickImageMounted" v-show="activeSection === 'quickImage'" :active="activeSection === 'quickImage'" />
-          <projectsPage v-show="activeSection === 'projects'" :disabled="creating || opening" :loading="creating || !!relocationPicker?.selecting" @create="createProject()" @open="openProject" />
+          <projectsPage v-if="projectsMounted" v-show="activeSection === 'projects'" :disabled="creating || opening" :loading="creating || !!relocationPicker?.selecting" @create="createProject()" @open="openProject" />
           <section v-if="!publicWeb && activeSection === 'pluginMarket'" class="marketPage" aria-labelledby="marketTitle">
             <h2 id="marketTitle">插件市场</h2>
             <pluginMarket />
@@ -46,8 +46,8 @@
       </div>
     </el-scrollbar>
     <!-- 素材库自带内部滚动，需要确定高度，所以与滚动区占同一格，而不放进滚动区。 -->
-    <assetsPage v-show="activeSection === 'assets'" :active="activeSection === 'assets'" />
-    <settings ref="settingsDialog" v-model="settingsVisible" />
+    <assetsPage v-if="assetsMounted" v-show="activeSection === 'assets'" :active="activeSection === 'assets'" />
+    <settings v-if="settingsMounted" ref="settingsDialog" v-model="settingsVisible" />
     <workspacePicker ref="relocationPicker" hideTrigger />
   </div>
 </template>
@@ -55,7 +55,7 @@
 <script setup lang="ts">
 import { translate } from "@toonflow/i18n/vue";
 import axios from "axios";
-import { defineAsyncComponent, onMounted, onUnmounted, provide, ref, watch } from "vue";
+import { defineAsyncComponent, nextTick, onMounted, onUnmounted, provide, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { ElMessage, ElMessageBox, type ScrollbarInstance } from "element-plus";
 import { IconHome, IconFolder, IconSparkles } from "@tabler/icons-vue";
@@ -63,19 +63,43 @@ import { useWorkspaceStore, type Project } from "@/stores/workspace";
 import { publicWeb } from "@/stores/multiTenant";
 import useWorkspaceFiles from "@/lib/workspaceFiles";
 import { waitForControlValue } from "@/lib/mcpControl";
-import settings from "@/components/settings/index.vue";
 import bg from "./bg.vue";
 import workspacePicker from "./workspacePicker.vue";
 import homeAccount from "./homeAccount.vue";
 import homePage from "./pages/home/index.vue";
-import projectsPage from "./pages/projects/index.vue";
-import assetsPage from "./pages/assets/index.vue";
-import trumanMapPage from "./pages/trumanMap/index.vue";
 
 const quickImagePage = defineAsyncComponent(() => import("@custom/quickImage/index.vue"));
+const projectsPage = defineAsyncComponent(() => import("./pages/projects/index.vue"));
+const assetsPage = defineAsyncComponent(() => import("./pages/assets/index.vue"));
+const trumanMapPage = defineAsyncComponent(() => import("./pages/trumanMap/index.vue"));
+const settings = defineAsyncComponent(() => import("@/components/settings/index.vue"));
 const settingsVisible = ref(false);
+const settingsMounted = ref(false);
+const pendingSettingsPanel = ref<string>();
 const settingsDialog = ref<InstanceType<typeof settings>>();
-provide("openSettingsPanel", (id: string) => settingsDialog.value?.openPanel(id));
+provide("openSettingsPanel", (id: string) => openSettings(id));
+
+async function applyPendingSettingsPanel() {
+  await nextTick();
+  if (!settingsMounted.value || !settingsDialog.value || !pendingSettingsPanel.value) return;
+  settingsDialog.value.openPanel(pendingSettingsPanel.value);
+  pendingSettingsPanel.value = undefined;
+}
+
+function openSettings(panel?: string) {
+  pendingSettingsPanel.value = panel;
+  settingsMounted.value = true;
+  settingsVisible.value = true;
+  void applyPendingSettingsPanel();
+}
+
+watch(settingsDialog, (dialog) => {
+  if (dialog && pendingSettingsPanel.value) void applyPendingSettingsPanel();
+});
+
+watch(settingsVisible, (visible) => {
+  if (!visible) pendingSettingsPanel.value = undefined;
+});
 const sidebarCollapsed = ref(false);
 const isCosmosSurface = ref(
   typeof document !== "undefined" && document.documentElement.getAttribute("data-host-surface") === "cosmos",
@@ -85,6 +109,8 @@ const pageScroll = ref<ScrollbarInstance>();
 const backgroundScrollTop = ref(0);
 const activeSection = ref("home");
 const quickImageMounted = ref(false);
+const projectsMounted = ref(false);
+const assetsMounted = ref(false);
 const homeSections = [
   { id: "home", label: "首页", icon: IconHome },
   { id: "quickImage", label: "快捷生图", icon: IconSparkles },
@@ -169,6 +195,8 @@ watch([creating, opening], ([creating, opening]) => {
 
 function showSection(section: string) {
   if (section === "quickImage") quickImageMounted.value = true;
+  if (section === "projects") projectsMounted.value = true;
+  if (section === "assets") assetsMounted.value = true;
   activeSection.value = section;
   pageScroll.value?.setScrollTop(0);
 }
