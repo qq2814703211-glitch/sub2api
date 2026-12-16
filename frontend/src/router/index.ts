@@ -561,14 +561,16 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
-    // V3's configuration used to live on its own sidebar page. It is now the third
-    // tab of the V1/V2 monitor page; keep the old path as a redirect so existing
-    // bookmarks still land on V3 instead of 404-ing.
+    // The retired V3 deep link is kept only so old bookmarks do not 404. It must
+    // not select a version: the system setting `channel_monitor_mode` is the sole
+    // selector, so the redirect targets the monitor page with no `tab` query (and
+    // strips any `tab` carried in by the old link).
     path: '/admin/channel-monitor-v3',
-    redirect: (to) => ({
-      path: '/admin/channels/monitor',
-      query: { ...to.query, tab: 'v3' },
-    }),
+    redirect: (to) => {
+      const query = { ...to.query }
+      delete query.tab
+      return { path: '/admin/channels/monitor', query }
+    },
   },
   {
     path: '/monitor',

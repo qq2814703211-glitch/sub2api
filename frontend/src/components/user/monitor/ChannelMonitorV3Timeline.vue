@@ -5,11 +5,14 @@
       <span class="tabular-nums">{{ t('monitorCommon.nextUpdateIn', { n: countdownSeconds }) }}</span>
     </div>
 
-    <div class="v3-timeline-bars" @mouseleave="clearHoveredBar">
+    <div class="v3-timeline-bars" :data-timeline-length="length" @mouseleave="clearHoveredBar">
       <div
         v-for="(bar, index) in displayBars"
         :key="bar.key"
         class="v3-bar-slot"
+        :data-state="bar.state"
+        :data-bucket-start="bar.bucketStart"
+        :data-sample-count="bar.sampleCount"
         @mouseenter="setHoveredBar(index, $event)"
       >
         <button
@@ -27,7 +30,7 @@
           <span class="v3-bar-visual" :style="barMotionStyle(index)" aria-hidden="true">
             <span
               class="v3-soft-glass-bar"
-              :class="bar.colorClass"
+              :class="[bar.colorClass, bar.extraClass]"
               :style="{ height: `${bar.heightPct}%`, animationDelay: `${index * 18}ms` }"
             />
           </span>
@@ -129,14 +132,23 @@ const STATUS_STYLE = {
   healthy: { colorClass: 'bg-emerald-500', heightPct: 100 },
   warning: { colorClass: 'bg-amber-500', heightPct: 65 },
   critical: { colorClass: 'bg-red-500', heightPct: 35 },
-  unknown: { colorClass: 'bg-gray-300 dark:bg-dark-600', heightPct: 15 },
+  // Muted neutral state. The fill is owned by this component's scoped CSS
+  // (`v3-bar-unknown`) instead of a `bg-gray-*` utility: under the cosmos theme
+  // those utilities are flattened to the card surface and the bar disappears.
+  unknown: { colorClass: 'v3-bar-unknown', heightPct: 30 },
 } as const
+
+type TimelineState = 'healthy' | 'warning' | 'critical' | 'unknown' | 'no-samples' | 'empty'
 
 interface TimelineBar {
   key: string
+  state: TimelineState
   colorClass: string
+  extraClass?: string
   heightPct: number
   title: string
+  bucketStart?: string
+  sampleCount?: number
 }
 
 function formatBucketTime(value: string) {
@@ -147,41 +159,91 @@ function formatBucketTime(value: string) {
   }).format(date)
 }
 
+function bucketSampleCount(bucket: MonitorMatrixBucket): number {
+  const metrics = bucket.metrics
+  const direct = Number(metrics?.request_count)
+  if (Number.isFinite(direct) && direct >= 0) return direct
+  const success = Number(metrics?.success_requests ?? 0)
+  const error = Number(metrics?.error_requests ?? 0)
+  return (Number.isFinite(success) ? success : 0) + (Number.isFinite(error) ? error : 0)
+}
+
 const displayBars = computed<TimelineBar[]>(() => {
   const real = [...props.buckets]
     .sort((a, b) => Date.parse(a.bucket_start) - Date.parse(b.bucket_start))
     .slice(-props.length)
-  // Sparse responses for longer ranges keep the previous left padding.
-  // The 90m response already includes every position, including the current bucket.
+  // Missing slots sit at the LEFT (past) end. The axis under this component reads
+  // "past → now", so the newest bucket must stay flush against the right edge; if
+  // the gap were padded on the right, a channel with only a few filled buckets
+  // would render its newest bar somewhere in the middle of the card while the axis
+  // still claimed the right edge was now. Sparse responses for longer ranges keep
+  // this left padding; the 90m response already supplies every position, including
+  // the current bucket.
   const bars: TimelineBar[] = []
   const missing = Math.max(0, props.length - real.length)
   for (let index = 0; index < missing; index += 1) {
     bars.push({
       key: `empty-${index}`,
-      ...STATUS_STYLE.unknown,
-      // No tooltip: an empty slot means the range has not been filled yet, and a
-      // hover card reading "-" on every field would look like a broken channel.
-      title: '',
+      state: 'empty',
+      colorClass: '',
+      extraClass: 'v3-bar-empty',
+      heightPct: 100,
+      // An empty slot is an explicit "no record" marker, not a zero-valued sample.
+      title: t('channelMonitorV3.emptySlot'),
     })
   }
 
   for (const bucket of real) {
-    const state = bucket.health.overall === 'healthy' || bucket.health.overall === 'warning' || bucket.health.overall === 'critical'
-      ? bucket.health.overall
+    const samples = bucketSampleCount(bucket)
+    const bucketStart = bucket.bucket_start
+    const overall = bucket.health?.overall
+    const state = overall === 'healthy' || overall === 'warning' || overall === 'critical'
+      ? overall
       : 'unknown'
+    // A materialised bucket whose health is unknown (for example an unfilled
+    // position in the fixed 18-slot window) is NOT a success with 100%
+    // availability: classify it separately so it can never be painted as healthy.
+    // The visitor API zeroes request counters during redaction, so a viewer's
+    // real bucket arrives with request_count=0 yet a graded health.overall; only
+    // an unknown health is treated as having no samples.
+    if (samples <= 0 && state === 'unknown') {
+      bars.push({
+        key: bucketStart,
+        state: 'no-samples',
+        ...STATUS_STYLE.unknown,
+        extraClass: 'v3-bar-no-samples',
+        bucketStart,
+        sampleCount: 0,
+        title: t('channelMonitorV3.timelineNoSamples', { time: formatBucketTime(bucketStart) }),
+      })
+      continue
+    }
     const availabilityPercent = (1 - bucket.metrics.error_rate) * 100
-    const style = state === 'unknown'
+    // A missing / non-numeric error rate has no availability colour either: use the
+    // same visible neutral bar instead of availabilityBarClass's neutral fallback.
+    const hasAvailability = Number.isFinite(availabilityPercent)
+    const style = state === 'unknown' || !hasAvailability
       ? { ...STATUS_STYLE.unknown }
       : {
           ...(STATUS_STYLE[state]),
           colorClass: availabilityBarClass(availabilityPercent),
         }
+    // Availability below 30% is intentionally black. In dark mode a black fill on
+    // a dark card needs an inset edge to stay visible; the fill colour itself is
+    // never changed.
+    const extraClass = state !== 'unknown' && hasAvailability && availabilityPercent < 30
+      ? 'v3-bar-threshold-black'
+      : undefined
     bars.push({
-      key: bucket.bucket_start,
+      key: bucketStart,
+      state,
       ...style,
+      extraClass,
+      bucketStart,
+      sampleCount: samples,
       title: t('channelMonitorV3.timelineTooltip', {
-        time: formatBucketTime(bucket.bucket_start),
-        availability: bucket.health.error_rate === 'unknown'
+        time: formatBucketTime(bucketStart),
+        availability: bucket.health?.error_rate === 'unknown'
           ? '—'
           : formatMonitorPercent(1 - bucket.metrics.error_rate, locale.value || 'zh-CN'),
         cache: formatMonitorCacheRate(bucket.metrics.cache_rate, bucket.metrics.cache_rate_known, locale.value || 'zh-CN'),
@@ -222,6 +284,30 @@ const tooltipStyle = computed(() => ({
 .v3-soft-glass-bar--probe {
 	/* Probe-derived buckets are deliberately styled exactly like organic ones:
 	   any visual difference would disclose which channels saw no real traffic. */
+}
+
+/* Explicit empty slot: a dashed outline, never a filled "success" or "zero" bar. */
+.v3-soft-glass-bar.v3-bar-empty {
+	background: transparent;
+	border: 1px dashed rgb(148 163 184 / 0.55);
+	box-shadow: none;
+}
+
+/* Zero-sample / unknown buckets: a muted solid fill declared here rather than as a
+   neutral background utility. The cosmos theme rewrites every `bg-gray-*` /
+   `dark:bg-dark-*` utility to the card surface, which erased these bars (and made
+   zero-sample slots look blank next to the dashed empty slots). Colour and height
+   stay distinct from both the dashed empty slot and the black failure bar. */
+.v3-soft-glass-bar.v3-bar-unknown {
+	background-color: rgb(148 163 184 / 0.85);
+	opacity: 1;
+}
+
+/* Black band (<30% availability) stays black; this only adds an inset edge so the
+   bar remains visible against the dark card surface. */
+:global(.dark .v3-soft-glass-bar.v3-bar-threshold-black) {
+	outline: 1px solid rgb(255 255 255 / 0.5);
+	outline-offset: -1px;
 }
 
 .v3-bar-slot {

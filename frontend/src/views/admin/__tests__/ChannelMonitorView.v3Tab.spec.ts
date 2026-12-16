@@ -5,10 +5,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ChannelMonitorView from '@/views/admin/ChannelMonitorView.vue'
 
 /**
- * V3 的配置界面已并入 /admin/channels/monitor，作为第三个页签与 V1/V2 并排。
- * 这里锁两件事：
- *   1. 页签顺序/文案由 V1、V2、V3 共用同一套 tabs chrome；
- *   2. 旧路径 /admin/channel-monitor-v3 通过 ?tab=v3 深链进来时默认选中 V3。
+ * 系统设置里的 channel_monitor_mode 是唯一版本选择器：
+ *   - 监控页只挂载系统设置选中的那个版本，页内没有页签；
+ *   - 旧链接 / ?tab= 不能覆盖系统设置；
+ *   - 总开关关闭时，页面仍只按系统设置挂载，不会串到 V3 或其他版本。
  */
 
 const routeState = vi.hoisted(() => ({
@@ -93,11 +93,7 @@ function mountView() {
   })
 }
 
-function tabLabels(wrapper: ReturnType<typeof mountView>): string[] {
-  return wrapper.findAll('[role="tab"]').map((tab) => tab.text())
-}
-
-describe('ChannelMonitorView V3 tab', () => {
+describe('ChannelMonitorView version selection', () => {
   beforeEach(() => {
     localStorage.clear()
     routeState.query = {}
@@ -108,87 +104,72 @@ describe('ChannelMonitorView V3 tab', () => {
     mode.enabled = true
   })
 
-  it('renders V1, V2 and V3 in one consistent tab strip', async () => {
+  it.each([
+    ['v2', 'v2', 'v3'],
+    ['v3', 'v3', 'v2'],
+  ] as const)('mounts only the %s version selected in system settings', async (systemMode: 'v1' | 'v2' | 'v3', expectedTestId: string, otherTestId: string) => {
+    mode.value = systemMode
     const wrapper = mountView()
     await flushPromises()
 
-    expect(tabLabels(wrapper)).toEqual([
-      'channelMonitorV2.admin.tabV2',
-      // v1 模式下 V1 页签写「主动探测」，否则写「历史」
-      'channelMonitorV2.admin.tabV1Active',
-      'channelMonitorV2.admin.tabV3',
-    ])
+    expect(wrapper.find(`[data-testid="${expectedTestId}-settings"]`).exists()).toBe(true)
+    expect(wrapper.find(`[data-testid="${otherTestId}-settings"]`).exists()).toBe(false)
+    // 不再有页内页签，任何角色都找不到 tab。
+    expect(wrapper.findAll('[role="tab"]')).toHaveLength(0)
     wrapper.unmount()
   })
 
-  it('mounts the shared V3 settings panel when the V3 tab is selected', async () => {
+  it('shows the V1 monitor list only when system mode is v1', async () => {
+    mode.value = 'v1'
     const wrapper = mountView()
     await flushPromises()
 
-    const v3Tab = wrapper.findAll('[role="tab"]').find((tab) => tab.text() === 'channelMonitorV2.admin.tabV3')!
-    await v3Tab.trigger('click')
-    await flushPromises()
-
-    expect(wrapper.find('[data-testid="v3-settings"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="v2-settings"]').exists()).toBe(false)
-    expect(routerReplace).toHaveBeenCalledWith({ query: { tab: 'v3' } })
+    expect(wrapper.find('[data-testid="v3-settings"]').exists()).toBe(false)
+    expect(wrapper.findAll('[role="tab"]')).toHaveLength(0)
+    expect(listMonitors).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 
-  it('opens on the V3 tab when the retired route redirects in with ?tab=v3', async () => {
+  it('ignores ?tab= from an old link even when it names another version', async () => {
+    mode.value = 'v2'
     routeState.query = { tab: 'v3' }
     const wrapper = mountView()
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="v3-settings"]').exists()).toBe(true)
-    const active = wrapper.findAll('[role="tab"]').filter((tab) => tab.classes().includes('tab-active'))
-    expect(active).toHaveLength(1)
-    expect(active[0].text()).toBe('channelMonitorV2.admin.tabV3')
+    expect(wrapper.find('[data-testid="v2-settings"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="v3-settings"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="v1-settings"]').exists()).toBe(false)
+    expect(routerReplace).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
-  it('defaults to the V3 tab when the system mode is v3', async () => {
-    mode.value = 'v3'
-    const wrapper = mountView()
-    await flushPromises()
-
-    expect(wrapper.find('[data-testid="v3-settings"]').exists()).toBe(true)
-    wrapper.unmount()
-  })
-
-  // ADR 0008：V3 不受 V1/V2 的门控影响。下面三条是本页签合并后的回归防线。
-  it.each(['v1', 'v2'] as const)(
-    'keeps the V3 tab visible and clickable while the system mode is %s',
-    async (systemMode) => {
-      mode.value = systemMode
-      const wrapper = mountView()
-      await flushPromises()
-
-      const v3Tab = wrapper.findAll('[role="tab"]').find((tab) => tab.text() === 'channelMonitorV2.admin.tabV3')
-      expect(v3Tab, 'V3 tab must exist under V1/V2 modes').toBeDefined()
-      expect(v3Tab!.attributes('disabled')).toBeUndefined()
-
-      await v3Tab!.trigger('click')
-      await flushPromises()
-      // 配置面板真的挂上了（它只调用 V3 自己的接口，不读 V1/V2 的 flag）。
-      expect(wrapper.find('[data-testid="v3-settings"]').exists()).toBe(true)
-      wrapper.unmount()
-    },
-  )
-
-  it('still exposes the V3 tab when the global channel-monitor switch is off', async () => {
-    // 总开关关闭时 V1/V2 的接口会 403，但 V3 只认自己的开关 —— 页面不能把 V3 也关掉，
-    // 而且默认就该落在 V3，否则管理员打开是本页签不可用的 V1/V2 配置。
+  it('still follows system settings when the global channel-monitor switch is off', async () => {
     mode.enabled = false
     mode.value = 'v2'
     const wrapper = mountView()
     await flushPromises()
 
-    const v3Tab = wrapper.findAll('[role="tab"]').find((tab) => tab.text() === 'channelMonitorV2.admin.tabV3')
-    expect(v3Tab).toBeDefined()
-    // 默认落点：总开关关掉时默认选中 V3，不去渲染必然失败的 V1/V2 配置。
-    expect(v3Tab!.classes()).toContain('tab-active')
-    expect(wrapper.find('[data-testid="v3-settings"]').exists()).toBe(true)
+    // 系统选的是 V2：即使总开关关闭也只挂 V2（不再自动落到 V3），且不渲染页签。
+    expect(wrapper.find('[data-testid="v2-settings"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="v3-settings"]').exists()).toBe(false)
+    expect(wrapper.findAll('[role="tab"]')).toHaveLength(0)
+    expect(routerReplace).not.toHaveBeenCalled()
     wrapper.unmount()
+  })
+
+  it('loads V1 monitor rows only when the system mode is v1', async () => {
+    mode.value = 'v1'
+    const v1 = mountView()
+    await flushPromises()
+    expect(listMonitors).toHaveBeenCalledTimes(1)
+    v1.unmount()
+
+    listMonitors.mockClear()
+    mode.value = 'v3'
+    const v3 = mountView()
+    await flushPromises()
+    expect(listMonitors).not.toHaveBeenCalled()
+    v3.unmount()
   })
 })

@@ -93,12 +93,18 @@ describe('channel-monitor-v2 design system structure', () => {
     expect(src).toMatch(/max-h-\[min\(40vh/)
   })
 
-  it('admin ChannelMonitorView V2 tab chrome uses project tabs', () => {
+  it('admin ChannelMonitorView mounts exactly the system-selected version without tabs', () => {
     const src = read('views/admin/ChannelMonitorView.vue')
     expect(src).toContain('page-header')
     expect(src).toContain('page-title')
-    expect(src).toContain('class="tabs')
-    expect(src).toContain('tab-active')
+    expect(src).toContain('getChannelMonitorMode')
     expect(src).toContain('MonitorSettingsPanel')
+    expect(src).toContain('MonitorV3SettingsPanel')
+    // 页内不再有版本页签，也不能再读取 ?tab= 或回写 query。
+    expect(src).not.toContain('class="tabs')
+    expect(src).not.toContain('tab-active')
+    expect(src).not.toContain('role="tab"')
+    expect(src).not.toContain('useRoute')
+    expect(src).not.toContain('.query')
   })
 })

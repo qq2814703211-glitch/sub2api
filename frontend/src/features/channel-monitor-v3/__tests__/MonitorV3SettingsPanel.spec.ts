@@ -2,13 +2,13 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import MonitorV3SettingsPanel from '../MonitorV3SettingsPanel.vue'
-import type { ChannelMonitorV3Config } from '@/api/channelMonitorV3'
+import type { ChannelMonitorV3Config, ChannelMonitorV3ConfigPayload } from '@/api/channelMonitorV3'
 
 /**
- * V3 的配置面板现在挂在 /admin/channels/monitor 的第三个页签上。它必须
- *   - 不受 V1/V2 的系统模式与 feature flag 影响（V3 只认自己的开关）；
- *   - V3 自己的 enabled=false 时渲染完整表单（能改、能存），而不是空白/报错；
- *   - 保存只写 channel_monitor_v3_config 的字段。
+ * V3 面板现在只负责 V3 自己的配置，并且挂在系统设置选中的版本页里。它必须
+ *   - V3 自己的 enabled=false 时仍渲染完整可编辑表单；
+ *   - 每组只提交 group_id / enabled / probe.{primary_model, interval_seconds}；
+ *   - 不渲染、也不提交 Key、Provider、Endpoint、额外模型、主动探测勾选。
  */
 
 const mocks = vi.hoisted(() => ({
@@ -48,9 +48,11 @@ function config(overrides: Partial<ChannelMonitorV3Config> = {}): ChannelMonitor
     cache_average_window_days: 30,
     cache_average_window_value: 30,
     cache_average_window_unit: 'day',
-    groups: [{ group_id: 7, enabled: true, models: [], probe_enabled: true,
-      probe: { endpoint: 'https://api.example.com', provider: 'anthropic', primary_model: 'claude-sonnet-4', extra_models: ['claude-haiku'], interval_seconds: 60 },
-      api_key_set: true }],
+    groups: [{
+      group_id: 7,
+      enabled: true,
+      probe: { primary_model: 'claude-sonnet-4', interval_seconds: 60 },
+    }],
     ...overrides,
   }
 }
@@ -67,10 +69,22 @@ function saveButton(wrapper: ReturnType<typeof mount>) {
   return wrapper.findAll('button').find((b) => b.text().includes('channelMonitorV3.admin.save'))!
 }
 
+function primaryModelInput(wrapper: ReturnType<typeof mount>, groupId: number) {
+  return wrapper.get(`[data-group-primary-model="${groupId}"]`)
+}
+
+function intervalInput(wrapper: ReturnType<typeof mount>, groupId: number) {
+  return wrapper.get(`[data-group-interval="${groupId}"]`)
+}
+
 describe('MonitorV3SettingsPanel', () => {
   beforeEach(() => {
     for (const fn of Object.values(mocks)) fn.mockReset()
-    mocks.updateV3Config.mockImplementation(async (payload) => config(payload))
+    mocks.updateV3Config.mockImplementation(async (payload: ChannelMonitorV3ConfigPayload) => ({
+      ...config(),
+      ...payload,
+      groups: payload.groups,
+    }))
   })
 
   it('loads V3 config and its own group candidates', async () => {
@@ -78,11 +92,42 @@ describe('MonitorV3SettingsPanel', () => {
 
     expect(mocks.getV3Config).toHaveBeenCalledTimes(1)
     expect(mocks.listV3Groups).toHaveBeenCalledTimes(1)
-    // 配置里勾选的 7 号 + 未勾选的 9 号都要出现（勾选状态由开关表达）。
     const text = wrapper.text()
     expect(text).toContain('claude-main')
     expect(text).toContain('gpt-main')
     expect(text).toContain('channelMonitorV3.admin.groupsSelected:{"selected":1,"total":2}')
+    wrapper.unmount()
+  })
+
+  it('renders only the primary model and interval fields for a selected group', async () => {
+    const wrapper = await mountPanel(config())
+
+    // 7 号已勾选：只出现唯一主模型 + 间隔秒，且回填已保存值。
+    expect(wrapper.find('[data-group-probe-fields="9"]').exists()).toBe(false)
+    expect((primaryModelInput(wrapper, 7).element as HTMLInputElement).value).toBe('claude-sonnet-4')
+    expect((intervalInput(wrapper, 7).element as HTMLInputElement).value).toBe('60')
+
+    // 9 号未勾选：没有额外输入；勾选后才出现两项，默认间隔 300。
+    const group9 = wrapper.get('[data-group-id="9"]')
+    await group9.get('[role="switch"]').trigger('click')
+    await flushPromises()
+    const fields = wrapper.get('[data-group-probe-fields="9"]')
+    expect(fields.findAll('input')).toHaveLength(2)
+    expect((primaryModelInput(wrapper, 9).element as HTMLInputElement).value).toBe('')
+    expect((intervalInput(wrapper, 9).element as HTMLInputElement).value).toBe('300')
+
+    // 交互里不再出现 Endpoint / Provider / Key / 额外模型 / 主动探测勾选。
+    expect(wrapper.find('input[type="url"]').exists()).toBe(false)
+    expect(wrapper.find('input[type="password"]').exists()).toBe(false)
+    expect(wrapper.find('input[type="checkbox"]').exists()).toBe(false)
+    expect(wrapper.find('[data-group-probe-toggle]').exists()).toBe(false)
+    expect(wrapper.find('[data-group-probe-panel]').exists()).toBe(false)
+    const text = wrapper.text()
+    expect(text).not.toContain('channelMonitorV3.admin.endpoint')
+    expect(text).not.toContain('channelMonitorV3.admin.provider')
+    expect(text).not.toContain('channelMonitorV3.admin.extraModels')
+    expect(text).not.toContain('channelMonitorV3.admin.probeEnabled')
+    expect(text).not.toContain('channelMonitorV3.admin.groupApiKey')
     wrapper.unmount()
   })
 
@@ -91,11 +136,7 @@ describe('MonitorV3SettingsPanel', () => {
 
     expect(wrapper.text()).toContain('channelMonitorV3.admin.enableTitle')
     expect(wrapper.text()).toContain('channelMonitorV3.admin.cacheWindowTitle')
-    expect(wrapper.text()).not.toContain('channelMonitorV3.admin.probeTitle')
-    await wrapper.get('[data-group-probe-toggle="7"]').trigger('click')
-    expect(wrapper.text()).toContain('channelMonitorV3.admin.groupsTitle')
-    expect(wrapper.find('input[type="url"]').exists()).toBe(true)
-    expect(wrapper.find('input[type="password"]').exists()).toBe(true)
+    expect(wrapper.find('[data-group-probe-fields="7"]').exists()).toBe(true)
 
     // 关闭状态下「立即探测」不可点，但「保存」在改动后仍可用。
     const probeButton = wrapper.findAll('button').find((b) => b.text().includes('channelMonitorV3.admin.probeNow'))!
@@ -108,8 +149,7 @@ describe('MonitorV3SettingsPanel', () => {
     wrapper.unmount()
   })
 
-  it('saves only V3 config fields, even when the global V1/V2 mode is not v3', async () => {
-    // 这个面板不读任何 V1/V2 的 feature flag / mode：它的输入只有 V3 自己的接口。
+  it('saves only the V3 fields and each group probes only primary_model + interval_seconds', async () => {
     const wrapper = await mountPanel(config({ enabled: false }))
 
     await wrapper.find('[role="switch"]').trigger('click')
@@ -118,16 +158,90 @@ describe('MonitorV3SettingsPanel', () => {
 
     expect(mocks.updateV3Config).toHaveBeenCalledTimes(1)
     const payload = mocks.updateV3Config.mock.calls[0][0] as Record<string, unknown>
-    expect(payload.enabled).toBe(true)
-    expect(payload.cache_average_window_days).toBe(30)
-    expect(payload.cache_average_window_value).toBe(30)
-    expect(payload.cache_average_window_unit).toBe('day')
-    expect(payload).not.toHaveProperty('probe')
-    expect(payload).not.toHaveProperty('api_key')
-    expect(payload.groups).toEqual([
-      expect.objectContaining({ group_id: 7, enabled: true, probe_enabled: true }),
-    ])
+    expect(payload).toEqual({
+      version: 1,
+      enabled: true,
+      cache_average_window_days: 30,
+      cache_average_window_value: 30,
+      cache_average_window_unit: 'day',
+      groups: [{
+        group_id: 7,
+        enabled: true,
+        probe_enabled: true,
+        probe: { primary_model: 'claude-sonnet-4', interval_seconds: 60 },
+      }],
+    })
+    expect(Object.keys(payload)).not.toContain('probe')
+    expect(Object.keys(payload)).not.toContain('api_key')
+    expect(Object.keys(payload)).not.toContain('group_api_keys')
+    const groups = payload.groups as Array<Record<string, unknown>>
+    expect(Object.keys(groups[0]).sort()).toEqual(['enabled', 'group_id', 'probe', 'probe_enabled'])
+    expect(Object.keys(groups[0].probe as Record<string, unknown>).sort())
+      .toEqual(['interval_seconds', 'primary_model'])
     expect(mocks.showSuccess).toHaveBeenCalledWith('channelMonitorV3.admin.saveSuccess')
+    wrapper.unmount()
+  })
+
+  it('trims the primary model and saves edited model and interval for a group', async () => {
+    const wrapper = await mountPanel(config())
+
+    await primaryModelInput(wrapper, 7).setValue('  claude-opus-4  ')
+    await intervalInput(wrapper, 7).setValue('120')
+    await flushPromises()
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+
+    const payload = mocks.updateV3Config.mock.calls[0][0] as {
+      groups: Array<{ group_id: number; enabled: boolean; probe_enabled?: boolean; probe: { primary_model: string; interval_seconds: number } }>
+    }
+    expect(payload.groups).toEqual([{
+      group_id: 7,
+      enabled: true,
+      probe_enabled: true,
+      probe: { primary_model: 'claude-opus-4', interval_seconds: 120 },
+    }])
+    wrapper.unmount()
+  })
+
+  it('ignores legacy response fields and never re-submits them', async () => {
+    const legacyConfig = {
+      ...config(),
+      groups: [{
+        group_id: 7,
+        enabled: true,
+        models: ['old-extra-model'],
+        probe_enabled: false,
+        api_key_set: true,
+        probe: {
+          endpoint: 'https://legacy-endpoint.example.com',
+          provider: 'legacy-provider',
+          primary_model: 'claude-sonnet-4',
+          extra_models: ['old-extra-model'],
+          interval_seconds: 60,
+        },
+      }],
+    } as unknown as ChannelMonitorV3Config
+    const wrapper = await mountPanel(legacyConfig)
+
+    const text = wrapper.text()
+    expect(text).not.toContain('legacy-endpoint.example.com')
+    expect(text).not.toContain('legacy-provider')
+    expect(text).not.toContain('old-extra-model')
+
+    const enableSwitch = wrapper.find('[role="switch"]')
+    await enableSwitch.trigger('click')
+    await flushPromises()
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+
+    const payload = mocks.updateV3Config.mock.calls[0][0] as Record<string, unknown>
+    expect(payload).not.toHaveProperty('group_api_keys')
+    expect(payload.groups).toEqual([{
+      group_id: 7,
+      enabled: true,
+      probe_enabled: true,
+      probe: { primary_model: 'claude-sonnet-4', interval_seconds: 60 },
+    }])
     wrapper.unmount()
   })
 
@@ -141,15 +255,14 @@ describe('MonitorV3SettingsPanel', () => {
     wrapper.unmount()
   })
 
-  // ── L1-1：残留的已删分组 ──────────────────────────────────────────────────
+  // ── 残留的已删分组 ────────────────────────────────────────────────────────
 
   it('keeps a stale entry for a deleted group, labelled and impossible to enable', async () => {
-    // 配置里还挂着 42 号分组，但它已不在候选里（后端已过滤掉），且配置里是勾选状态。
     const wrapper = await mountPanel(
       config({
         groups: [
           config().groups[0],
-          { group_id: 42, enabled: true, models: [], probe_enabled: true },
+          { group_id: 42, enabled: true },
         ],
       }),
     )
@@ -157,13 +270,10 @@ describe('MonitorV3SettingsPanel', () => {
     const stale = wrapper.find('[data-group-id="42"]')
     expect(stale.exists()).toBe(true)
     expect(stale.attributes('data-deleted')).toBe('true')
-    // 名字带分组 id，多个已删分组不会都显示成同一行「已删除分组」。
     expect(stale.text()).toContain('channelMonitorV3.admin.deletedGroupNamed')
     expect(stale.text()).toContain('42')
     expect(stale.text()).toContain('channelMonitorV3.admin.deletedGroupHint')
-    // 已删分组不能被勾选：没有 Toggle，只有一个危险色图标占位。
     expect(stale.find('[role="switch"]').exists()).toBe(false)
-    // 有独立的「移除」按钮。
     expect(stale.find('[data-group-remove="42"]').exists()).toBe(true)
     wrapper.unmount()
   })
@@ -173,12 +283,11 @@ describe('MonitorV3SettingsPanel', () => {
       config({
         groups: [
           config().groups[0],
-          { group_id: 42, enabled: true, models: [], probe_enabled: true },
+          { group_id: 42, enabled: true },
         ],
       }),
     )
 
-    // 勾选状态让它变脏，才能点保存。
     await wrapper.find('[role="switch"]').trigger('click')
     await saveButton(wrapper).trigger('click')
     await flushPromises()
@@ -193,7 +302,7 @@ describe('MonitorV3SettingsPanel', () => {
       config({
         groups: [
           config().groups[0],
-          { group_id: 42, enabled: true, models: [], probe_enabled: true },
+          { group_id: 42, enabled: true },
         ],
       }),
     )
@@ -202,9 +311,7 @@ describe('MonitorV3SettingsPanel', () => {
     await flushPromises()
 
     expect(wrapper.find('[data-group-id="42"]').exists()).toBe(false)
-    // 仍勾选的分组不受影响。
     expect(wrapper.find('[data-group-id="7"]').exists()).toBe(true)
-    // 移除动作本身就该让表单变脏，否则点不了保存。
     expect(saveButton(wrapper).attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
@@ -214,8 +321,8 @@ describe('MonitorV3SettingsPanel', () => {
       config({
         groups: [
           config().groups[0],
-          { group_id: 42, enabled: true, models: [], probe_enabled: true },
-          { group_id: 43, enabled: true, models: [], probe_enabled: true },
+          { group_id: 42, enabled: true },
+          { group_id: 43, enabled: true },
         ],
       }),
     )
@@ -228,95 +335,60 @@ describe('MonitorV3SettingsPanel', () => {
     wrapper.unmount()
   })
 
-  // ── L1-2：每组独立探针 ────────────────────────────────────────────────────
+  // ── 校验：唯一主模型与间隔 ────────────────────────────────────────────────
 
-  it('opens the affected group when an active probe is missing', async () => {
+  it('refuses to save a selected group without its primary model and points at the group', async () => {
     const wrapper = await mountPanel(config())
     await wrapper.get('[data-group-id="9"] [role="switch"]').trigger('click')
+    await flushPromises()
     await saveButton(wrapper).trigger('click')
+    await flushPromises()
+
     expect(mocks.updateV3Config).not.toHaveBeenCalled()
     expect(mocks.showError).toHaveBeenCalledWith(expect.stringContaining('gpt-main'))
-    expect(wrapper.get('[data-group-probe-panel="9"] input[type="url"]').attributes('disabled')).toBeUndefined()
-    wrapper.unmount()
-  })
+    expect(wrapper.find('[data-group-probe-fields="9"]').exists()).toBe(true)
 
-  it('saves a key-only rotation for the selected group', async () => {
-    const wrapper = await mountPanel(config())
-    await wrapper.get('[data-group-probe-toggle="7"]').trigger('click')
-    await wrapper.get('input[type="password"]').setValue('rotated')
-    await saveButton(wrapper).trigger('click')
-    expect(mocks.updateV3Config).toHaveBeenCalledWith(expect.objectContaining({ group_api_keys: { '7': 'rotated' } }))
-    wrapper.unmount()
-  })
-
-  it('lets each group configure its own probe identity and key', async () => {
-    const wrapper = await mountPanel(config())
-
-    // 只有勾选的分组才会写进配置，先启用 9 号。
-    await wrapper.find('[data-group-id="9"]').find('[role="switch"]').trigger('click')
+    await primaryModelInput(wrapper, 9).setValue('gpt-5')
+    await intervalInput(wrapper, 9).setValue('300')
     await flushPromises()
-
-    await wrapper.find('[data-group-probe-toggle="9"]').trigger('click')
-    await flushPromises()
-
-    const panel = wrapper.find('[data-group-probe-panel="9"]')
-    expect(panel.exists()).toBe(true)
-
-    const seededInputs = panel.findAll('input')
-    const seededEndpoint = panel.get('input[type="url"]')
-    expect((seededEndpoint.element as HTMLInputElement).value).toBe('')
-    await panel.get('input[placeholder="claude-sonnet-4"]').setValue('gpt-test')
-    await seededEndpoint.setValue('https://gpt.example.com')
-    const passwordInput = seededInputs.find((i) => i.attributes('type') === 'password')!
-    await passwordInput.setValue('gpt-group-key')
-    await flushPromises()
-
     await saveButton(wrapper).trigger('click')
     await flushPromises()
 
     const payload = mocks.updateV3Config.mock.calls[0][0] as {
-      groups: Array<{ group_id: number; probe: { endpoint: string } }>
-      group_api_keys: Record<string, string>
+      groups: Array<{ group_id: number; enabled: boolean; probe_enabled?: boolean; probe: { primary_model: string; interval_seconds: number } }>
     }
-    const group9 = payload.groups.find((g) => g.group_id === 9)!
-    expect(group9.probe.endpoint).toBe('https://gpt.example.com')
-    // 分组 key 走单独的 map，绝不混进组对象里回传。
-    expect(payload.group_api_keys).toEqual({ '9': 'gpt-group-key' })
+    expect(payload.groups.find((g) => g.group_id === 9)).toEqual({
+      group_id: 9,
+      enabled: true,
+      probe_enabled: true,
+      probe: { primary_model: 'gpt-5', interval_seconds: 300 },
+    })
     wrapper.unmount()
   })
 
-  it('saves a group model override independently of its primary model', async () => {
+  it('rejects a probe interval outside 15..3600 seconds before calling the API', async () => {
     const wrapper = await mountPanel(config())
-
-    await wrapper.find('[data-group-probe-toggle="7"]').trigger('click')
+    await intervalInput(wrapper, 7).setValue('5')
     await flushPromises()
-
-    const panel = wrapper.find('[data-group-probe-panel="7"]')
-    const modelsInput = panel
-      .findAll('input')
-      .find((i) => i.attributes('placeholder') === 'channelMonitorV3.admin.groupModelsPlaceholder')!
-    await modelsInput.setValue('claude-opus-4, claude-haiku')
-    await flushPromises()
-
     await saveButton(wrapper).trigger('click')
     await flushPromises()
 
-    const payload = mocks.updateV3Config.mock.calls[0][0] as {
-      groups: Array<{ group_id: number; models: string[] }>
-    }
-    expect(payload.groups.find((g) => g.group_id === 7)!.models).toEqual([
-      'claude-opus-4',
-      'claude-haiku',
-    ])
+    expect(mocks.updateV3Config).not.toHaveBeenCalled()
+    expect(mocks.showError).toHaveBeenCalledWith(expect.stringContaining('claude-main'))
+
+    await intervalInput(wrapper, 7).setValue('3601')
+    await flushPromises()
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(mocks.updateV3Config).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
-  // ── L1-3：窗口单位可选分钟 / 天 ───────────────────────────────────────────
+  // ── 窗口单位可选分钟 / 天 ─────────────────────────────────────────────────
 
   it('renders a unit selector next to the cache window value', async () => {
     const wrapper = await mountPanel(config())
 
-    // 数值输入 + 单位下拉（Select 组件的 trigger）。
     const numberInput = wrapper
       .findAll('input[type="number"]')
       .find((i) => i.attributes('aria-label') === 'channelMonitorV3.admin.cacheWindowTitle')!

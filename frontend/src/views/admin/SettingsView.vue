@@ -7359,63 +7359,66 @@
               <Toggle v-model="form.channel_monitor_enabled" />
             </div>
 
-            <div v-if="form.channel_monitor_enabled" class="space-y-5">
-              <div>
-                <label class="input-label">
-                  {{ t('admin.settings.features.channelMonitor.mode') }}
-                </label>
-                <div class="mt-1.5 inline-flex w-full max-w-md rounded-lg border border-gray-200 bg-gray-50 p-1 dark:border-dark-600 dark:bg-dark-900/40">
-                  <button
-                    type="button"
-                    class="inline-flex flex-1 items-center justify-center gap-2 rounded-md px-3 py-2 text-sm font-medium transition"
-                    :class="
-                      form.channel_monitor_mode === 'v3'
-                        ? 'bg-white text-primary-700 shadow-sm dark:bg-dark-800 dark:text-primary-300'
-                        : 'text-gray-600 hover:text-gray-900 dark:text-dark-300 dark:hover:text-white'
-                    "
-                    @click="form.channel_monitor_mode = 'v3'"
-                  >
-                    {{ t('admin.settings.features.channelMonitor.modeV3') }}
-                  </button>
-                  <button
-                    type="button"
-                    class="inline-flex flex-1 items-center justify-center gap-2 rounded-md px-3 py-2 text-sm font-medium transition"
-                    :class="
-                      form.channel_monitor_mode === 'v2'
-                        ? 'bg-white text-primary-700 shadow-sm dark:bg-dark-800 dark:text-primary-300'
-                        : 'text-gray-600 hover:text-gray-900 dark:text-dark-300 dark:hover:text-white'
-                    "
-                    @click="form.channel_monitor_mode = 'v2'"
-                  >
-                    {{ t('admin.settings.features.channelMonitor.modeV2') }}
-                  </button>
-                  <button
-                    type="button"
-                    class="inline-flex flex-1 items-center justify-center gap-2 rounded-md px-3 py-2 text-sm font-medium transition"
-                    :class="
-                      form.channel_monitor_mode === 'v1'
-                        ? 'bg-white text-primary-700 shadow-sm dark:bg-dark-800 dark:text-primary-300'
-                        : 'text-gray-600 hover:text-gray-900 dark:text-dark-300 dark:hover:text-white'
-                    "
-                    @click="form.channel_monitor_mode = 'v1'"
-                  >
-                    {{ t('admin.settings.features.channelMonitor.modeV1') }}
-                  </button>
-                </div>
-                <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
-                  {{
+            <div data-testid="channel-monitor-mode">
+              <label class="input-label">
+                {{ t('admin.settings.features.channelMonitor.mode') }}
+              </label>
+              <div class="mt-1.5 inline-flex w-full max-w-md rounded-lg border border-gray-200 bg-gray-50 p-1 dark:border-dark-600 dark:bg-dark-900/40">
+                <button
+                  type="button"
+                  data-mode="v3"
+                  class="inline-flex flex-1 items-center justify-center gap-2 rounded-md px-3 py-2 text-sm font-medium transition"
+                  :class="
+                    form.channel_monitor_mode === 'v3'
+                      ? 'bg-white text-primary-700 shadow-sm dark:bg-dark-800 dark:text-primary-300'
+                      : 'text-gray-600 hover:text-gray-900 dark:text-dark-300 dark:hover:text-white'
+                  "
+                  @click="form.channel_monitor_mode = 'v3'"
+                >
+                  {{ t('admin.settings.features.channelMonitor.modeV3') }}
+                </button>
+                <button
+                  type="button"
+                  data-mode="v2"
+                  class="inline-flex flex-1 items-center justify-center gap-2 rounded-md px-3 py-2 text-sm font-medium transition"
+                  :class="
+                    form.channel_monitor_mode === 'v2'
+                      ? 'bg-white text-primary-700 shadow-sm dark:bg-dark-800 dark:text-primary-300'
+                      : 'text-gray-600 hover:text-gray-900 dark:text-dark-300 dark:hover:text-white'
+                  "
+                  @click="form.channel_monitor_mode = 'v2'"
+                >
+                  {{ t('admin.settings.features.channelMonitor.modeV2') }}
+                </button>
+                <button
+                  type="button"
+                  data-mode="v1"
+                  class="inline-flex flex-1 items-center justify-center gap-2 rounded-md px-3 py-2 text-sm font-medium transition"
+                  :class="
                     form.channel_monitor_mode === 'v1'
-                      ? t('admin.settings.features.channelMonitor.modeV1Hint')
-                      : form.channel_monitor_mode === 'v3'
-                        ? t('admin.settings.features.channelMonitor.modeV3Hint')
-                        : t('admin.settings.features.channelMonitor.modeV2Hint')
-                  }}
-                </p>
-                <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                  {{ t('admin.settings.features.channelMonitor.modeHint') }}
-                </p>
+                      ? 'bg-white text-primary-700 shadow-sm dark:bg-dark-800 dark:text-primary-300'
+                      : 'text-gray-600 hover:text-gray-900 dark:text-dark-300 dark:hover:text-white'
+                  "
+                  @click="form.channel_monitor_mode = 'v1'"
+                >
+                  {{ t('admin.settings.features.channelMonitor.modeV1') }}
+                </button>
               </div>
+              <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                {{
+                  form.channel_monitor_mode === 'v1'
+                    ? t('admin.settings.features.channelMonitor.modeV1Hint')
+                    : form.channel_monitor_mode === 'v3'
+                      ? t('admin.settings.features.channelMonitor.modeV3Hint')
+                      : t('admin.settings.features.channelMonitor.modeV2Hint')
+                }}
+              </p>
+              <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                {{ t('admin.settings.features.channelMonitor.modeHint') }}
+              </p>
+            </div>
 
+            <div v-if="form.channel_monitor_enabled" class="space-y-5">
               <div v-if="form.channel_monitor_mode === 'v1' || form.channel_monitor_mode === 'v3'">
                 <label class="input-label">
                   {{ t('admin.settings.features.channelMonitor.defaultInterval') }}

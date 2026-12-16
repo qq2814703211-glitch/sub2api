@@ -6,12 +6,8 @@ V3 目前只是 `channel_monitor_mode` 的一个枚举值，探针执行受全�
 
 V3 的主动探针按分组配置，不再读取统一探针。升级时，迁移 922 把原统一探针（包括加密后的密钥）复制给此前继承它的分组，保留已有独立探针，然后清空统一配置。此后修改一组不会影响其他组；只监控真实流量的分组不必配置探针。
 
-管理客户端保存时使用 `groups[].probe`，轮换密钥使用 `group_api_keys`（键为分组 ID）；不传新密钥会保留该组已保存的密钥。请移除请求顶层的 `probe` 和 `api_key`。仍提交统一探针或为启用主动探测的分组漏填地址、主模型时，接口返回 HTTP 400 并说明原因，不会覆盖原配置。
+管理客户端的 V3 保存契约已收窄为按分组提交 `group_id`、`enabled`、`probe_enabled` 与 `probe = { primary_model, interval_seconds }`，同时保留全局的 `cache_average_window_value` / `cache_average_window_unit`（兼容旧 `cache_average_window_days`）。`probe_enabled` 仅为后端兼容字段：前端不提供独立开关，随分组监控启用自动置 `true`。分组探针的 Key、Provider、Endpoint、额外模型均由服务端和该分组自身决定，前端不再要求或提交 `group_api_keys`、顶层 `probe` / `api_key`，也不再暴露勾选「主动探测」或配置分组模型的控件；取消勾选分组即不监控该组，仍保留全局均值窗与组启停。
 
-配置界面的落点后来调整过：V3 的配置**不是**独立的侧边栏页面，而是 `/admin/channels/monitor` 页面上的第三个页签（V1 / V2 / V3 并排），侧边栏不再有单独的一级入口。旧路径 `/admin/channel-monitor-v3` 保留为重定向（`→ /admin/channels/monitor?tab=v3`），老书签仍可用。这只改变「设置界面在哪个页面」，配置表、探针执行器与 V3 自己的开关完全不变。
+版本选择的界面终态：系统设置里的「渠道监控」模式（`channel_monitor_mode`）是唯一版本选择器。`/admin/channels/monitor` 只展示并加载系统设置选中的那个版本（V1 / V2 / V3 三选一），页内不再有并排页签，也不读取 `?tab=`；因此旧路径 `/admin/channel-monitor-v3` 仅作为兼容重定向到 `/admin/channels/monitor`，重定向时剥掉 `tab`，不得用旧链接或 query 覆盖系统设置。无论系统选择哪个版本，「渠道监控」菜单项都不能用 `channel_monitor_enabled` 的 feature flag 过滤，以免总开关关闭时藏掉入口；V3 的四处管理接口（`/admin/channel-monitor-v3/{config,groups,probe}`）在 `registerChannelMonitorV3Routes` 里刻意没有挂 `channel_monitor_enabled` / `channel_monitor_mode` 的任何 gate。总开关关闭时 V3 页面仍只受 V3 自己的 `enabled` 控制，V1/V2 页面保持原有行为。
 
-对应的两处前端约束（改动这类页面时必须守住）：
-- 该页签在 V1/V2 模式、甚至 `channel_monitor_enabled=false` 时都必须可见可点；V3 的四处管理接口（`/admin/channel-monitor-v3/{config,groups,probe}`）在 `registerChannelMonitorV3Routes` 里刻意没有挂 `channel_monitor_enabled` / `channel_monitor_mode` 的任何 gate。
-- 因此管理端「渠道监控」菜单项不能再用 `channel_monitor_enabled` 的 feature flag 过滤——否则总开关关掉时会连带藏掉 V3 配置入口。它与「渠道定价」同级，不做 flag 过滤。
-
-代价：`channel_monitor_mode = v3` 这个枚举值仍然存在（避免破坏已有 API 消费者与迁移），但不再作为 V3 的运行门控 —— 一个值存在却不生效，是这里最容易误解的地方。
+代价：`channel_monitor_mode` 的一个值同时承担「系统选中的展示版本」与「V1/V2 历史兼容值」，但监控页面的展示版本完全由系统设置决定，旧链接和页内页签都不能再更改它。

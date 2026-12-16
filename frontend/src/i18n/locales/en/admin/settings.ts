@@ -16,12 +16,12 @@ export default {
       features: {
         channelMonitor: {
           title: 'Channel Monitor',
-          description: 'Choose either V1 active probes or V2 passive usage monitoring. When disabled, both background jobs stop and the user entry is hidden.',
+          description: 'Choose the channel-monitor version; the monitor settings page shows and loads only the selected version. Turning the master switch off stops the V1/V2 background jobs and hides the user entry.',
           configureLink: 'Configure monitors in Channel Management > Channel Monitor',
           enabled: 'Enable Channel Monitor',
           enabledHint: 'Disabling stops both the V1 scheduler and V2 aggregation; existing config and history are kept.',
           mode: 'Monitor mode',
-          modeHint: 'V3 hybrid is recommended: passive aggregation plus probe fallback on empty buckets. Only one implementation can be active at a time.',
+          modeHint: 'This is the only version selector. The channel monitor settings page shows and loads only the selected version; versions cannot be switched inside that page.',
           modeV3: 'V3 hybrid monitoring',
           modeV2: 'V2 passive monitoring',
           modeV1: 'V1 active probes',

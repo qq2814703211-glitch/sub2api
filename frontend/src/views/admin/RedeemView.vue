@@ -17,13 +17,13 @@
             v-model="filters.type"
             :options="filterTypeOptions"
             class="w-36"
-            @change="loadCodes"
+            @change="handleFilterChange"
           />
           <Select
             v-model="filters.status"
             :options="filterStatusOptions"
             class="w-36"
-            @change="loadCodes"
+            @change="handleFilterChange"
           />
 
           <!-- Right: Action buttons -->
@@ -61,7 +61,7 @@
           :data="codes"
           :loading="loading"
           :server-side-sort="true"
-          default-sort-key="id"
+          default-sort-key="used_at"
           default-sort-order="desc"
           @sort="handleSort"
         >
@@ -788,7 +788,7 @@ const pagination = reactive({
   pages: 0
 })
 const sortState = reactive({
-  sort_by: 'id',
+  sort_by: 'used_at',
   sort_order: 'desc' as 'asc' | 'desc'
 })
 
@@ -921,6 +921,11 @@ const handlePageChange = (page: number) => {
 
 const handlePageSizeChange = (pageSize: number) => {
   pagination.page_size = pageSize
+  pagination.page = 1
+  loadCodes()
+}
+
+const handleFilterChange = () => {
   pagination.page = 1
   loadCodes()
 }

@@ -81,16 +81,23 @@ const cacheRate = computed(() => formatMonitorCacheRate(
   latestMetrics.value.cache_rate,
   latestMetrics.value.cache_rate_known,
 ))
-const availabilityPercent = computed(() => latestHealth.value.error_rate === 'unknown'
-  ? null
-  : (1 - latestMetrics.value.error_rate) * 100)
+// The health flag is the backend truth for "does this bucket carry a graded
+// sample": the visitor API zeroes request counts during redaction without
+// touching health, so a viewer's healthy bucket arrives with request_count=0.
+const hasGradedHealth = computed(() => {
+  const overall = latestHealth.value?.overall
+  return overall === 'healthy' || overall === 'warning' || overall === 'critical'
+})
+// Unknown availability (health.error_rate = 'unknown', e.g. an empty 18-slot
+// position) and a zero-sample bucket both show "—" rather than 100%.
+const hasAvailability = computed(() => hasGradedHealth.value && latestHealth.value.error_rate !== 'unknown')
+const availabilityPercent = computed(() => hasAvailability.value
+  ? (1 - latestMetrics.value.error_rate) * 100
+  : null)
 const successRate = computed(() => availabilityPercent.value === null
   ? '—'
   : formatMonitorPercent(availabilityPercent.value / 100))
 const availabilityClass = computed(() => availabilityTextClass(availabilityPercent.value))
 const ttft = computed(() => formatMonitorMs(latestMetrics.value.ttft.p50_ms))
-const showInsufficientSample = computed(() => {
-  const overall = latestHealth.value.overall
-  return overall !== 'healthy' && overall !== 'warning' && overall !== 'critical'
-})
+const showInsufficientSample = computed(() => !hasGradedHealth.value)
 </script>
