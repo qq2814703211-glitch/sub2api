@@ -88,7 +88,7 @@ func (h *RedeemHandler) List(c *gin.Context) {
 	codeType := c.Query("type")
 	status := c.Query("status")
 	search := c.Query("search")
-	sortBy := c.DefaultQuery("sort_by", "id")
+	sortBy := c.DefaultQuery("sort_by", "used_at")
 	sortOrder := c.DefaultQuery("sort_order", "desc")
 	// 标准化和验证 search 参数
 	search = strings.TrimSpace(search)
@@ -394,7 +394,7 @@ func (h *RedeemHandler) Export(c *gin.Context) {
 	codeType := c.Query("type")
 	status := c.Query("status")
 	search := strings.TrimSpace(c.Query("search"))
-	sortBy := c.DefaultQuery("sort_by", "id")
+	sortBy := c.DefaultQuery("sort_by", "used_at")
 	sortOrder := c.DefaultQuery("sort_order", "desc")
 	if len(search) > 100 {
 		search = search[:100]
