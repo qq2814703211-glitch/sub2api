@@ -126,7 +126,7 @@ func TestChannelMonitorV3PlatformProbeProtocols(t *testing.T) {
 				_, _ = fmt.Fprint(w, tc.wire+"\n\n")
 			}))
 			defer endpoint.Close()
-			prober := NewChannelMonitorV3Prober()
+			prober := NewChannelMonitorV3Prober(nil)
 			prober.BindGateway(endpoint.Listener.Addr().(*net.TCPAddr))
 			latency, err := prober.ProbeGroup(t.Context(), ChannelMonitorV3ProbeCredential{Platform: tc.platform, Key: "fixture"}, tc.model)
 			require.NoError(t, err)

@@ -21,16 +21,20 @@ import (
 
 // ChannelMonitorV3GatewayProber sends one inference request through the site's gateway.
 type ChannelMonitorV3GatewayProber struct {
-	client  *http.Client
-	gateway string
+	client            *http.Client
+	gateway           string
+	compositeResolver *CompositeRouteResolver
 }
 
-func NewChannelMonitorV3Prober() *ChannelMonitorV3GatewayProber {
-	return &ChannelMonitorV3GatewayProber{client: &http.Client{
-		Transport:     &http.Transport{},
-		Timeout:       probeFirstTokenTimeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+func NewChannelMonitorV3Prober(compositeResolver *CompositeRouteResolver) *ChannelMonitorV3GatewayProber {
+	return &ChannelMonitorV3GatewayProber{
+		compositeResolver: compositeResolver,
+		client: &http.Client{
+			Transport:     &http.Transport{},
+			Timeout:       probeFirstTokenTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
 }
 
 // BindGateway is called during startup. The actual listener address keeps
@@ -47,17 +51,17 @@ func (p *ChannelMonitorV3GatewayProber) BindGateway(address *net.TCPAddr) {
 	p.gateway = (&url.URL{Scheme: "http", Host: net.JoinHostPort(host, strconv.Itoa(address.Port))}).String()
 }
 
-// System One resolves Composite models with DetectModelPlatform. Use the same
-// platform decision for the probe request and response decoder.
-func usesSystemOneProbe(platform, model string) bool {
-	if platform == PlatformTypeSafe {
-		return true
+// Composite probes use the gateway's Chat Completions route decision, including
+// group routes and account ownership. TypeSafe requires its native ingress.
+func (p *ChannelMonitorV3GatewayProber) usesSystemOneProbe(ctx context.Context, key ChannelMonitorV3ProbeCredential, model string) (bool, error) {
+	if key.Platform != PlatformComposite {
+		return key.Platform == PlatformTypeSafe, nil
 	}
-	if platform != PlatformComposite {
-		return false
+	decision, err := p.compositeResolver.Resolve(ctx, key.GroupID, model, CompositeRouteEndpointChatCompletions)
+	if err != nil {
+		return false, err
 	}
-	targetPlatform, ok := DetectModelPlatform(model)
-	return ok && targetPlatform == PlatformTypeSafe
+	return decision.Matched && decision.TargetPlatform == PlatformTypeSafe, nil
 }
 
 func (p *ChannelMonitorV3GatewayProber) ProbeGroup(ctx context.Context, key ChannelMonitorV3ProbeCredential, model string) (*int, error) {
@@ -67,7 +71,11 @@ func (p *ChannelMonitorV3GatewayProber) ProbeGroup(ctx context.Context, key Chan
 	if key.Key == "" {
 		return nil, ErrChannelMonitorMissingAPIKey
 	}
-	req, err := p.request(ctx, key, model)
+	systemOne, err := p.usesSystemOneProbe(ctx, key, model)
+	if err != nil {
+		return nil, err
+	}
+	req, err := p.request(ctx, key, model, systemOne)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +88,7 @@ func (p *ChannelMonitorV3GatewayProber) ProbeGroup(ctx context.Context, key Chan
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("local gateway returned HTTP %d", resp.StatusCode)
 	}
-	if usesSystemOneProbe(key.Platform, model) {
+	if systemOne {
 		result, err := typesafe.DecodeSystemOneResponse(resp.Body)
 		if err != nil || !gjson.GetBytes(result.Body, "answers.probe").Exists() {
 			return nil, errors.New("System One probe produced no answer")
@@ -102,13 +110,13 @@ func (p *ChannelMonitorV3GatewayProber) ProbeGroup(ctx context.Context, key Chan
 	return &ms, nil
 }
 
-func (p *ChannelMonitorV3GatewayProber) request(ctx context.Context, key ChannelMonitorV3ProbeCredential, model string) (*http.Request, error) {
+func (p *ChannelMonitorV3GatewayProber) request(ctx context.Context, key ChannelMonitorV3ProbeCredential, model string, systemOne bool) (*http.Request, error) {
 	var path string
 	var body []byte
 	var headers map[string]string
 	var err error
 	switch platform := key.Platform; {
-	case usesSystemOneProbe(platform, model):
+	case systemOne:
 		path = typesafe.SystemOnePath
 		body, err = json.Marshal(map[string]any{
 			"model": model, "state": "1", "questions": map[string]any{
@@ -145,7 +153,7 @@ func (p *ChannelMonitorV3GatewayProber) request(ctx context.Context, key Channel
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", ProbeUserAgent)
-	if usesSystemOneProbe(key.Platform, model) {
+	if systemOne {
 		req.Header.Set("Accept", "application/json")
 	} else {
 		req.Header.Set("Accept", "text/event-stream")

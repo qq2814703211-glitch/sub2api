@@ -282,7 +282,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	channelMonitorRequestTemplateRepository := repository.NewChannelMonitorRequestTemplateRepository(client, db)
 	channelMonitorRequestTemplateService := service.NewChannelMonitorRequestTemplateService(channelMonitorRequestTemplateRepository)
 	channelMonitorRequestTemplateHandler := admin.NewChannelMonitorRequestTemplateHandler(channelMonitorRequestTemplateService)
-	channelMonitorV3GatewayProber := service.NewChannelMonitorV3Prober()
+	channelMonitorV3GatewayProber := service.NewChannelMonitorV3Prober(compositeRouteResolver)
 	channelMonitorV3ProbeRunner := service.ProvideChannelMonitorV3ProbeRunner(channelMonitorV3Service, channelMonitorV3GatewayProber, leaderLockCache)
 	adminChannelMonitorV3Handler := admin.NewChannelMonitorV3Handler(channelMonitorV3Service, channelMonitorV3ProbeRunner)
 	contentModerationRepository := repository.NewContentModerationRepository(db)
