@@ -17,15 +17,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// handler 层要证明两件事：
-//   - group_api_keys 的字符串键被解析成 group_id（JSON 对象键只能是字符串）；
-//   - 每组独立探针的字段原样进服务层，密文永远不出现在响应里。
-
 type v3HandlerRepoStub struct {
 	cfg     *service.ChannelMonitorV3Config
-	plain   string
-	group   map[int64]string
 	updates int
+}
+
+func (r *v3HandlerRepoStub) ProbeKeyGroups(context.Context, []int64) (map[int64]bool, error) {
+	return map[int64]bool{42: true}, nil
+}
+func (r *v3HandlerRepoStub) EnsureProbeKey(context.Context, int64) (service.ChannelMonitorV3ProbeCredential, error) {
+	return service.ChannelMonitorV3ProbeCredential{}, nil
 }
 
 func (r *v3HandlerRepoStub) GetConfig(context.Context) (*service.ChannelMonitorV3Config, error) {
@@ -61,7 +62,7 @@ func (r *v3HandlerRepoStub) ListProbeSamples(context.Context, time.Time, time.Ti
 }
 
 func (r *v3HandlerRepoStub) LoadMonitorableGroups(context.Context, []int64) (map[int64]service.ChannelMonitorV3GroupInfo, error) {
-	return map[int64]service.ChannelMonitorV3GroupInfo{}, nil
+	return map[int64]service.ChannelMonitorV3GroupInfo{42: {Platform: service.PlatformGrok}}, nil
 }
 
 func (r *v3HandlerRepoStub) ListMonitorableGroups(context.Context) ([]service.ChannelMonitorV3MonitorableGroup, error) {
@@ -72,15 +73,13 @@ func (r *v3HandlerRepoStub) GroupCacheRates(context.Context, []int64, int) (map[
 	return map[int64]float64{}, nil
 }
 
-func (r *v3HandlerRepoStub) GroupHasOrganicTrafficSince(context.Context, int64, time.Time) (bool, error) {
+func (r *v3HandlerRepoStub) GroupHasProbeSample(context.Context, int64, time.Time, time.Time) (bool, error) {
 	return false, nil
 }
 
-// v3EncryptorStub 让断言能看清「哪条明文被加密成了什么」。
-type v3EncryptorStub struct{}
-
-func (v3EncryptorStub) Encrypt(plain string) (string, error)  { return "enc:" + plain, nil }
-func (v3EncryptorStub) Decrypt(cipher string) (string, error) { return cipher, nil }
+func (r *v3HandlerRepoStub) GroupHasOrganicTraffic(context.Context, int64, time.Time, time.Time) (bool, error) {
+	return false, nil
+}
 
 // newV3UpdateRouter 挂一个只带 V3 UpdateConfig 的最小路由。
 //
@@ -88,7 +87,7 @@ func (v3EncryptorStub) Decrypt(cipher string) (string, error) { return cipher, n
 // 去装配整套鉴权中间件。
 func newV3UpdateRouter(repo *v3HandlerRepoStub) *gin.Engine {
 	gin.SetMode(gin.TestMode)
-	svc := service.NewChannelMonitorV3Service(repo, v3EncryptorStub{})
+	svc := service.NewChannelMonitorV3Service(repo)
 	h := NewChannelMonitorV3Handler(svc, nil)
 
 	router := gin.New()
@@ -100,7 +99,7 @@ func newV3UpdateRouter(repo *v3HandlerRepoStub) *gin.Engine {
 	return router
 }
 
-func TestChannelMonitorV3UpdateEndpointParsesPerGroupKeys(t *testing.T) {
+func TestChannelMonitorV3UpdateEndpointIgnoresLegacyProbeFields(t *testing.T) {
 	repo := &v3HandlerRepoStub{}
 	router := newV3UpdateRouter(repo)
 
@@ -114,16 +113,17 @@ func TestChannelMonitorV3UpdateEndpointParsesPerGroupKeys(t *testing.T) {
 				"models":        []string{"gpt-5"},
 				"probe_enabled": true,
 				"probe": map[string]any{
-					"endpoint":         "https://api.anthropic.com",
-					"provider":         "openai",
+					"endpoint":         "invalid legacy endpoint",
+					"provider":         "legacy",
 					"primary_model":    "gpt-5",
-					"extra_models":     []string{},
+					"extra_models":     []string{"legacy-model"},
 					"interval_seconds": 120,
 				},
 			},
 		},
-		// JSON 对象的键只能是字符串：handler 必须把它解析成 group_id。
 		"group_api_keys":             map[string]string{"42": "group-key"},
+		"api_key":                    "global-key",
+		"probe":                      map[string]any{"endpoint": "https://example.com"},
 		"cache_average_window_value": 30,
 		"cache_average_window_unit":  "minute",
 	}
@@ -141,9 +141,13 @@ func TestChannelMonitorV3UpdateEndpointParsesPerGroupKeys(t *testing.T) {
 	saved := repo.cfg
 	require.Len(t, saved.Groups, 1)
 	require.Equal(t, int64(42), saved.Groups[0].GroupID)
-	// 分组级探针原样落库，并各自加密。
-	require.Equal(t, "https://api.anthropic.com", saved.Groups[0].Probe.Endpoint)
-	require.Equal(t, "enc:group-key", saved.Groups[0].Probe.APIKeyEncrypted)
+	require.Equal(t, "gpt-5", saved.Groups[0].Probe.PrimaryModel)
+	require.Equal(t, 120, saved.Groups[0].Probe.IntervalSeconds)
+	require.Empty(t, saved.Groups[0].Probe.Endpoint)
+	require.Empty(t, saved.Groups[0].Probe.Provider)
+	require.Empty(t, saved.Groups[0].Probe.ExtraModels)
+	require.Empty(t, saved.Groups[0].Probe.APIKeyEncrypted)
+	require.Empty(t, saved.Groups[0].Models)
 	// 分钟窗口穿过 DTO 被保存。
 	require.Equal(t, 30, saved.CacheAverageWindowValue)
 	require.Equal(t, service.ChannelMonitorV3WindowUnitMinute, saved.CacheAverageWindowUnit)
@@ -152,16 +156,21 @@ func TestChannelMonitorV3UpdateEndpointParsesPerGroupKeys(t *testing.T) {
 	require.NotContains(t, rec.Body.String(), "group-key")
 	require.NotContains(t, rec.Body.String(), "global-key")
 	require.Contains(t, rec.Body.String(), `"api_key_set":true`)
+	require.Contains(t, rec.Body.String(), `"platform":"grok"`)
+	require.NotContains(t, rec.Body.String(), `"endpoint"`)
+	require.NotContains(t, rec.Body.String(), `"provider"`)
+	require.NotContains(t, rec.Body.String(), `"extra_models"`)
+	require.NotContains(t, rec.Body.String(), `"models"`)
 }
 
-func TestChannelMonitorV3UpdateEndpointRejectsSharedProbe(t *testing.T) {
+func TestChannelMonitorV3UpdateEndpointRequiresGroupPrimaryModel(t *testing.T) {
 	repo := &v3HandlerRepoStub{}
 	router := newV3UpdateRouter(repo)
 	body := []byte(`{"version":1,"groups":[{"group_id":42,"enabled":true,"probe_enabled":true}],"probe":{"endpoint":"https://example.com","primary_model":"shared"}}`)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/admin/channel-monitor-v3/config", bytes.NewReader(body)))
 	require.Equal(t, http.StatusBadRequest, rec.Code)
-	require.Contains(t, rec.Body.String(), "configure the probe and key for each group")
+	require.Contains(t, rec.Body.String(), "primary_model is required")
 	require.Zero(t, repo.updates)
 }
 

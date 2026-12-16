@@ -26,11 +26,13 @@ import (
 )
 
 type Application struct {
-	Concurrency   *service.ConcurrencyService
-	Server        *http.Server
-	PromptAudit   *securityaudit.PromptService
-	PluginManager *service.PluginManager
-	Cleanup       func()
+	ChannelMonitorV3Runner *service.ChannelMonitorV3ProbeRunner
+	ChannelMonitorV3Prober *service.ChannelMonitorV3GatewayProber
+	Concurrency            *service.ConcurrencyService
+	Server                 *http.Server
+	PromptAudit            *securityaudit.PromptService
+	PluginManager          *service.PluginManager
+	Cleanup                func()
 }
 
 func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
@@ -60,7 +62,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 		provideCleanup,
 
 		// Application struct
-		wire.Struct(new(Application), "Server", "PromptAudit", "PluginManager", "Cleanup", "Concurrency"),
+		wire.Struct(new(Application), "Server", "PromptAudit", "PluginManager", "Cleanup", "Concurrency", "ChannelMonitorV3Runner", "ChannelMonitorV3Prober"),
 	)
 	return nil, nil
 }

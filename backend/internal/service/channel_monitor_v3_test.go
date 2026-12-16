@@ -5,7 +5,9 @@ package service
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -18,11 +20,26 @@ type channelMonitorV3RepoStub struct {
 	groups      map[int64]ChannelMonitorV3GroupInfo
 	monitorable []ChannelMonitorV3MonitorableGroup
 	cacheRates  map[int64]float64
-	busy        map[int64]bool
+	traffic     map[int64][]time.Time
+	keys        map[int64]ChannelMonitorV3ProbeCredential
+	mu          sync.Mutex
 	samples     []ChannelMonitorV3ProbeSample
 	updates     int
 	lastUpdate  ChannelMonitorV3Config
 	conflict    bool
+}
+
+func (r *channelMonitorV3RepoStub) ProbeKeyGroups(context.Context, []int64) (map[int64]bool, error) {
+	return nil, nil
+}
+func (r *channelMonitorV3RepoStub) EnsureProbeKey(_ context.Context, groupID int64) (ChannelMonitorV3ProbeCredential, error) {
+	if r.keys == nil {
+		return ChannelMonitorV3ProbeCredential{GroupID: groupID}, nil
+	}
+	if key, ok := r.keys[groupID]; ok {
+		return key, nil
+	}
+	return ChannelMonitorV3ProbeCredential{}, ErrChannelMonitorMissingAPIKey
 }
 
 func (r *channelMonitorV3RepoStub) GetConfig(context.Context) (*ChannelMonitorV3Config, error) {
@@ -60,7 +77,12 @@ func cloneV3Groups(groups []ChannelMonitorV3Group) []ChannelMonitorV3Group {
 	return out
 }
 
-func (r *channelMonitorV3RepoStub) InsertProbeSamples(_ context.Context, samples []ChannelMonitorV3ProbeSample) error {
+func (r *channelMonitorV3RepoStub) InsertProbeSamples(ctx context.Context, samples []ChannelMonitorV3ProbeSample) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.samples = append(r.samples, samples...)
 	return nil
 }
@@ -84,8 +106,24 @@ func (r *channelMonitorV3RepoStub) GroupCacheRates(context.Context, []int64, int
 	return r.cacheRates, nil
 }
 
-func (r *channelMonitorV3RepoStub) GroupHasOrganicTrafficSince(_ context.Context, groupID int64, _ time.Time) (bool, error) {
-	return r.busy[groupID], nil
+func (r *channelMonitorV3RepoStub) GroupHasOrganicTraffic(_ context.Context, groupID int64, start, end time.Time) (bool, error) {
+	for _, seen := range r.traffic[groupID] {
+		if !seen.Before(start) && seen.Before(end) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (r *channelMonitorV3RepoStub) GroupHasProbeSample(_ context.Context, groupID int64, start, end time.Time) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, sample := range r.samples {
+		if sample.GroupID == groupID && !sample.CheckedAt.Before(start) && sample.CheckedAt.Before(end) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func defaultTestV3Config() *ChannelMonitorV3Config {
@@ -97,57 +135,10 @@ func defaultTestV3Config() *ChannelMonitorV3Config {
 	}
 }
 
-type channelMonitorV3ProberStub struct {
-	calls   int
-	groupID int64
-	models  []string
-	result  []ChannelMonitorV3ProbeSample
-	key     string
-	keyErr  error
+type channelMonitorV3ProberFunc func(context.Context, ChannelMonitorV3ProbeCredential, string) (*int, error)
 
-	// 逐组观测：记录每组拿到的模型与探针身份，以及解密的密文顺序。
-	// 「每组独立探针」的核心断言全靠这几个字段 —— 只看最后一次调用无法证明
-	// 别的分组也照常跑了。
-	modelsByGroup map[int64][]string
-	probeByGroup  map[int64]ChannelMonitorV3Probe
-	callsByGroup  map[int64]int
-	decryptInputs []string
-	// keysByCiphertext 让某个分组的 key 解密失败，模拟「一组 key 坏了」。
-	keysByCiphertext       map[string]string
-	decryptErrByCiphertext map[string]error
-}
-
-func (p *channelMonitorV3ProberStub) ProbeGroup(_ context.Context, probe ChannelMonitorV3Probe, groupID int64, models []string) []ChannelMonitorV3ProbeSample {
-	p.calls++
-	p.groupID = groupID
-	p.models = models
-	if p.modelsByGroup == nil {
-		p.modelsByGroup = map[int64][]string{}
-	}
-	if p.probeByGroup == nil {
-		p.probeByGroup = map[int64]ChannelMonitorV3Probe{}
-	}
-	if p.callsByGroup == nil {
-		p.callsByGroup = map[int64]int{}
-	}
-	p.modelsByGroup[groupID] = append([]string{}, models...)
-	p.probeByGroup[groupID] = probe
-	p.callsByGroup[groupID]++
-	return p.result
-}
-
-func (p *channelMonitorV3ProberStub) DecryptAPIKey(ciphertext string) (string, error) {
-	p.decryptInputs = append(p.decryptInputs, ciphertext)
-	if err, ok := p.decryptErrByCiphertext[ciphertext]; ok {
-		return "", err
-	}
-	if plain, ok := p.keysByCiphertext[ciphertext]; ok {
-		return plain, nil
-	}
-	if p.keyErr != nil {
-		return "", p.keyErr
-	}
-	return p.key, nil
+func (fn channelMonitorV3ProberFunc) ProbeGroup(ctx context.Context, key ChannelMonitorV3ProbeCredential, model string) (*int, error) {
+	return fn(ctx, key, model)
 }
 
 // enabledV3Config is a config that is on and has one probed group.
@@ -172,18 +163,19 @@ func enabledV3Config() *ChannelMonitorV3Config {
 // global switches off, and that nothing but V3's own switch stops it.
 func TestChannelMonitorV3ProbeRunnerIgnoresGlobalMonitorSwitches(t *testing.T) {
 	repo := &channelMonitorV3RepoStub{cfg: enabledV3Config()}
-	prober := &channelMonitorV3ProberStub{
-		key:    "plain-key",
-		result: []ChannelMonitorV3ProbeSample{{GroupID: 7, Success: true, CheckedAt: time.Now().UTC()}},
-	}
-	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo, nil), prober)
+	calls := 0
+	prober := channelMonitorV3ProberFunc(func(_ context.Context, _ ChannelMonitorV3ProbeCredential, _ string) (*int, error) {
+		calls++
+		return nil, nil
+	})
+	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo), prober, nil)
 
 	// The global V1 feature switch is off and the mode is v1. V3 must not care.
 	if err := runner.ProbeOnce(context.Background()); err != nil {
 		t.Fatalf("V3 must run while the global channel monitor is off, got %v", err)
 	}
-	if prober.calls != 1 {
-		t.Fatalf("expected exactly one probe round, got %d", prober.calls)
+	if calls != 1 {
+		t.Fatalf("expected exactly one probe round, got %d", calls)
 	}
 	if len(repo.samples) != 1 {
 		t.Fatalf("probe samples must be persisted, got %d", len(repo.samples))
@@ -194,14 +186,14 @@ func TestChannelMonitorV3ProbeRunnerIgnoresGlobalMonitorSwitches(t *testing.T) {
 	if err := runner.ProbeOnce(context.Background()); !errors.Is(err, ErrChannelMonitorV3ProbeDisabled) {
 		t.Fatalf("V3's own switch must gate it, got %v", err)
 	}
-	if prober.calls != 1 {
-		t.Fatalf("a disabled V3 must not probe, got %d calls", prober.calls)
+	if calls != 1 {
+		t.Fatalf("a disabled V3 must not probe, got %d calls", calls)
 	}
 }
 
 func TestChannelMonitorV3ServicePublicStatusTracksOnlyItsOwnSwitch(t *testing.T) {
 	repo := &channelMonitorV3RepoStub{cfg: defaultTestV3Config()}
-	svc := NewChannelMonitorV3Service(repo, nil)
+	svc := NewChannelMonitorV3Service(repo)
 
 	status, err := svc.PublicStatus(context.Background())
 	if err != nil {
@@ -267,7 +259,7 @@ func TestChannelMonitorV3DeriveScopeKeepsGroupsWithoutAllowlistOrPricing(t *test
 // must not fall back to V1/V2 data to fill the gap.
 func TestChannelMonitorV3BoardRequiresItsOwnSwitch(t *testing.T) {
 	repo := &channelMonitorV3RepoStub{cfg: defaultTestV3Config()}
-	svc := NewChannelMonitorV3Service(repo, nil)
+	svc := NewChannelMonitorV3Service(repo)
 
 	if _, err := svc.Snapshot(context.Background(), ChannelMonitorV2Filter{}, true); !errors.Is(err, ErrChannelMonitorDisabled) {
 		t.Fatalf("snapshot must be refused while V3 is off, got %v", err)
@@ -277,241 +269,135 @@ func TestChannelMonitorV3BoardRequiresItsOwnSwitch(t *testing.T) {
 	}
 }
 
-// (c) + (d) The probe runner must skip groups that already have organic traffic,
-// and it must take the probe target list from V3's own probe identity.
-func TestChannelMonitorV3ProbeRunnerSkipsGroupsWithOrganicTraffic(t *testing.T) {
+func TestChannelMonitorV3ProbeRunnerUsesCurrentBucketAndKeepsGroupsIndependent(t *testing.T) {
+	at := time.Date(2026, time.November, 8, 10, 5, 1, 0, time.UTC)
 	cfg := enabledV3Config()
-	probe := cfg.Groups[0].Probe
-	cfg.Groups = []ChannelMonitorV3Group{
-		{GroupID: 7, Enabled: true, ProbeEnabled: true, Probe: probe},
-		{GroupID: 9, Enabled: true, ProbeEnabled: true, Probe: probe},
-		{GroupID: 11, Enabled: true, ProbeEnabled: false},
+	for _, id := range []int64{9, 11, 13} {
+		cfg.Groups = append(cfg.Groups, ChannelMonitorV3Group{GroupID: id, Enabled: true, ProbeEnabled: true,
+			Probe:  ChannelMonitorV3Probe{PrimaryModel: "gpt-5", IntervalSeconds: 120, ExtraModels: []string{"ignored"}},
+			Models: []string{"ignored"},
+		})
 	}
-	repo := &channelMonitorV3RepoStub{cfg: cfg, busy: map[int64]bool{7: true}}
-	prober := &channelMonitorV3ProberStub{
-		key:    "plain-key",
-		result: []ChannelMonitorV3ProbeSample{{GroupID: 9, Success: true, CheckedAt: time.Now().UTC()}},
+	repo := &channelMonitorV3RepoStub{cfg: cfg,
+		traffic: map[int64][]time.Time{9: {at.Add(-2 * time.Second)}, 11: {at.Add(-time.Millisecond)}},
+		keys:    map[int64]ChannelMonitorV3ProbeCredential{7: {GroupID: 7, Key: "group-7"}, 9: {GroupID: 9, Key: "group-9"}},
 	}
-	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo, nil), prober)
-
-	if err := runner.ProbeOnce(context.Background()); err != nil {
-		t.Fatalf("probe once: %v", err)
+	slow := make(chan struct{})
+	fast := make(chan struct{})
+	prober := channelMonitorV3ProberFunc(func(ctx context.Context, key ChannelMonitorV3ProbeCredential, model string) (*int, error) {
+		switch key.GroupID {
+		case 7:
+			if key.Key != "group-7" || model != "claude-sonnet-4" {
+				t.Error("unexpected slow target")
+			}
+			select {
+			case <-slow:
+			case <-ctx.Done():
+			}
+			return nil, errors.New("probe timed out")
+		case 9:
+			if key.Key != "group-9" || model != "gpt-5" {
+				t.Error("unexpected fast target")
+			}
+			close(fast)
+			ttft := 12
+			return &ttft, nil
+		default:
+			t.Errorf("unexpected probe for busy or invalid group %d", key.GroupID)
+			return nil, nil
+		}
+	})
+	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo), prober, nil)
+	runner.now = func() time.Time { return at }
+	done := make(chan error, 1)
+	go func() { done <- runner.ProbeOnce(t.Context()) }()
+	select {
+	case <-fast:
+	case <-time.After(2 * time.Second):
+		close(slow)
+		t.Fatal("group 9 must start while group 7 is still waiting")
 	}
-	if prober.calls != 1 {
-		t.Fatalf("only the idle, probe-enabled group should be probed, got %d calls", prober.calls)
+	close(slow)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
-	if prober.groupID != 9 {
-		t.Fatalf("group 7 has organic traffic and group 11 has probes off; expected group 9, got %d", prober.groupID)
+	samples := make(map[int64]ChannelMonitorV3ProbeSample)
+	for _, sample := range repo.samples {
+		samples[sample.GroupID] = sample
 	}
-	if len(prober.models) != 1 || prober.models[0] != "claude-sonnet-4" {
-		t.Fatalf("probe models must come from the V3 probe identity, got %v", prober.models)
+	if len(samples) != 3 || samples[7].Success || samples[7].Model != "claude-sonnet-4" ||
+		!samples[9].Success || samples[9].TTFTMs == nil || samples[9].Model != "gpt-5" || samples[13].Success || samples[13].Model != "gpt-5" {
+		t.Fatalf("incorrect probe samples: %+v", repo.samples)
 	}
 }
 
-func TestChannelMonitorV3GroupModelsOverrideProbeIdentity(t *testing.T) {
+func TestChannelMonitorV3ProbeRunnerKeepsCadenceAndWaitsForTraffic(t *testing.T) {
 	cfg := enabledV3Config()
-	cfg.Groups[0].Models = []string{"claude-opus-4"}
-	repo := &channelMonitorV3RepoStub{cfg: cfg}
-	prober := &channelMonitorV3ProberStub{key: "plain-key",
-		result: []ChannelMonitorV3ProbeSample{{GroupID: 7, Success: true, CheckedAt: time.Now().UTC()}}}
-	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo, nil), prober)
-
-	if err := runner.ProbeOnce(context.Background()); err != nil {
-		t.Fatalf("probe once: %v", err)
+	cfg.Groups[0].Probe.IntervalSeconds = 300
+	for i, interval := range []int{300, 120, 3600} {
+		cfg.Groups = append(cfg.Groups, ChannelMonitorV3Group{GroupID: int64(8 + i), Enabled: true, ProbeEnabled: true,
+			Probe: ChannelMonitorV3Probe{PrimaryModel: "gpt-5", IntervalSeconds: interval}})
 	}
-	if len(prober.models) != 1 || prober.models[0] != "claude-opus-4" {
-		t.Fatalf("a per-group model list must win over the identity default, got %v", prober.models)
+	at := time.Date(2026, time.November, 8, 10, 0, 0, 0, time.UTC)
+	repo := &channelMonitorV3RepoStub{cfg: cfg, traffic: map[int64][]time.Time{
+		7: {at.Add(-time.Second)}, // Prior bucket only.
+		8: {at.Add(8 * time.Second), at.Add(308 * time.Second), at.Add(608 * time.Second), at.Add(3308 * time.Second)},
+	}}
+	var calls [4]int
+	var mu sync.Mutex
+	prober := channelMonitorV3ProberFunc(func(_ context.Context, key ChannelMonitorV3ProbeCredential, _ string) (*int, error) {
+		mu.Lock()
+		calls[key.GroupID-7]++
+		mu.Unlock()
+		return nil, nil
+	})
+	for _, step := range []struct {
+		seconds int
+		want    [4]int // Idle 300s, busy 300s, idle 120s, idle 3600s.
+	}{
+		{0, [4]int{}}, {10, [4]int{}}, {89, [4]int{}}, {90, [4]int{0, 0, 1, 0}},
+		{210, [4]int{0, 0, 2, 0}}, {270, [4]int{1, 0, 2, 0}},
+		{300, [4]int{1, 0, 2, 0}}, {310, [4]int{1, 0, 2, 0}},
+		{330, [4]int{1, 0, 3, 0}}, {450, [4]int{1, 0, 4, 0}},
+		{570, [4]int{2, 0, 5, 0}}, {599, [4]int{2, 0, 5, 0}},
+		{600, [4]int{2, 0, 5, 0}}, {690, [4]int{2, 0, 6, 0}},
+		{3570, [4]int{3, 0, 7, 1}}, {3571, [4]int{3, 0, 7, 1}},
+		{3600, [4]int{3, 0, 7, 1}},
+	} {
+		now := at.Add(time.Duration(step.seconds) * time.Second)
+		// A fresh runner at each timestamp exercises recovery using persisted samples.
+		runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo), prober, nil)
+		runner.now = func() time.Time { return now }
+		runner.schedule(t.Context(), make(map[int64]chan struct{}))
+		runner.workers.Wait()
+		if calls != step.want {
+			t.Fatalf("at %s upstream calls = %v, want %v", runner.now().Format(time.TimeOnly), calls, step.want)
+		}
 	}
+	t.Logf("upstream calls after bucket changes/restarts: idle 300s=%d, busy 300s=%d, idle 120s=%d, idle 3600s=%d", calls[0], calls[1], calls[2], calls[3])
 }
 
-func TestChannelMonitorV3ProbeRunnerNeedsAKey(t *testing.T) {
-	repo := &channelMonitorV3RepoStub{cfg: enabledV3Config()}
-	prober := &channelMonitorV3ProberStub{keyErr: errors.New("no key")}
-	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo, nil), prober)
-
-	if err := runner.ProbeOnce(context.Background()); err == nil {
-		t.Fatal("a probe round without a usable key must not silently succeed")
-	}
-	if prober.calls != 0 {
-		t.Fatalf("no probe should run without a key, got %d", prober.calls)
-	}
-}
-
-func TestChannelMonitorV3MissingGroupProbeNeverBorrowsIdentity(t *testing.T) {
-	cfg := enabledV3Config()
-	cfg.Groups = append(cfg.Groups, ChannelMonitorV3Group{GroupID: 9, Enabled: true, ProbeEnabled: true})
-	prober := &channelMonitorV3ProberStub{key: "group-key"}
-	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(&channelMonitorV3RepoStub{cfg: cfg}, nil), prober)
-	if err := runner.ProbeOnce(context.Background()); err != nil || prober.calls != 1 || prober.groupID != 7 {
-		t.Fatalf("expected only the configured group to run: calls=%v err=%v", prober.callsByGroup, err)
-	}
-}
-
-// 分组级 probe 存在就整份用分组级：endpoint / key / 模型都是这组自己的。
-func TestChannelMonitorV3GroupsUseSeparateIdentities(t *testing.T) {
-	cfg := enabledV3Config()
-	cfg.Groups = []ChannelMonitorV3Group{
-		cfg.Groups[0],
-		{
-			GroupID:      9,
-			Enabled:      true,
-			ProbeEnabled: true,
-			Probe: ChannelMonitorV3Probe{
-				Endpoint:        "https://api.anthropic.com",
-				APIKeyEncrypted: "gpt-ciphertext",
-				Provider:        MonitorProviderOpenAI,
-				PrimaryModel:    "gpt-5",
-				ExtraModels:     []string{"gpt-5-mini"},
-				IntervalSeconds: 600,
-			},
-		},
-	}
-	repo := &channelMonitorV3RepoStub{cfg: cfg}
-	prober := &channelMonitorV3ProberStub{
-		keysByCiphertext: map[string]string{
-			"ciphertext":     "first-group-key",
-			"gpt-ciphertext": "gpt-plain-key",
-		},
-		result: []ChannelMonitorV3ProbeSample{{Success: true, CheckedAt: time.Now().UTC()}},
-	}
-	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo, nil), prober)
-
-	if err := runner.ProbeOnce(context.Background()); err != nil {
-		t.Fatalf("probe once: %v", err)
-	}
-
-	first := prober.probeByGroup[7]
-	if first.Endpoint != "https://api.openai.com" || first.APIKeyEncrypted != "first-group-key" {
-		t.Fatalf("group 7 must keep its own identity, got %+v", first)
-	}
-	own := prober.probeByGroup[9]
-	if own.Endpoint != "https://api.anthropic.com" {
-		t.Fatalf("group 9 must use its own endpoint, got %q", own.Endpoint)
-	}
-	if own.APIKeyEncrypted != "gpt-plain-key" {
-		t.Fatalf("group 9 must use its own key, got %q", own.APIKeyEncrypted)
-	}
-	if own.Provider != MonitorProviderOpenAI {
-		t.Fatalf("group 9 must use its own provider, got %q", own.Provider)
-	}
-	if got := prober.modelsByGroup[9]; len(got) != 2 || got[0] != "gpt-5" || got[1] != "gpt-5-mini" {
-		t.Fatalf("group 9 must probe its own models, got %v", got)
-	}
-	// 组级 models 为空时用组级 probe 的 primary+extra，而不是全局的模型。
-	if got := prober.modelsByGroup[7]; len(got) != 1 || got[0] != "claude-sonnet-4" {
-		t.Fatalf("group 7 must probe its own identity models, got %v", got)
-	}
-}
-
-// 某一个分组的 key 解不开，只跳过这一组；其余分组照常探测。
-// 这是原实现最严重的缺陷：循环外解一次全局 key，失败就 return 整轮。
-func TestChannelMonitorV3BrokenGroupKeyDoesNotStopOtherGroups(t *testing.T) {
-	cfg := enabledV3Config()
-	cfg.Groups = []ChannelMonitorV3Group{
-		{
-			GroupID: 7, Enabled: true, ProbeEnabled: true,
-			Probe: ChannelMonitorV3Probe{
-				Endpoint:        "https://broken.example",
-				APIKeyEncrypted: "broken-ciphertext",
-				Provider:        MonitorProviderAnthropic,
-				PrimaryModel:    "claude-sonnet-4",
-				IntervalSeconds: 300,
-			},
-		},
-		{
-			GroupID: 9, Enabled: true, ProbeEnabled: true,
-			Probe: ChannelMonitorV3Probe{
-				Endpoint:        "https://healthy.example",
-				APIKeyEncrypted: "healthy-ciphertext",
-				Provider:        MonitorProviderOpenAI,
-				PrimaryModel:    "gpt-5",
-				IntervalSeconds: 300,
-			},
-		},
-	}
-	repo := &channelMonitorV3RepoStub{cfg: cfg}
-	prober := &channelMonitorV3ProberStub{
-		keysByCiphertext: map[string]string{"healthy-ciphertext": "healthy-key"},
-		decryptErrByCiphertext: map[string]error{
-			"broken-ciphertext": errors.New("ciphertext corrupted"),
-		},
-		result: []ChannelMonitorV3ProbeSample{{Success: true, CheckedAt: time.Now().UTC()}},
-	}
-	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo, nil), prober)
-
-	if err := runner.ProbeOnce(context.Background()); err != nil {
-		t.Fatalf("one broken group must not fail the whole round, got %v", err)
-	}
-	if prober.callsByGroup[7] != 0 {
-		t.Fatalf("the group with a broken key must be skipped, got %d calls", prober.callsByGroup[7])
-	}
-	if prober.callsByGroup[9] != 1 {
-		t.Fatalf("the healthy group must still be probed, got %d calls", prober.callsByGroup[9])
-	}
-	if len(repo.samples) == 0 {
-		t.Fatal("samples from the healthy group must be persisted")
-	}
-}
-
-// 每组的探测间隔各取各的：到期判断按组做，轮询周期取最小值。
-func TestChannelMonitorV3RoundsHonourPerGroupIntervals(t *testing.T) {
-	cfg := enabledV3Config()
-	cfg.Groups = []ChannelMonitorV3Group{
-		{
-			GroupID: 7, Enabled: true, ProbeEnabled: true,
-			Probe: ChannelMonitorV3Probe{
-				Endpoint: "https://fast.example", Provider: MonitorProviderAnthropic,
-				PrimaryModel: "claude-sonnet-4", IntervalSeconds: 60,
-			},
-		},
-		{
-			GroupID: 9, Enabled: true, ProbeEnabled: true,
-			Probe: ChannelMonitorV3Probe{
-				Endpoint: "https://slow.example", Provider: MonitorProviderOpenAI,
-				PrimaryModel: "gpt-5", IntervalSeconds: 3600,
-			},
-		},
-	}
-	repo := &channelMonitorV3RepoStub{cfg: cfg}
-	prober := &channelMonitorV3ProberStub{
-		key:    "plain-key",
-		result: []ChannelMonitorV3ProbeSample{{Success: true, CheckedAt: time.Now().UTC()}},
-	}
-	runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo, nil), prober)
-
-	// 轮询周期必须是两组里最小的那个，不是最后一组的。
-	if got := runner.roundInterval(cfg); got != 60*time.Second {
-		t.Fatalf("the round interval must be the smallest per-group interval, got %v", got)
-	}
-
-	clock := time.Date(2026, 11, 8, 10, 0, 0, 0, time.UTC)
-	runner.now = func() time.Time { return clock }
-	runner.probeGroups(context.Background(), cfg, false)
-	if prober.callsByGroup[7] != 1 || prober.callsByGroup[9] != 1 {
-		t.Fatalf("the first round must probe both groups, got %v", prober.callsByGroup)
-	}
-
-	// 30 秒后：60s 的组还没到期，3600s 的组也没到期。
-	clock = clock.Add(30 * time.Second)
-	runner.probeGroups(context.Background(), cfg, false)
-	if prober.callsByGroup[7] != 1 || prober.callsByGroup[9] != 1 {
-		t.Fatalf("no group is due after 30s, got %v", prober.callsByGroup)
-	}
-
-	// 再过 40 秒（累计 70s）：只有 60s 的组到期。
-	clock = clock.Add(40 * time.Second)
-	runner.probeGroups(context.Background(), cfg, false)
-	if prober.callsByGroup[7] != 2 {
-		t.Fatalf("the 60s group must be probed again at 70s, got %v", prober.callsByGroup)
-	}
-	if prober.callsByGroup[9] != 1 {
-		t.Fatalf("the 3600s group must not be re-probed at 70s, got %v", prober.callsByGroup)
-	}
-
-	// 一小时后：3600s 的组才到期。
-	clock = clock.Add(3600 * time.Second)
-	runner.probeGroups(context.Background(), cfg, false)
-	if prober.callsByGroup[9] != 2 {
-		t.Fatalf("the 3600s group must be probed after an hour, got %v", prober.callsByGroup)
-	}
+func TestChannelMonitorV3ProbeRunnerPersistsTimedOutRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		repo := &channelMonitorV3RepoStub{cfg: enabledV3Config()}
+		prober := channelMonitorV3ProberFunc(func(ctx context.Context, _ ChannelMonitorV3ProbeCredential, _ string) (*int, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		runner := NewChannelMonitorV3ProbeRunner(NewChannelMonitorV3Service(repo), prober, nil)
+		startedAt := time.Now().Truncate(5 * time.Minute).Add(5*time.Minute - 500*time.Millisecond)
+		started := time.Now()
+		runner.now = func() time.Time { return startedAt.Add(time.Since(started)) }
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := runner.ProbeOnce(ctx); err != nil {
+			t.Fatalf("a completed timeout must be persisted: %v", err)
+		}
+		if len(repo.samples) != 1 || repo.samples[0].Success || repo.samples[0].Model != "claude-sonnet-4" || repo.samples[0].TTFTMs != nil {
+			t.Fatalf("expected one failed sample with its original model and no TTFT, got %+v", repo.samples)
+		}
+		if !repo.samples[0].CheckedAt.Equal(startedAt) || runner.now().Truncate(5*time.Minute).Equal(startedAt.Truncate(5*time.Minute)) {
+			t.Fatalf("timeout crossed the bucket boundary, sample must stay at %s, got %s", startedAt, repo.samples[0].CheckedAt)
+		}
+	})
 }

@@ -142,15 +142,16 @@ type ChannelMonitorV3Group struct {
 	Models       []string              `json:"models"`
 	ProbeEnabled bool                  `json:"probe_enabled"`
 	Probe        ChannelMonitorV3Probe `json:"probe"`
-	// APIKeySet 是响应侧派生字段：该分组是否配了自己的探针 key。不回传密文。
-	APIKeySet bool `json:"api_key_set"`
+	// APIKeySet 和 Platform 由站内 key 绑定和分组元数据派生。
+	APIKeySet bool   `json:"-"`
+	Platform  string `json:"-"`
 }
 
 // HasOwnProbe 报告分组是否配了自己的探针身份。
 //
-// endpoint 与 primary_model 一起确定该分组的探测目标。
+// 主模型是管理员配置的探测目标。
 func (g ChannelMonitorV3Group) HasOwnProbe() bool {
-	return strings.TrimSpace(g.Probe.Endpoint) != "" && strings.TrimSpace(g.Probe.PrimaryModel) != ""
+	return strings.TrimSpace(g.Probe.PrimaryModel) != ""
 }
 
 func (g ChannelMonitorV3Group) EffectiveIntervalSeconds() int {
@@ -160,15 +161,14 @@ func (g ChannelMonitorV3Group) EffectiveIntervalSeconds() int {
 	return ChannelMonitorV3DefaultIntervalSeconds
 }
 
-// ChannelMonitorV3Probe 是 V3 自己的一条监控专用探针身份（不再复用 channel_monitors）。
-//
-// APIKeyEncrypted 存 AES-256-GCM 密文；service 对外返回前会清空，只保留 ApiKeySet 标记。
+// ChannelMonitorV3Probe stores the primary model and interval. The legacy fields
+// decode old rows during upgrades and are discarded on save.
 type ChannelMonitorV3Probe struct {
-	Endpoint        string   `json:"endpoint"`
+	Endpoint        string   `json:"endpoint,omitempty"`
 	APIKeyEncrypted string   `json:"api_key_encrypted,omitempty"`
-	Provider        string   `json:"provider"`
+	Provider        string   `json:"provider,omitempty"`
 	PrimaryModel    string   `json:"primary_model"`
-	ExtraModels     []string `json:"extra_models"`
+	ExtraModels     []string `json:"extra_models,omitempty"`
 	IntervalSeconds int      `json:"interval_seconds"`
 }
 
@@ -211,35 +211,13 @@ func (c ChannelMonitorV3Config) ProbeGroups() []ChannelMonitorV3Group {
 	return out
 }
 
-// ProbeModels 返回探针要打的模型列表：primary 在前，extra 去重追加。
-func (p ChannelMonitorV3Probe) ProbeModels() []string {
-	models := make([]string, 0, 1+len(p.ExtraModels))
-	seen := make(map[string]struct{}, 1+len(p.ExtraModels))
-	primary := strings.TrimSpace(p.PrimaryModel)
-	if primary != "" {
-		models = append(models, primary)
-		seen[primary] = struct{}{}
-	}
-	for _, raw := range p.ExtraModels {
-		model := strings.TrimSpace(raw)
-		if model == "" {
-			continue
-		}
-		if _, ok := seen[model]; ok {
-			continue
-		}
-		seen[model] = struct{}{}
-		models = append(models, model)
-	}
-	return models
-}
-
 // ChannelMonitorV3ProbeSample 是一次 V3 探针结果（写入 channel_monitor_v3_probe_samples）。
 //
 // 只保留矩阵兜底需要的字段：分组、成功与否、首字延迟、时间。缓存率不在这里 ——
 // 探针请求本身几乎不用缓存（ADR 0009），缓存率由分组历史真实流量均值填充。
 type ChannelMonitorV3ProbeSample struct {
 	GroupID   int64
+	Model     string
 	Success   bool
 	TTFTMs    *int
 	CheckedAt time.Time
@@ -268,6 +246,8 @@ type ChannelMonitorV3Repository interface {
 	LoadMonitorableGroups(ctx context.Context, groupIDs []int64) (map[int64]ChannelMonitorV3GroupInfo, error)
 	// ListMonitorableGroups 列出全部可监控分组（设置页候选）。
 	ListMonitorableGroups(ctx context.Context) ([]ChannelMonitorV3MonitorableGroup, error)
+	ProbeKeyGroups(ctx context.Context, groupIDs []int64) (map[int64]bool, error)
+	EnsureProbeKey(ctx context.Context, groupID int64) (ChannelMonitorV3ProbeCredential, error)
 
 	// GroupCacheRates 取分组最近 windowMinutes 分钟真实流量的缓存率均值。
 	// 返回 map[group_id] = 缓存率（0..1）；没有真实流量可算均值的分组不出现在 map 里。
@@ -276,9 +256,8 @@ type ChannelMonitorV3Repository interface {
 	// 实现必须据此在「日汇总快路径」与「usage_logs 直扫」之间选路。
 	GroupCacheRates(ctx context.Context, groupIDs []int64, windowMinutes int) (map[int64]float64, error)
 
-	// GroupHasOrganicTrafficSince 报告分组自 since 起是否有真实用户流量（探针不计）。
-	// 有真实流量的分组不需要探针填桶，探针省下上游配额。
-	GroupHasOrganicTrafficSince(ctx context.Context, groupID int64, since time.Time) (bool, error)
+	GroupHasOrganicTraffic(ctx context.Context, groupID int64, start, end time.Time) (bool, error)
+	GroupHasProbeSample(ctx context.Context, groupID int64, start, end time.Time) (bool, error)
 }
 
 // ChannelMonitorV3MonitorableGroup 是设置页候选分组（含是否已在 V3 名单里的原始信息不上这里）。
@@ -291,14 +270,13 @@ type ChannelMonitorV3MonitorableGroup struct {
 
 // ChannelMonitorV3Service 是 V3 配置服务（管理端读写 + 用户端可用性）。
 type ChannelMonitorV3Service struct {
-	repo      ChannelMonitorV3Repository
-	encryptor SecretEncryptor
-	now       func() time.Time
+	repo ChannelMonitorV3Repository
+	now  func() time.Time
 }
 
 // NewChannelMonitorV3Service 创建 V3 配置服务。
-func NewChannelMonitorV3Service(repo ChannelMonitorV3Repository, encryptor SecretEncryptor) *ChannelMonitorV3Service {
-	return &ChannelMonitorV3Service{repo: repo, encryptor: encryptor, now: func() time.Time { return time.Now().UTC() }}
+func NewChannelMonitorV3Service(repo ChannelMonitorV3Repository) *ChannelMonitorV3Service {
+	return &ChannelMonitorV3Service{repo: repo, now: func() time.Time { return time.Now().UTC() }}
 }
 
 // GetConfig 读取 V3 配置（密文已清空，只留 api_key_set 标记）。
@@ -307,7 +285,7 @@ func (s *ChannelMonitorV3Service) GetConfig(ctx context.Context) (*ChannelMonito
 	if err != nil {
 		return nil, err
 	}
-	return redactChannelMonitorV3Config(cfg), nil
+	return s.configForAdmin(ctx, cfg)
 }
 
 // PublicStatus 是用户端 V3 页面的前置探测：只回 enabled，不泄露配置细节。
@@ -320,49 +298,15 @@ func (s *ChannelMonitorV3Service) PublicStatus(ctx context.Context) (map[string]
 }
 
 // UpdateConfig 校验并保存 V3 配置。
-//
-// groupAPIKeys 只覆盖对应分组的密钥；留空表示保留该分组原有密文。
 func (s *ChannelMonitorV3Service) UpdateConfig(
 	ctx context.Context,
 	cfg ChannelMonitorV3Config,
-	groupAPIKeys map[int64]string,
 	expectedVersion int,
 	actorID int64,
 ) (*ChannelMonitorV3Config, error) {
 	if err := normalizeChannelMonitorV3Config(&cfg); err != nil {
 		return nil, err
 	}
-	existing, err := s.repo.GetConfig(ctx)
-	if err != nil {
-		return nil, err
-	}
-	existingKeys := map[int64]string{}
-	if existing != nil {
-		for _, g := range existing.Groups {
-			existingKeys[g.GroupID] = g.Probe.APIKeyEncrypted
-		}
-	}
-	for i := range cfg.Groups {
-		group := &cfg.Groups[i]
-		if plain := strings.TrimSpace(groupAPIKeys[group.GroupID]); plain != "" {
-			if !group.HasOwnProbe() {
-				return nil, fmt.Errorf("%w: group %d needs its own probe before setting a key", ErrChannelMonitorV3InvalidConfig, group.GroupID)
-			}
-			encrypted, encErr := s.encryptSecret(plain)
-			if encErr != nil {
-				return nil, encErr
-			}
-			group.Probe.APIKeyEncrypted = encrypted
-			continue
-		}
-		if group.HasOwnProbe() {
-			group.Probe.APIKeyEncrypted = existingKeys[group.GroupID]
-		} else {
-			// 没配自己的身份就不该留着别人的密文：留着会让前端以为这组配过 key。
-			group.Probe.APIKeyEncrypted = ""
-		}
-	}
-
 	if cfg.Enabled && len(cfg.EnabledGroupIDs()) == 0 {
 		return nil, fmt.Errorf("%w: at least one enabled group is required", ErrChannelMonitorV3InvalidConfig)
 	}
@@ -371,51 +315,40 @@ func (s *ChannelMonitorV3Service) UpdateConfig(
 	if err != nil {
 		return nil, err
 	}
-	return redactChannelMonitorV3Config(updated), nil
+	return s.configForAdmin(ctx, updated)
 }
 
-// encryptSecret 加密分组的明文 key。
-func (s *ChannelMonitorV3Service) encryptSecret(plain string) (string, error) {
-	if s.encryptor == nil {
-		return "", fmt.Errorf("%w: secret encryptor unavailable", ErrChannelMonitorV3InvalidConfig)
+func (s *ChannelMonitorV3Service) configForAdmin(ctx context.Context, cfg *ChannelMonitorV3Config) (*ChannelMonitorV3Config, error) {
+	out := *cfg
+	out.Groups = append([]ChannelMonitorV3Group{}, cfg.Groups...)
+	ids := make([]int64, 0, len(out.Groups))
+	for _, group := range out.Groups {
+		ids = append(ids, group.GroupID)
 	}
-	encrypted, err := s.encryptor.Encrypt(plain)
+	groups, err := s.repo.LoadMonitorableGroups(ctx, ids)
 	if err != nil {
-		return "", fmt.Errorf("encrypt channel monitor v3 api key: %w", err)
+		return nil, err
 	}
-	return encrypted, nil
+	keys, err := s.repo.ProbeKeyGroups(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out.Groups {
+		group := &out.Groups[i]
+		group.Platform = groups[group.GroupID].Platform
+		group.APIKeySet = keys[group.GroupID]
+		group.Probe.APIKeyEncrypted = ""
+	}
+	window := out.CacheWindow()
+	out.CacheAverageWindowValue = window.Value
+	out.CacheAverageWindowUnit = window.Unit
+	out.CacheAverageWindowDays = window.LegacyDays()
+	return &out, nil
 }
 
 // ListMonitorableGroups 返回设置页可勾选的分组（不需要白名单/价卡）。
 func (s *ChannelMonitorV3Service) ListMonitorableGroups(ctx context.Context) ([]ChannelMonitorV3MonitorableGroup, error) {
 	return s.repo.ListMonitorableGroups(ctx)
-}
-
-// redactChannelMonitorV3Config 清空密文并派生 api_key_set。
-func redactChannelMonitorV3Config(cfg *ChannelMonitorV3Config) *ChannelMonitorV3Config {
-	if cfg == nil {
-		return nil
-	}
-	if cfg.Groups == nil {
-		cfg.Groups = []ChannelMonitorV3Group{}
-	}
-	for i := range cfg.Groups {
-		group := &cfg.Groups[i]
-		group.APIKeySet = strings.TrimSpace(group.Probe.APIKeyEncrypted) != ""
-		group.Probe.APIKeyEncrypted = ""
-		if group.Probe.ExtraModels == nil {
-			group.Probe.ExtraModels = []string{}
-		}
-		group.Models = append([]string{}, group.Models...)
-		if group.Models == nil {
-			group.Models = []string{}
-		}
-	}
-	window := cfg.CacheWindow()
-	cfg.CacheAverageWindowValue = window.Value
-	cfg.CacheAverageWindowUnit = window.Unit
-	cfg.CacheAverageWindowDays = window.LegacyDays()
-	return cfg
 }
 
 // normalizeChannelMonitorV3Config 归一化并校验分组名单 / 窗口 / 间隔。
@@ -438,7 +371,7 @@ func normalizeChannelMonitorV3Config(cfg *ChannelMonitorV3Config) error {
 			continue
 		}
 		seen[g.GroupID] = struct{}{}
-		g.Models = normalizeStringSet(g.Models)
+		g.Models = nil
 		if err := normalizeChannelMonitorV3GroupProbe(&g); err != nil {
 			return err
 		}
@@ -449,31 +382,18 @@ func normalizeChannelMonitorV3Config(cfg *ChannelMonitorV3Config) error {
 	return nil
 }
 
-// normalizeChannelMonitorV3GroupProbe 归一化分组级探针身份。
-//
-// 只看真实流量的分组可以不配置探针。
 func normalizeChannelMonitorV3GroupProbe(g *ChannelMonitorV3Group) error {
-	probe := &g.Probe
-	probe.Endpoint = normalizeEndpoint(probe.Endpoint)
-	probe.Provider = strings.TrimSpace(probe.Provider)
-	probe.PrimaryModel = strings.TrimSpace(probe.PrimaryModel)
-	probe.ExtraModels = normalizeStringSet(probe.ExtraModels)
-
-	if probe.Endpoint == "" && probe.PrimaryModel == "" {
-		if g.Enabled && g.ProbeEnabled {
-			return fmt.Errorf("%w: group %d requires its own probe endpoint and primary_model", ErrChannelMonitorV3InvalidConfig, g.GroupID)
+	g.Probe = ChannelMonitorV3Probe{
+		PrimaryModel:    strings.TrimSpace(g.Probe.PrimaryModel),
+		IntervalSeconds: g.EffectiveIntervalSeconds(),
+	}
+	if g.Enabled && g.ProbeEnabled && !g.HasOwnProbe() {
+		return fmt.Errorf("%w: group %d primary_model is required", ErrChannelMonitorV3InvalidConfig, g.GroupID)
+	}
+	if g.HasOwnProbe() {
+		if err := validateInterval(g.Probe.IntervalSeconds); err != nil {
+			return fmt.Errorf("%w: group %d probe: %s", ErrChannelMonitorV3InvalidConfig, g.GroupID, err)
 		}
-		g.Probe = ChannelMonitorV3Probe{ExtraModels: []string{}}
-		return nil
-	}
-	if probe.Provider == "" {
-		probe.Provider = MonitorProviderAnthropic
-	}
-	if probe.IntervalSeconds <= 0 {
-		probe.IntervalSeconds = ChannelMonitorV3DefaultIntervalSeconds
-	}
-	if err := validateChannelMonitorV3Probe(probe.Endpoint, probe.Provider, probe.PrimaryModel, probe.IntervalSeconds); err != nil {
-		return fmt.Errorf("group %d probe: %w", g.GroupID, err)
 	}
 	return nil
 }
@@ -521,30 +441,6 @@ func normalizeChannelMonitorV3CacheWindow(cfg *ChannelMonitorV3Config) (ChannelM
 			ChannelMonitorV3MaxCacheAverageWindowDays, ChannelMonitorV3MaxCacheAverageWindowMinutes)
 	}
 	return window, nil
-}
-
-// validateChannelMonitorV3Probe 校验探针身份。
-//
-// V3 的探针永远是主动探活（没有 quota 模式），所以 endpoint/provider/model 必填，
-// 且 provider 必须真的支持探活（antigravity 没有 adapter）。
-func validateChannelMonitorV3Probe(endpoint, provider, primaryModel string, intervalSeconds int) error {
-	if err := validateProvider(provider); err != nil {
-		return fmt.Errorf("%w: %s", ErrChannelMonitorV3InvalidConfig, err)
-	}
-	if !providerSupportsProbe(provider) {
-		return fmt.Errorf("%w: provider %q does not support active probes",
-			ErrChannelMonitorV3InvalidConfig, provider)
-	}
-	if err := validateEndpoint(endpoint); err != nil {
-		return fmt.Errorf("%w: %s", ErrChannelMonitorV3InvalidConfig, err)
-	}
-	if strings.TrimSpace(primaryModel) == "" {
-		return fmt.Errorf("%w: primary_model is required", ErrChannelMonitorV3InvalidConfig)
-	}
-	if err := validateInterval(intervalSeconds); err != nil {
-		return fmt.Errorf("%w: %s", ErrChannelMonitorV3InvalidConfig, err)
-	}
-	return nil
 }
 
 // ChannelMonitorV3PostEnabled reports whether V3 owns the passive board.

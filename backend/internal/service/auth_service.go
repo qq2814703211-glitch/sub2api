@@ -555,7 +555,7 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (string
 	}
 
 	// 验证密码
-	if !s.CheckPassword(password, user.PasswordHash) {
+	if user.IsChannelMonitorV3SystemAccount() || !s.CheckPassword(password, user.PasswordHash) {
 		return "", nil, ErrInvalidCredentials
 	}
 
@@ -1449,6 +1449,9 @@ func (s *AuthService) GenerateToken(ctx context.Context, user *User) (string, er
 
 // generateAccessToken 生成带会话 ID 与绑定指纹的 access token。
 func (s *AuthService) generateAccessToken(user *User, sessionID, bindingHash string) (string, error) {
+	if user.IsChannelMonitorV3SystemAccount() {
+		return "", ErrInvalidCredentials
+	}
 	now := time.Now()
 	var expiresAt time.Time
 	if s.cfg.JWT.AccessTokenExpireMinutes > 0 {
@@ -1571,7 +1574,7 @@ func (s *AuthService) preparePasswordReset(ctx context.Context, email, frontendB
 	}
 
 	// Check if user is active
-	if !user.IsActive() {
+	if !user.IsActive() || user.IsChannelMonitorV3SystemAccount() {
 		logger.LegacyPrintf("service.auth", "[Auth] Password reset requested for inactive user: %s", email)
 		return "", "", false
 	}
@@ -1664,7 +1667,7 @@ func (s *AuthService) ResetPassword(ctx context.Context, email, token, newPasswo
 	}
 
 	// Check if user is active
-	if !user.IsActive() {
+	if !user.IsActive() || user.IsChannelMonitorV3SystemAccount() {
 		return ErrUserNotActive
 	}
 

@@ -128,11 +128,15 @@ func buildStreamingProbeBody(adapter providerAdapter, provider, apiMode, model s
 // reasoning delta and returns its elapsed time. Reading stops there, so the probe
 // costs a couple of tokens instead of a full completion.
 func readFirstTokenDelta(body io.Reader, start time.Time) (*time.Duration, error) {
+	return readMonitorSSEDelta(body, start, firstTokenFromSSELine)
+}
+
+func readMonitorSSEDelta(body io.Reader, start time.Time, parse func(string, time.Time) (time.Duration, bool)) (*time.Duration, error) {
 	reader := bufio.NewReaderSize(body, 4096)
 	for {
 		line, err := reader.ReadString('\n')
 		if trimmed := strings.TrimSpace(line); trimmed != "" {
-			if elapsed, ok := firstTokenFromSSELine(trimmed, start); ok {
+			if elapsed, ok := parse(trimmed, start); ok {
 				return &elapsed, nil
 			}
 		}

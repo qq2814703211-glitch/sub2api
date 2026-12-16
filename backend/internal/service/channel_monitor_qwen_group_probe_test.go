@@ -5,6 +5,7 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -82,65 +83,58 @@ func TestChannelMonitorQwenEndpoints(t *testing.T) {
 	}
 }
 
-func TestChannelMonitorV3QwenProbe(t *testing.T) {
-	const model = "qwen-plus"
-	const key = "fixture"
-	repo := &channelMonitorV3RepoStub{}
-	svc := NewChannelMonitorV3Service(repo, stubV3Encryptor{prefix: "enc:"})
-	cfg := defaultTestV3Config()
-	cfg.Groups = []ChannelMonitorV3Group{{GroupID: 41, Enabled: true, ProbeEnabled: true, Probe: ChannelMonitorV3Probe{Endpoint: "https://203.0.113.20/compatible-mode/v1", Provider: "qwen", PrimaryModel: model, IntervalSeconds: 120}}}
-	_, err := svc.UpdateConfig(t.Context(), *cfg, map[int64]string{41: key}, 1, 9)
-	require.NoError(t, err)
-	got, err := svc.GetConfig(t.Context())
-	require.NoError(t, err)
-	require.Equal(t, "qwen", got.Groups[0].Probe.Provider)
-	require.Equal(t, model, got.Groups[0].Probe.PrimaryModel)
-	prober := NewChannelMonitorV3Prober(stubV3Encryptor{prefix: "enc:"})
-	swapMonitorHTTPClient(t)
+func TestChannelMonitorV3PlatformProbeProtocols(t *testing.T) {
 	for _, tc := range []struct {
-		base, path string
-		anthropic  bool
-	}{{"/compatible-mode/v1", "/compatible-mode/v1/chat/completions", false}, {"/apps/anthropic", "/apps/anthropic/v1/messages", true}} {
-		t.Run(tc.base, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		platform, model, path, header, wire string
+		systemOne                           bool
+	}{
+		{platform: PlatformQwen, model: "qwen-plus", path: "/v1/chat/completions", header: "Authorization", wire: `data: {"choices":[{"delta":{"content":"1"}}]}`},
+		{platform: PlatformAnthropic, model: "claude-sonnet-4", path: "/v1/messages", header: "X-Api-Key", wire: `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"1"}}`},
+		{platform: PlatformGemini, model: "gemini-2.5-flash", path: "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", header: "X-Goog-Api-Key", wire: `data: {"candidates":[{"content":{"parts":[{"text":"1"}]}}]}`},
+		{platform: PlatformAntigravity, model: "gemini-2.5-flash", path: "/antigravity/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", header: "X-Goog-Api-Key", wire: `data: {"candidates":[{"content":{"parts":[{"text":"1"}]}}]}`},
+		{platform: PlatformOpenAI, model: "gpt-4o-mini", path: "/v1/chat/completions", header: "Authorization", wire: `data: {"choices":[{"delta":{"content":"1"}}]}`},
+		{platform: PlatformComposite, model: "gpt-4o-mini", path: "/v1/chat/completions", header: "Authorization", wire: `data: {"choices":[{"delta":{"content":"1"}}]}`},
+		{platform: PlatformTypeSafe, model: "jev-latest", path: "/v1/systemone", header: "Authorization", wire: `{"model":"jev-latest","answers":{"probe":{"type":"noul","answer":true}},"usage":{"input_tokens":2}}`, systemOne: true},
+		{platform: PlatformComposite, model: "jev-latest", path: "/v1/systemone", header: "Authorization", wire: `{"model":"jev-latest","answers":{"probe":{"type":"noul","answer":true}},"usage":{"input_tokens":2}}`, systemOne: true},
+	} {
+		t.Run(tc.platform+"/"+tc.model, func(t *testing.T) {
+			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, tc.path, r.URL.RequestURI())
+				assert.Equal(t, ProbeUserAgent, r.UserAgent())
+				wantAccept := "text/event-stream"
+				if tc.systemOne {
+					wantAccept = "application/json"
+				}
+				assert.Equal(t, wantAccept, r.Header.Get("Accept"))
+				wantKey := "fixture"
+				if tc.header == "Authorization" {
+					wantKey = "Bearer " + wantKey
+				}
+				assert.Equal(t, wantKey, r.Header.Get(tc.header))
 				var body map[string]any
-				if json.NewDecoder(r.Body).Decode(&body) != nil || body["model"] != model || body["messages"] == nil || r.URL.Path != tc.path {
-					t.Error("unexpected probe model, body or path")
-					w.WriteHeader(400)
-					return
-				}
-				if tc.anthropic {
-					if r.Header.Get("X-Api-Key") != key || r.Header.Get("Anthropic-Version") == "" {
-						t.Error("incorrect Anthropic headers")
-					}
-				} else if r.Header.Get("Authorization") != "Bearer "+key {
-					t.Error("incorrect chat authorization")
-				}
-				if isProbeRequest(r) {
-					assert.Equal(t, true, body["stream"], "the TTFT request must stream")
-					if tc.anthropic {
-						w.Header().Set("Content-Type", "text/event-stream")
-						fmt.Fprint(w, `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"1"}}`+"\n\n")
-					} else {
-						writeProbeSSE(w)
-					}
-					return
-				}
-				w.Header().Set("Content-Type", "application/json")
-				if tc.anthropic {
-					fmt.Fprintf(w, `{"content":[{"type":"thinking"},{"type":"text","text":%q}]}`, answerFromOpenAIRequest(body))
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+				if tc.platform == PlatformGemini || tc.platform == PlatformAntigravity {
+					assert.NotNil(t, body["contents"])
 				} else {
-					fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}]}`, answerFromOpenAIRequest(body))
+					assert.Equal(t, tc.model, body["model"])
 				}
+				if tc.systemOne {
+					w.Header().Set("Content-Type", "application/json")
+				} else {
+					w.Header().Set("Content-Type", "text/event-stream")
+				}
+				_, _ = fmt.Fprint(w, tc.wire+"\n\n")
 			}))
-			defer srv.Close()
-			probe := got.Groups[0].Probe
-			probe.Endpoint = srv.URL + tc.base
-			probe.APIKeyEncrypted = key
-			samples := prober.ProbeGroup(t.Context(), probe, 41, []string{model})
-			require.Len(t, samples, 1)
-			require.True(t, samples[0].Success)
-			require.NotNil(t, samples[0].TTFTMs)
+			defer endpoint.Close()
+			prober := NewChannelMonitorV3Prober(nil)
+			prober.BindGateway(endpoint.Listener.Addr().(*net.TCPAddr))
+			latency, err := prober.ProbeGroup(t.Context(), ChannelMonitorV3ProbeCredential{Platform: tc.platform, Key: "fixture"}, tc.model)
+			require.NoError(t, err)
+			if tc.systemOne {
+				require.Nil(t, latency)
+			} else {
+				require.NotNil(t, latency)
+			}
 		})
 	}
 }

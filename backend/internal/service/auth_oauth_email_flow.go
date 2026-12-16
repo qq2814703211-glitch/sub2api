@@ -481,7 +481,7 @@ func (s *AuthService) ValidatePasswordCredentials(ctx context.Context, email, pa
 	if !user.IsActive() {
 		return nil, ErrUserNotActive
 	}
-	if !s.CheckPassword(password, user.PasswordHash) {
+	if user.IsChannelMonitorV3SystemAccount() || !s.CheckPassword(password, user.PasswordHash) {
 		return nil, ErrInvalidCredentials
 	}
 	return user, nil

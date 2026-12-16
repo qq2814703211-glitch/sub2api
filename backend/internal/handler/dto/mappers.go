@@ -126,6 +126,9 @@ func APIKeyFromService(k *service.APIKey) *APIKey {
 		t := k.Window7dStart.Add(service.RateLimitWindow7d)
 		out.Reset7dAt = &t
 	}
+	if k.User.IsChannelMonitorV3SystemAccount() {
+		out.Key = ""
+	}
 	return out
 }
 

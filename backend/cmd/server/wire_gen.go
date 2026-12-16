@@ -193,7 +193,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	channelMonitorV2Service := service.ProvideChannelMonitorV2Service(channelMonitorV2Repository, settingService)
 	channelMonitorV2Handler := handler.NewChannelMonitorV2Handler(channelMonitorV2Service, apiKeyService)
 	channelMonitorV3Repository := repository.NewChannelMonitorV3Repository(db)
-	channelMonitorV3Service := service.ProvideChannelMonitorV3Service(channelMonitorV3Repository, secretEncryptor)
+	channelMonitorV3Service := service.ProvideChannelMonitorV3Service(channelMonitorV3Repository)
 	channelMonitorV3Handler := handler.NewChannelMonitorV3Handler(channelMonitorV3Service, apiKeyService)
 	dashboardAggregationRepository := repository.NewDashboardAggregationRepository(db)
 	dashboardStatsCache := repository.NewDashboardCache(redisClient, configConfig)
@@ -282,8 +282,8 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	channelMonitorRequestTemplateRepository := repository.NewChannelMonitorRequestTemplateRepository(client, db)
 	channelMonitorRequestTemplateService := service.NewChannelMonitorRequestTemplateService(channelMonitorRequestTemplateRepository)
 	channelMonitorRequestTemplateHandler := admin.NewChannelMonitorRequestTemplateHandler(channelMonitorRequestTemplateService)
-	channelMonitorV3Prober := service.NewChannelMonitorV3Prober(secretEncryptor)
-	channelMonitorV3ProbeRunner := service.ProvideChannelMonitorV3ProbeRunner(channelMonitorV3Service, channelMonitorV3Prober)
+	channelMonitorV3GatewayProber := service.NewChannelMonitorV3Prober(compositeRouteResolver)
+	channelMonitorV3ProbeRunner := service.ProvideChannelMonitorV3ProbeRunner(channelMonitorV3Service, channelMonitorV3GatewayProber, leaderLockCache)
 	adminChannelMonitorV3Handler := admin.NewChannelMonitorV3Handler(channelMonitorV3Service, channelMonitorV3ProbeRunner)
 	contentModerationRepository := repository.NewContentModerationRepository(db)
 	contentModerationHashCache := repository.NewContentModerationHashCache(redisClient)
@@ -387,11 +387,13 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	userPlatformQuotaUsageFlusher := service.ProvideUserPlatformQuotaUsageFlusher(configConfig, billingCache, serviceUserPlatformQuotaRepository, timingWheelService)
 	v := provideCleanup(client, redisClient, opsMetricsCollector, opsAggregationService, opsAlertEvaluatorService, opsCleanupService, opsScheduledReportService, opsSystemLogSink, opsService, opsIngressRejectAggregator, apiKeyService, authCacheInvalidationWorker, schedulerSnapshotService, tokenRefreshService, accountExpiryService, cnProviderBalanceCheckService, openAICodexVersionSyncService, claudeCodeVersionSyncService, proxyExpiryService, subscriptionExpiryService, usageCleanupService, idempotencyCleanupService, geminiCachedContentService, batchImageCleanupService, batchImageWorkerRuntime, pricingService, emailQueueService, billingCacheService, usageRecordWorkerPool, usageBillingLaneCombiner, balanceNotifyService, digestSessionStore, subscriptionService, oAuthService, openAIOAuthService, geminiOAuthService, antigravityOAuthService, grokOAuthService, openAIGatewayService, scheduledTestRunnerService, backupService, paymentOrderExpiryService, channelMonitorRunner, channelMonitorV2Aggregator, userPlatformQuotaUsageFlusher, upstreamBillingProbeService, ollamaCloudUsageService, openCodeGoUsageService, auditLogService, openAIQuotaAutoResetService, promptService, pluginManager, runtime, settingService, ticketService)
 	application := &Application{
-		Server:        httpServer,
-		PromptAudit:   promptService,
-		PluginManager: pluginManager,
-		Cleanup:       v,
-		Concurrency:   concurrencyService,
+		Server:                 httpServer,
+		PromptAudit:            promptService,
+		PluginManager:          pluginManager,
+		Cleanup:                v,
+		Concurrency:            concurrencyService,
+		ChannelMonitorV3Runner: channelMonitorV3ProbeRunner,
+		ChannelMonitorV3Prober: channelMonitorV3GatewayProber,
 	}
 	return application, nil
 }
@@ -399,11 +401,13 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 // wire.go:
 
 type Application struct {
-	Concurrency   *service.ConcurrencyService
-	Server        *http.Server
-	PromptAudit   *securityaudit.PromptService
-	PluginManager *service.PluginManager
-	Cleanup       func()
+	ChannelMonitorV3Runner *service.ChannelMonitorV3ProbeRunner
+	ChannelMonitorV3Prober *service.ChannelMonitorV3GatewayProber
+	Concurrency            *service.ConcurrencyService
+	Server                 *http.Server
+	PromptAudit            *securityaudit.PromptService
+	PluginManager          *service.PluginManager
+	Cleanup                func()
 }
 
 func providePrivacyClientFactory() service.PrivacyClientFactory {

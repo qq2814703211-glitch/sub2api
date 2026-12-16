@@ -196,7 +196,7 @@ func validateJWTForAdmin(
 	}
 
 	// 检查用户状态
-	if !user.IsActive() {
+	if !user.IsActive() || user.IsChannelMonitorV3SystemAccount() {
 		AbortWithError(c, 401, "USER_INACTIVE", "User account is not active")
 		return false
 	}
@@ -244,7 +244,7 @@ func authenticateScopedAdminRequest(c *gin.Context, key string, settings *servic
 		return
 	}
 	user, err := users.GetByID(c.Request.Context(), item.CreatedBy)
-	if err != nil || user == nil || !user.IsActive() || !user.IsAdmin() {
+	if err != nil || user == nil || !user.IsActive() || !user.IsAdmin() || user.IsChannelMonitorV3SystemAccount() {
 		AbortWithError(c, 401, "INVALID_ADMIN_KEY", "Invalid admin API key")
 		return
 	}

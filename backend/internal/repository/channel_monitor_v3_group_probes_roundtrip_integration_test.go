@@ -5,6 +5,7 @@ package repository
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
@@ -68,4 +69,35 @@ func TestChannelMonitorV3UpdateConfigPersistsPerGroupProbes(t *testing.T) {
 	_, err = integrationDB.Exec(`UPDATE channel_monitor_v3_config
 		SET probe = '{"endpoint":"https://legacy.example","primary_model":"legacy"}'::jsonb WHERE id = 1`)
 	require.Error(t, err, "shared probe must be rejected by the CHECK constraint")
+}
+
+func TestChannelMonitorV3OrganicTrafficIncludesOnlyCurrentRealErrors(t *testing.T) {
+	ctx := t.Context()
+	group := mustCreateGroup(t, integrationEntClient, &service.Group{Name: t.Name(), Platform: service.PlatformOpenAI})
+	t.Cleanup(func() {
+		_, err := integrationDB.Exec(`DELETE FROM ops_error_logs WHERE group_id = $1`, group.ID)
+		require.NoError(t, err)
+		require.NoError(t, integrationEntClient.Group.DeleteOneID(group.ID).Exec(context.Background()))
+	})
+	repo := NewChannelMonitorV3Repository(integrationDB)
+	start := time.Date(2026, 11, 8, 10, 0, 0, 0, time.UTC)
+	observedAt := start.Add(4 * time.Minute)
+	addError := func(at time.Time, agent string) {
+		t.Helper()
+		_, err := integrationDB.ExecContext(ctx, `INSERT INTO ops_error_logs
+			(created_at, platform, group_id, error_phase, error_type, error_owner, status_code, user_agent)
+			VALUES ($1, 'openai', $2, 'upstream', 'api_error', 'provider', 502, $3)`, at, group.ID, agent)
+		require.NoError(t, err)
+	}
+	addError(start.Add(-time.Second), "ordinary-client")
+	addError(start.Add(time.Second), service.ProbeUserAgent)
+	addError(observedAt.Add(time.Second), "ordinary-client")
+	busy, err := repo.GroupHasOrganicTraffic(ctx, group.ID, start, observedAt)
+	require.NoError(t, err)
+	require.False(t, busy)
+
+	addError(start, "ordinary-client")
+	busy, err = repo.GroupHasOrganicTraffic(ctx, group.ID, start, observedAt)
+	require.NoError(t, err)
+	require.True(t, busy, "a recorded real request failure is still real traffic")
 }
