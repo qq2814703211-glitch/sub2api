@@ -108,7 +108,11 @@ func ensureChannelMonitorV3GroupKey(ctx context.Context, tx *sql.Tx, userID, gro
 				return service.ChannelMonitorV3ProbeCredential{}, fmt.Errorf("revoke previous monitor key for group %d: %w", groupID, err)
 			}
 		}
-		credential.Key = "sk-" + randomChannelMonitorV3Secret()
+		secret, err := randomChannelMonitorV3Secret()
+		if err != nil {
+			return service.ChannelMonitorV3ProbeCredential{}, err
+		}
+		credential.Key = "sk-" + secret
 		err = tx.QueryRowContext(ctx, `INSERT INTO api_keys (user_id, group_id, key, name)
 			VALUES ($1, $2, $3, $4) ON CONFLICT (key) DO NOTHING RETURNING id`,
 			userID, groupID, credential.Key, "Channel Monitor V3",
@@ -152,9 +156,13 @@ func ensureChannelMonitorV3ProbeUser(ctx context.Context, tx *sql.Tx) (int64, er
 		return 0, fmt.Errorf("detach invalid monitor identity: %w", err)
 	}
 	var id int64
+	secret, err := randomChannelMonitorV3Secret()
+	if err != nil {
+		return 0, err
+	}
 	err = tx.QueryRowContext(ctx, `INSERT INTO users (email, username, password_hash, role, balance_notify_enabled, signup_source, concurrency)
 		VALUES ($1, 'Channel Monitor V3', '!', 'admin', false, 'channel_monitor_v3', 0) RETURNING id`,
-		"probe-"+randomChannelMonitorV3Secret()+service.ChannelMonitorV3ProbeEmailSuffix,
+		"probe-"+secret+service.ChannelMonitorV3ProbeEmailSuffix,
 	).Scan(&id)
 	if err != nil {
 		return 0, fmt.Errorf("create channel monitor v3 identity: %w", err)
@@ -165,8 +173,10 @@ func ensureChannelMonitorV3ProbeUser(ctx context.Context, tx *sql.Tx) (int64, er
 	return id, nil
 }
 
-func randomChannelMonitorV3Secret() string {
+func randomChannelMonitorV3Secret() (string, error) {
 	var value [24]byte
-	rand.Read(value[:])
-	return hex.EncodeToString(value[:])
+	if _, err := rand.Read(value[:]); err != nil {
+		return "", fmt.Errorf("generate channel monitor v3 secret: %w", err)
+	}
+	return hex.EncodeToString(value[:]), nil
 }

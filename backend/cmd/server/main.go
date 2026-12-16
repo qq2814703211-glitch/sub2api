@@ -192,7 +192,11 @@ func runMainServer() {
 	if err != nil {
 		log.Fatalf("Failed to start server: %v", err)
 	}
-	app.ChannelMonitorV3Prober.BindGateway(listener.Addr().(*net.TCPAddr))
+	tcpAddr, ok := listener.Addr().(*net.TCPAddr)
+	if !ok {
+		log.Fatalf("Failed to start gateway: listener address %s is not a TCP address", listener.Addr())
+	}
+	app.ChannelMonitorV3Prober.BindGateway(tcpAddr)
 	if backgroundJobsEnabled() {
 		app.ChannelMonitorV3Runner.Start()
 		defer app.ChannelMonitorV3Runner.Stop()

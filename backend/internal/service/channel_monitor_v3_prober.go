@@ -93,7 +93,7 @@ func (p *ChannelMonitorV3GatewayProber) ProbeGroup(ctx context.Context, key Chan
 	if systemOne {
 		result, err := typesafe.DecodeSystemOneResponse(resp.Body)
 		if err != nil || !gjson.GetBytes(result.Body, "answers.probe").Exists() {
-			return nil, errors.New("System One probe produced no answer")
+			return nil, errors.New("system one probe produced no answer")
 		}
 		return nil, nil
 	}
