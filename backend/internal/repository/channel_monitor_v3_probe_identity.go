@@ -131,17 +131,31 @@ func ensureChannelMonitorV3GroupKey(ctx context.Context, tx *sql.Tx, userID, gro
 }
 
 func ensureChannelMonitorV3ProbeUser(ctx context.Context, tx *sql.Tx) (int64, error) {
-	var activeID sql.NullInt64
-	err := tx.QueryRowContext(ctx, `SELECT u.id
-		FROM channel_monitor_v3_probe_identity i
-		LEFT JOIN users u ON u.id = i.user_id AND u.deleted_at IS NULL AND u.status = 'active'
-		  AND u.role = 'admin' AND u.password_hash = '!' AND u.signup_source = 'channel_monitor_v3'
-		WHERE i.id = 1 FOR UPDATE OF i`).Scan(&activeID)
-	if err != nil {
+	// Lock the singleton identity row on its own, then validate the linked user
+	// in a separate statement. A single LEFT JOIN ... FOR UPDATE OF i is not
+	// enough: under READ COMMITTED, a waiter's EvalPlanQual re-checks the locked
+	// identity row against the statement's original snapshot, so the user a
+	// concurrent first boot just created is still invisible to the join
+	// (u.id IS NULL) and every waiter would disable that user and create
+	// another one. A fresh statement after the lock sees the committed row.
+	var linkedID sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT user_id
+		FROM channel_monitor_v3_probe_identity
+		WHERE id = 1 FOR UPDATE`).Scan(&linkedID); err != nil {
 		return 0, fmt.Errorf("read channel monitor v3 identity: %w", err)
 	}
-	if activeID.Valid {
-		return activeID.Int64, nil
+	if linkedID.Valid {
+		var valid bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM users
+			WHERE id = $1 AND deleted_at IS NULL AND status = 'active'
+			  AND role = 'admin' AND password_hash = '!' AND signup_source = 'channel_monitor_v3'
+		)`, linkedID.Int64).Scan(&valid); err != nil {
+			return 0, fmt.Errorf("validate channel monitor v3 identity user: %w", err)
+		}
+		if valid {
+			return linkedID.Int64, nil
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE users SET status = 'disabled', updated_at = NOW()
 		WHERE signup_source = 'channel_monitor_v3' AND status = 'active'`); err != nil {
