@@ -48,6 +48,9 @@ func (*scopedUserResponses) GetUserIncludeDeleted(context.Context, int64) (*serv
 func (*scopedUserResponses) UpdateUserBalance(context.Context, int64, float64, string, string) (*service.User, error) {
 	return scopedUserFixture(), nil
 }
+func (*scopedUserResponses) SettleUserCredit(context.Context, int64) (*service.User, error) {
+	return nil, nil
+}
 
 func TestScopedAdminUserResponsesRequireIndependentPermissions(t *testing.T) {
 	gin.SetMode(gin.TestMode)
