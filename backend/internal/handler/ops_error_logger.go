@@ -808,16 +808,6 @@ func (w *opsCaptureWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	defer finishDelegatedCall(state)
 	return rw.Hijack()
 }
-func (w *opsCaptureWriter) SetWriteDeadline(deadline time.Time) error {
-	state, rw := w.beginDelegatedCall()
-	if state == nil {
-		return errors.New("response writer released")
-	}
-	state.mu.Unlock()
-	defer finishDelegatedCall(state)
-	return http.NewResponseController(rw).SetWriteDeadline(deadline)
-}
-
 func (w *opsCaptureWriter) CloseNotify() <-chan bool {
 	state, rw := w.lockActive()
 	if state == nil {
@@ -861,6 +851,26 @@ func (w *opsCaptureWriter) WriteString(s string) (int, error) {
 	state.mu.Unlock()
 	defer finishDelegatedCall(state)
 	return rw.WriteString(s)
+}
+
+func (w *opsCaptureWriter) SetReadDeadline(deadline time.Time) error {
+	state, rw := w.beginDelegatedCall()
+	if state == nil {
+		return errors.New("response writer released")
+	}
+	state.mu.Unlock()
+	defer finishDelegatedCall(state)
+	return http.NewResponseController(rw).SetReadDeadline(deadline)
+}
+
+func (w *opsCaptureWriter) SetWriteDeadline(deadline time.Time) error {
+	state, rw := w.beginDelegatedCall()
+	if state == nil {
+		return errors.New("response writer released")
+	}
+	state.mu.Unlock()
+	defer finishDelegatedCall(state)
+	return http.NewResponseController(rw).SetWriteDeadline(deadline)
 }
 
 var _ gin.ResponseWriter = (*opsCaptureWriter)(nil)

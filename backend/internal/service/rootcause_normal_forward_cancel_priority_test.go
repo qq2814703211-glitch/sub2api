@@ -135,7 +135,11 @@ func nfCancelPriorityInvoke(t *testing.T, target string, ctx context.Context, re
 	responseBody := &nfCancelPriorityResponseBody{}
 	response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: responseBody}
 	svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{OpenAICompactModel: "gpt-5.4"}}}
-	decision := svc.decideOpenAIPassthroughReadError(ctx, response, c, &Account{Name: "cancel-priority-account"}, "gpt-5.5", replay, handleErr, false)
+	// The global compact fallback model is OpenAI-only since v0.2.30
+	// (accountServesGlobalOpenAICompactModel); the synthetic account must be an
+	// OpenAI account for the successful-restore retry path to be reachable.
+	account := &Account{Name: "cancel-priority-account", Platform: PlatformOpenAI}
+	decision := svc.decideOpenAIPassthroughReadError(ctx, response, c, account, "gpt-5.5", replay, handleErr, false)
 	return nfCancelPriorityResult{body: decision.body, err: decision.err, retry: decision.retry, model: decision.fallbackModel, closes: responseBody.closes}
 }
 
