@@ -13,6 +13,7 @@ vi.mock('@/api/client', () => ({
 import {
   batchUpdateLimits,
   bindUserAuthIdentity,
+  settleUserCredit,
   type AdminBindAuthIdentityRequest,
   type AdminBoundAuthIdentity,
   type BatchUpdateUserLimitsRequest,
@@ -146,5 +147,15 @@ describe('admin users api auth identity binding', () => {
     expect(result).toEqual({ affected: 2 })
     expect(batchRequestContractExact).toBe(true)
     expect(batchResponseContractExact).toBe(true)
+  })
+
+  it('posts to the user credit settle endpoint and returns the updated user', async () => {
+    const response = { id: 9, balance: 0, credit_enabled: true, credit_limit: 100 }
+    post.mockResolvedValue({ data: response })
+
+    const result = await settleUserCredit(9)
+
+    expect(post).toHaveBeenCalledWith('/admin/users/9/credit/settle')
+    expect(result).toEqual(response)
   })
 })

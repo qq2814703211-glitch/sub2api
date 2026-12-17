@@ -58,8 +58,12 @@ vi.mock('vue-i18n', async () => {
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string, params?: { count?: number }) =>
-        params?.count === undefined ? key : `${key}:${params.count}`
+      t: (key: string, params?: Record<string, unknown>) => {
+        if (!params) return key
+        if (params.count !== undefined) return `${key}:${params.count}`
+        if (params.limit !== undefined) return `${key}:${params.limit}`
+        return key
+      }
     })
   }
 })
@@ -82,6 +86,8 @@ const createAdminUser = (overrides: Partial<AdminUser> = {}): AdminUser => ({
   last_active_at: '2026-04-16T02:00:00Z',
   last_used_at: '2026-04-17T02:00:00Z',
   current_concurrency: 0,
+  credit_enabled: false,
+  credit_limit: 0,
   ...overrides
 })
 
@@ -107,6 +113,7 @@ const DataTableStub = {
         <slot :name="'header-' + col.key" :column="col" />
       </template>
       <div v-for="row in data" :key="row.id">
+        <div :data-test="'email-' + row.id"><slot name="cell-email" :value="row.email" :row="row" /></div>
         <slot name="cell-last_used_at" :value="row.last_used_at" :row="row" />
         <div :data-test="'actions-' + row.id"><slot name="cell-actions" :row="row" /></div>
       </div>
@@ -602,5 +609,38 @@ describe('admin UsersView', () => {
     expect(wrapper.get('[data-test="row-order"]').text()).toBe('refreshed-page-two@example.com')
     expect(wrapper.find('[data-test="bulk-edit-limits"]').exists()).toBe(false)
     expect(wrapper.get('[data-test="selected-keys"]').text()).toBe('')
+  })
+
+  it('shows unlimited, finite and hidden credit badges in the user column', async () => {
+    listUsers.mockResolvedValue({
+      items: [
+        createAdminUser({ id: 1, email: 'unlimited@example.com', credit_enabled: true, credit_limit: 0 }),
+        createAdminUser({ id: 2, email: 'finite@example.com', credit_enabled: true, credit_limit: 50.5 }),
+        createAdminUser({ id: 3, email: 'whole@example.com', credit_enabled: true, credit_limit: 100 }),
+        createAdminUser({ id: 4, email: 'disabled@example.com', credit_enabled: false, credit_limit: 200 })
+      ],
+      total: 4,
+      page: 1,
+      page_size: 20,
+      pages: 1
+    })
+    const wrapper = mountBulkDeleteView()
+    await flushPromises()
+
+    const unlimitedCell = wrapper.get('[data-test="email-1"]')
+    expect(unlimitedCell.text()).toContain('unlimited@example.com')
+    expect(unlimitedCell.get('[data-test="credit-badge"]').text()).toBe('admin.users.credit.badgeUnlimited')
+    expect(unlimitedCell.get('[data-test="credit-badge"]').classes()).toContain('badge')
+
+    const finiteCell = wrapper.get('[data-test="email-2"]')
+    expect(finiteCell.get('[data-test="credit-badge"]').text()).toBe('admin.users.credit.badgeLimited:50.5')
+
+    const wholeCell = wrapper.get('[data-test="email-3"]')
+    expect(wholeCell.get('[data-test="credit-badge"]').text()).toBe('admin.users.credit.badgeLimited:100')
+
+    const disabledCell = wrapper.get('[data-test="email-4"]')
+    expect(disabledCell.text()).toContain('disabled@example.com')
+    expect(disabledCell.find('[data-test="credit-badge"]').exists()).toBe(false)
+    wrapper.unmount()
   })
 })

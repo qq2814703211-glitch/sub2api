@@ -596,6 +596,25 @@ export default {
         rpmLimitPlaceholder: '0 = unlimited',
         rpmLimitHint: 'Max requests per minute for this user; 0 = unlimited. Acts as a fallback only when the group has no rpm_limit set.'
       },
+      credit: {
+        title: 'Credit',
+        enable: 'Enable credit',
+        limitLabel: 'Credit limit',
+        limitPlaceholder: '0 = unlimited',
+        limitHint: 'Balance may go negative; once it reaches -credit limit, new calls are rejected. Enter 0 for no limit.',
+        limitInvalid: 'Enter a valid credit limit',
+        limitNonNegative: 'Credit limit cannot be negative',
+        badgeUnlimited: 'Credit: Unlimited',
+        badgeLimited: 'Credit: {limit}',
+        settle: 'Settle',
+        settleConfirmAction: 'Confirm settlement',
+        settleConfirmTitle: 'Settle credit',
+        settleConfirmMessage: 'This resets the balance to 0 and creates a recharge record. Continue?',
+        settling: 'Settling...',
+        settleSuccess: 'Credit settled successfully',
+        settleFailed: 'Failed to settle credit',
+        noDebt: 'No outstanding balance'
+      },
       columns: {
         user: 'User',
         id: 'ID',
