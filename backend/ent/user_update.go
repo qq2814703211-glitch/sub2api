@@ -335,6 +335,41 @@ func (_u *UserUpdate) SetNillableRestrictPublicGroups(v *bool) *UserUpdate {
 	return _u
 }
 
+// SetCreditEnabled sets the "credit_enabled" field.
+func (_u *UserUpdate) SetCreditEnabled(v bool) *UserUpdate {
+	_u.mutation.SetCreditEnabled(v)
+	return _u
+}
+
+// SetNillableCreditEnabled sets the "credit_enabled" field if the given value is not nil.
+func (_u *UserUpdate) SetNillableCreditEnabled(v *bool) *UserUpdate {
+	if v != nil {
+		_u.SetCreditEnabled(*v)
+	}
+	return _u
+}
+
+// SetCreditLimit sets the "credit_limit" field.
+func (_u *UserUpdate) SetCreditLimit(v float64) *UserUpdate {
+	_u.mutation.ResetCreditLimit()
+	_u.mutation.SetCreditLimit(v)
+	return _u
+}
+
+// SetNillableCreditLimit sets the "credit_limit" field if the given value is not nil.
+func (_u *UserUpdate) SetNillableCreditLimit(v *float64) *UserUpdate {
+	if v != nil {
+		_u.SetCreditLimit(*v)
+	}
+	return _u
+}
+
+// AddCreditLimit adds value to the "credit_limit" field.
+func (_u *UserUpdate) AddCreditLimit(v float64) *UserUpdate {
+	_u.mutation.AddCreditLimit(v)
+	return _u
+}
+
 // SetBalanceNotifyEnabled sets the "balance_notify_enabled" field.
 func (_u *UserUpdate) SetBalanceNotifyEnabled(v bool) *UserUpdate {
 	_u.mutation.SetBalanceNotifyEnabled(v)
@@ -1085,6 +1120,15 @@ func (_u *UserUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.RestrictPublicGroups(); ok {
 		_spec.SetField(user.FieldRestrictPublicGroups, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.CreditEnabled(); ok {
+		_spec.SetField(user.FieldCreditEnabled, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.CreditLimit(); ok {
+		_spec.SetField(user.FieldCreditLimit, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedCreditLimit(); ok {
+		_spec.AddField(user.FieldCreditLimit, field.TypeFloat64, value)
 	}
 	if value, ok := _u.mutation.BalanceNotifyEnabled(); ok {
 		_spec.SetField(user.FieldBalanceNotifyEnabled, field.TypeBool, value)
@@ -2028,6 +2072,41 @@ func (_u *UserUpdateOne) SetNillableRestrictPublicGroups(v *bool) *UserUpdateOne
 	return _u
 }
 
+// SetCreditEnabled sets the "credit_enabled" field.
+func (_u *UserUpdateOne) SetCreditEnabled(v bool) *UserUpdateOne {
+	_u.mutation.SetCreditEnabled(v)
+	return _u
+}
+
+// SetNillableCreditEnabled sets the "credit_enabled" field if the given value is not nil.
+func (_u *UserUpdateOne) SetNillableCreditEnabled(v *bool) *UserUpdateOne {
+	if v != nil {
+		_u.SetCreditEnabled(*v)
+	}
+	return _u
+}
+
+// SetCreditLimit sets the "credit_limit" field.
+func (_u *UserUpdateOne) SetCreditLimit(v float64) *UserUpdateOne {
+	_u.mutation.ResetCreditLimit()
+	_u.mutation.SetCreditLimit(v)
+	return _u
+}
+
+// SetNillableCreditLimit sets the "credit_limit" field if the given value is not nil.
+func (_u *UserUpdateOne) SetNillableCreditLimit(v *float64) *UserUpdateOne {
+	if v != nil {
+		_u.SetCreditLimit(*v)
+	}
+	return _u
+}
+
+// AddCreditLimit adds value to the "credit_limit" field.
+func (_u *UserUpdateOne) AddCreditLimit(v float64) *UserUpdateOne {
+	_u.mutation.AddCreditLimit(v)
+	return _u
+}
+
 // SetBalanceNotifyEnabled sets the "balance_notify_enabled" field.
 func (_u *UserUpdateOne) SetBalanceNotifyEnabled(v bool) *UserUpdateOne {
 	_u.mutation.SetBalanceNotifyEnabled(v)
@@ -2808,6 +2887,15 @@ func (_u *UserUpdateOne) sqlSave(ctx context.Context) (_node *User, err error) {
 	}
 	if value, ok := _u.mutation.RestrictPublicGroups(); ok {
 		_spec.SetField(user.FieldRestrictPublicGroups, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.CreditEnabled(); ok {
+		_spec.SetField(user.FieldCreditEnabled, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.CreditLimit(); ok {
+		_spec.SetField(user.FieldCreditLimit, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedCreditLimit(); ok {
+		_spec.AddField(user.FieldCreditLimit, field.TypeFloat64, value)
 	}
 	if value, ok := _u.mutation.BalanceNotifyEnabled(); ok {
 		_spec.SetField(user.FieldBalanceNotifyEnabled, field.TypeBool, value)

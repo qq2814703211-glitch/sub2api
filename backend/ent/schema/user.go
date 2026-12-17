@@ -101,6 +101,15 @@ func (User) Fields() []ent.Field {
 		field.Bool("restrict_public_groups").
 			Default(false),
 
+		// 授信（credit）：credit_enabled=false 时行为与未启用完全一致；
+		// 启用且 credit_limit>0 时余额最低可到 -credit_limit；
+		// 启用且 credit_limit=0 表示不限额度。CHECK credit_limit >= 0 见迁移 933。
+		field.Bool("credit_enabled").
+			Default(false),
+		field.Float("credit_limit").
+			SchemaType(map[string]string{dialect.Postgres: "decimal(20,8)"}).
+			Default(0),
+
 		// 余额不足通知
 		field.Bool("balance_notify_enabled").
 			Default(true),

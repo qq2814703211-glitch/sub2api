@@ -20,9 +20,14 @@ type User struct {
 	Role           string
 	Balance        float64
 	FrozenBalance  float64
-	Concurrency    int
-	Status         string
-	AllowedGroups  []int64
+	// CreditEnabled 开启授信；false 时行为与未启用完全一致。
+	CreditEnabled bool
+	// CreditLimit 授信额度上限（>=0）：启用且 >0 时余额最低可到 -CreditLimit；
+	// 启用且 ==0 表示不限额度。
+	CreditLimit   float64
+	Concurrency   int
+	Status        string
+	AllowedGroups []int64
 	// RestrictPublicGroups narrows the public groups this user may bind to the
 	// ones listed in AllowedGroups. False keeps the default, where every public
 	// group is bindable.

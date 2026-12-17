@@ -14,7 +14,7 @@ import (
 	"github.com/dgraph-io/ristretto"
 )
 
-const apiKeyAuthSnapshotVersion = 30 // Includes the signup source to find key-only V3 probe accounts.
+const apiKeyAuthSnapshotVersion = 31 // Includes user credit_enabled/credit_limit for balance threshold checks.
 
 type apiKeyAuthCacheConfig struct {
 	l1Size        int
@@ -362,6 +362,8 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			Role:                       apiKey.User.Role,
 			SignupSource:               apiKey.User.SignupSource,
 			Balance:                    apiKey.User.Balance,
+			CreditEnabled:              apiKey.User.CreditEnabled,
+			CreditLimit:                apiKey.User.CreditLimit,
 			Concurrency:                apiKey.User.Concurrency,
 			AllowedGroups:              apiKey.User.AllowedGroups,
 			Email:                      apiKey.User.Email,
@@ -483,6 +485,8 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			Role:                        snapshot.User.Role,
 			SignupSource:                snapshot.User.SignupSource,
 			Balance:                     snapshot.User.Balance,
+			CreditEnabled:               snapshot.User.CreditEnabled,
+			CreditLimit:                 snapshot.User.CreditLimit,
 			Concurrency:                 snapshot.User.Concurrency,
 			AllowedGroups:               snapshot.User.AllowedGroups,
 			Email:                       snapshot.User.Email,

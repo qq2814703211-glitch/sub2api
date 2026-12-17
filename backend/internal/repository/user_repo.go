@@ -148,6 +148,8 @@ func (r *userRepository) create(ctx context.Context, userIn *service.User, guard
 		SetPasswordHash(userIn.PasswordHash).
 		SetRole(userIn.Role).
 		SetBalance(userIn.Balance).
+		SetCreditEnabled(userIn.CreditEnabled).
+		SetCreditLimit(userIn.CreditLimit).
 		SetConcurrency(userIn.Concurrency).
 		SetStatus(userIn.Status).
 		SetSignupSource(userSignupSourceOrDefault(userIn.SignupSource)).
@@ -320,6 +322,12 @@ func (r *userRepository) Update(ctx context.Context, userIn *service.User, field
 	}
 	if fields.RestrictPublicGroups {
 		updateOp = updateOp.SetRestrictPublicGroups(userIn.RestrictPublicGroups)
+	}
+	if fields.CreditEnabled {
+		updateOp = updateOp.SetCreditEnabled(userIn.CreditEnabled)
+	}
+	if fields.CreditLimit {
+		updateOp = updateOp.SetCreditLimit(userIn.CreditLimit)
 	}
 	if fields.BalanceNotifySettings {
 		updateOp = updateOp.
