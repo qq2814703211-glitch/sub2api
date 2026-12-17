@@ -284,6 +284,34 @@ func (_c *UserCreate) SetNillableRestrictPublicGroups(v *bool) *UserCreate {
 	return _c
 }
 
+// SetCreditEnabled sets the "credit_enabled" field.
+func (_c *UserCreate) SetCreditEnabled(v bool) *UserCreate {
+	_c.mutation.SetCreditEnabled(v)
+	return _c
+}
+
+// SetNillableCreditEnabled sets the "credit_enabled" field if the given value is not nil.
+func (_c *UserCreate) SetNillableCreditEnabled(v *bool) *UserCreate {
+	if v != nil {
+		_c.SetCreditEnabled(*v)
+	}
+	return _c
+}
+
+// SetCreditLimit sets the "credit_limit" field.
+func (_c *UserCreate) SetCreditLimit(v float64) *UserCreate {
+	_c.mutation.SetCreditLimit(v)
+	return _c
+}
+
+// SetNillableCreditLimit sets the "credit_limit" field if the given value is not nil.
+func (_c *UserCreate) SetNillableCreditLimit(v *float64) *UserCreate {
+	if v != nil {
+		_c.SetCreditLimit(*v)
+	}
+	return _c
+}
+
 // SetBalanceNotifyEnabled sets the "balance_notify_enabled" field.
 func (_c *UserCreate) SetBalanceNotifyEnabled(v bool) *UserCreate {
 	_c.mutation.SetBalanceNotifyEnabled(v)
@@ -654,6 +682,14 @@ func (_c *UserCreate) defaults() error {
 		v := user.DefaultRestrictPublicGroups
 		_c.mutation.SetRestrictPublicGroups(v)
 	}
+	if _, ok := _c.mutation.CreditEnabled(); !ok {
+		v := user.DefaultCreditEnabled
+		_c.mutation.SetCreditEnabled(v)
+	}
+	if _, ok := _c.mutation.CreditLimit(); !ok {
+		v := user.DefaultCreditLimit
+		_c.mutation.SetCreditLimit(v)
+	}
 	if _, ok := _c.mutation.BalanceNotifyEnabled(); !ok {
 		v := user.DefaultBalanceNotifyEnabled
 		_c.mutation.SetBalanceNotifyEnabled(v)
@@ -750,6 +786,12 @@ func (_c *UserCreate) check() error {
 	}
 	if _, ok := _c.mutation.RestrictPublicGroups(); !ok {
 		return &ValidationError{Name: "restrict_public_groups", err: errors.New(`ent: missing required field "User.restrict_public_groups"`)}
+	}
+	if _, ok := _c.mutation.CreditEnabled(); !ok {
+		return &ValidationError{Name: "credit_enabled", err: errors.New(`ent: missing required field "User.credit_enabled"`)}
+	}
+	if _, ok := _c.mutation.CreditLimit(); !ok {
+		return &ValidationError{Name: "credit_limit", err: errors.New(`ent: missing required field "User.credit_limit"`)}
 	}
 	if _, ok := _c.mutation.BalanceNotifyEnabled(); !ok {
 		return &ValidationError{Name: "balance_notify_enabled", err: errors.New(`ent: missing required field "User.balance_notify_enabled"`)}
@@ -868,6 +910,14 @@ func (_c *UserCreate) createSpec() (*User, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.RestrictPublicGroups(); ok {
 		_spec.SetField(user.FieldRestrictPublicGroups, field.TypeBool, value)
 		_node.RestrictPublicGroups = value
+	}
+	if value, ok := _c.mutation.CreditEnabled(); ok {
+		_spec.SetField(user.FieldCreditEnabled, field.TypeBool, value)
+		_node.CreditEnabled = value
+	}
+	if value, ok := _c.mutation.CreditLimit(); ok {
+		_spec.SetField(user.FieldCreditLimit, field.TypeFloat64, value)
+		_node.CreditLimit = value
 	}
 	if value, ok := _c.mutation.BalanceNotifyEnabled(); ok {
 		_spec.SetField(user.FieldBalanceNotifyEnabled, field.TypeBool, value)
@@ -1421,6 +1471,36 @@ func (u *UserUpsert) UpdateRestrictPublicGroups() *UserUpsert {
 	return u
 }
 
+// SetCreditEnabled sets the "credit_enabled" field.
+func (u *UserUpsert) SetCreditEnabled(v bool) *UserUpsert {
+	u.Set(user.FieldCreditEnabled, v)
+	return u
+}
+
+// UpdateCreditEnabled sets the "credit_enabled" field to the value that was provided on create.
+func (u *UserUpsert) UpdateCreditEnabled() *UserUpsert {
+	u.SetExcluded(user.FieldCreditEnabled)
+	return u
+}
+
+// SetCreditLimit sets the "credit_limit" field.
+func (u *UserUpsert) SetCreditLimit(v float64) *UserUpsert {
+	u.Set(user.FieldCreditLimit, v)
+	return u
+}
+
+// UpdateCreditLimit sets the "credit_limit" field to the value that was provided on create.
+func (u *UserUpsert) UpdateCreditLimit() *UserUpsert {
+	u.SetExcluded(user.FieldCreditLimit)
+	return u
+}
+
+// AddCreditLimit adds v to the "credit_limit" field.
+func (u *UserUpsert) AddCreditLimit(v float64) *UserUpsert {
+	u.Add(user.FieldCreditLimit, v)
+	return u
+}
+
 // SetBalanceNotifyEnabled sets the "balance_notify_enabled" field.
 func (u *UserUpsert) SetBalanceNotifyEnabled(v bool) *UserUpsert {
 	u.Set(user.FieldBalanceNotifyEnabled, v)
@@ -1867,6 +1947,41 @@ func (u *UserUpsertOne) SetRestrictPublicGroups(v bool) *UserUpsertOne {
 func (u *UserUpsertOne) UpdateRestrictPublicGroups() *UserUpsertOne {
 	return u.Update(func(s *UserUpsert) {
 		s.UpdateRestrictPublicGroups()
+	})
+}
+
+// SetCreditEnabled sets the "credit_enabled" field.
+func (u *UserUpsertOne) SetCreditEnabled(v bool) *UserUpsertOne {
+	return u.Update(func(s *UserUpsert) {
+		s.SetCreditEnabled(v)
+	})
+}
+
+// UpdateCreditEnabled sets the "credit_enabled" field to the value that was provided on create.
+func (u *UserUpsertOne) UpdateCreditEnabled() *UserUpsertOne {
+	return u.Update(func(s *UserUpsert) {
+		s.UpdateCreditEnabled()
+	})
+}
+
+// SetCreditLimit sets the "credit_limit" field.
+func (u *UserUpsertOne) SetCreditLimit(v float64) *UserUpsertOne {
+	return u.Update(func(s *UserUpsert) {
+		s.SetCreditLimit(v)
+	})
+}
+
+// AddCreditLimit adds v to the "credit_limit" field.
+func (u *UserUpsertOne) AddCreditLimit(v float64) *UserUpsertOne {
+	return u.Update(func(s *UserUpsert) {
+		s.AddCreditLimit(v)
+	})
+}
+
+// UpdateCreditLimit sets the "credit_limit" field to the value that was provided on create.
+func (u *UserUpsertOne) UpdateCreditLimit() *UserUpsertOne {
+	return u.Update(func(s *UserUpsert) {
+		s.UpdateCreditLimit()
 	})
 }
 
@@ -2498,6 +2613,41 @@ func (u *UserUpsertBulk) SetRestrictPublicGroups(v bool) *UserUpsertBulk {
 func (u *UserUpsertBulk) UpdateRestrictPublicGroups() *UserUpsertBulk {
 	return u.Update(func(s *UserUpsert) {
 		s.UpdateRestrictPublicGroups()
+	})
+}
+
+// SetCreditEnabled sets the "credit_enabled" field.
+func (u *UserUpsertBulk) SetCreditEnabled(v bool) *UserUpsertBulk {
+	return u.Update(func(s *UserUpsert) {
+		s.SetCreditEnabled(v)
+	})
+}
+
+// UpdateCreditEnabled sets the "credit_enabled" field to the value that was provided on create.
+func (u *UserUpsertBulk) UpdateCreditEnabled() *UserUpsertBulk {
+	return u.Update(func(s *UserUpsert) {
+		s.UpdateCreditEnabled()
+	})
+}
+
+// SetCreditLimit sets the "credit_limit" field.
+func (u *UserUpsertBulk) SetCreditLimit(v float64) *UserUpsertBulk {
+	return u.Update(func(s *UserUpsert) {
+		s.SetCreditLimit(v)
+	})
+}
+
+// AddCreditLimit adds v to the "credit_limit" field.
+func (u *UserUpsertBulk) AddCreditLimit(v float64) *UserUpsertBulk {
+	return u.Update(func(s *UserUpsert) {
+		s.AddCreditLimit(v)
+	})
+}
+
+// UpdateCreditLimit sets the "credit_limit" field to the value that was provided on create.
+func (u *UserUpsertBulk) UpdateCreditLimit() *UserUpsertBulk {
+	return u.Update(func(s *UserUpsert) {
+		s.UpdateCreditLimit()
 	})
 }
 

@@ -15,6 +15,8 @@ type User struct {
 	Username      string     `json:"username"`
 	Role          string     `json:"role"`
 	Balance       float64    `json:"balance"`
+	CreditEnabled bool       `json:"credit_enabled"`
+	CreditLimit   float64    `json:"credit_limit"`
 	FrozenBalance float64    `json:"frozen_balance"`
 	Concurrency   int        `json:"concurrency"`
 	Status        string     `json:"status"`

@@ -18,7 +18,7 @@ const validChannelMonitorV3ProbeBinding = `
 	JOIN users u ON u.id = i.user_id
 	JOIN api_keys k ON k.id = p.api_key_id AND k.user_id = i.user_id AND k.group_id = p.group_id
 	JOIN groups g ON g.id = p.group_id
-	WHERE u.status = 'active' AND u.deleted_at IS NULL AND u.role = 'admin'
+	WHERE u.status = 'active' AND u.deleted_at IS NULL AND u.role IN ('admin', 'user')
 	  AND u.signup_source = 'channel_monitor_v3' AND u.password_hash = '!'
 	  AND g.status = 'active' AND g.deleted_at IS NULL
 	  AND k.status = 'active' AND k.deleted_at IS NULL AND (k.quota <= 0 OR k.quota_used < k.quota)
@@ -149,11 +149,15 @@ func ensureChannelMonitorV3ProbeUser(ctx context.Context, tx *sql.Tx) (int64, er
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
 			SELECT 1 FROM users
 			WHERE id = $1 AND deleted_at IS NULL AND status = 'active'
-			  AND role = 'admin' AND password_hash = '!' AND signup_source = 'channel_monitor_v3'
+			  AND role IN ('admin', 'user') AND password_hash = '!' AND signup_source = 'channel_monitor_v3'
 		)`, linkedID.Int64).Scan(&valid); err != nil {
 			return 0, fmt.Errorf("validate channel monitor v3 identity user: %w", err)
 		}
 		if valid {
+			if _, err := tx.ExecContext(ctx, `UPDATE users SET credit_enabled = TRUE, credit_limit = 0, updated_at = NOW()
+				WHERE id = $1 AND (credit_enabled = FALSE OR credit_limit <> 0)`, linkedID.Int64); err != nil {
+				return 0, fmt.Errorf("normalize channel monitor v3 identity credit: %w", err)
+			}
 			return linkedID.Int64, nil
 		}
 	}
@@ -174,8 +178,8 @@ func ensureChannelMonitorV3ProbeUser(ctx context.Context, tx *sql.Tx) (int64, er
 	if err != nil {
 		return 0, err
 	}
-	err = tx.QueryRowContext(ctx, `INSERT INTO users (email, username, password_hash, role, balance_notify_enabled, signup_source, concurrency)
-		VALUES ($1, 'Channel Monitor V3', '!', 'admin', false, 'channel_monitor_v3', 0) RETURNING id`,
+	err = tx.QueryRowContext(ctx, `INSERT INTO users (email, username, password_hash, role, credit_enabled, credit_limit, balance_notify_enabled, signup_source, concurrency)
+		VALUES ($1, 'Channel Monitor V3', '!', 'user', TRUE, 0, false, 'channel_monitor_v3', 0) RETURNING id`,
 		"probe-"+secret+service.ChannelMonitorV3ProbeEmailSuffix,
 	).Scan(&id)
 	if err != nil {

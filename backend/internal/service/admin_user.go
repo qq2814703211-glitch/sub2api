@@ -364,6 +364,8 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 	oldRole := user.Role
 	oldRPMLimit := user.RPMLimit
 	oldAllowedGroups := append([]int64(nil), user.AllowedGroups...)
+	oldCreditEnabled := user.CreditEnabled
+	oldCreditLimit := user.CreditLimit
 
 	// fields 与下面的 input.X 判空条件一一对应：管理员没提交的列不写回，
 	// 避免这份快照回滚并发的扣费、状态变更或批量限额调整。
@@ -421,6 +423,15 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 		fields.RPMLimit = true
 	}
 
+	if input.CreditEnabled != nil {
+		user.CreditEnabled = *input.CreditEnabled
+		fields.CreditEnabled = true
+	}
+	if input.CreditLimit != nil {
+		user.CreditLimit = *input.CreditLimit
+		fields.CreditLimit = true
+	}
+
 	if input.AllowedGroups != nil {
 		user.AllowedGroups = *input.AllowedGroups
 		fields.AllowedGroups = true
@@ -452,7 +463,7 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 	if s.authCacheInvalidator != nil {
 		// RPMLimit 直接参与 billing_cache_service.checkRPM 的三级级联，
 		// allowed_groups 参与 API Key 专属分组授权判断；不失效缓存会让修改在一个 L2 TTL 内失去效果。
-		if user.Concurrency != oldConcurrency || user.Status != oldStatus || user.Role != oldRole || user.RPMLimit != oldRPMLimit || user.RestrictPublicGroups != oldRestrictPublicGroups || !sameInt64Set(user.AllowedGroups, oldAllowedGroups) {
+		if user.Concurrency != oldConcurrency || user.Status != oldStatus || user.Role != oldRole || user.RPMLimit != oldRPMLimit || user.RestrictPublicGroups != oldRestrictPublicGroups || !sameInt64Set(user.AllowedGroups, oldAllowedGroups) || user.CreditEnabled != oldCreditEnabled || user.CreditLimit != oldCreditLimit {
 			s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, user.ID)
 		}
 	}
@@ -725,6 +736,77 @@ func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, 
 		}
 	}
 
+	return user, nil
+}
+
+func (s *adminServiceImpl) SettleUserCredit(ctx context.Context, userID int64) (*User, error) {
+	if s.entClient == nil {
+		return nil, infraerrors.InternalServer("ADMIN_CREDIT_SETTLE_UNAVAILABLE", "database transaction client unavailable")
+	}
+	tx, err := s.entClient.Tx(ctx)
+	if err != nil {
+		return nil, infraerrors.InternalServer("ADMIN_CREDIT_SETTLE_TX_FAILED", "failed to start credit settle transaction").WithCause(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var balance float64
+	rows, err := tx.Client().QueryContext(ctx, `SELECT balance FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`, userID)
+	if err != nil {
+		return nil, err
+	}
+	if !rows.Next() {
+		_ = rows.Close()
+		if rowsErr := rows.Err(); rowsErr != nil {
+			return nil, rowsErr
+		}
+		return nil, ErrUserNotFound
+	}
+	if err := rows.Scan(&balance); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if balance >= 0 {
+		return nil, infraerrors.BadRequest("BALANCE_NOT_NEGATIVE", "user has no negative balance to settle")
+	}
+	old := balance
+	if _, err := tx.Client().ExecContext(ctx, `UPDATE users SET balance = 0, updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL`, userID); err != nil {
+		return nil, err
+	}
+	code, err := GenerateRedeemCode()
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	if _, err := tx.RedeemCode.Create().
+		SetCode(code).
+		SetType(AdjustmentTypeAdminBalance).
+		SetValue(-old).
+		SetStatus(StatusUsed).
+		SetUsedBy(userID).
+		SetUsedAt(now).
+		SetNotes("授信结算").
+		Save(ctx); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	user, err := s.userRepo.GetByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if s.authCacheInvalidator != nil {
+		s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
+	}
+	if s.billingCacheService != nil {
+		if err := s.billingCacheService.InvalidateUserBalance(ctx, userID); err != nil {
+			logger.LegacyPrintf("service.admin", "invalidate user balance cache after credit settle failed: user_id=%d err=%v", userID, err)
+		}
+	}
 	return user, nil
 }
 

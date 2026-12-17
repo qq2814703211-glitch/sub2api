@@ -193,8 +193,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		// Async image task polling only reads data that already belongs to the
 		// authenticated key and must remain available after the completed
 		// generation consumes the key's remaining balance.
-		skipBilling := apiKey.IsChannelMonitorV3Probe() ||
-			c.Request.URL.Path == "/v1/usage" ||
+		skipBilling := c.Request.URL.Path == "/v1/usage" ||
 			billingInfoRequest ||
 			isAsyncImageTaskRead(c.Request.Method, c.Request.URL.Path) ||
 			isStagedFileDelete(c.Request.Method, c.Request.URL.Path)
@@ -222,7 +221,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		isSubscriptionType := (!apiKey.HasMultipleRoutes() || !service.APIKeyRouteSelectionRequest(c.Request.Method, c.Request.URL.Path)) && apiKey.Group != nil && apiKey.Group.IsSubscriptionType()
 
 		// 倍率自省不需要订阅数据；/v1/usage 仍保留原有订阅读取行为。
-		if isSubscriptionType && subscriptionService != nil && !billingInfoRequest && !apiKey.IsChannelMonitorV3Probe() {
+		if isSubscriptionType && subscriptionService != nil && !billingInfoRequest {
 			sub, subErr := subscriptionService.GetActiveSubscription(
 				c.Request.Context(),
 				apiKey.User.ID,
@@ -288,7 +287,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 				}
 			} else {
 				// 非订阅模式 或 订阅模式但 subscriptionService 未注入：回退到余额检查
-				if (!apiKey.HasMultipleRoutes() || !service.APIKeyRouteSelectionRequest(c.Request.Method, c.Request.URL.Path)) && apiKeyBalanceBelowAuthThreshold(apiKey.User.Balance, cfg) {
+				if (!apiKey.HasMultipleRoutes() || !service.APIKeyRouteSelectionRequest(c.Request.Method, c.Request.URL.Path)) && apiKeyBalanceBelowAuthThreshold(apiKey.User, cfg) {
 					AbortWithError(c, 403, "INSUFFICIENT_BALANCE", "Insufficient account balance")
 					return
 				}
@@ -428,11 +427,13 @@ func setGroupContext(c *gin.Context, group *service.Group) {
 	c.Request = c.Request.WithContext(ctx)
 }
 
-// apiKeyBalanceBelowAuthThreshold 保持鉴权层的历史语义：仅在余额耗尽（<=0）时拒绝。
-// MinimumBalanceReserve 只作为 billing-cache 预检的保守下限，不得复用为鉴权硬门槛，
-// 否则已配置该值的存量部署升级后，0 < balance < reserve 的用户会在所有端点被静默 403。
-func apiKeyBalanceBelowAuthThreshold(balance float64, _ *config.Config) bool {
-	return balance <= 0
+// apiKeyBalanceBelowAuthThreshold 鉴权层余额门槛：未启用授信时余额 <=0 拒绝；
+// 授信用户按可用余额（余额 + 授信额度，额度 0 表示不限）判断。
+func apiKeyBalanceBelowAuthThreshold(user *service.User, _ *config.Config) bool {
+	if user == nil {
+		return true
+	}
+	return user.AvailableBalance(user.Balance) <= 0
 }
 
 func abortIfAPIKeyGroupUnavailable(c *gin.Context, apiKey *service.APIKey) bool {

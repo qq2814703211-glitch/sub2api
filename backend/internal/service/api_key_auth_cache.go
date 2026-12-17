@@ -37,6 +37,8 @@ type APIKeyAuthUserSnapshot struct {
 	Role          string  `json:"role"`
 	SignupSource  string  `json:"signup_source,omitempty"`
 	Balance       float64 `json:"balance"`
+	CreditEnabled bool    `json:"credit_enabled"`
+	CreditLimit   float64 `json:"credit_limit"`
 	Concurrency   int     `json:"concurrency"`
 	AllowedGroups []int64 `json:"allowed_groups,omitempty"`
 

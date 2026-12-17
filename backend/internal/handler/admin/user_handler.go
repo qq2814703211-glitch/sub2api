@@ -116,6 +116,8 @@ type UpdateUserRequest struct {
 	Status               string   `json:"status" binding:"omitempty,oneof=active disabled"`
 	AllowedGroups        *[]int64 `json:"allowed_groups"`
 	RestrictPublicGroups *bool    `json:"restrict_public_groups"`
+	CreditEnabled        *bool    `json:"credit_enabled"`
+	CreditLimit          *float64 `json:"credit_limit"`
 	// GroupRates 用户专属分组倍率配置
 	// map[groupID]*rate，nil 表示删除该分组的专属倍率
 	GroupRates map[int64]*float64 `json:"group_rates"`
@@ -387,6 +389,11 @@ func (h *UserHandler) Update(c *gin.Context) {
 		return
 	}
 
+	if req.CreditLimit != nil && (*req.CreditLimit < 0 || math.IsNaN(*req.CreditLimit) || math.IsInf(*req.CreditLimit, 0)) {
+		response.BadRequest(c, "credit_limit must be a finite number >= 0")
+		return
+	}
+
 	// 防锁死保护：管理员不能把自己降级为普通用户(单管理员场景下会失去后台访问权)。
 	// 与既有"不能禁用/删除 admin"保护一致。降级其他管理员仍然允许。
 	if req.Role == service.RoleUser && userID == getAdminIDFromContext(c) {
@@ -422,6 +429,8 @@ func (h *UserHandler) Update(c *gin.Context) {
 		Status:               req.Status,
 		AllowedGroups:        req.AllowedGroups,
 		RestrictPublicGroups: req.RestrictPublicGroups,
+		CreditEnabled:        req.CreditEnabled,
+		CreditLimit:          req.CreditLimit,
 		GroupRates:           req.GroupRates,
 		ActorAdminID:         getAdminIDFromContext(c),
 	})
@@ -481,6 +490,34 @@ func (h *UserHandler) UpdateBalance(c *gin.Context) {
 		return dto.UserFromServiceAdmin(user), nil
 	}, func(data any) any {
 		// 成功确认不隐式授予用户资料或余额读取权限；缓存重放也必须经过此边界。
+		if adminaccess.RestrictedFromContext(c.Request.Context()) != nil {
+			return gin.H{"id": userID}
+		}
+		return data
+	})
+}
+
+// SettleCredit handles settling a negative credit balance back to zero.
+// POST /api/v1/admin/users/:id/credit/settle
+func (h *UserHandler) SettleCredit(c *gin.Context) {
+	userID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		response.BadRequest(c, "Invalid user ID")
+		return
+	}
+
+	idempotencyPayload := struct {
+		UserID int64 `json:"user_id"`
+	}{
+		UserID: userID,
+	}
+	executeAdminIdempotentJSONWithResponse(c, "admin.users.credit.settle", idempotencyPayload, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
+		user, execErr := h.adminService.SettleUserCredit(ctx, userID)
+		if execErr != nil {
+			return nil, execErr
+		}
+		return dto.UserFromServiceAdmin(user), nil
+	}, func(data any) any {
 		if adminaccess.RestrictedFromContext(c.Request.Context()) != nil {
 			return gin.H{"id": userID}
 		}

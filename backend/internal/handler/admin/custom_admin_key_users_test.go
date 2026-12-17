@@ -37,6 +37,9 @@ func (s *scopedUserResponseService) UpdateUserBalance(context.Context, int64, fl
 	s.writes++
 	return s.user(), nil
 }
+func (s *scopedUserResponseService) SettleUserCredit(context.Context, int64) (*service.User, error) {
+	return nil, nil
+}
 
 func TestScopedAdminUserResponsePreservesFullAdminResponses(t *testing.T) {
 	gin.SetMode(gin.TestMode)

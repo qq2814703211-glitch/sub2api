@@ -114,6 +114,10 @@ type UserUpdateFields struct {
 	AllowedGroups bool
 	// RestrictPublicGroups 覆盖 restrict_public_groups 列。
 	RestrictPublicGroups bool
+	// CreditEnabled 覆盖 credit_enabled 列。
+	CreditEnabled bool
+	// CreditLimit 覆盖 credit_limit 列。
+	CreditLimit bool
 }
 
 // BalanceChange 记录一次余额变更前后的值。

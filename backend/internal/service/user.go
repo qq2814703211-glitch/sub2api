@@ -1,6 +1,7 @@
 package service
 
 import (
+	"math"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/accountpassword"
@@ -20,9 +21,14 @@ type User struct {
 	Role           string
 	Balance        float64
 	FrozenBalance  float64
-	Concurrency    int
-	Status         string
-	AllowedGroups  []int64
+	// CreditEnabled 开启授信；false 时行为与未启用完全一致。
+	CreditEnabled bool
+	// CreditLimit 授信额度上限（>=0）：启用且 >0 时余额最低可到 -CreditLimit；
+	// 启用且 ==0 表示不限额度。
+	CreditLimit   float64
+	Concurrency   int
+	Status        string
+	AllowedGroups []int64
 	// RestrictPublicGroups narrows the public groups this user may bind to the
 	// ones listed in AllowedGroups. False keeps the default, where every public
 	// group is bindable.
@@ -77,6 +83,19 @@ func (u *User) IsAdmin() bool {
 
 func (u *User) IsActive() bool {
 	return u.Status == StatusActive
+}
+
+// AvailableBalance returns the balance used by admission/threshold checks.
+// Non-credit users keep the exact raw balance; credit users may spend up to
+// credit_limit beyond zero, and credit_limit == 0 means unlimited.
+func (u *User) AvailableBalance(balance float64) float64 {
+	if u == nil || !u.CreditEnabled {
+		return balance
+	}
+	if u.CreditLimit == 0 {
+		return math.MaxFloat64
+	}
+	return balance + u.CreditLimit
 }
 
 // CanBindGroup checks whether a user can bind to a given group.

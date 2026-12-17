@@ -825,9 +825,6 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	user := input.User
 	account := input.Account
 	subscription := input.Subscription
-	if apiKey.IsChannelMonitorV3Probe() && user != nil && apiKey.UserID == user.ID {
-		return nil
-	}
 	// 配额平台在入口即回退到选中账号平台，保证渠道定价作用域与末尾配额扣减同源。
 	quotaPlatform := input.QuotaPlatform
 	if quotaPlatform == "" {

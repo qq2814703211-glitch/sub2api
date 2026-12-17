@@ -188,6 +188,12 @@ func (s *stubAdminService) CreateUser(ctx context.Context, input *service.Create
 
 func (s *stubAdminService) UpdateUser(ctx context.Context, id int64, input *service.UpdateUserInput) (*service.User, error) {
 	user := service.User{ID: id, Email: "updated@example.com", Status: service.StatusActive}
+	if input.CreditEnabled != nil {
+		user.CreditEnabled = *input.CreditEnabled
+	}
+	if input.CreditLimit != nil {
+		user.CreditLimit = *input.CreditLimit
+	}
 	return &user, nil
 }
 
@@ -198,6 +204,10 @@ func (s *stubAdminService) DeleteUser(ctx context.Context, id int64) error {
 func (s *stubAdminService) UpdateUserBalance(ctx context.Context, userID int64, balance float64, operation string, notes string) (*service.User, error) {
 	user := service.User{ID: userID, Balance: balance, Status: service.StatusActive}
 	return &user, nil
+}
+
+func (s *stubAdminService) SettleUserCredit(ctx context.Context, userID int64) (*service.User, error) {
+	return &service.User{ID: userID, Status: service.StatusActive}, nil
 }
 
 func (s *stubAdminService) BatchUpdateConcurrency(ctx context.Context, userIDs []int64, value int, mode string) (int, error) {
