@@ -66,6 +66,48 @@
         />
         <p class="input-hint">{{ t('admin.users.form.rpmLimitHint') }}</p>
       </div>
+      <div class="space-y-3 rounded-xl border border-gray-200 p-4 dark:border-dark-700" data-test="credit-section">
+        <p class="text-sm font-medium text-gray-900 dark:text-white">{{ t('admin.users.credit.title') }}</p>
+        <div class="flex items-center justify-between gap-4">
+          <label for="edit-user-credit-enabled" class="input-label mb-0">
+            {{ t('admin.users.credit.enable') }}
+          </label>
+          <Toggle
+            id="edit-user-credit-enabled"
+            v-model="form.credit_enabled"
+            :aria-label="t('admin.users.credit.enable')"
+            data-test="credit-enabled-toggle"
+          />
+        </div>
+        <div>
+          <label for="edit-user-credit-limit" class="input-label">{{ t('admin.users.credit.limitLabel') }}</label>
+          <input
+            id="edit-user-credit-limit"
+            v-model.number="form.credit_limit"
+            type="number"
+            min="0"
+            step="any"
+            class="input"
+            :placeholder="t('admin.users.credit.limitPlaceholder')"
+            data-test="credit-limit-input"
+          />
+          <p class="input-hint">{{ t('admin.users.credit.limitHint') }}</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            :disabled="!canSettle || settling"
+            data-test="settle-credit"
+            @click="showSettleConfirm = true"
+          >
+            {{ settling ? t('admin.users.credit.settling') : t('admin.users.credit.settle') }}
+          </button>
+          <span v-if="!canSettle" class="input-hint mb-0" data-test="settle-no-debt">
+            {{ t('admin.users.credit.noDebt') }}
+          </span>
+        </div>
+      </div>
       <UserAttributeForm v-model="form.customAttributes" :user-id="user?.id" />
     </form>
     <template #footer>
@@ -80,6 +122,17 @@
 
   <!-- 角色提升为管理员时后端要求 step-up 2FA，弹出 TOTP 验证后自动重试 -->
   <TotpStepUpDialog :controller="stepUp" />
+
+  <ConfirmDialog
+    :show="showSettleConfirm"
+    :title="t('admin.users.credit.settleConfirmTitle')"
+    :message="t('admin.users.credit.settleConfirmMessage')"
+    :confirm-text="t('admin.users.credit.settleConfirmAction')"
+    :cancel-text="t('common.cancel')"
+    :loading="settling"
+    @confirm="handleSettleCredit"
+    @cancel="showSettleConfirm = false"
+  />
 </template>
 
 <script setup lang="ts">
@@ -90,6 +143,8 @@ import { useClipboard } from '@/composables/useClipboard'
 import { adminAPI } from '@/api/admin'
 import type { AdminUser, UserAttributeValuesMap } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import Toggle from '@/components/common/Toggle.vue'
 import Select from '@/components/common/Select.vue'
 import UserAttributeForm from '@/components/user/UserAttributeForm.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -101,6 +156,12 @@ const emit = defineEmits(['close', 'success'])
 const { t } = useI18n(); const appStore = useAppStore(); const { copyToClipboard } = useClipboard()
 
 const submitting = ref(false); const passwordCopied = ref(false)
+const settling = ref(false); const showSettleConfirm = ref(false)
+// After a successful settlement the prop user object still carries the old
+// negative balance; keep the settled balance locally so the button locks itself.
+const settledBalance = ref<number | null>(null)
+const currentBalance = computed(() => settledBalance.value ?? props.user?.balance ?? 0)
+const canSettle = computed(() => currentBalance.value < 0)
 const roleOptions = computed(() => [
   { value: 'user', label: t('admin.users.roles.user') },
   { value: 'admin', label: t('admin.users.roles.admin') }
@@ -113,13 +174,28 @@ const form = reactive({
   role: 'user' as AdminUser['role'],
   concurrency: 1,
   rpm_limit: 0,
+  credit_enabled: false,
+  credit_limit: 0,
   customAttributes: {} as UserAttributeValuesMap
 })
 
 watch(() => props.user, (u) => {
   if (u) {
-    Object.assign(form, { email: u.email, password: '', username: u.username || '', notes: u.notes || '', role: u.role || 'user', concurrency: u.concurrency, rpm_limit: u.rpm_limit ?? 0, customAttributes: {} })
+    Object.assign(form, {
+      email: u.email,
+      password: '',
+      username: u.username || '',
+      notes: u.notes || '',
+      role: u.role || 'user',
+      concurrency: u.concurrency,
+      rpm_limit: u.rpm_limit ?? 0,
+      credit_enabled: u.credit_enabled === true,
+      credit_limit: typeof u.credit_limit === 'number' && Number.isFinite(u.credit_limit) ? u.credit_limit : 0,
+      customAttributes: {}
+    })
     passwordCopied.value = false
+    settledBalance.value = null
+    showSettleConfirm.value = false
   }
 }, { immediate: true })
 
@@ -146,10 +222,33 @@ const handleUpdateUser = async () => {
     appStore.showError(t('admin.users.concurrencyNonNegative'))
     return
   }
+  const rawCreditLimit = form.credit_limit as unknown
+  if (rawCreditLimit === '' || rawCreditLimit === null || rawCreditLimit === undefined) {
+    appStore.showError(t('admin.users.credit.limitInvalid'))
+    return
+  }
+  const creditLimit = Number(rawCreditLimit)
+  if (!Number.isFinite(creditLimit)) {
+    appStore.showError(t('admin.users.credit.limitInvalid'))
+    return
+  }
+  if (creditLimit < 0) {
+    appStore.showError(t('admin.users.credit.limitNonNegative'))
+    return
+  }
   const userId = props.user.id
   submitting.value = true
   try {
-    const data: any = { email: form.email, username: form.username, notes: form.notes, role: form.role, concurrency: form.concurrency, rpm_limit: form.rpm_limit }
+    const data: any = {
+      email: form.email,
+      username: form.username,
+      notes: form.notes,
+      role: form.role,
+      concurrency: form.concurrency,
+      rpm_limit: form.rpm_limit,
+      credit_enabled: form.credit_enabled,
+      credit_limit: creditLimit
+    }
     if (form.password.trim()) data.password = form.password.trim()
     // 提升为管理员属敏感操作：后端返回 STEP_UP_REQUIRED 时弹 TOTP 验证并重试
     await stepUp.run(() => adminAPI.users.update(userId, data))
@@ -169,5 +268,20 @@ const handleUpdateUser = async () => {
       appStore.showError(e?.message || t('admin.users.failedToUpdate'))
     }
   } finally { submitting.value = false }
+}
+
+const handleSettleCredit = async () => {
+  if (!props.user || !canSettle.value || settling.value) return
+  settling.value = true
+  try {
+    const updated = await adminAPI.users.settleUserCredit(props.user.id)
+    settledBalance.value = typeof updated?.balance === 'number' ? updated.balance : 0
+    showSettleConfirm.value = false
+    appStore.showSuccess(t('admin.users.credit.settleSuccess'))
+    emit('success')
+  } catch (e: any) {
+    showSettleConfirm.value = false
+    appStore.showError(e?.message || t('admin.users.credit.settleFailed'))
+  } finally { settling.value = false }
 }
 </script>

@@ -20,7 +20,7 @@
 
           <div class="min-w-0 flex-1 space-y-5">
             <div class="space-y-3">
-              <div class="flex flex-wrap items-center gap-2">
+              <div class="flex flex-wrap items-center gap-2" data-testid="profile-badge-row">
                 <h2 class="truncate text-2xl font-semibold text-gray-900 dark:text-white">
                   {{ displayName }}
                 </h2>
@@ -36,6 +36,7 @@
                       : t('common.disabled')
                   }}
                 </span>
+                <CreditBadge :enabled="user?.credit_enabled" :limit="user?.credit_limit" />
               </div>
 
               <div class="space-y-1">
@@ -183,6 +184,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
+import CreditBadge from '@/components/common/CreditBadge.vue'
 import ProfileAvatarCard from '@/components/user/profile/ProfileAvatarCard.vue'
 import ProfileEditForm from '@/components/user/profile/ProfileEditForm.vue'
 import ProfileIdentityBindingsSection from '@/components/user/profile/ProfileIdentityBindingsSection.vue'

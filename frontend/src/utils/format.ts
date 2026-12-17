@@ -365,6 +365,17 @@ export function formatTokensK(tokens: number): string {
 }
 
 /**
+ * 格式化授信额度：不固定小数位，去掉多余尾零（后端字段为 NUMERIC(20,8)）
+ * @param value 授信额度
+ * @returns 如 "100"、"50.5"、"0.001"
+ */
+export function formatCreditLimit(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '0'
+  const trimmed = value.toFixed(8).replace(/\.?0+$/, '')
+  return trimmed === '' || trimmed === '-0' ? '0' : trimmed
+}
+
+/**
  * 格式化大数字（K/M/B，保留 1 位小数）
  * @param num 数字
  * @param options allowBillions=false 时最高只显示到 M

@@ -155,6 +155,16 @@ export async function update(id: number, updates: UpdateUserRequest): Promise<Ad
 }
 
 /**
+ * Settle a user's credit: reset a negative balance to 0 and record a recharge entry.
+ * @param id - User ID
+ * @returns Updated user
+ */
+export async function settleUserCredit(id: number): Promise<AdminUser> {
+  const { data } = await apiClient.post<AdminUser>(`/admin/users/${id}/credit/settle`)
+  return data
+}
+
+/**
  * Delete user
  * @param id - User ID
  * @returns Success confirmation
@@ -460,6 +470,7 @@ export const usersAPI = {
   getById,
   create,
   update,
+  settleUserCredit,
   delete: deleteUser,
   updateBalance,
   updateConcurrency,

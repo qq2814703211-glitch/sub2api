@@ -33,6 +33,8 @@ vi.mock('vue-i18n', async (importOriginal) => {
         if (key === 'profile.memberSince') return 'Member Since'
         if (key === 'profile.administrator') return 'Administrator'
         if (key === 'profile.user') return 'User'
+        if (key === 'admin.users.credit.badgeUnlimited') return 'Credit: Unlimited'
+        if (key === 'admin.users.credit.badgeLimited') return `Credit: ${params?.limit}`
         if (key === 'profile.authBindings.providers.email') return 'Email'
         if (key === 'profile.authBindings.providers.linuxdo') return 'LinuxDo'
         if (key === 'profile.authBindings.providers.dingtalk') return 'DingTalk'
@@ -64,6 +66,8 @@ function createUser(overrides: Partial<User> = {}): User {
     balance_notify_enabled: true,
     balance_notify_threshold: null,
     balance_notify_extra_emails: [],
+    credit_enabled: false,
+    credit_limit: 0,
     created_at: '2026-04-20T00:00:00Z',
     updated_at: '2026-04-20T00:00:00Z',
     ...overrides
@@ -207,5 +211,43 @@ describe('ProfileInfoCard', () => {
     expect(wrapper.get('[data-testid="profile-side-column"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="profile-basics-panel"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="profile-auth-bindings-panel"]').exists()).toBe(true)
+  })
+
+  it('renders the credit badge in the same badge row as the status badge', () => {
+    const wrapper = mount(ProfileInfoCard, {
+      props: {
+        user: createUser({ credit_enabled: true, credit_limit: 0 })
+      },
+      global: {
+        stubs: {
+          Icon: true
+        }
+      }
+    })
+
+    const badgeRow = wrapper.get('[data-testid="profile-badge-row"]')
+    const badges = badgeRow.findAll('.badge')
+    const creditBadge = badgeRow.get('[data-test="credit-badge"]')
+    const statusBadge = badges.find((badge) => badge.text() === 'common.active')
+
+    expect(creditBadge.text()).toBe('Credit: Unlimited')
+    expect(statusBadge).toBeTruthy()
+    expect(creditBadge.element.parentElement).toBe(statusBadge!.element.parentElement)
+    expect(badgeRow.text()).toContain('User')
+  })
+
+  it('hides the credit badge when credit is not enabled', () => {
+    const wrapper = mount(ProfileInfoCard, {
+      props: {
+        user: createUser({ credit_enabled: false, credit_limit: 100 })
+      },
+      global: {
+        stubs: {
+          Icon: true
+        }
+      }
+    })
+
+    expect(wrapper.find('[data-test="credit-badge"]').exists()).toBe(false)
   })
 })
