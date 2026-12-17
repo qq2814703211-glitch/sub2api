@@ -138,7 +138,7 @@ func reserveInflightBalanceCtx(
 	if apiKey != nil && !service.APIKeyRouteSelected(ctx, apiKey) {
 		return withKeyRouteEstimate(ctx, req), inflightNoop, nil
 	}
-	if billing == nil || estimator == nil || apiKey == nil || apiKey.User == nil || apiKey.IsChannelMonitorV3Probe() || !billing.InflightReservationEnabled() {
+	if billing == nil || estimator == nil || apiKey == nil || apiKey.User == nil || !billing.InflightReservationEnabled() {
 		return ctx, inflightNoop, nil
 	}
 	if apiKey.Group != nil && apiKey.Group.IsSubscriptionType() && subscription != nil {

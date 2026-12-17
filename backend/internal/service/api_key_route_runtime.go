@@ -277,7 +277,7 @@ func (r keyRouteResolver) candidates(ctx context.Context, key *APIKey, model, pl
 	return out, nil
 }
 func resolveAPIKeyRouteSubscription(ctx context.Context, repo UserSubscriptionRepository, key *APIKey, current *UserSubscription) (*UserSubscription, error) {
-	if key == nil || key.Group == nil || !key.Group.IsSubscriptionType() || key.IsChannelMonitorV3Probe() {
+	if key == nil || key.Group == nil || !key.Group.IsSubscriptionType() {
 		return nil, nil
 	}
 	if repo == nil || key.GroupID == nil {

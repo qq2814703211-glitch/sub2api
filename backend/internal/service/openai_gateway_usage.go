@@ -273,9 +273,6 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	user := input.User
 	account := input.Account
 	subscription := input.Subscription
-	if apiKey.IsChannelMonitorV3Probe() && user != nil && apiKey.UserID == user.ID {
-		return nil
-	}
 	if err := validateAPIKeyRouteSubscriptionIdentity(apiKey, user, subscription); err != nil {
 		return err
 	}

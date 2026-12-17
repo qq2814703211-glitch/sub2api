@@ -742,9 +742,6 @@ func (s *BillingCacheService) IncrementUserPlatformQuotaUsage(userID int64, plat
 // 订阅模式：检查缓存用量未超过限额（Group限额从参数传入）
 // platform 为请求的目标平台（如 "anthropic"），传空串 "" 时跳过 user × platform quota 检查。
 func (s *BillingCacheService) CheckBillingEligibility(ctx context.Context, user *User, apiKey *APIKey, group *Group, subscription *UserSubscription, platform string) error {
-	if user != nil && apiKey.IsChannelMonitorV3Probe() && apiKey.UserID == user.ID && group != nil && group.ID == *apiKey.GroupID {
-		return nil
-	}
 	// Multi-route billing is admitted only once a concrete candidate is selected.
 	if apiKey != nil && !APIKeyRouteSelected(ctx, apiKey) {
 		return nil
@@ -805,7 +802,7 @@ func (s *BillingCacheService) CheckBillingEligibility(ctx context.Context, user 
 // 返回的句柄可能为 nil（未登记任何预留）；调用方须在 handler 结束时调用 HandlerDone，预留在计费任务落库后释放。
 // 须在 CheckBillingEligibility 通过后调用；简易模式不校验。
 func (s *BillingCacheService) ReserveFixedCharge(ctx context.Context, user *User, apiKey *APIKey, group *Group, subscription *UserSubscription, amount float64) (*InflightReservation, error) {
-	if user == nil || amount <= 0 || math.IsNaN(amount) || math.IsInf(amount, 0) || apiKey.IsChannelMonitorV3Probe() {
+	if user == nil || amount <= 0 || math.IsNaN(amount) || math.IsInf(amount, 0) {
 		return nil, nil
 	}
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
