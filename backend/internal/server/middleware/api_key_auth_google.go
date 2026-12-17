@@ -214,7 +214,7 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 
 			c.Set(string(ContextKeySubscription), subscription)
 		} else {
-			if (!apiKey.HasMultipleRoutes() || !service.APIKeyRouteSelectionRequest(c.Request.Method, c.Request.URL.Path)) && apiKeyBalanceBelowAuthThreshold(apiKey.User.Balance, cfg) {
+			if (!apiKey.HasMultipleRoutes() || !service.APIKeyRouteSelectionRequest(c.Request.Method, c.Request.URL.Path)) && apiKeyBalanceBelowAuthThreshold(apiKey.User, cfg) {
 				abortWithGoogleError(c, 403, "Insufficient account balance")
 				return
 			}

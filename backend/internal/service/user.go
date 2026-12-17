@@ -1,6 +1,7 @@
 package service
 
 import (
+	"math"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/accountpassword"
@@ -82,6 +83,19 @@ func (u *User) IsAdmin() bool {
 
 func (u *User) IsActive() bool {
 	return u.Status == StatusActive
+}
+
+// AvailableBalance returns the balance used by admission/threshold checks.
+// Non-credit users keep the exact raw balance; credit users may spend up to
+// credit_limit beyond zero, and credit_limit == 0 means unlimited.
+func (u *User) AvailableBalance(balance float64) float64 {
+	if u == nil || !u.CreditEnabled {
+		return balance
+	}
+	if u.CreditLimit == 0 {
+		return math.MaxFloat64
+	}
+	return balance + u.CreditLimit
 }
 
 // CanBindGroup checks whether a user can bind to a given group.
