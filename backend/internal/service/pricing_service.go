@@ -1391,6 +1391,18 @@ func (s *PricingService) withheldRowLocked(name string) bool {
 	return false
 }
 
+// IsModelWithheld reports whether the published revision behind the installed
+// catalog proved this SKU carries no usable managed CNY tariff. Billing consults
+// it before the hardcoded fallback layer: that layer is not part of the layered
+// catalog, so dropWithheldCatalogRows cannot filter it, and a fallback entry
+// added upstream would otherwise hand the withheld SKU a foreign-currency price
+// the revision explicitly refused. Caller does not hold s.mu.
+func (s *PricingService) IsModelWithheld(modelName string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.withheldModelLocked(modelName)
+}
+
 // hasOwnCatalogRowLocked reports whether a complete, namespaced model key has
 // its own row in the layered catalog. Such a row is the key's own identity (an
 // operator card for a resale route, or the route's own catalog row), so it must
@@ -1871,13 +1883,13 @@ func normalizeModelNameForPricing(model string) string {
 	return normalizeAntigravityClaudeTierAlias(normalizeGeminiThinkingTierAlias(model))
 }
 
-// normalizeAntigravityClaudeTierAlias maps Antigravity's Claude 5.5 thinking-tier
+// normalizeAntigravityClaudeTierAlias maps Antigravity's Claude thinking-tier
 // model IDs (claude-opus-5-5-high, claude-sonnet-5-5-low, ...) to the public base
 // model. Like the Gemini tiers, the suffix selects reasoning depth rather than a
 // separate token rate; without this the IDs fall into substring family matching
 // and are billed as claude-opus-5 / claude-sonnet-4-5.
 func normalizeAntigravityClaudeTierAlias(model string) string {
-	for _, baseModel := range []string{"claude-opus-5-5", "claude-sonnet-5-5"} {
+	for _, baseModel := range []string{"claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-sonnet-5-6"} {
 		for _, tier := range []string{"-high", "-low", "-medium"} {
 			if model == baseModel+tier {
 				return baseModel
@@ -1965,6 +1977,17 @@ func (s *PricingService) matchByModelFamily(model string) *LiteLLMModelPricing {
 			return pricing
 		}
 		return claude52FallbackPricing
+	}
+	// 5.6 has the same published rates as 5.5. Never inherit custom 5.5
+	// prices or let a stale catalog match the more expensive Opus 5 family.
+	if id := claude.Claude56ModelID(model); id != "" {
+		if pricing, ok := s.pricingData[id]; ok {
+			return pricing
+		}
+		if id == "claude-opus-5-6" {
+			return claudeOpus55FallbackPricing
+		}
+		return claudeSonnet55FallbackPricing
 	}
 	if claude.IsOpus55(model) {
 		if pricing, ok := s.lookupCatalogLocked("claude-opus-5-5"); ok {
@@ -2084,7 +2107,7 @@ func (s *PricingService) matchByModelFamily(model string) *LiteLLMModelPricing {
 	for _, pattern := range lookups {
 		for key, pricing := range s.pricingData {
 			keyLower := strings.ToLower(key)
-			if matched.name == "opus-5" && claude.IsOpus55(keyLower) {
+			if matched.name == "opus-5" && (claude.IsOpus55(keyLower) || claude.Claude56ModelID(keyLower) == "claude-opus-5-6") {
 				continue
 			}
 			if strings.Contains(keyLower, pattern) {
