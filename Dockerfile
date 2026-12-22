@@ -142,8 +142,12 @@ WORKDIR /app
 COPY --from=backend-builder --chown=sub2api:sub2api /app/sub2api /app/sub2api
 COPY --from=backend-builder --chown=sub2api:sub2api /app/backend/resources /app/resources
 
-# Create data directory
-RUN mkdir -p /app/data && chown sub2api:sub2api /app/data
+# Create the data directory and hand the whole /app tree to the runtime user.
+# The app runs as uid 1000 and creates its in-app update scratch directory via
+# os.MkdirTemp(exeDir, ".sub2api-update-*") where exeDir is /app, so a root-owned
+# /app makes every in-app update fail with "permission denied". chown -R matches
+# the口径 already used by deploy/Dockerfile and Dockerfile.goreleaser.
+RUN mkdir -p /app/data && chown -R sub2api:sub2api /app
 
 # Copy entrypoint script (fixes volume permissions then drops to sub2api)
 COPY deploy/docker-entrypoint.sh /app/docker-entrypoint.sh

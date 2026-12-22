@@ -1795,12 +1795,23 @@ func isGrokMediaFamilyModel(native string) bool {
 // 让任意含 "haiku"/"opus"/"claude" 的名字（哪怕是不存在的型号）落到 getFallbackPricing
 // 的系列兜底价上，因此凡是模型名来自外部、且"能查到价"会直接影响计费金额的场景
 // （如按上游响应自报模型计费），都必须用本函数而不是 GetModelPricing 做准入判断。
+//
+// 拒售墓碑必须在这里生效：fallbackPrices 层不在分层目录里，
+// dropWithheldCatalogRows 过滤不到，`GetIdentifiedModelPricing` 已经由
+// withheldModelLocked 返回 nil，但本函数在查表未命中后还会退回 fallbackPrices，
+// 于是被拒售的 SKU 仍被判"可识别"，上游自报模型计费和 composite 取价会继续按拒售价结算。
 func (s *BillingService) HasIdentifiedTokenPricing(model string) bool {
 	if s == nil {
 		return false
 	}
 	model = strings.TrimSpace(model)
 	if model == "" {
+		return false
+	}
+	// 墓碑按 SKU 身份判定（精确写法、折叠写法与 `models/` 前缀都算），
+	// 同名的 resale 路由自带目录行时不受影响。门禁放在两条查价路径之前，
+	// 使 fallbackPrices 兜底也无法绕过拒售决定。
+	if s.pricingService != nil && s.pricingService.IsModelWithheld(model) {
 		return false
 	}
 	if s.pricingService != nil {
@@ -1816,12 +1827,18 @@ func (s *BillingService) HasIdentifiedTokenPricing(model string) bool {
 // HasIdentifiedPositiveTokenPricing 判断模型是否在价格表中能被确定性识别且具备正 token 单价。
 // 用于区分「真实标准模型名（如 claude-sonnet-4-5）」与「未识别公开别名（如 haiku-pro）或
 // LiteLLM 中的 $0 实验占位条目（如 gemini-flash-experimental）」。
+//
+// 拒售墓碑门禁与 HasIdentifiedTokenPricing 同源：被拒售的 SKU 不得因为
+// fallbackPrices 里还有一条同名正价就被判为「可识别且具备正单价」。
 func (s *BillingService) HasIdentifiedPositiveTokenPricing(model string) bool {
 	if s == nil {
 		return false
 	}
 	model = strings.ToLower(strings.TrimSpace(model))
 	if model == "" {
+		return false
+	}
+	if s.pricingService != nil && s.pricingService.IsModelWithheld(model) {
 		return false
 	}
 	if s.pricingService != nil {
