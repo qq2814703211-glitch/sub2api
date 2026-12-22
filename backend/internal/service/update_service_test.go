@@ -360,3 +360,118 @@ func TestUpdateServicePerformUpdateAndImmediateRollbackUsesCanonicalExePath(t *t
 	_, err = os.Stat(exePath + ".backup")
 	require.True(t, os.IsNotExist(err))
 }
+
+// --- GloryCode: version comparison must include the self-built revision ---
+
+func TestParseVersionExtractsBaseAndVendor(t *testing.T) {
+	cases := []struct {
+		in         string
+		wantBase   [3]int
+		wantVendor int
+	}{
+		{"0.2.32", [3]int{0, 2, 32}, 0},
+		{"v0.2.32", [3]int{0, 2, 32}, 0},
+		{"0.2.32-GloryCode-0.3.18", [3]int{0, 2, 32}, 18},
+		{"v0.2.32-GloryCode-0.3.18", [3]int{0, 2, 32}, 18},
+		{"0.2.31-GloryCode-0.3.17", [3]int{0, 2, 31}, 17},
+		{"0.2.32-GloryCode-0.3.19", [3]int{0, 2, 32}, 19},
+		{"0.2.32-GloryCode", [3]int{0, 2, 32}, 0},
+		{"0.2.32-beta", [3]int{0, 2, 32}, 0},
+		{"0.2.32-rc-9", [3]int{0, 2, 32}, 9},
+		{"", [3]int{0, 0, 0}, 0},
+	}
+	for _, c := range cases {
+		base, vendor := parseVersion(c.in)
+		require.Equal(t, c.wantBase, base, "base of %q", c.in)
+		require.Equal(t, c.wantVendor, vendor, "vendor of %q", c.in)
+	}
+}
+
+func TestCompareVersionsIncludesVendorRevision(t *testing.T) {
+	cases := []struct {
+		current, latest string
+		want            int
+	}{
+		// Higher base wins regardless of suffix.
+		{"0.2.31-GloryCode-0.3.17", "0.2.32-GloryCode-0.3.18", -1},
+		{"0.2.33", "0.2.32-GloryCode-0.3.18", 1},
+		// Core scenario this change fixes: same base, newer self-built revision.
+		{"0.2.32-GloryCode-0.3.18", "0.2.32-GloryCode-0.3.19", -1},
+		{"0.2.32-GloryCode-0.3.19", "0.2.32-GloryCode-0.3.18", 1},
+		// Identical versions are equal.
+		{"0.2.32-GloryCode-0.3.18", "0.2.32-GloryCode-0.3.18", 0},
+		// Plain upstream release sorts before our self-built build of the same base.
+		{"0.2.32", "0.2.32-GloryCode-0.3.18", -1},
+		{"0.2.32-GloryCode-0.3.18", "0.2.32", 1},
+		// "v" prefix is irrelevant.
+		{"v0.2.32-GloryCode-0.3.18", "0.2.32-GloryCode-0.3.19", -1},
+		// Suffix without a numeric segment is treated as vendor 0.
+		{"0.2.32", "0.2.32-beta", 0},
+	}
+	for _, c := range cases {
+		require.Equal(t, c.want, compareVersions(c.current, c.latest),
+			"compareVersions(%q, %q)", c.current, c.latest)
+	}
+}
+
+func TestUpdateServiceHasUpdateSameBaseNewerVendor(t *testing.T) {
+	svc := NewUpdateService(
+		&updateServiceCacheStub{},
+		&updateServiceGitHubClientStub{
+			release: &GitHubRelease{TagName: "v0.2.32-GloryCode-0.3.19", Name: "v0.2.32-GloryCode-0.3.19"},
+		},
+		"0.2.32-GloryCode-0.3.18",
+		"release",
+	)
+
+	info, err := svc.CheckUpdate(context.Background(), true)
+
+	require.NoError(t, err)
+	require.True(t, info.HasUpdate, "same base with a newer self-built revision must report an update")
+	require.Equal(t, "0.2.32-GloryCode-0.3.19", info.LatestVersion)
+}
+
+func TestUpdateServiceRollbackIncludesSameBaseOlderVendorAndExcludesCurrent(t *testing.T) {
+	releases := []*GitHubRelease{
+		{TagName: "v0.2.33-GloryCode-0.3.20"},                   // newer base: excluded
+		{TagName: "v0.2.32-GloryCode-0.3.18"},                   // current: excluded
+		{TagName: "v0.2.32-GloryCode-0.3.17"},                   // same base, older vendor: INCLUDED (new behaviour)
+		{TagName: "v0.2.32"},                                    // same base, upstream plain (vendor 0): included
+		{TagName: "v0.2.32-GloryCode-0.3.19", Prerelease: true}, // prerelease: excluded
+		{TagName: "v0.2.31-GloryCode-0.3.17"},                   // older base: included
+	}
+	svc := newRollbackTestService("0.2.32-GloryCode-0.3.18", releases)
+
+	versions, err := svc.ListRollbackVersions(context.Background())
+
+	require.NoError(t, err)
+	require.Len(t, versions, 3)
+	// Newest-first by the same comparison: 0.2.32-GloryCode-0.3.17 > 0.2.32 > 0.2.31-GloryCode-0.3.17
+	require.Equal(t, "0.2.32-GloryCode-0.3.17", versions[0].Version)
+	require.Equal(t, "0.2.32", versions[1].Version)
+	require.Equal(t, "0.2.31-GloryCode-0.3.17", versions[2].Version)
+
+	for _, v := range versions {
+		require.NotEqual(t, "0.2.32-GloryCode-0.3.18", v.Version, "current version must be excluded")
+	}
+}
+
+func TestUpdateServiceRollbackToSameBaseOlderVendorIsAccepted(t *testing.T) {
+	// No platform asset in the release: the target passes the allowlist check
+	// and fails later at asset lookup, proving the version itself was accepted.
+	releases := []*GitHubRelease{
+		{TagName: "v0.2.32-GloryCode-0.3.18"},
+		{TagName: "v0.2.32-GloryCode-0.3.17"},
+	}
+	svc := newRollbackTestService("0.2.32-GloryCode-0.3.18", releases)
+
+	err := svc.RollbackToVersion(context.Background(), "v0.2.32-GloryCode-0.3.17")
+
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrRollbackVersionNotAllowed)
+	require.Contains(t, err.Error(), "no compatible release found")
+}
+
+func TestUpdateServiceUpdateServiceRepoConstantPointsAtFork(t *testing.T) {
+	require.Equal(t, "qq2814703211-glitch/sub2api", githubRepo)
+}

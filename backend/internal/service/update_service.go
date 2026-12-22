@@ -32,7 +32,8 @@ var (
 const (
 	updateCacheKey = "update_check_cache"
 	updateCacheTTL = 1200 // 20 minutes
-	githubRepo     = "Wei-Shaw/sub2api"
+	// GloryCode: in-app update / rollback resolves releases from our own repo.
+	githubRepo = "qq2814703211-glitch/sub2api"
 
 	// Security: allowed download domains for updates
 	allowedDownloadHost = "github.com"
@@ -735,10 +736,19 @@ func (s *UpdateService) saveToCache(ctx context.Context, info *UpdateInfo) {
 	_ = s.cache.SetUpdateInfo(ctx, string(data), time.Duration(updateCacheTTL)*time.Second)
 }
 
-// compareVersions compares two semantic versions
+// compareVersions compares two versions.
+//
+// Ordering (GloryCode self-built versions):
+//   - the base three segments (upstream semver, e.g. 0.2.32) decide first;
+//   - when the base segments are equal, the self-built revision parsed from the
+//     version's suffix (e.g. "-GloryCode-0.3.18" -> 18) decides next.
+//
+// Same-base ordering: the plain upstream release (vendor == 0) sorts BEFORE our
+// self-built release of the same base, i.e. 0.2.32 < 0.2.32-GloryCode-0.3.18.
+// A higher base always wins regardless of the suffix.
 func compareVersions(current, latest string) int {
-	currentParts := parseVersion(current)
-	latestParts := parseVersion(latest)
+	currentParts, currentVendor := parseVersion(current)
+	latestParts, latestVendor := parseVersion(latest)
 
 	for i := 0; i < 3; i++ {
 		if currentParts[i] < latestParts[i] {
@@ -748,20 +758,66 @@ func compareVersions(current, latest string) int {
 			return 1
 		}
 	}
+	if currentVendor < latestVendor {
+		return -1
+	}
+	if currentVendor > latestVendor {
+		return 1
+	}
 	return 0
 }
 
-func parseVersion(v string) [3]int {
+// parseVersion splits a version string into its base three numeric segments and
+// the self-built revision ("vendor") carried by the suffix.
+//
+// After stripping a leading "v", everything before the first '-' is the upstream
+// base (three segments). From the part after that first '-', the LAST pure-numeric
+// segment is the vendor revision: "GloryCode-0.3.18" -> 18. A missing or
+// non-numeric suffix yields vendor 0, which is also the value for plain upstream
+// releases like "0.2.32".
+func parseVersion(v string) ([3]int, int) {
 	v = strings.TrimPrefix(v, "v")
+
+	base := v
+	suffix := ""
 	if idx := strings.IndexByte(v, '-'); idx != -1 {
-		v = v[:idx]
+		base = v[:idx]
+		suffix = v[idx+1:]
 	}
-	parts := strings.Split(v, ".")
+
+	parts := strings.Split(base, ".")
 	result := [3]int{0, 0, 0}
 	for i := 0; i < len(parts) && i < 3; i++ {
 		if parsed, err := strconv.Atoi(parts[i]); err == nil {
 			result[i] = parsed
 		}
 	}
-	return result
+
+	vendor := 0
+	if suffix != "" {
+		fields := strings.FieldsFunc(suffix, func(r rune) bool { return r == '-' || r == '.' })
+		for i := len(fields) - 1; i >= 0; i-- {
+			if isAllDigits(fields[i]) {
+				if parsed, err := strconv.Atoi(fields[i]); err == nil {
+					vendor = parsed
+				}
+				break
+			}
+		}
+	}
+	return result, vendor
+}
+
+// isAllDigits reports whether s is a non-empty run of ASCII digits (strconv.Atoi
+// also accepts signs and surrounding space, which must not count here).
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
