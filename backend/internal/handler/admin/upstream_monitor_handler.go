@@ -199,6 +199,7 @@ func (h *UpstreamMonitorHandler) ListChannels(c *gin.Context) {
 	query := service.UpMonChannelQuery{
 		Timezone: timezoneName, From: fromDay, To: toDay, Day: day,
 		Search: c.Query("search"), Status: c.Query("status"), Sort: c.Query("sort"),
+		FailureKind: c.Query("failure_kind"),
 	}
 	if c.Query("page") != "" || c.Query("page_size") != "" {
 		query.Page, query.PageSize = upMonPageQuery(c)

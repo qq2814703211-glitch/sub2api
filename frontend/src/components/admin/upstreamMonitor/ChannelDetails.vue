@@ -290,13 +290,13 @@ async function query() {
   try {
     const selected = await monitor.bindings(id, day.value)
     if (request !== bindingRequest) return
-    stats.value = selected
+    // Older servers serialize a nil slice as null for channels without bindings.
+    stats.value = { ...selected, rows: selected.rows ?? [] }
     day.value = selected.selected_day
   } catch (e) {
     if (request !== bindingRequest) return
     queryError.value = problem(e)
     queryErrorAt.value = new Date().toISOString()
-    if (stats.value) day.value = stats.value.selected_day
   } finally {
     if (request === bindingRequest) waiting.value = false
   }
@@ -381,6 +381,11 @@ watch(() => props.version, () => {
   loadedGroups.value = false
   if (activeSection.value === 'groups') void loadGroups()
   if (activeSection.value === 'bindings') void query()
-  else stats.value = undefined
+  else {
+    bindingRequest++
+    stats.value = undefined
+    waiting.value = false
+    queryError.value = ''
+  }
 })
 </script>

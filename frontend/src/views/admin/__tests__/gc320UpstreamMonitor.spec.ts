@@ -220,7 +220,8 @@ it('O02 搜索只过滤渠道列表', async () => {
 })
 it('O03 选择空观测日也查所有上游消费，不重查今日渠道', async () => {
   const w = await render()
-  await w.get(`[data-day="${day}"]`).trigger('click')
+  expect(w.get('details').attributes()).toHaveProperty('open')
+  await w.get('[data-spend] select').setValue(day)
   await flushPromises()
   expect(w.get('[data-spend]').text()).toContain('7.25')
   expect(w.get('[data-spend]').text()).toContain('West')

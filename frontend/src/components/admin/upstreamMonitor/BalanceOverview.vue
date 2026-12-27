@@ -30,40 +30,28 @@
       <span>{{ label('overviewError', { issue: error, time: time(failedAt) }) }}</span>
       <button type="button" class="btn btn-secondary btn-sm" @click="load">{{ label('retry') }}</button>
     </p>
-    <details v-if="info" class="border-t border-gray-200 dark:border-dark-700" @toggle="revealDay">
+    <details open class="border-t border-gray-200 dark:border-dark-700">
       <summary class="min-h-11 cursor-pointer px-4 py-3 text-sm font-medium text-gray-800 focus-visible:outline-primary-600 dark:text-gray-200 sm:px-5">
         {{ label('spendHistory') }}
       </summary>
-      <div class="min-w-0 px-4 pb-4 sm:px-5">
+      <div v-if="info" class="min-w-0 px-4 pb-4 sm:px-5">
         <header class="monitor-dates relative flex flex-wrap items-center justify-between gap-3">
-          <span class="text-sm text-gray-600 dark:text-gray-300">{{ info.timezone }}</span>
+          <span class="text-sm text-gray-600 dark:text-gray-300">{{ label('timezone') }} {{ info.timezone }}</span>
           <DateRangePicker :start-date="from" :end-date="to" @change="range" />
         </header>
-        <div ref="plot" class="my-4 flex gap-1 overflow-x-auto py-1">
-          <button
-            v-for="[date, points] of days"
-            :key="date"
-            :data-day="date"
-            :aria-label="date + ' ' + points.map((p) => money(p.amount)).join(', ')"
-            :aria-pressed="date === info.selected_day"
-            class="flex min-w-max grow shrink-0 flex-col items-center gap-2 rounded-md border p-2 text-xs tabular-nums focus-visible:outline-offset-[-3px]"
-            :class="
-              date === info.selected_day
-                ? 'border-primary-500 bg-primary-500/10 font-semibold'
-                : 'border-transparent hover:bg-gray-500/10'
-            "
-            @click="select(date)"
-          >
-            <span>{{ date.slice(5) }}</span>
-            <span v-for="p in points" :key="p.currency" class="whitespace-nowrap">
-              {{ money(p.amount) }}
-            </span>
-          </button>
-        </div>
-        <section data-spend>
-          <h3 class="mb-3 text-sm font-semibold">
-            {{ label('spendOn', { date: info.selected_day }) }}
-          </h3>
+        <SpendHistoryChart :days="days" :series="info.series" :selected-day="info.selected_day" @select="select" />
+        <section data-spend class="mt-4 border-t border-gray-200 pt-3 dark:border-dark-700" :aria-busy="loading">
+          <div class="mb-3 flex min-h-11 flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-semibold" aria-live="polite">
+              {{ label('spendOn', { date: info.selected_day }) }}
+            </h3>
+            <label v-if="days.length" class="flex flex-wrap items-center gap-x-2 text-sm text-gray-700 dark:text-gray-300">
+              {{ label('spendDay') }}
+              <select class="input min-h-11 w-auto tabular-nums" :value="day" @change="select(($event.target as HTMLSelectElement).value)">
+                <option v-for="date in days" :key="date" :value="date">{{ date }}</option>
+              </select>
+            </label>
+          </div>
           <p v-if="!info.selected_spend.length" class="text-sm text-gray-600 dark:text-gray-300">{{ label('noData') }}</p>
           <dl v-else class="grid gap-x-6 gap-y-3 text-sm sm:grid-cols-2">
             <div
@@ -77,14 +65,18 @@
           </dl>
         </section>
       </div>
+      <p v-else-if="loading" class="px-4 pb-4 text-sm text-gray-600 dark:text-gray-300 sm:px-5" role="status">
+        {{ t('common.loading') }}
+      </p>
     </details>
   </section>
 </template>
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { currentBalance, useMonitorText } from './presentation'
 import { monitor, dayAt, type Overview } from '@/api/admin/upstreamMonitor'
 import DateRangePicker from '@/components/common/DateRangePicker.vue'
+import SpendHistoryChart from './SpendHistoryChart.vue'
 const props = defineProps<{ version: number }>()
 const { label, t, amount, money, problem, time, interval } = useMonitorText()
 const emit = defineEmits<{ interval: [seconds: number] }>()
@@ -96,26 +88,7 @@ const info = ref<Overview>(),
   failedAt = ref(''),
   loading = ref(false)
 const balance = computed(() => currentBalance(info.value?.current_balances ?? []))
-type Point = Overview['series'][number]
-const days = computed(() => {
-  const map = new Map<string, Point[]>()
-  for (const p of info.value?.series ?? []) {
-    const row = map.get(p.day) ?? []
-    row.push(p)
-    map.set(p.day, row)
-  }
-  return map
-})
-const plot = ref<HTMLElement>()
-function revealDay() {
-  const box = plot.value,
-    active = box?.querySelector<HTMLElement>('[aria-pressed="true"]')
-  if (!box || !active) return
-  const bounds = box.getBoundingClientRect(),
-    point = active.getBoundingClientRect()
-  if (point.left < bounds.left || point.right > bounds.right)
-    box.scrollLeft += point.left - bounds.left - (bounds.width - point.width) / 2
-}
+const days = computed(() => [...new Set(info.value?.series.map(({ day }) => day))].sort())
 let seq = 0
 onBeforeUnmount(() => { seq++ })
 async function load() {
@@ -127,8 +100,6 @@ async function load() {
     if (n === seq) {
       info.value = next
       if (next.default_refresh_interval_seconds) emit('interval', next.default_refresh_interval_seconds)
-      await nextTick()
-      revealDay()
     }
   } catch (e) {
     if (n === seq) {
@@ -140,6 +111,7 @@ async function load() {
   }
 }
 function select(d: string) {
+  if (!d || (d === day.value && (loading.value || d === info.value?.selected_day))) return
   day.value = d
   void load()
 }
@@ -151,7 +123,8 @@ function range(r: { startDate: string; endDate: string }) {
   }
   from.value = r.startDate
   to.value = r.endDate
-  select(day.value < from.value || day.value > to.value ? to.value : day.value)
+  if (day.value < from.value || day.value > to.value) day.value = to.value
+  void load()
 }
 watch(() => props.version, load, { immediate: true })
 </script>

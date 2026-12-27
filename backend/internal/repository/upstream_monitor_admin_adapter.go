@@ -266,6 +266,7 @@ func (a *UpMonAdminRepositoryAdapter) ChannelBindingStats(ctx context.Context, c
 		ChannelID:          stats.ChannelID,
 		ActiveAccountCount: stats.ActiveAccountCount,
 		AccountsByGroup:    stats.AccountsByGroup,
+		Rows:               make([]service.UpMonAdminBindingRow, 0, len(stats.Rows)),
 		Currency:           stats.Currency,
 		Timezone:           stats.Timezone,
 		BusinessTimezone:   businessTZ,
@@ -273,27 +274,11 @@ func (a *UpMonAdminRepositoryAdapter) ChannelBindingStats(ctx context.Context, c
 		CoverageStart:      stats.CoverageStart,
 		CoverageEnd:        stats.CoverageEnd,
 	}
-	var (
-		windowCosts map[int64]UpmonBindingWindowCost
-		closedCosts map[int64]*decimal.Decimal
-	)
-	if a.Account != nil {
+	var windowCosts map[int64]UpmonBindingWindowCost
+	if a.Account != nil && len(stats.Rows) > 0 {
 		if costs, costErr := a.Account.BindingWindowCosts(ctx, channelID, todayStart, todayEnd, dayStart, dayEnd, today); costErr == nil {
 			windowCosts = costs
 		}
-	}
-	if a.Account != nil {
-		if closed, closedErr := a.Account.ClosedBindingCosts(ctx, channelID); closedErr == nil {
-			closedCosts = closed
-		}
-	}
-	// Remote-key-scope daily rows of the channel written under its own
-	// timezone: today, the selected day and the covered range (every natural
-	// day that actually has a remote-key row). The range is what the data
-	// covers, never an invented total.
-	keyDaily, keyDailyErr := a.ChannelRemoteKeyDaily(ctx, channelID, timezoneName)
-	if keyDailyErr != nil {
-		keyDaily = nil
 	}
 
 	// Count how many active bindings point at each remote key so a shared key
@@ -302,6 +287,13 @@ func (a *UpMonAdminRepositoryAdapter) ChannelBindingStats(ctx context.Context, c
 	for _, row := range stats.Rows {
 		if row.RemoteKeyID != nil {
 			keyUsers[*row.RemoteKeyID]++
+		}
+	}
+	// Remote-key daily rows supply the selected day, today and the covered range.
+	var keyDaily map[int64]map[string]service.UpMonAdminRemoteKeyDay
+	if len(keyUsers) > 0 {
+		if daily, dailyErr := a.ChannelRemoteKeyDaily(ctx, channelID, timezoneName); dailyErr == nil {
+			keyDaily = daily
 		}
 	}
 	for _, row := range stats.Rows {
@@ -382,7 +374,7 @@ func (a *UpMonAdminRepositoryAdapter) ChannelBindingStats(ctx context.Context, c
 		out.Rows = append(out.Rows, mapped)
 	}
 	out.UpstreamSummary = buildUpStreamSummary(out.Rows, businessTZ, stats.Currency, keyUsers)
-	if history, histErr := a.bindingHistory(ctx, channelID, closedCosts); histErr == nil {
+	if history, histErr := a.bindingHistory(ctx, channelID); histErr == nil {
 		out.History = history
 	}
 	return out, nil
@@ -567,9 +559,9 @@ func (a *UpMonAdminRepositoryAdapter) ChannelRemoteKeyDaily(ctx context.Context,
 	return out, nil
 }
 
-// bindingHistory lists the channel's closed bindings with the cost that was
-// priced inside each interval.
-func (a *UpMonAdminRepositoryAdapter) bindingHistory(ctx context.Context, channelID int64, closedCosts map[int64]*decimal.Decimal) ([]service.UpMonAdminBindingHistoryRow, error) {
+// bindingHistory lists the channel's closed intervals and loads their costs if
+// there is any history to show.
+func (a *UpMonAdminRepositoryAdapter) bindingHistory(ctx context.Context, channelID int64) ([]service.UpMonAdminBindingHistoryRow, error) {
 	rows, err := a.Upmon.db.QueryContext(ctx, `
 		SELECT b.id, b.account_id, COALESCE(acc.name, ''), b.group_id, COALESCE(g.name, ''),
 		       b.remote_key_id, COALESCE(k.masked_ref, ''), b.started_at, COALESCE(b.ended_at,acc.deleted_at)
@@ -597,17 +589,33 @@ func (a *UpMonAdminRepositoryAdapter) bindingHistory(ctx context.Context, channe
 		if endedAt != nil {
 			row.EndedAt = *endedAt
 		}
-		if value, ok := closedCosts[row.BindingID]; ok {
-			row.LocalCost = value
-			if value == nil {
-				row.LocalNullReason = "account_stats_unsettled"
-			}
-		} else {
-			row.LocalNullReason = service.UpMonMoneyNoData
-		}
+		row.LocalNullReason = service.UpMonMoneyNoData
 		out = append(out, row)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	_ = rows.Close()
+	if a.Account == nil || len(out) == 0 {
+		return out, nil
+	}
+	costs, err := a.Account.ClosedBindingCosts(ctx, channelID)
+	if err != nil {
+		return out, nil
+	}
+	for i := range out {
+		row := &out[i]
+		value, ok := costs[row.BindingID]
+		if !ok {
+			continue
+		}
+		row.LocalCost = value
+		row.LocalNullReason = ""
+		if value == nil {
+			row.LocalNullReason = "account_stats_unsettled"
+		}
+	}
+	return out, nil
 }
 
 func upMonAdminChannelFromRow(ch UpmonChannel) service.UpMonAdminChannel {

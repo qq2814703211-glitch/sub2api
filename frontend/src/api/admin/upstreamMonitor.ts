@@ -27,6 +27,7 @@ export interface Summary {
   last_success_at?: string | null
   last_error?: string
   refresh_status?: RefreshStatus
+  refresh_failure_kinds?: string[]
   balance_observed_at?: string | null
 }
 // The CRUD handler returns Go field names; summary and analytics use JSON tags.
@@ -279,9 +280,10 @@ export const monitor = {
   overview: (from: string, to: string, day: string) =>
     get<Overview>(root + '/overview', { from, to, day }),
   channels: async () => (await get<{ items: Summary[] }>(channels)).items ?? [],
-  channelPage: (page: number, pageSize: number, search: string, status: string, sort: string) =>
+  channelPage: (page: number, pageSize: number, search: string, status: string, sort: string, failureKind = '') =>
     get<{ items: Summary[]; total: number; pages: number }>(channels, {
-      page: String(page), page_size: String(pageSize), search, status, sort
+      page: String(page), page_size: String(pageSize), search, status, sort,
+      ...(failureKind ? { failure_kind: failureKind } : {})
     }),
   detail: (id: number) => get<Detail>(`${channels}/${id}`),
   bindings: (id: number, day: string) =>

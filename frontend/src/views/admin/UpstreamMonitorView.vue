@@ -24,13 +24,20 @@
             <Icon name="search" size="sm" class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-gray-500 dark:text-gray-400" aria-hidden="true" />
             <input v-model.trim="search" class="input pl-9" type="search" :placeholder="label('search')" />
           </label>
-          <label class="min-w-0 flex-1 sm:flex-none">
+          <label class="min-w-0 flex-1 basis-[9rem] sm:flex-none">
             <span class="sr-only">{{ label('monitorStatus') }}</span>
             <select v-model="status" class="input w-full sm:w-auto">
-              <option v-for="key in ['all', 'enabled', 'paused']" :key="key" :value="key">{{ label(key) }}</option>
+              <option v-for="option in statusOptions" :key="option.value" :value="option.value">{{ label(option.label) }}</option>
             </select>
           </label>
-          <label class="min-w-0 flex-1 sm:flex-none">
+          <label class="min-w-0 flex-1 basis-[9rem] sm:flex-none">
+            <span class="sr-only">{{ label('syncFailureType') }}</span>
+            <select v-model="failureKind" class="input w-full sm:w-auto">
+              <option value="">{{ label('syncFailureType') }}</option>
+              <option v-for="kind in refreshFailureKinds" :key="kind" :value="kind">{{ label('syncFailureKinds.' + kind) }}</option>
+            </select>
+          </label>
+          <label class="min-w-0 flex-1 basis-[9rem] sm:flex-none">
             <span class="sr-only">{{ label('sort') }}</span>
             <select v-model="sort" class="input w-full sm:w-auto">
               <option v-for="key in ['default', 'name', 'balanceSort', 'spendSort']" :key="key" :value="key">{{ label(key) }}</option>
@@ -121,7 +128,7 @@
             </template>
             <template #empty>
               <p class="text-sm text-gray-600 dark:text-gray-300">
-                {{ label(listError ? 'listFailed' : items.length || search || status !== 'all' ? 'notFound' : 'empty') }}
+                {{ label(listError ? 'listFailed' : hasFilters || items.length ? 'notFound' : 'empty') }}
               </p>
             </template>
           </DataTable>
@@ -169,10 +176,16 @@ import Icon from '@/components/icons/Icon.vue'
 import BalanceOverview from '@/components/admin/upstreamMonitor/BalanceOverview.vue'
 import ChannelDetails from '@/components/admin/upstreamMonitor/ChannelDetails.vue'
 import ChannelForm from '@/components/admin/upstreamMonitor/ChannelForm.vue'
-import { checkStatus, statusKeys, useMonitorText } from '@/components/admin/upstreamMonitor/presentation'
+import { channelFailureKinds, checkStatus, refreshFailureKinds, statusKeys, useMonitorText } from '@/components/admin/upstreamMonitor/presentation'
 import { monitor, type Summary } from '@/api/admin/upstreamMonitor'
 
 const { label, t, money, problem, time, interval, refreshIssue } = useMonitorText()
+const statusOptions = [
+  { value: 'all', label: 'all' },
+  { value: 'enabled', label: 'enabled' },
+  { value: 'paused', label: 'paused' },
+  { value: 'failed', label: 'syncFailureStatus' }
+]
 const checkTone = {
   disabled: 'text-gray-600 dark:text-gray-300',
   pending: 'text-gray-600 dark:text-gray-300',
@@ -207,6 +220,8 @@ const version = ref(0)
 const detailVersion = ref(0)
 const search = ref('')
 const status = ref('all')
+const failureKind = ref('')
+const hasFilters = computed(() => !!search.value || status.value !== 'all' || !!failureKind.value)
 const sort = ref('default')
 const page = ref(1)
 const pageSize = ref(24)
@@ -216,11 +231,13 @@ const serverFiltered = ref(false)
 const visible = computed(() => {
   if (serverFiltered.value) return items.value
   const q = search.value.toLowerCase()
-  const showing = items.value.filter(
-    (item) =>
-      (status.value === 'all' || item.monitor_enabled === (status.value === 'enabled')) &&
-      [item.name, item.display_name, item.site_url, item.type].some((value) => value?.toLowerCase().includes(q))
-  )
+  const showing = items.value.filter((item) => {
+    if (status.value === 'enabled' && !item.monitor_enabled) return false
+    if (status.value === 'paused' && item.monitor_enabled) return false
+    if (q && ![item.name, item.display_name, item.site_url, item.type].some((value) => value?.toLowerCase().includes(q))) return false
+    const kinds = channelFailureKinds(item)
+    return (status.value !== 'failed' || kinds.length > 0) && (!failureKind.value || kinds.includes(failureKind.value))
+  })
   if (sort.value === 'name') showing.sort((a, b) => a.name.localeCompare(b.name))
   if (sort.value === 'balanceSort' || sort.value === 'spendSort') {
     const key = sort.value === 'balanceSort' ? 'balance' : 'today_spent'
@@ -242,7 +259,7 @@ function changePageSize(size: number) {
   pageSize.value = size
   page.value = 1
 }
-watch([search, status, sort], () => {
+watch([search, status, failureKind, sort], () => {
   if (!serverFiltered.value) return
   if (page.value !== 1) page.value = 1
   else void list()
@@ -292,7 +309,8 @@ async function list() {
     const remote = serverFiltered.value
     const data = await monitor.channelPage(
       page.value, pageSize.value,
-      remote ? search.value : '', remote ? status.value : 'all', remote ? sort.value : 'default'
+      remote ? search.value : '', remote ? status.value : 'all', remote ? sort.value : 'default',
+      remote ? failureKind.value : ''
     )
     if (n !== seq) return
     total.value = data.total ?? data.items.length
@@ -302,7 +320,7 @@ async function list() {
     }
     if (!remote && total.value > pageSize.value) {
       serverFiltered.value = true
-      if (search.value || status.value !== 'all' || sort.value !== 'default') {
+      if (hasFilters.value || sort.value !== 'default') {
         await list()
         return
       }

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -434,11 +436,63 @@ func (ch *UpMonAdminChannel) refreshDetails(now time.Time) {
 
 // Historical imported errors can contain an upstream response body. Channel
 // cards and refresh outcomes only expose known diagnostic codes and statuses.
-var upMonRefreshDiagnostic = regexp.MustCompile(`^(upstream )?(login_failed|two_factor_required|captcha_required|session_invalid|session_limit|forbidden|not_found|rate_limited|network|upstream_5xx|invalid_response|missing_field|out_of_range|unavailable|unknown|credential_missing|credential_needs_reauth)( \(status [1-5][0-9]{2}\))?(: context deadline exceeded)?`)
+var upMonRefreshDiagnostic = regexp.MustCompile(`^(upstream )?(login_failed|two_factor_required|captcha_required|session_invalid|session_limit|forbidden|not_found|rate_limited|timeout|network|upstream_5xx|invalid_response|missing_field|out_of_range|unavailable|unknown|credential_missing|credential_needs_reauth)\b( \(status [1-5][0-9]{2}\))?(: context deadline exceeded)?`)
+
+func upMonSplitRefreshComponent(diagnostic string) (prefix string, issue string) {
+	if component, value, ok := strings.Cut(diagnostic, ": "); ok {
+		switch component {
+		case "balance", "costs", "today_cost", "total_cost", "rates", "announcements", "subscriptions", "refresh":
+			return component + ": ", value
+		}
+	}
+	return "", diagnostic
+}
+
+var upMonLegacyHTTPDiagnostic = regexp.MustCompile(`^(?:newapi|sub2api) (?:login|refresh(?: token)?|me|self): status ([1-5][0-9]{2})(?:$|:)`)
+
+// Upstream Ops predates the stable diagnostic codes. Recognize the prefixes
+// emitted by its connectors and retain only our own diagnostic code and status.
+func upMonLegacyRefreshError(stored string) string {
+	message := strings.ToLower(stored)
+	authKind := UpMonErrSessionInvalid
+	if strings.HasPrefix(message, "sub2api login") || strings.HasPrefix(message, "newapi login") {
+		authKind = UpMonErrLoginFailed
+	}
+	if match := upMonLegacyHTTPDiagnostic.FindStringSubmatch(message); match != nil {
+		status, _ := strconv.Atoi(match[1])
+		return upMonPublicError(upMonClassifyFailure(status, "", "", authKind))
+	}
+	switch {
+	case strings.HasPrefix(message, "token 已失效，请重新粘贴凭据："), strings.HasPrefix(message, "登录后鉴权失败："), message == "session expired":
+		return "upstream session_invalid"
+	case strings.HasPrefix(message, "登录信息已清空，请重新编辑渠道填写凭据"), strings.HasPrefix(message, "missing newapi credential:"), message == "missing sub2api access_token":
+		return "upstream credential_missing"
+	case strings.HasPrefix(message, "decrypt credential:"), strings.HasPrefix(message, "parse newapi token credential:"), strings.HasPrefix(message, "parse sub2api token credential:"):
+		return "upstream credential_needs_reauth"
+	case strings.HasPrefix(message, "newapi account requires 2fa;"), strings.HasPrefix(message, "sub2api account requires 2fa;"):
+		return "upstream two_factor_required"
+	case strings.HasPrefix(message, "newapi login http:"), strings.HasPrefix(message, "sub2api login http:"), strings.HasPrefix(message, "newapi refresh http:"), strings.HasPrefix(message, "sub2api refresh token http:"):
+		if strings.Contains(message, "context deadline exceeded") || strings.Contains(message, "i/o timeout") {
+			return "upstream timeout"
+		}
+		return "upstream network"
+	case strings.HasPrefix(message, "newapi login decode:"), strings.HasPrefix(message, "sub2api login decode:"), strings.HasPrefix(message, "sub2api login data:"):
+		return "upstream invalid_response"
+	case strings.HasPrefix(message, "newapi login:"), strings.HasPrefix(message, "sub2api login:"), strings.HasPrefix(message, "登录失败："), strings.HasPrefix(message, "登录失败:"):
+		return "upstream login_failed"
+	default:
+		return "upstream unknown"
+	}
+}
 
 func upMonDisplayRefreshError(stored string) string {
-	if strings.TrimSpace(stored) == "" {
+	stored = strings.TrimSpace(stored)
+	if stored == "" {
 		return ""
+	}
+	first, _, _ := strings.Cut(stored, ";")
+	if prefix, diagnostic := upMonSplitRefreshComponent(first); prefix == "" && !upMonRefreshDiagnostic.MatchString(diagnostic) {
+		return upMonLegacyRefreshError(stored)
 	}
 	var parts []string
 	for _, raw := range strings.Split(stored, ";") {
@@ -446,14 +500,7 @@ func upMonDisplayRefreshError(stored string) string {
 		if diagnostic == "" {
 			continue
 		}
-		var prefix string
-		if component, value, ok := strings.Cut(diagnostic, ": "); ok {
-			switch component {
-			case "balance", "costs", "today_cost", "total_cost", "rates", "announcements", "subscriptions", "refresh":
-				prefix = component + ": "
-				diagnostic = value
-			}
-		}
+		prefix, diagnostic := upMonSplitRefreshComponent(diagnostic)
 		if match := upMonRefreshDiagnostic.FindString(diagnostic); match != "" {
 			parts = append(parts, prefix+match)
 		} else if len(parts) == 0 || prefix != "" {
@@ -536,6 +583,7 @@ type UpMonChannelSummary struct {
 	LastSuccessAt          *time.Time `json:"last_success_at"`
 	LastError              string     `json:"last_error"`
 	RefreshStatus          string     `json:"refresh_status"`
+	RefreshFailureKinds    []string   `json:"refresh_failure_kinds"`
 	AutoRefreshPaused      bool       `json:"auto_refresh_paused"`
 	BalanceObservedAt      *time.Time `json:"balance_observed_at"`
 }
@@ -545,6 +593,7 @@ type UpMonChannelSummary struct {
 type UpMonChannelQuery struct {
 	Timezone, Day, From, To string
 	Search, Status, Sort    string
+	FailureKind             string
 	Page, PageSize          int
 }
 
@@ -567,6 +616,30 @@ func (s *UpMonAdminService) ListChannels(ctx context.Context, timezoneName, day 
 	return result.Items, nil
 }
 
+// channelRefreshFailureKinds reads only sanitized diagnostics. A partial sync
+// can have several causes from different components.
+func channelRefreshFailureKinds(ch UpMonAdminChannel) []string {
+	kinds := []string{}
+	for issue := range strings.SplitSeq(ch.LastError, "; ") {
+		_, diagnostic := upMonSplitRefreshComponent(issue)
+		match := upMonRefreshDiagnostic.FindStringSubmatch(diagnostic)
+		if match == nil {
+			continue
+		}
+		kind := match[2]
+		if kind == "network" && match[4] != "" {
+			kind = "timeout"
+		}
+		if !slices.Contains(kinds, kind) {
+			kinds = append(kinds, kind)
+		}
+	}
+	if len(kinds) == 0 && ch.RefreshStatus == "failed" {
+		kinds = append(kinds, string(UpMonErrUnknown))
+	}
+	return kinds
+}
+
 func (s *UpMonAdminService) ChannelPage(ctx context.Context, q UpMonChannelQuery) (*UpMonChannelPage, error) {
 	if s == nil || s.Repo == nil {
 		return nil, newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
@@ -576,6 +649,8 @@ func (s *UpMonAdminService) ChannelPage(ctx context.Context, q UpMonChannelQuery
 		return nil, err
 	}
 	search := strings.ToLower(strings.TrimSpace(q.Search))
+	failureKind := strings.TrimSpace(q.FailureKind)
+	now := s.now()
 	channels := make([]UpMonAdminChannel, 0, len(all))
 	for _, ch := range all {
 		if (q.Status == "enabled" && !ch.MonitorEnabled) || (q.Status == "paused" && ch.MonitorEnabled) {
@@ -583,6 +658,13 @@ func (s *UpMonAdminService) ChannelPage(ctx context.Context, q UpMonChannelQuery
 		}
 		if search != "" && !strings.Contains(strings.ToLower(strings.Join([]string{ch.Name, ch.DisplayName, ch.SiteURL, ch.Type}, "\n")), search) {
 			continue
+		}
+		ch.refreshDetails(now)
+		if q.Status == "failed" || failureKind != "" {
+			kinds := channelRefreshFailureKinds(ch)
+			if (q.Status == "failed" && len(kinds) == 0) || (failureKind != "" && !slices.Contains(kinds, failureKind)) {
+				continue
+			}
 		}
 		channels = append(channels, ch)
 	}
@@ -610,7 +692,7 @@ func (s *UpMonAdminService) ChannelPage(ctx context.Context, q UpMonChannelQuery
 	if !byAmount {
 		channels = channels[start:end]
 	}
-	items, err := s.channelSummaries(ctx, channels, q.Timezone, q.Day)
+	items, err := s.channelSummaries(ctx, channels, q.Timezone, q.Day, now)
 	if err != nil {
 		return nil, err
 	}
@@ -634,7 +716,7 @@ func (s *UpMonAdminService) ChannelPage(ctx context.Context, q UpMonChannelQuery
 	return result, nil
 }
 
-func (s *UpMonAdminService) channelSummaries(ctx context.Context, channels []UpMonAdminChannel, timezoneName, day string) ([]UpMonChannelSummary, error) {
+func (s *UpMonAdminService) channelSummaries(ctx context.Context, channels []UpMonAdminChannel, timezoneName, day string, now time.Time) ([]UpMonChannelSummary, error) {
 	// Request timezone is only the fallback for channels without a valid timezone.
 	effectiveTZ := strings.TrimSpace(timezoneName)
 	if effectiveTZ == "" {
@@ -644,7 +726,6 @@ func (s *UpMonAdminService) channelSummaries(ctx context.Context, channels []UpM
 		effectiveTZ = "UTC"
 	}
 	effectiveDay := strings.TrimSpace(day)
-	now := s.now()
 	out := make([]UpMonChannelSummary, 0, len(channels))
 	// Every channel row is read under the CHANNEL's own configured business
 	// timezone (upmon_channels.timezone): PersistRefresh writes upmon_daily
@@ -693,7 +774,6 @@ func (s *UpMonAdminService) channelSummaries(ctx context.Context, channels []UpM
 	for _, ch := range channels {
 		ctz := channelTZ[ch.ID]
 		readDay := dayForTZ(ctz)
-		ch.refreshDetails(now)
 		summary := UpMonChannelSummary{
 			ID:                     ch.ID,
 			Name:                   ch.Name,
@@ -713,6 +793,7 @@ func (s *UpMonAdminService) channelSummaries(ctx context.Context, channels []UpM
 			LastSuccessAt:          ch.LastSuccessAt,
 			LastError:              ch.LastError,
 			RefreshStatus:          ch.RefreshStatus,
+			RefreshFailureKinds:    channelRefreshFailureKinds(ch),
 			AutoRefreshPaused:      ch.AutoRefreshPaused,
 		}
 		if stats := statsByChannel[ch.ID]; stats != nil {

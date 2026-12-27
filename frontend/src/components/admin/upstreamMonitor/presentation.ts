@@ -21,6 +21,7 @@ const issueKinds: Record<string, string> = {
   unavailable: 'upstreamUnavailable',
   unknown: 'refreshFailed'
 }
+export const refreshFailureKinds = Object.keys(issueKinds)
 const issueSections: Record<string, string> = {
   balance: 'current',
   costs: 'spend',
@@ -43,6 +44,20 @@ export const statusKeys = {
 export function checkStatus(item: Summary): RefreshStatus {
   if (!item.monitor_enabled) return 'disabled'
   return item.refresh_status ?? (item.last_error ? 'failed' : item.last_checked_at ? 'success' : 'pending')
+}
+
+function parseRefreshIssue(failure: string) {
+  const [, section = '', code = ''] = failure.trim().match(/^(?:(\w+):\s*)?(?:upstream\s+)?(\w+)\b/) ?? []
+  const kind = code === 'network' && /deadline exceeded|timeout/i.test(failure) ? 'timeout' : code
+  return { section, kind: Object.prototype.hasOwnProperty.call(issueKinds, kind) ? kind : 'unknown' }
+}
+
+export function channelFailureKinds(item: Summary): string[] {
+  if (item.refresh_failure_kinds) return item.refresh_failure_kinds
+  if (item.last_error?.trim()) {
+    return item.last_error.split(';').filter((issue) => issue.trim()).map((issue) => parseRefreshIssue(issue).kind)
+  }
+  return checkStatus(item) === 'failed' ? ['unknown'] : []
 }
 
 export function useMonitorText() {
@@ -77,10 +92,8 @@ export function useMonitorText() {
   // Display known classifications only. Connector text may contain connection details.
   function refreshIssue(message: string) {
     return message.split(';').map((failure) => {
-      const [, section = '', kind = ''] = failure.trim().match(/^(?:(\w+):\s*)?(?:upstream\s+)?(\w+)\b/) ?? []
-      const key = Object.prototype.hasOwnProperty.call(issueKinds, kind) ? issueKinds[kind] : 'refreshFailed'
-      const issue = label(key === 'networkFailed' && /deadline exceeded|timeout/i.test(failure)
-        ? 'upstreamTimeout' : key)
+      const { section, kind } = parseRefreshIssue(failure)
+      const issue = label(issueKinds[kind] ?? 'refreshFailed')
       return Object.prototype.hasOwnProperty.call(issueSections, section)
         ? label('componentFailure', { component: label(issueSections[section]), issue })
         : issue
