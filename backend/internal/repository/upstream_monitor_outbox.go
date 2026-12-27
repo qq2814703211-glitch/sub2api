@@ -91,9 +91,7 @@ func (s *UpstreamMonitorNotifyStore) UpsertNotifyRules(ctx context.Context, in s
 	if db == nil {
 		return nil, errors.New("upmon: notify store is not configured")
 	}
-	tx, err := db.(interface {
-		BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
-	}).BeginTx(ctx, nil)
+	tx, err := upmonBeginTx(ctx, db)
 	if err != nil {
 		return nil, err
 	}
@@ -282,7 +280,7 @@ func (s *UpstreamMonitorNotifyStore) ListNotifyGroups(ctx context.Context, chann
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []service.UpMonNotifyGroup{}
 	for rows.Next() {
 		var g service.UpMonNotifyGroup
@@ -308,7 +306,7 @@ func (s *UpstreamMonitorNotifyStore) ListAllGroupNames(ctx context.Context) ([]s
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []service.UpMonNotifyGroup{}
 	for rows.Next() {
 		var g service.UpMonNotifyGroup
@@ -385,7 +383,7 @@ func (s *UpstreamMonitorNotifyStore) ListUndeliveredNotifyEventIDs(ctx context.C
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []int64{}
 	for rows.Next() {
 		var id int64
@@ -408,9 +406,7 @@ func (s *UpstreamMonitorNotifyStore) EnqueueNotifyEvent(ctx context.Context, in 
 	if db == nil {
 		return 0, false, 0, errors.New("upmon: notify store is not configured")
 	}
-	tx, err := db.(interface {
-		BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
-	}).BeginTx(ctx, nil)
+	tx, err := upmonBeginTx(ctx, db)
 	if err != nil {
 		return 0, false, 0, err
 	}

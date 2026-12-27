@@ -28,8 +28,6 @@ import (
 )
 
 var (
-	openAIModelDatePattern = regexp.MustCompile(`-\d{8}$`)
-	openAIModelBasePattern = regexp.MustCompile(`^(gpt-\d+(?:\.\d+)?)(?:-|$)`)
 	// aboveTierPricePattern 匹配 LiteLLM 长上下文绝对价字段名
 	// （input_cost_per_token_above_272k_tokens / output_cost_per_token_above_200k_tokens 等）。
 	// 带 _flex/_priority 服务档后缀的变体与 cache 侧字段不参与阈值/倍率折算。
@@ -2488,40 +2486,6 @@ func registeredOpenAIStaticCard(registered string) *LiteLLMModelPricing {
 	default:
 		return nil
 	}
-}
-
-// generateOpenAIModelVariants 生成 OpenAI 模型的回退变体列表
-func (s *PricingService) generateOpenAIModelVariants(model string, datePattern *regexp.Regexp) []string {
-	seen := make(map[string]bool)
-	var variants []string
-
-	addVariant := func(v string) {
-		if v != model && !seen[v] {
-			seen[v] = true
-			variants = append(variants, v)
-		}
-	}
-
-	// 1. 去掉日期版本号: gpt-5.2-20251222 -> gpt-5.2
-	withoutDate := datePattern.ReplaceAllString(model, "")
-	if withoutDate != model {
-		addVariant(withoutDate)
-	}
-
-	// 2. 提取基础版本号: gpt-5.2-codex -> gpt-5.2
-	// 只匹配纯数字版本号格式 gpt-X 或 gpt-X.Y，不匹配 gpt-4o 这种带字母后缀的
-	if matches := openAIModelBasePattern.FindStringSubmatch(model); len(matches) > 1 {
-		addVariant(matches[1])
-	}
-
-	// 3. 同时去掉日期后再提取基础版本号
-	if withoutDate != model {
-		if matches := openAIModelBasePattern.FindStringSubmatch(withoutDate); len(matches) > 1 {
-			addVariant(matches[1])
-		}
-	}
-
-	return variants
 }
 
 // GetStatus 获取服务状态

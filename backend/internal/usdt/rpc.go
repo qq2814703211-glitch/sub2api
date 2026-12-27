@@ -86,7 +86,7 @@ func (c *RPCClient) do(method string, build func() (*http.Request, error)) (*htt
 		}
 		if resp.StatusCode == http.StatusTooManyRequests && attempt+1 < attempts {
 			_, _ = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			lastErr = fmt.Errorf("%s: http status 429", method)
 			continue
 		}
@@ -137,7 +137,7 @@ func (c *RPCClient) Call(ctx context.Context, method string, params any, out any
 	if err != nil {
 		return fmt.Errorf("usdt rpc %s: %w", method, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	_ = client
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
@@ -201,7 +201,7 @@ func (c *RPCClient) RESTPost(ctx context.Context, path string, body any, out any
 	if err != nil {
 		return fmt.Errorf("usdt restpost %s: %w", path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	_ = client
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
@@ -249,7 +249,7 @@ func (c *RPCClient) RESTGet(ctx context.Context, path string, query map[string]s
 	if err != nil {
 		return fmt.Errorf("usdt rest %s: %w", path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	_ = client
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
@@ -273,7 +273,7 @@ func urlQueryEscape(s string) string {
 		ch := s[i]
 		switch {
 		case ch >= 'a' && ch <= 'z', ch >= 'A' && ch <= 'Z', ch >= '0' && ch <= '9', ch == '-', ch == '_', ch == '.', ch == '~':
-			b.WriteByte(ch)
+			_ = b.WriteByte(ch)
 		default:
 			fmt.Fprintf(&b, "%%%02X", ch)
 		}

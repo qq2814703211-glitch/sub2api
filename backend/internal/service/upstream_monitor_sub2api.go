@@ -147,22 +147,6 @@ func upMonSub2Get(ctx context.Context, httpClient *http.Client, site, path strin
 	return env.Data, nil
 }
 
-func upMonSub2Post(ctx context.Context, httpClient *http.Client, site, path string, session *UpMonSession, body any) ([]byte, *UpMonError) {
-	headers := map[string]string{}
-	if session != nil && strings.TrimSpace(session.AccessToken) != "" {
-		headers["Authorization"] = "Bearer " + session.AccessToken
-	}
-	raw, err := upMonDoJSON(ctx, httpClient, http.MethodPost, site+path, headers, body)
-	if err != nil {
-		return nil, err
-	}
-	env, envErr := upMonSub2DecodeEnvelope(raw)
-	if envErr != nil {
-		return nil, envErr
-	}
-	return env.Data, nil
-}
-
 func (c *upMonSub2APIConnector) Login(ctx context.Context, cfg *UpMonChannelConfig) (*UpMonSession, error) {
 	if cfg.CredentialMode == "token" {
 		return cfg.checkToken(ctx, c)

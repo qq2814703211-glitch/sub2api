@@ -107,42 +107,6 @@ func isBillingUnavailable(err error) bool {
 	return errors.As(err, &priceErr) && priceErr.Reason == "billing service unavailable"
 }
 
-// firstPricedAccountMappedModel and its OpenAIGatewayService twin were removed:
-// they admitted a request by borrowing the price of an account-mapped model from a
-// *different* schedulable account than the one the scheduler later selected.
-// accountMappedModelCandidates lists the account-level mapped model names for
-// the schedulable accounts that could serve this request, using the same
-// scheduling source as account selection.
-func (s *GatewayService) accountMappedModelCandidates(ctx context.Context, apiKey *APIKey, model string) []string {
-	resolvedCtx, platform, forced, err := s.resolvePlatform(ctx, apiKey.GroupID, apiKey.Group, model)
-	if err != nil || platform == "" {
-		return nil
-	}
-	accounts, _, err := s.listSchedulableAccounts(resolvedCtx, apiKey.GroupID, platform, forced)
-	if err != nil {
-		return nil
-	}
-	return accountMappedModelsFrom(accounts, model)
-}
-
-func (s *OpenAIGatewayService) accountMappedModelCandidates(ctx context.Context, apiKey *APIKey, model string) []string {
-	platform := PlatformOpenAI
-	if apiKey.Group != nil && apiKey.Group.Platform != "" {
-		platform = apiKey.Group.Platform
-		if platform == PlatformComposite {
-			if resolved, ok := ResolvedTargetPlatformFromContext(ctx); ok {
-				platform = resolved
-			}
-		}
-	}
-	platform = NormalizeOpenAICompatiblePlatform(platform)
-	accounts, err := s.listSchedulableAccounts(ctx, apiKey.GroupID, platform)
-	if err != nil {
-		return nil
-	}
-	return accountMappedModelsFrom(accounts, model)
-}
-
 // CheckToolRequestPrice is the DeepSeek native tool admission entry. Those SKUs
 // (deepseek-tools-*) settle through deepSeekToolCost (group card → group column
 // → channel card → catalog unit), not through the model resolver, so admission

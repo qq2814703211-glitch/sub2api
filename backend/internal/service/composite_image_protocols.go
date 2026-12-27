@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 )
 
@@ -117,13 +116,6 @@ func imageProtocolFamily(model string) (string, bool) {
 		return "", false
 	}
 	return imageProtocolForPlatform(platform)
-}
-
-// imageProtocolClaim 是某个账号平台对公开模型的声明（含其改写后的上游模型名）。
-type imageProtocolClaim struct {
-	platform   string
-	upstream   string
-	isExplicit bool
 }
 
 // accountImageClaims 用同一份账号快照计算某公开模型在组内的声明，复用
@@ -459,11 +451,4 @@ func (s *GatewayService) NarrowImageProtocolHint(
 		candidates = ResolveConcreteImageProtocols(platform, []string{model}, opts)[model]
 	}
 	return checkImageProtocolHintCandidates(model, protocol, candidates)
-}
-
-// sortedImageProtocols 供测试与日志稳定输出使用。
-func sortedImageProtocols(protocols []string) []string {
-	out := append([]string(nil), protocols...)
-	sort.Strings(out)
-	return out
 }

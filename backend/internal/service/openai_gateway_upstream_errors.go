@@ -1136,11 +1136,10 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	// 4A 上游错误透传清洗：Go JSON unmarshal 原文改写为规范 invalid_request_error，
 	// 尾部 (request id: …) 从 message 剥离并写入 X-Upstream-Request-Id；ops 侧
 	// 已在上面记录了未清洗的 upstreamMsg，这里只影响返回给客户端的文案。
-	clientMsg := upstreamMsg
 	clientCode := qwenCode
 	clientView := normalizeOpenAIUpstreamErrorClientMessage(upstreamMsg)
 	applyOpenAIUpstreamRequestIDHeaderFromResponse(c, resp.Header, clientView.RequestID)
-	clientMsg = clientView.Message
+	clientMsg := clientView.Message
 	if clientView.Rewritten {
 		errType = openAIUpstreamClientErrorFallbackType
 		clientCode = clientView.Code

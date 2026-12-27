@@ -319,15 +319,6 @@ func (h *OpenAIGatewayHandler) admitAndReserveOpenAIAttempt(c *gin.Context, ctx 
 	})
 }
 
-// admitGatewayPrice gates GatewayHandler endpoints (Anthropic, Gemini, SystemOne,
-// web search, compatible chat/responses).
-func (h *GatewayHandler) admitGatewayPrice(c *gin.Context, apiKey *service.APIKey, input service.PriceCheckInput, write func(*gin.Context, error)) bool {
-	if h == nil || h.gatewayService == nil {
-		return false
-	}
-	return admitRequestPrice(c, h.gatewayService, apiKey, input, write)
-}
-
 // admitOpenAIPrice gates OpenAIGatewayHandler endpoints.
 func (h *OpenAIGatewayHandler) admitOpenAIPrice(c *gin.Context, apiKey *service.APIKey, input service.PriceCheckInput, write func(*gin.Context, error)) bool {
 	if h == nil || h.gatewayService == nil {

@@ -383,7 +383,7 @@ func (r *UpstreamMonitorRepository) ListActiveBindingStates(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		accountID, state, err := scanActiveBindingState(rows)
 		if err != nil {
@@ -469,7 +469,7 @@ func (r *accountRepository) loadUpstreamMonitorBindingStates(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		accountID, state, err := scanActiveBindingState(rows)
 		if err != nil {

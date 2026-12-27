@@ -266,7 +266,7 @@ func (s *PaymentService) NativeUsdtScanStatus(ctx context.Context, networkKey st
 	if err != nil {
 		return nil, fmt.Errorf("read usdt cursors: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := make([]NativeUsdtScanStatusRow, 0, 8)
 	for rows.Next() {
 		var r NativeUsdtScanStatusRow
@@ -398,7 +398,7 @@ func (s *PaymentService) NativeUsdtOrderEvidence(ctx context.Context, orderID in
 	if err != nil {
 		return nil, fmt.Errorf("read usdt claims: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	seen := map[int64]bool{}
 	for rows.Next() {
 		var c NativeUsdtClaimEvidence
@@ -438,7 +438,7 @@ func (s *PaymentService) NativeUsdtOrderEvidence(ctx context.Context, orderID in
 	if err != nil {
 		return nil, fmt.Errorf("read usdt events: %w", err)
 	}
-	defer evRows.Close()
+	defer func() { _ = evRows.Close() }()
 	for evRows.Next() {
 		var ev NativeUsdtEventEvidence
 		if err := evRows.Scan(&ev.EventID, &ev.ChainIdentity, &ev.TxHash, &ev.EventIndex,

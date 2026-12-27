@@ -391,16 +391,5 @@ func (r *teamCollaborationRepo) DisableTeamAPIKeys(ctx context.Context, teamID i
 	return nil
 }
 
-// countTeamAPIKeysTx 事务内统计团队 Key 数（管理端校验用）。
-func countTeamAPIKeysTx(ctx context.Context, tx *sql.Tx, teamID int64) (int64, error) {
-	var n int64
-	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM api_keys WHERE team_id = $1 AND deleted_at IS NULL`, teamID,
-	).Scan(&n); err != nil {
-		return 0, fmt.Errorf("count team api keys: %w", err)
-	}
-	return n, nil
-}
-
 var _ = pq.Array
 var _ = time.Now

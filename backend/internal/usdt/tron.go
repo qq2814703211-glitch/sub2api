@@ -29,9 +29,7 @@ func tronAddressHex(raw string) (string, error) {
 		return "", errors.New("tron: empty address")
 	}
 	lower := strings.ToLower(value)
-	if strings.HasPrefix(lower, "0x") {
-		lower = lower[2:]
-	}
+	lower = strings.TrimPrefix(lower, "0x")
 	if len(lower) == 42 && strings.HasPrefix(lower, "41") && obIsHexString(lower) {
 		return lower, nil
 	}
@@ -190,14 +188,14 @@ type tronBlockTx struct {
 
 // tronEventAPI is one record from TronGrid v1 /contracts/{addr}/events.
 type tronEventAPI struct {
-	BlockNumber    uint64                 `json:"block_number"`
-	BlockTimestamp int64                  `json:"block_timestamp"`
-	TransactionID  string                 `json:"transaction_id"`
-	EventIndex     int                    `json:"event_index"`
-	EventName      string                 `json:"event_name"`
-	ContractAddr   string                 `json:"contract_address"`
-	Result         map[string]interface{} `json:"result"`
-	Unconfirmed    bool                   `json:"_unconfirmed"`
+	BlockNumber    uint64         `json:"block_number"`
+	BlockTimestamp int64          `json:"block_timestamp"`
+	TransactionID  string         `json:"transaction_id"`
+	EventIndex     int            `json:"event_index"`
+	EventName      string         `json:"event_name"`
+	ContractAddr   string         `json:"contract_address"`
+	Result         map[string]any `json:"result"`
+	Unconfirmed    bool           `json:"_unconfirmed"`
 }
 
 // VerifyChain checks the node serves TRON mainnet: the genesis block id must
@@ -397,12 +395,6 @@ func isTronEmptyObject(err error) bool {
 		return strings.Contains(m.Message, "empty")
 	}
 	return false
-}
-
-// tronRawCall decodes a TronGrid JSON-RPC result object directly, including
-// the empty-object answer ("{}") which Call's null handling does not cover.
-func (a *TronAdapter) tronCall(ctx context.Context, method string, params any, out any) error {
-	return a.api.Call(ctx, method, params, out)
 }
 
 // tronBlockTimestamp reads the block header timestamp of one block for the

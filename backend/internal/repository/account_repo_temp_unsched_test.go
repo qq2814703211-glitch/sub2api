@@ -471,6 +471,7 @@ func (c captureQuerySQL) QueryContext(ctx context.Context, query string, args ..
 	if c.args != nil {
 		*c.args = append([]any(nil), args...)
 	}
+	//nolint:gosec // G701: test-only SQL executor forwarding the repository's own parameterized query; args are bound parameters, not user input
 	return c.db.QueryContext(ctx, query, args...)
 }
 
@@ -506,6 +507,7 @@ func (e *recordingSQLExecutor) ExecContext(ctx context.Context, query string, ar
 
 func (e *recordingSQLExecutor) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
 	if e.queryDB != nil {
+		//nolint:gosec // G701: test-only SQL executor forwarding the repository's own parameterized query; args are bound parameters, not user input
 		return e.queryDB.QueryContext(ctx, query, args...)
 	}
 	return nil, sql.ErrNoRows

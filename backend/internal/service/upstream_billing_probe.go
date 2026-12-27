@@ -147,13 +147,12 @@ type UpstreamBillingRateSnapshotItem struct {
 func BuildUpstreamBillingRateSnapshotItems(accounts []Account) []UpstreamBillingRateSnapshotItem {
 	items := make([]UpstreamBillingRateSnapshotItem, 0, len(accounts))
 	for _, account := range accounts {
-		var snapshot *UpstreamBillingProbeSnapshot
 		// Every bindable account type carries a persisted snapshot, not only
 		// API keys: an account bound to a pinned upstream-monitor group is
 		// priced from the group baseline even when its own type never opted
 		// into the API-key probe, so limiting this projection would erase those
 		// snapshots from the table.
-		snapshot = decodeUpstreamBillingProbeSnapshot(account.Extra)
+		snapshot := decodeUpstreamBillingProbeSnapshot(account.Extra)
 		items = append(items, UpstreamBillingRateSnapshotItem{
 			AccountID: account.ID,
 			Snapshot:  snapshot,

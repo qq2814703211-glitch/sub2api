@@ -2,7 +2,6 @@ package handler
 
 import (
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
@@ -190,19 +189,6 @@ func (h *TeamCollaborationHandler) DeleteTeamAPIKey(c *gin.Context) {
 		return
 	}
 	response.Success(c, gin.H{"message": "Team API key deleted"})
-}
-
-// parseTeamQueryInt64 解析可选整数查询参数。
-func parseTeamQueryInt64(c *gin.Context, name string) *int64 {
-	raw := strings.TrimSpace(c.Query(name))
-	if raw == "" {
-		return nil
-	}
-	v, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil {
-		return nil
-	}
-	return &v
 }
 
 var _ = http.StatusOK

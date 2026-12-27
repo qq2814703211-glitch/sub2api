@@ -119,7 +119,7 @@ func (s *UpMonRefreshStore) listForRefresh(ctx context.Context, dueOnly bool) ([
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	bound := map[int64][]int64{}
 	for rows.Next() {
 		var channel int64
@@ -287,9 +287,7 @@ func (s *UpMonRefreshStore) PersistRefresh(ctx context.Context, result *service.
 	}
 	channelID := int64(result.ChannelID)
 
-	tx, err := s.repo.db.(interface {
-		BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
-	}).BeginTx(ctx, nil)
+	tx, err := upmonBeginTx(ctx, s.repo.db)
 	if err != nil {
 		return false, 0, err
 	}
@@ -534,7 +532,7 @@ func (r *UpstreamMonitorRepository) recordKeyObservations(ctx context.Context, c
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	sources := map[string]string{}
 	for rows.Next() {
 		var remote, source string
@@ -667,14 +665,6 @@ func pqTextArray(values []string) string {
 		escaped = append(escaped, `"`+v+`"`)
 	}
 	return "{" + strings.Join(escaped, ",") + "}"
-}
-
-// logRefreshError is a tiny indirection so tests can keep the store quiet.
-var logRefreshError = func(msg string, channelID, accountID int64, err error) {
-	_ = msg
-	_ = channelID
-	_ = accountID
-	_ = err
 }
 
 // recordRefreshObservationTx writes the refresh observation into upmon_samples

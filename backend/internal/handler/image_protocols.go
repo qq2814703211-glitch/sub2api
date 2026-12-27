@@ -78,6 +78,11 @@ func (h *GatewayHandler) installImageProtocolDecorator(c *gin.Context, apiKey *s
 // imageProtocolNarrowedContextKey 记录本请求最终的收窄结果，仅供日志/诊断使用。
 const imageProtocolNarrowedContextKey = "gc320.image_protocol_narrowed"
 
+// imageProtocolNarrowedContextKeyType 是请求上下文中记录收窄结果的私有键类型：
+// gin 的 c.Set 只接受 string 键（仍用上面的常量），而 context.WithValue 必须使用
+// 自定义类型键以避免与其它包的 string 键碰撞。
+type imageProtocolNarrowedContextKeyType struct{}
+
 // ApplyImageProtocolHint 校验并应用客户端的 X-Image-Protocol 提示：
 //   - 未携带提示：不做任何改动，旧调用完全不变。
 //   - 提示不在该 Key/该模型的合法候选内（未知取值、gemini、越权）：返回错误，
@@ -124,7 +129,7 @@ func (h *GatewayHandler) ApplyImageProtocolHint(c *gin.Context, apiKey *service.
 				Reason:   fmt.Sprintf("model %q is routed to %q by this group; a client hint cannot change the route", model, resolved),
 			}
 		}
-		c.Request = c.Request.WithContext(context.WithValue(ctx, imageProtocolNarrowedContextKey, protocol))
+		c.Request = c.Request.WithContext(context.WithValue(ctx, imageProtocolNarrowedContextKeyType{}, protocol))
 		c.Set(imageProtocolNarrowedContextKey, protocol)
 		return nil
 	}

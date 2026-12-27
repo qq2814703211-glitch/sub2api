@@ -146,7 +146,7 @@ func sha256File(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	if _, err := ioCopy(h, f); err != nil {
 		return "", err
@@ -303,7 +303,6 @@ type importRunState struct {
 	loc             *time.Location
 	rowBudget       int
 	rowsDone        int
-	batchSeq        int
 	channelBySrc    map[int64]int64
 	summaryBySource map[int64]*UpmonImportChannelSummary
 	plannedChannels map[int64]bool
@@ -315,8 +314,6 @@ type importRunState struct {
 	// "did this run begin at row 0 / with a partial view" stays knowable after
 	// the per-row advancing checkpoint has moved on.
 	startFloor       map[string]int64
-	tx               *sql.Tx
-	txCount          int
 	pendingEmailRows []upmonImportEmailRow
 }
 
@@ -339,7 +336,7 @@ func (r *UpstreamMonitorRepository) ImportUpstreamOps(ctx context.Context, opts 
 	if err != nil {
 		return nil, err
 	}
-	defer srcDB.Close()
+	defer func() { _ = srcDB.Close() }()
 	fingerprint, err := sha256File(opts.SourcePath)
 	if err != nil {
 		return nil, fmt.Errorf("upmon import: fingerprint source: %w", err)
@@ -464,7 +461,7 @@ func (r *UpstreamMonitorRepository) ImportUpstreamOps(ctx context.Context, opts 
 }
 
 func releaseUpmonImportConn(ctx context.Context, conn *sql.Conn) error {
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), upmonImportFinishTimeout)
 	defer cancel()
 	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, upmonImportLockName); err != nil {
@@ -696,7 +693,7 @@ func (rs *importRunState) processChannels(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var r sourceChannelRow
 		var ts, ie sql.NullInt64
@@ -1143,9 +1140,7 @@ func (rs *importRunState) reconcileChannelCredential(ctx context.Context, repo *
 }
 
 func (rs *importRunState) withTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
-	tx, err := rs.repo.db.(interface {
-		BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
-	}).BeginTx(ctx, nil)
+	tx, err := upmonBeginTx(ctx, rs.repo.db)
 	if err != nil {
 		return err
 	}
@@ -1171,7 +1166,7 @@ func (rs *importRunState) processRateSnapshots(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	seenByChannel := map[int64][]string{}
 	for rows.Next() {
 		var id, chID int64
@@ -1327,9 +1322,7 @@ func (rs *importRunState) importGroup(ctx context.Context, targetCh int64, stabl
 			return "", 0, nil, gerr
 		}
 	}
-	if !rs.opts.Apply && rs.plannedLedger[upmonSrcRateSnapshots] != nil {
-		// Dry-run idempotency check is best-effort read-only: query target as-is.
-	}
+	// Dry-run idempotency check is best-effort read-only: query target as-is.
 	if existing == nil {
 		if !rs.opts.Apply {
 			// Read-only existence check still allowed (SELECT only).
@@ -1464,7 +1457,7 @@ func (rs *importRunState) processRateChangeLogs(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var id, chID int64
 		var modelName, changedRaw string
@@ -1558,7 +1551,7 @@ func (rs *importRunState) processBalanceSnapshots(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var id, chID int64
 		var bal sql.NullFloat64
@@ -1610,7 +1603,7 @@ func (rs *importRunState) processCostSnapshots(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var id, chID int64
 		var cost sql.NullFloat64
@@ -1686,7 +1679,7 @@ func (rs *importRunState) processAnnouncements(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var id, chID int64
 		var sourceKey, title, content, typ, link, firstSeenRaw string
@@ -1759,7 +1752,7 @@ func (rs *importRunState) processNotificationChannels(ctx context.Context) error
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var emails []upmonImportEmailRow
 	for rows.Next() {
 		var id int64
@@ -1988,16 +1981,6 @@ func toInt64Slice(v any) []int64 {
 	return out
 }
 
-func toInt64(v any) []int64 {
-	switch t := v.(type) {
-	case float64:
-		return []int64{int64(t)}
-	case int64:
-		return []int64{t}
-	}
-	return nil
-}
-
 func dedupeInt64(in []int64) []int64 {
 	out := []int64{}
 	seen := map[int64]struct{}{}
@@ -2161,12 +2144,12 @@ func (rs *importRunState) deriveDaily(ctx context.Context) error {
 		var cost sql.NullFloat64
 		var raw string
 		if err := rows.Scan(&id, &chID, &cost, &raw); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return err
 		}
 		t, err := parseSourceTime(raw, loc)
 		if err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return err
 		}
 		if t == nil {
@@ -2193,7 +2176,7 @@ func (rs *importRunState) deriveDaily(ctx context.Context) error {
 			maxCostDay = day
 		}
 	}
-	rows.Close()
+	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
@@ -2208,12 +2191,12 @@ func (rs *importRunState) deriveDaily(ctx context.Context) error {
 		var bal sql.NullFloat64
 		var raw string
 		if err := rows.Scan(&id, &chID, &bal, &raw); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return err
 		}
 		t, err := parseSourceTime(raw, loc)
 		if err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return err
 		}
 		if t == nil {
@@ -2240,7 +2223,7 @@ func (rs *importRunState) deriveDaily(ctx context.Context) error {
 			maxBalDay = day
 		}
 	}
-	rows.Close()
+	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
@@ -2439,15 +2422,8 @@ func (rs *importRunState) fillTargetCounts(ctx context.Context) {
 			rs.report.TargetTotals["cost_snapshots.sum"] = costSum.Decimal.String()
 		}
 	}
-	if ok, _ := rs.src.tableExists(ctx, upmonSrcBalance); ok {
-		n, _ := rs.src.scalarInt(ctx, `SELECT COUNT(*) FROM balance_snapshots`)
-		if n > 0 && rs.report.TargetRows["upmon_samples_balance"] == 0 && rs.report.Mode == "dry_run" {
-			// Dry-run never writes: report current target state as-is.
-		}
-	}
-	if ok, _ := rs.src.tableExists(ctx, upmonSrcCost); ok {
-		// no-op; totals already filled
-	}
+	// Dry-run never writes: report current target state as-is; cost totals
+	// are already filled above.
 }
 
 // checkApplyLedger verifies that every source rowid in per-row enumerated
@@ -2459,9 +2435,8 @@ func (rs *importRunState) checkApplyLedger(ctx context.Context) (bool, []string)
 		if ok, _ := rs.src.tableExists(ctx, tbl); !ok {
 			continue
 		}
-		if _, err := rs.repo.db.ExecContext(ctx, `CREATE TEMP TABLE IF NOT EXISTS upmon_src_ids (table_name TEXT, rowid BIGINT) ON COMMIT DELETE ROWS`); err != nil {
-			// Non-transactional connection: fall back to direct insert/delete.
-		}
+		// Non-transactional connection: fall back to direct insert/delete.
+		_, _ = rs.repo.db.ExecContext(ctx, `CREATE TEMP TABLE IF NOT EXISTS upmon_src_ids (table_name TEXT, rowid BIGINT) ON COMMIT DELETE ROWS`)
 		if _, err := rs.repo.db.ExecContext(ctx, `DELETE FROM upmon_src_ids WHERE table_name=$1`, tbl); err != nil {
 			return false, append(missing, "temp table unavailable")
 		}
@@ -2475,9 +2450,7 @@ func (rs *importRunState) checkApplyLedger(ctx context.Context) (bool, []string)
 			if len(batch) == 0 {
 				return nil
 			}
-			tx, err := rs.repo.db.(interface {
-				BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
-			}).BeginTx(ctx, nil)
+			tx, err := upmonBeginTx(ctx, rs.repo.db)
 			if err != nil {
 				return err
 			}
@@ -2511,26 +2484,26 @@ func (rs *importRunState) checkApplyLedger(ctx context.Context) (bool, []string)
 					_ = rows2.Scan(&id)
 					missing = append(missing, fmt.Sprintf("%s#%d", tbl, id))
 				}
-				rows2.Close()
+				_ = rows2.Close()
 			}
 			return tx.Commit()
 		}
 		for rows.Next() {
 			var id int64
 			if err := rows.Scan(&id); err != nil {
-				rows.Close()
+				_ = rows.Close()
 				return false, append(missing, "source row scan failed for "+tbl)
 			}
 			batch = append(batch, id)
 			if len(batch) >= 1000 {
 				if err := flush(); err != nil {
-					rows.Close()
+					_ = rows.Close()
 					return false, append(missing, "ledger flush failed for "+tbl)
 				}
 				batch = batch[:0]
 			}
 		}
-		rows.Close()
+		_ = rows.Close()
 		if err := rows.Err(); err != nil {
 			return false, append(missing, "source row iteration failed for "+tbl)
 		}

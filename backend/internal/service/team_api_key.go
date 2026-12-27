@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"time"
 
@@ -316,17 +315,4 @@ func (s *TeamService) DeleteTeamAPIKey(ctx context.Context, teamID, keyID, calle
 		return err
 	}
 	return s.teamRepo.DeleteTeamAPIKeyAtomic(ctx, teamID, keyID)
-}
-
-// ensureTeamKeyRepo 确保持久层实现了团队 Key 方法（编译期契约的运行时兜底）。
-func (s *TeamService) ensureTeamKeyRepo() error {
-	if s == nil || s.teamRepo == nil {
-		return ErrServiceUnavailable
-	}
-	if _, ok := s.teamRepo.(interface {
-		ListTeamAPIKeys(context.Context, int64, *int64, pagination.PaginationParams, string) ([]APIKey, *pagination.PaginationResult, error)
-	}); !ok {
-		return errors.New("team repository does not support team api keys")
-	}
-	return nil
 }

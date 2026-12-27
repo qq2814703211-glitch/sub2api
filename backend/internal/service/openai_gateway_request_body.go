@@ -3786,11 +3786,6 @@ func CanonicalRequestedReasoningEffortFromReqBody(reqBody map[string]any, modelC
 	return CanonicalRequestedReasoningEffort(nil, modelCandidates...)
 }
 
-func latestResponsesInputEffortFromMap(reqBody map[string]any, accept func(string) bool) string {
-	effort, _ := latestResponsesInputReasoningFromMap(reqBody, false, accept)
-	return effort
-}
-
 // latestResponsesInputReasoningFromMap mirrors latestResponsesInputReasoning for
 // already-decoded map bodies. It reports the active turn's fixed effort or, for
 // GPT-6.3 Persistent updates, persistent=true.

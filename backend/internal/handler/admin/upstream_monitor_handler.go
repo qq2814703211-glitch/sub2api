@@ -37,12 +37,6 @@ func NewUpstreamMonitorHandler(svc *service.UpMonAdminService) *UpstreamMonitorH
 
 // --- request / response types ---
 
-type upMonMoneyResponse = service.UpMonMoney
-
-type upMonChannelSummaryResponse = service.UpMonChannelSummary
-type upMonOverviewResponse = service.UpMonOverview
-type upMonPinnedGroupResponse = service.UpMonPinnedGroupView
-
 type upMonChannelCreateRequest struct {
 	Name                       string               `json:"name" binding:"required,max=200"`
 	DisplayName                string               `json:"display_name" binding:"max=200"`

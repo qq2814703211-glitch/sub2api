@@ -23,6 +23,29 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v6
       - name: Check Docker Compose simple mode environment
@@ -36,11 +59,24 @@ jobs:
       - name: Verify Go version
         run: |
           go version | grep -q 'go1.27.5'
+      - name: Create isolated GC320 test databases
+        run: |
+          for db in gc320_usdt gc320_team upmail; do
+            docker run --rm --network host postgres:18-alpine \
+              psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 \
+              -c "CREATE DATABASE ${db}"
+          done
       - name: Unit tests
         working-directory: backend
         run: make test-unit
       - name: Integration tests
         working-directory: backend
+        env:
+          GC320_TEST_DATABASE_URL: "postgres://postgres@127.0.0.1:5432/gc320_usdt?sslmode=disable"
+          GC320_TEAM_DATABASE_URL: "postgres://postgres@127.0.0.1:5432/gc320_team?sslmode=disable"
+          GC320_UPMAIL_DSN: "postgres://postgres@127.0.0.1:5432/upmail?sslmode=disable"
+          GC320_TEST_REDIS_ADDR: "127.0.0.1:6379"
+          GOFLAGS: "-timeout=40m"
         run: bash scripts/with-pricing-test-postgres.sh make test-integration
 
   frontend:

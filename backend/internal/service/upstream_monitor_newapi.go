@@ -383,16 +383,6 @@ func upMonNewAPIFetchStatus(ctx context.Context, httpClient *http.Client, site s
 	return &status, nil
 }
 
-func upMonNewAPINormalizeQuotaStatus(s *upMonNewAPIStatus) *upMonNewAPIStatus {
-	if s == nil {
-		return nil
-	}
-	if s.QuotaPerUnit <= 0 {
-		s.QuotaPerUnit = upMonNewAPIDefaultQuotaPerUnit
-	}
-	return s
-}
-
 // upMonNewAPIQuotaPerUnit 返回可用于换算的 quota_per_unit；缺换算依据时返回 0
 // （严禁把默认 500000 当成上游声明的换算依据）。
 func upMonNewAPIQuotaPerUnit(s *upMonNewAPIStatus) float64 {

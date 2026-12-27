@@ -2,13 +2,10 @@ package service
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
 
-	"entgo.io/ent/dialect"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -548,16 +545,4 @@ func quoteSourceOrDefault(intent *NativeUsdtIntentRecord) string {
 		return ""
 	}
 	return intent.QuoteSource
-}
-
-func nativeUsdtRandomHex(n int) string {
-	buf := make([]byte, n)
-	if _, err := rand.Read(buf); err != nil {
-		return strings.Repeat("0", n*2)
-	}
-	return hex.EncodeToString(buf)
-}
-
-func nativeUsdtDialectIsPostgres(client *dbent.Client) bool {
-	return client != nil && client.Driver() != nil && client.Driver().Dialect() == dialect.Postgres
 }

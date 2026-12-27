@@ -71,7 +71,7 @@ func (s *PaymentService) dueNativeUsdtSlots(ctx context.Context, chain string) (
 	if err != nil {
 		return batch, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	seen := map[string]bool{}
 	for rows.Next() {
 		var id, version int64
@@ -172,7 +172,7 @@ func (s *PaymentService) checkNativeUsdtSettlements(ctx context.Context, batch n
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	byKey := make(map[usdt.EventKey]usdt.Observation, len(obs))
 	for _, o := range obs {
 		byKey[o.Key()] = o

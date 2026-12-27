@@ -2,7 +2,6 @@ package middleware
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"net/url"
 	"path"
@@ -164,7 +163,6 @@ func extractPersonalAPIKeyFromRequest(c *gin.Context) (raw string, present, isPe
 		}
 	}
 	if apiKeyHeader := strings.TrimSpace(c.GetHeader("X-API-Key")); apiKeyHeader != "" {
-		present = true
 		if service.IsUserPersonalAPIKeyPrefix(apiKeyHeader) {
 			return apiKeyHeader, true, true
 		}
@@ -352,103 +350,6 @@ func recordPersonalAPIKeyForbiddenAudit(
 		entry.RequestID = requestID
 	}
 	auditService.Record(entry)
-}
-
-// personalAPIKeyAuthError 把服务层错误映成 HTTP 响应（含审计脱敏）。
-func abortPersonalAPIKeyAuthError(c *gin.Context, err error, keyPrefix, clientIP string, guard personalKeyGuard) {
-	reason := "INTERNAL_ERROR"
-	message := "Failed to authenticate personal API key"
-	status := http.StatusInternalServerError
-	switch {
-	case errors.Is(err, service.ErrUserPersonalAPIKeyInvalid):
-		status = http.StatusUnauthorized
-		reason = "INVALID_PERSONAL_API_KEY"
-		message = "Invalid personal API key"
-		if guard != nil {
-			guard.RecordInvalid(c.Request.Context(), clientIP)
-		}
-	case errors.Is(err, service.ErrUserPersonalAPIKeyDisabled):
-		status = http.StatusForbidden
-		reason = "PERSONAL_API_KEY_DISABLED"
-		message = "Personal API key feature is disabled"
-	case errors.Is(err, service.ErrUserPersonalAPIKeyUnavailable):
-		status = http.StatusServiceUnavailable
-		reason = "PERSONAL_API_KEY_UNAVAILABLE"
-		message = "Personal API key service is unavailable"
-	}
-	if status == http.StatusUnauthorized && guard != nil && guard.IsBlocked(c.Request.Context(), clientIP) {
-		status = http.StatusTooManyRequests
-		reason = "PERSONAL_API_KEY_RATE_LIMITED"
-		message = "Too many invalid personal API key attempts, please retry later"
-	}
-	_ = keyPrefix
-	AbortWithError(c, status, reason, message)
-}
-
-// authenticatePersonalAPIKey 校验 uak_ 并返回对应活跃用户。
-// 无论成功失败都只回脱敏前缀，绝不在日志/响应中出现明文。
-func authenticatePersonalAPIKey(
-	c *gin.Context,
-	personalKeyService *service.UserPersonalAPIKeyService,
-	guard personalKeyGuard,
-	rawKey string,
-) (*service.User, string, error) {
-	clientIP := personalKeyGuardIP(SecurityClientIP(c))
-	if guard != nil && guard.IsBlocked(c.Request.Context(), clientIP) {
-		return nil, "", service.ErrUserPersonalAPIKeyInvalid
-	}
-	// 格式不合法直接拒绝，零 DB 成本，同时记一次畸形尝试。
-	if !service.IsUserPersonalAPIKeyFormat(rawKey) {
-		if guard != nil {
-			guard.RecordBadFormat(c.Request.Context(), clientIP)
-		}
-		return nil, "", service.ErrUserPersonalAPIKeyInvalid
-	}
-	record, err := personalKeyService.Authenticate(c.Request.Context(), rawKey, clientIP)
-	if err != nil {
-		return nil, "", err
-	}
-	prefix := record.KeyPrefix
-	if prefix == "" {
-		prefix = service.MaskUserPersonalAPIKey(rawKey)
-	}
-	return nil, prefix, nil
-}
-
-// personalAPIKeyClaimsContext 把 uak_ 解析出的用户写入 gin 上下文并继续。
-// 用户已由仓储层按 user_id 关联取出，下面 loadUser 复读以检查状态（禁用/删除立即失效）。
-func loadPersonalAPIKeyUser(
-	ctx context.Context, personalKeyService *service.UserPersonalAPIKeyService, rawKey string,
-) (*service.UserPersonalAPIKey, *service.User, error) {
-	// Authenticate 返回的是密钥记录（含 UserID）；用户本体由调用方再读。
-	record, err := personalKeyService.Authenticate(ctx, rawKey, "")
-	if err != nil {
-		return nil, nil, err
-	}
-	return record, nil, nil
-}
-
-// personalAPIKeyRequestGuard 供中间件在进入路由处理前做限流与权限矩阵检查。
-type personalAPIKeyRequestGuard struct {
-	guard        personalKeyGuard
-	settingSvc   *service.SettingService
-	keyService   *service.UserPersonalAPIKeyService
-	auditService *service.AuditLogService
-	redis        *redis.Client
-}
-
-func (g *personalAPIKeyRequestGuard) iface() personalKeyGuard {
-	if g == nil {
-		return nil
-	}
-	if g.guard != nil {
-		return g.guard
-	}
-	if g.redis != nil {
-		g.guard = newPersonalKeyGuard(g.redis)
-		return g.guard
-	}
-	return nil
 }
 
 // personalAPIKeyRateLimit 对 uak_ 请求按「每把 Key」做读/写分档限流。

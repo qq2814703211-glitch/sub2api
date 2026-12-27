@@ -794,7 +794,7 @@ func (r *teamCollaborationRepo) ListTeamUsage(ctx context.Context, teamID int64,
 	if err != nil {
 		return nil, nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	items := make([]service.TeamUsageRecord, 0, page.Limit())
 	for rows.Next() {
 		var item service.TeamUsageRecord

@@ -262,7 +262,7 @@ func (r *UpstreamMonitorRepository) RemoteKeyDailyStatsBatch(ctx context.Context
 	if err != nil {
 		return nil, nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var (
 			keyID       int64
@@ -418,7 +418,7 @@ func (r *accountRepository) BindingWindowCosts(ctx context.Context, channelID in
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := map[int64]UpmonBindingWindowCost{}
 	for rows.Next() {
 		var id int64
@@ -465,7 +465,7 @@ func (r *accountRepository) ClosedBindingCosts(ctx context.Context, channelID in
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	return scanWindowCosts(rows)
 }
 
@@ -518,7 +518,7 @@ func (r *UpstreamMonitorRepository) ChannelBindingStats(ctx context.Context, cha
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	seenAccounts := map[int64]struct{}{}
 	for rows.Next() {
 		var (

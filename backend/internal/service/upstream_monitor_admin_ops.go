@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"time"
 )
@@ -525,40 +524,4 @@ func upMonSubWindow(w *UpMonSubscriptionWindow) *UpMonAdminSubUsageWindow {
 		RemainingPercent: remainingPct, UsedPercent: w.Percentage,
 		WindowStart: w.WindowStart, ResetsAt: w.ResetsAt, ResetsInSeconds: w.ResetsInSeconds,
 	}
-}
-
-// upMonRateChangePayload reads the stored event payload back into the wire
-// shape; unknown keys are ignored.
-func upMonRateChangeFromPayload(row UpMonAdminRateChange, payload string) UpMonAdminRateChange {
-	if strings.TrimSpace(payload) == "" {
-		return row
-	}
-	var p map[string]any
-	if err := json.Unmarshal([]byte(payload), &p); err != nil {
-		return row
-	}
-	pick := func(key string) *float64 {
-		v, ok := p[key]
-		if !ok || v == nil {
-			return nil
-		}
-		if f, ok := v.(float64); ok {
-			return &f
-		}
-		return nil
-	}
-	if row.ModelName == "" {
-		if s, ok := p["model_name"].(string); ok {
-			row.ModelName = s
-		}
-	}
-	if row.OldRatio == nil {
-		row.OldRatio = pick("old_ratio")
-	}
-	if row.NewRatio == nil {
-		row.NewRatio = pick("new_ratio")
-	}
-	row.OldCompletionRatio = pick("old_completion_ratio")
-	row.NewCompletionRatio = pick("new_completion_ratio")
-	return row
 }

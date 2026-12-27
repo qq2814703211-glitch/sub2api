@@ -107,7 +107,7 @@ func CheckRequestPrice(ctx context.Context, resolver *ModelPricingResolver, bill
 	// admit a request whose meter has no price (nor revive a withdrawn SKU).
 	// The meter owns the decision unless a group/channel card owns it instead.
 	if input.MediaMeter != "" && billing != nil && mediaMeterOwnsSettlement(input.MediaMeter) &&
-		!(mediaMeterAllowsCard(input.MediaMeter) && mediaCardOwnsPriceDecision(ctx, resolver, billing.forRequest(ctx), input)) {
+		(!mediaMeterAllowsCard(input.MediaMeter) || !mediaCardOwnsPriceDecision(ctx, resolver, billing.forRequest(ctx), input)) {
 		if price, source, ok := mediaMeterAdmissiblePrice(billing.forRequest(ctx), input); ok {
 			v := price
 			return &PriceCheck{Model: input.Model, Mode: mediaMeterBillingMode(input.MediaMeter), Source: source, UnitPrice: &v}, nil

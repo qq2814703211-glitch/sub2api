@@ -1805,7 +1805,7 @@ func (s *UpMonNotifyService) upMonNotifyRender(m UpMonNotifyMail) (string, strin
 		if strings.TrimSpace(e.value) == "" {
 			continue
 		}
-		rows.WriteString("<tr><td>" + html.EscapeString(e.label) + "</td><td>" + html.EscapeString(e.value) + "</td></tr>")
+		_, _ = rows.WriteString("<tr><td>" + html.EscapeString(e.label) + "</td><td>" + html.EscapeString(e.value) + "</td></tr>")
 	}
 	console := get("console_url")
 	link := ""

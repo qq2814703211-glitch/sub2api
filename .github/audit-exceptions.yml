@@ -42,3 +42,31 @@ exceptions:
     mitigation: "No zero-size custom generators in codebase; upgrade when nanoid releases fix"
     expires_on: "2026-10-13"
     owner: "security@your-domain"
+  - package: domutils
+    advisory: "GHSA-42h4-gpjh-8xhf"
+    severity: high
+    reason: "Unreachable: transitive via @tdesign-vue-next/chat>@tdesign/web-components-chat>cherry-markdown>htmlparser2>domutils; the chat package imports cherry-markdown/dist/cherry-markdown.stream.esm.js which contains no removeSubsets/htmlparser2 code (only the unimported full dist/cherry-markdown.js bundles it), no cheerio/css-select usage exists, and built frontend assets contain 0 domutils/removeSubsets occurrences"
+    mitigation: "Do not add cheerio/css-select or parse untrusted HTML/XML with domutils; bump cherry-markdown (htmlparser2>domutils 4.1.0) when upstream releases, before expiry"
+    expires_on: "2027-01-31"
+    owner: "security@your-domain"
+  - package: domutils
+    advisory: "GHSA-67qx-9g9r-35qr"
+    severity: high
+    reason: "Unreachable: same transitive chain (cherry-markdown.stream.esm.js contains 0 getFeed/parseFeed occurrences; only unused dist/cherry-markdown.js inlines it); the app never parses RSS/Atom feeds or calls htmlparser2 parseFeed/getFeed, and built frontend assets contain 0 getFeed/parseFeed hits"
+    mitigation: "Never feed untrusted RSS/Atom to htmlparser2/domutils getFeed; bump cherry-markdown (htmlparser2>domutils 4.1.0) when upstream releases, before expiry"
+    expires_on: "2027-01-31"
+    owner: "security@your-domain"
+  - package: es-toolkit
+    advisory: "GHSA-mc5p-3gj7-h877"
+    severity: high
+    reason: "Unreachable: transitive via @lobehub/icons>@lobehub/ui>@lobehub/fluent-emoji>es-toolkit; @lobehub/ui@4.9.2 imports 15 named helpers from es-toolkit/compat (isEmpty, isUndefined, isObject, mergeWith, pickBy, merge, camelCase, isEqual, capitalize, isNull, isNumber, kebabCase, debounce, shuffle, isString) and never imports the vulnerable template; built frontend assets contain 0 es-toolkit occurrences"
+    mitigation: "Do not import or call es-toolkit/compat template with caller-controlled options; bump @lobehub/ui (es-toolkit 1.53.1) when upstream releases, before expiry"
+    expires_on: "2027-01-31"
+    owner: "security@your-domain"
+  - package: axios
+    advisory: "GHSA-6746-99mh-37fc"
+    severity: high
+    reason: "Not exploitable: advisory requires the fetch adapter with a real AbortSignal plus a separate Object.prototype.unsubscribe pollution primitive; browser requests resolve the default ['xhr','http','fetch'] list to the XHR adapter first, no code sets adapter: 'fetch', and toonflow/runtime/interceptor.ts only wraps axios.defaults.adapter while falling back to the default XHR adapter"
+    mitigation: "Keep default XHR adapter (never set adapter: 'fetch'); avoid prototype-pollutable untrusted input; bump axios to 1.21.0 in next dependency refresh, before expiry"
+    expires_on: "2027-01-31"
+    owner: "security@your-domain"

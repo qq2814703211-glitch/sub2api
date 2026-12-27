@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -190,8 +189,4 @@ func nativeUsdtQuoteExactDirections(quote *NativeUsdtQuote, now time.Time) (cnyP
 		return quote.CNYPerUSDTRaw, "", nil
 	}
 	return "", quote.USDTPerCNYRaw, nil
-}
-
-func finitePositiveFloat(value float64) bool {
-	return value > 0 && !math.IsNaN(value) && !math.IsInf(value, 0)
 }

@@ -968,7 +968,7 @@ func sanitizeTeamPlainText(raw string, max int) string {
 	for _, r := range raw {
 		switch r {
 		case '\n', '\t':
-			b.WriteRune(r)
+			_, _ = b.WriteRune(r)
 			continue
 		}
 		if r == '\u200b' || r == '\u200c' || r == '\u200d' || r == '\ufeff' {
@@ -977,7 +977,7 @@ func sanitizeTeamPlainText(raw string, max int) string {
 		if unicode.IsControl(r) {
 			continue
 		}
-		b.WriteRune(r)
+		_, _ = b.WriteRune(r)
 	}
 	out := strings.TrimSpace(b.String())
 	if utf8.RuneCountInString(out) > max {

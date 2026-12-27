@@ -246,7 +246,7 @@ func (a *UpMonAdminOpsAdapter) ListAnnouncementEvents(ctx context.Context, chann
 	if err != nil {
 		return nil, 0, a.opsError(err, "announcement events")
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []service.UpMonAdminAnnouncement{}
 	for rows.Next() {
 		var id, chID int64
@@ -318,7 +318,7 @@ func (a *UpMonAdminOpsAdapter) ListRateChangeEvents(ctx context.Context, channel
 	if err != nil {
 		return nil, 0, a.opsError(err, "rate change events")
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []service.UpMonAdminRateChange{}
 	for rows.Next() {
 		var id, chID int64

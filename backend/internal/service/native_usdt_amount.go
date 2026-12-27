@@ -255,35 +255,6 @@ type nativeUsdtAmountInput struct {
 	QuoteExpiresAt   string
 }
 
-// allocateNativeUsdtSlot picks the first free tail slot for the exact base raw
-// units. It walks offsets 1..maxSteps from a caller-provided start seed,
-// returning the first candidate whose raw units are not already occupied on
-// the same (chain identity, asset contract, canonical receive address). When
-// all attempts are occupied it returns the exhausted error; it never raises
-// the tail beyond the configured step budget.
-func allocateNativeUsdtSlot(baseRaw decimal.Decimal, stepRaw decimal.Decimal, assetDecimals int, maxSteps int, startSeed int, occupied map[string]bool) (payableRaw decimal.Decimal, tailSteps int, err error) {
-	if maxSteps <= 0 {
-		maxSteps = defaultNativeUsdtMaxTailSteps
-	}
-	if !baseRaw.IsPositive() || !stepRaw.IsPositive() {
-		return decimal.Decimal{}, 0, fmt.Errorf("base and step must be positive")
-	}
-	if startSeed < 0 {
-		startSeed = 0
-	}
-	for i := 0; i < maxSteps; i++ {
-		offset := ((startSeed + i) % maxSteps) + 1
-		candidate := baseRaw.Add(stepRaw.Mul(decimal.NewFromInt(int64(offset))))
-		key := candidate.String()
-		if occupied[key] {
-			continue
-		}
-		return candidate, offset, nil
-	}
-	return decimal.Decimal{}, 0, infraerrors.TooManyRequests("NATIVE_USDT_SLOTS_EXHAUSTED", "no free payment amount is available right now").
-		WithMetadata(map[string]string{"asset_decimals": fmt.Sprintf("%d", assetDecimals)})
-}
-
 // isFinitePositiveDecimal validates a decimal string as a positive finite
 // number without accepting exponent notation.
 func isFinitePositiveDecimal(raw string) bool {

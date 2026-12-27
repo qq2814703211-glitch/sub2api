@@ -8,7 +8,6 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
-	"github.com/shopspring/decimal"
 )
 
 // 团队钱包 / 转让 / 解散 / 用量（第一阶段之后的追加能力）。
@@ -388,28 +387,4 @@ func (s *TeamService) GetTeamMemberUsageBreakdown(ctx context.Context, teamID, c
 		return nil, err
 	}
 	return summary.Members, nil
-}
-
-// teamMemberActiveOrAdmin 判定调用者是该团队的 active owner/admin。
-func (s *TeamService) requireTeamManager(ctx context.Context, teamID, callerUserID int64) (*Team, *TeamMember, error) {
-	team, err := s.teamRepo.GetTeamByID(ctx, teamID)
-	if err != nil {
-		return nil, nil, err
-	}
-	member, err := s.teamRepo.GetMember(ctx, teamID, callerUserID)
-	if err != nil {
-		return nil, nil, err
-	}
-	if member.Status != TeamMemberStatusActive {
-		return nil, nil, ErrTeamNotMember
-	}
-	if member.Role != TeamRoleOwner && member.Role != TeamRoleAdmin {
-		return nil, nil, ErrTeamForbidden
-	}
-	return team, member, nil
-}
-
-// teamDecimalTrunc8 统一按 8 位小数截断（与库内 NUMERIC(20,8) 对齐）。
-func teamDecimalTrunc8(d decimal.Decimal) decimal.Decimal {
-	return d.Truncate(8)
 }

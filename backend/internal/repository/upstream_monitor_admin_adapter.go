@@ -191,7 +191,7 @@ func (a *UpMonAdminRepositoryAdapter) ChannelBalances(ctx context.Context, chann
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var (
 			channelID int64
@@ -222,7 +222,7 @@ func (a *UpMonAdminRepositoryAdapter) ChannelBalances(ctx context.Context, chann
 			WHERE id = ANY($1::bigint[]) AND last_balance IS NOT NULL
 		`, pqInt64Array(missing))
 		if chErr == nil {
-			defer chRows.Close()
+			defer func() { _ = chRows.Close() }()
 			for chRows.Next() {
 				var (
 					channelID int64
@@ -558,7 +558,7 @@ func (a *UpMonAdminRepositoryAdapter) ChannelRemoteKeyDaily(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var (
 			keyID       int64
@@ -604,7 +604,7 @@ func (a *UpMonAdminRepositoryAdapter) bindingHistory(ctx context.Context, channe
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []service.UpMonAdminBindingHistoryRow{}
 	for rows.Next() {
 		var (
@@ -629,28 +629,6 @@ func (a *UpMonAdminRepositoryAdapter) bindingHistory(ctx context.Context, channe
 		out = append(out, row)
 	}
 	return out, rows.Err()
-}
-
-// clipWindowToBinding intersects a half-open window with the binding's active
-// interval [started_at, ended_at or now). ok is false when the intersection is
-// empty, which means "no request in that window can belong to this binding".
-func clipWindowToBinding(windowStart, windowEnd, boundStart time.Time, boundEnd *time.Time, now time.Time) (time.Time, time.Time, bool) {
-	effEnd := now
-	if boundEnd != nil {
-		effEnd = *boundEnd
-	}
-	from := windowStart
-	if boundStart.After(from) {
-		from = boundStart
-	}
-	to := windowEnd
-	if effEnd.Before(to) {
-		to = effEnd
-	}
-	if !from.Before(to) {
-		return time.Time{}, time.Time{}, false
-	}
-	return from, to, true
 }
 
 func upMonAdminChannelFromRow(ch UpmonChannel) service.UpMonAdminChannel {
@@ -780,7 +758,7 @@ func (a *UpMonAdminRepositoryAdapter) ChannelsDailyStats(ctx context.Context, ch
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var (
 			channelID   int64

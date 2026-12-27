@@ -105,11 +105,11 @@ func gc320B3GrokTestKey(teamID int64) *APIKey {
 func newGC320B3GrokService(t *testing.T, result *UsageBillingApplyResult) (*OpenAIGatewayService, *gc320B3GrokCaptureRepo, *gc320B3GrokInvalidator) {
 	t.Helper()
 	settingRepo := gc320B3GrokSettingRepo{value: `{"enabled":true,"amount":1.05}`}
+	repo := &gc320B3GrokCaptureRepo{result: result}
 	svc := &OpenAIGatewayService{
 		settingService:   NewSettingService(settingRepo, nil),
-		usageBillingRepo: &gc320B3GrokCaptureRepo{result: result},
+		usageBillingRepo: repo,
 	}
-	repo := svc.usageBillingRepo.(*gc320B3GrokCaptureRepo)
 	inv := &gc320B3GrokInvalidator{}
 	// 生产装配点注入（handler.ProvideOpenAIGatewayHandler → SetVideoBillingAuthCache(apiKeyService)）。
 	svc.SetVideoBillingAuthCache(inv)

@@ -440,20 +440,6 @@ func opsSLAOutcomeForClientErrorType(errType, code string) (OpsSLAOutcome, bool)
 	return "", false
 }
 
-// opsSLAOutcomeKnownErrorType 报告错误类型是否属于本站可识别集合。未识别的类型
-// 只说明网关兜底写过一条记录，不能作为“归属已核实”的证据。
-func opsSLAOutcomeKnownErrorType(errType string) bool {
-	switch strings.ToLower(strings.TrimSpace(errType)) {
-	case "authentication_error", "permission_error", "forbidden_error", "invalid_request_error",
-		"not_found_error", "model_not_found", "request_too_large", "billing_error", "subscription_error",
-		"rate_limit_error", "upstream_error", "overloaded_error", "api_error", "server_error",
-		"internal_error", "service_unavailable_error", "network_error", "timeout_error",
-		"content_policy_violation", "cyber_policy_violation":
-		return true
-	}
-	return false
-}
-
 func opsSLAOutcomeForLocalRejection(code, lowerMessage string) (OpsSLAOutcome, bool) {
 	switch code {
 	case "INSUFFICIENT_BALANCE":

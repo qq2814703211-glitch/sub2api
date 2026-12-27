@@ -71,7 +71,7 @@ func (t *openAIRawStreamTerminalState) ObserveDataLine(payload string) {
 func (t *openAIRawStreamTerminalState) appendDelta(delta gjson.Result) {
 	appendText := func(value gjson.Result) {
 		if value.Type == gjson.String {
-			t.deltaText.WriteString(value.Str)
+			_, _ = t.deltaText.WriteString(value.Str)
 		}
 	}
 	appendText(delta.Get("content"))

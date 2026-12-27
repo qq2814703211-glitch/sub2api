@@ -56,6 +56,22 @@ type upmonDBTX interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
+type upmonBeginner interface {
+	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
+}
+
+// upmonBeginTx starts a transaction on either a pool or an existing
+// transaction. Both concrete types stored in upmonDBTX implement BeginTx;
+// a non-transactional driver value is reported as an error instead of
+// panicking on an unchecked assertion.
+func upmonBeginTx(ctx context.Context, db upmonDBTX) (*sql.Tx, error) {
+	beginner, ok := db.(upmonBeginner)
+	if !ok {
+		return nil, errors.New("upmon: database does not support transactions")
+	}
+	return beginner.BeginTx(ctx, nil)
+}
+
 type UpstreamMonitorRepository struct {
 	db upmonDBTX
 }
@@ -780,7 +796,7 @@ func (r *UpstreamMonitorRepository) listChannels(ctx context.Context, dueOnly bo
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []UpmonChannel{}
 	for rows.Next() {
 		c, err := scanUpmonChannel(rows)
@@ -796,11 +812,15 @@ func (r *UpstreamMonitorRepository) channelTransaction(ctx context.Context, writ
 	if _, ok := r.db.(*sql.Tx); ok {
 		return write(r)
 	}
-	tx, err := r.db.(*sql.DB).BeginTx(ctx, nil)
+	db, ok := r.db.(*sql.DB)
+	if !ok {
+		return errors.New("upmon: database does not support transactions")
+	}
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if err := write(r.withDB(tx)); err != nil {
 		return err
 	}
@@ -917,98 +937,6 @@ func (r *UpstreamMonitorRepository) DeleteChannel(ctx context.Context, id int64)
 		return ErrUpmonNotFound
 	}
 	return nil
-}
-
-// ImportChannel applies a source channel row in the importer transaction.
-// mode: "inserted" | "updated" | "unchanged" | "conflict".
-func (r *UpstreamMonitorRepository) importChannelRow(ctx context.Context, in UpmonChannelInput, fingerprint string, sourceStatus map[string]any, now time.Time) (int64, string, []string, error) {
-	existing, err := r.GetChannelBySource(ctx, in.SourceSystem, in.SourceID)
-	if err != nil && !errors.Is(err, ErrUpmonNotFound) {
-		return 0, "", nil, err
-	}
-	if existing == nil {
-		id, err := r.insertImportedChannel(ctx, in, fingerprint, sourceStatus, now)
-		return id, "inserted", nil, err
-	}
-	var diffs []string
-	if existing.Name != in.Name {
-		diffs = append(diffs, "name")
-	}
-	if existing.Type != in.Type {
-		diffs = append(diffs, "type")
-	}
-	if existing.SiteURL != in.SiteURL {
-		diffs = append(diffs, "site_url")
-	}
-	if existing.SortOrder != in.SortOrder {
-		diffs = append(diffs, "sort_order")
-	}
-	if existing.MonitorEnabled != in.MonitorEnabled {
-		diffs = append(diffs, "monitor_enabled")
-	}
-	if existing.SubscriptionEnabled != in.SubscriptionEnabled {
-		diffs = append(diffs, "subscription_enabled")
-	}
-	if existing.OnlyCreatedKeyGroupsEnable != in.OnlyCreatedKeyGroupsEnable {
-		diffs = append(diffs, "only_created_key_groups_enabled")
-	}
-	if existing.IgnoreAnnouncements != in.IgnoreAnnouncements {
-		diffs = append(diffs, "ignore_announcements")
-	}
-	if existing.CredentialMode != in.CredentialMode {
-		diffs = append(diffs, "credential_mode")
-	}
-	if existing.LoginExtraParams != in.LoginExtraParams {
-		diffs = append(diffs, "login_extra_params")
-	}
-	if existing.Currency != in.Currency {
-		diffs = append(diffs, "currency")
-	}
-	if !equalDecimalPtr(existing.BalanceThreshold, in.BalanceThreshold) {
-		diffs = append(diffs, "balance_threshold")
-	}
-	if !equalDecimalPtr(existing.RechargeMultiplier, in.RechargeMultiplier) {
-		diffs = append(diffs, "recharge_multiplier")
-	}
-	if existing.RechargeMultiplierMode != in.RechargeMultiplierMode {
-		diffs = append(diffs, "recharge_multiplier_mode")
-	}
-	if existing.Notes != in.Notes {
-		diffs = append(diffs, "notes")
-	}
-	if !equalStrings(existing.Tags, normalizeUpmonTags(in.Tags)) {
-		diffs = append(diffs, "tags")
-	}
-	if existing.Username != in.Username {
-		diffs = append(diffs, "username")
-	}
-	if len(diffs) == 0 && existing.ImportFingerprint == fingerprint {
-		return existing.ID, "unchanged", nil, nil
-	}
-	if existing.LocalModifiedAt != nil {
-		return existing.ID, "conflict", diffs, nil
-	}
-	_, err = r.db.ExecContext(ctx, `UPDATE upmon_channels SET
-		name=$2, display_name=$3, type=$4, site_url=$5, username=$6, credential_mode=$7, login_extra_params=$8,
-		currency=$9, sort_order=$10, monitor_enabled=$11, subscription_enabled=$12,
-		only_created_key_groups_enabled=$13, ignore_announcements=$14, balance_threshold=$15,
-		recharge_multiplier=$16, recharge_multiplier_mode=$17, tags=$18, notes=$19,
-		last_balance=$20, last_balance_at=$21, last_today_cost=$22, last_today_cost_at=$23, last_total_cost=$24,
-		last_error=$25, last_checked_at=$26, last_success_at=$27,
-		revision=revision+1, import_fingerprint=$28, imported_at=$29, updated_at=NOW()
-		WHERE id=$1 AND local_modified_at IS NULL`,
-		existing.ID, in.Name, in.DisplayName, in.Type, in.SiteURL, in.Username, in.CredentialMode, in.LoginExtraParams,
-		in.Currency, in.SortOrder, in.MonitorEnabled, in.SubscriptionEnabled,
-		existing.OnlyCreatedKeyGroupsEnable, existing.IgnoreAnnouncements, nullableDecimal(in.BalanceThreshold),
-		nullableDecimal(in.RechargeMultiplier), in.RechargeMultiplierMode, marshalJSONStringSlice(normalizeUpmonTags(in.Tags)), in.Notes,
-		sourceStatus["last_balance"], sourceStatus["last_balance_at"], sourceStatus["last_today_cost"], sourceStatus["last_today_cost_at"],
-		sourceStatus["last_total_cost"], sourceStatus["last_error"], sourceStatus["last_checked_at"], sourceStatus["last_success_at"],
-		fingerprint, now,
-	)
-	if err != nil {
-		return existing.ID, "", diffs, err
-	}
-	return existing.ID, "updated", diffs, nil
 }
 
 func (r *UpstreamMonitorRepository) insertImportedChannel(ctx context.Context, in UpmonChannelInput, fingerprint string, st map[string]any, now time.Time) (int64, error) {
@@ -1234,7 +1162,7 @@ func (r *UpstreamMonitorRepository) listGroups(ctx context.Context, channelID in
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []UpmonGroup{}
 	for rows.Next() {
 		g, err := scanUpmonGroup(rows)
@@ -1352,12 +1280,12 @@ func (r *UpstreamMonitorRepository) ListRemoteKeysByChannel(ctx context.Context,
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return nil, err
 		}
 		ids = append(ids, id)
 	}
-	rows.Close()
+	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
@@ -1405,9 +1333,7 @@ func (r *UpstreamMonitorRepository) BindAccount(ctx context.Context, in UpmonBin
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	tx, err := r.db.(interface {
-		BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
-	}).BeginTx(ctx, nil)
+	tx, err := upmonBeginTx(ctx, r.db)
 	if err != nil {
 		return nil, err
 	}
@@ -1491,7 +1417,7 @@ func (r *UpstreamMonitorRepository) ListBindingHistory(ctx context.Context, acco
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []UpmonBinding{}
 	for rows.Next() {
 		b, err := scanUpmonBinding(rows)
@@ -1508,7 +1434,7 @@ func (r *UpstreamMonitorRepository) ListActiveBindingsByGroup(ctx context.Contex
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []UpmonBinding{}
 	for rows.Next() {
 		b, err := scanUpmonBinding(rows)
@@ -1525,9 +1451,7 @@ func (r *UpstreamMonitorRepository) UnbindAccount(ctx context.Context, accountID
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	tx, err := r.db.(interface {
-		BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
-	}).BeginTx(ctx, nil)
+	tx, err := upmonBeginTx(ctx, r.db)
 	if err != nil {
 		return nil, err
 	}
@@ -1749,8 +1673,8 @@ func (r *UpstreamMonitorRepository) recordDaily(ctx context.Context, in UpmonDai
 		return nil, err
 	}
 	var id int64
-	switch {
-	case existing == nil:
+	switch existing {
+	case nil:
 		err = tx.QueryRowContext(ctx, `INSERT INTO upmon_daily
 			(channel_id, scope, remote_key_id, business_day, timezone, currency, latest_value, final_value,
 			 cumulative_value, closing_balance, completeness, null_reason, observed_through, finalized_at, source)
@@ -1826,7 +1750,7 @@ func (r *UpstreamMonitorRepository) ListDailyByChannel(ctx context.Context, chan
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []UpmonDaily{}
 	for rows.Next() {
 		d, err := scanUpmonDaily(rows)
@@ -1885,7 +1809,7 @@ func (r *UpstreamMonitorRepository) ListEventsByChannel(ctx context.Context, cha
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []UpmonEvent{}
 	for rows.Next() {
 		var e UpmonEvent
@@ -2035,7 +1959,7 @@ func (r *UpstreamMonitorRepository) ListEmailRules(ctx context.Context) ([]Upmon
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []UpmonEmailRule{}
 	for rows.Next() {
 		e, err := scanUpmonEmailRule(rows)
@@ -2194,7 +2118,7 @@ func (r *UpstreamMonitorRepository) ClaimDueMail(ctx context.Context, owner stri
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []UpmonMailOutbox{}
 	for rows.Next() {
 		m, err := scanUpmonMail(rows)
@@ -2248,7 +2172,7 @@ func (r *UpstreamMonitorRepository) ListMailOutbox(ctx context.Context, status s
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := []UpmonMailOutbox{}
 	for rows.Next() {
 		m, err := scanUpmonMail(rows)
