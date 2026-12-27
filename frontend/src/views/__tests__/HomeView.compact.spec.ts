@@ -159,8 +159,15 @@ describe('HomeView compact mode', () => {
 
     const wrapper = mountHome({ compact_home_enabled: true })
     expect(compactDestination(wrapper)).toBe('/admin/dashboard')
-    expect(authStore.checkAuth).toHaveBeenCalledOnce()
     expect(appStore.fetchPublicSettings).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])('uses the session already restored by the router (compact=%s)', (compact) => {
+    authStore.isAuthenticated = true
+    const wrapper = mountHome({ compact_home_enabled: compact })
+    expect(wrapper.get('header').getComponent(RouterLinkStub).props('to')).toBe('/dashboard')
+    expect(authStore.checkAuth).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it('shows the model plaza link to anonymous visitors when public access is enabled', () => {
