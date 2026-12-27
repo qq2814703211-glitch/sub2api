@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"time"
 
@@ -265,10 +266,11 @@ func refreshRowMetricsFromBuckets(row *service.ChannelMonitorV2MatrixRow) {
 	if row == nil || row.Metrics.RequestCount > 0 {
 		return
 	}
-	latest := row.Buckets[len(row.Buckets)-1]
-	if latest.Metrics.RequestCount == 0 {
-		return
+	for _, point := range slices.Backward(row.Buckets) {
+		if point.Metrics.RequestCount > 0 {
+			row.Metrics = point.Metrics
+			row.Health = point.Health
+			return
+		}
 	}
-	row.Metrics = latest.Metrics
-	row.Health = latest.Health
 }

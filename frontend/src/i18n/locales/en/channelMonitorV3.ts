@@ -4,6 +4,7 @@ export default {
     title: 'Channel Status',
     description: 'V3 hybrid monitoring',
     updatedTo: 'Updated {time}',
+    sampleTime: 'Sample {time}',
     partialCoverage: 'Partial history coverage',
     loadFailed: 'Failed to load channel status',
     cacheRate: 'Cache rate',

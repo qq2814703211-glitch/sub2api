@@ -386,8 +386,8 @@ func (r *channelMonitorV3Repository) GroupCacheRates(
 	return out, rows.Err()
 }
 
-// GroupHasOrganicTraffic checks successful and failed real requests in the
-// observed portion of the current bucket.
+// GroupHasOrganicTraffic checks successful and failed requests that the board
+// counts in the observed portion of the current bucket.
 func (r *channelMonitorV3Repository) GroupHasOrganicTraffic(
 	ctx context.Context,
 	groupID int64,
@@ -401,18 +401,20 @@ func (r *channelMonitorV3Repository) GroupHasOrganicTraffic(
 			SELECT 1 FROM usage_logs ul
 			WHERE ul.group_id = $1
 			  AND ul.created_at >= $2 AND ul.created_at < $3
+			  AND ` + channelMonitorV2UsageRequestTypeSQL + `
+			  AND ` + usageLogSuccessFilterUL + `
 			  AND ` + usageLogProbeExcludeUL + `
 		) OR EXISTS (
-			SELECT 1 FROM ops_error_logs e
-			WHERE e.group_id = $1
-			  AND e.created_at >= $2 AND e.created_at < $3
-			  AND NOT e.is_count_tokens
-			  AND (e.status_code >= 400 OR e.error_type = 'cyber_policy')
-			  AND COALESCE(e.user_agent, '') <> $4
+			SELECT 1 FROM ops_error_logs current_error
+			WHERE current_error.group_id = $1
+			  AND current_error.created_at >= $2 AND current_error.created_at < $3
+			  AND NOT current_error.is_count_tokens
+			  AND (current_error.status_code >= 400 OR current_error.error_type = 'cyber_policy')
+			  AND ` + channelMonitorV2ErrorProbeExcludeSQL + `
 		)
 	`
 	var exists bool
-	if err := r.db.QueryRowContext(ctx, q, groupID, start, end, service.ProbeUserAgent).Scan(&exists); err != nil {
+	if err := r.db.QueryRowContext(ctx, q, groupID, start, end).Scan(&exists); err != nil {
 		return false, fmt.Errorf("query channel monitor v3 organic traffic for group %d: %w", groupID, err)
 	}
 	return exists, nil

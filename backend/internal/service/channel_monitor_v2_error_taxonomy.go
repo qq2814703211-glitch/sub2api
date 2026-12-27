@@ -23,6 +23,9 @@ func ClassifyChannelMonitorV2Error(input ChannelMonitorV2ErrorInput) string {
 	text := strings.ToLower(strings.Join([]string{input.ErrorType, input.ErrorSource, input.Message}, " "))
 
 	if input.StatusCode == 403 || input.UpstreamStatusCode == 403 {
+		if strings.Contains(text, "insufficient account balance") {
+			return "quota_or_balance"
+		}
 		return "upstream_forbidden"
 	}
 	if input.StatusCode == 429 || input.UpstreamStatusCode == 429 {

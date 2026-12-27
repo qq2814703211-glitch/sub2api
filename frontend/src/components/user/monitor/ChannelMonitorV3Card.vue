@@ -9,10 +9,11 @@
         <div class="channel-signal-card__meta mt-1 flex min-w-0 flex-wrap items-center gap-1.5">
           <span v-if="showPlatformBadge" class="rounded-md px-1.5 py-0.5 text-[10px] font-medium" :class="providerBadgeClass(row.platform)">{{ providerLabel(row.platform) }}</span>
           <span class="rounded-md bg-primary-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary-700 dark:bg-dark-700 dark:text-gray-300">{{ t('channelMonitorV3.userRate') }} {{ formattedUserRate }}</span>
+          <time v-if="latestBucket" :datetime="latestBucket.bucket_start" class="text-[10px] tabular-nums text-gray-500 dark:text-gray-400">{{ t('channelMonitorV3.sampleTime', { time: sampleTime }) }}</time>
         </div>
       </div>
       <span
-            v-if="showInsufficientSample"
+            v-if="!latestSample"
             data-testid="channel-status-sample-badge"
             class="channel-signal-card__sample shrink-0 rounded-full bg-gray-100 px-2.5 py-1 text-xs font-semibold text-gray-600 dark:bg-dark-700 dark:text-gray-300"
           >{{ t('channelMonitorV3.unknown') }}</span>
@@ -47,7 +48,9 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { MonitorMatrixRow } from '@/api/channelMonitorV2'
 import { availabilityTextClass, formatMonitorCacheRate, formatMonitorMs, formatMonitorPercent } from '@/features/channel-monitor-v2/monitorFormat'
+import { hasMonitorV3Sample, latestMonitorV3Sample } from '@/features/channel-monitor-v3/monitorSample'
 import { providerGradient, useChannelMonitorFormat } from '@/composables/useChannelMonitorFormat'
+import { formatDateTime } from '@/utils/format'
 import ProviderIcon from './ProviderIcon.vue'
 import ChannelMonitorV3Timeline from './ChannelMonitorV3Timeline.vue'
 
@@ -60,7 +63,7 @@ const props = withDefaults(defineProps<{
 }>(), {
   showPlatformBadge: true,
 })
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const { providerLabel, providerBadgeClass } = useChannelMonitorFormat()
 
 const groupLabel = computed(() => props.row.group_name || t('channelMonitorV3.unknownGroup'))
@@ -68,36 +71,23 @@ const formattedUserRate = computed(() => {
   const value = props.userRateMultiplier
   return typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(2)}x` : '-'
 })
-const latestBucket = computed(() => [...props.row.buckets]
-  .filter(bucket => bucket.bucket_start && bucket.metrics)
-  .sort((a, b) => Date.parse(a.bucket_start) - Date.parse(b.bucket_start))
-  .at(-1))
-const latestMetrics = computed(() => latestBucket.value?.metrics ?? props.row.metrics)
-const latestHealth = computed(() => latestBucket.value?.health ?? props.row.health)
-// The cards show the newest position in the monitoring window.
-// Probe-filled buckets carry no cache reading of their own; they borrow the group's
-// real-traffic average, and show "—" when there is none (ADR 0009).
+const latestBucket = computed(() => latestMonitorV3Sample(props.row.buckets))
+const latestSample = computed(() => latestBucket.value
+  ?? (props.row.buckets.length === 0 && hasMonitorV3Sample(props.row.health) ? props.row : undefined))
+const sampleTime = computed(() => formatDateTime(latestBucket.value?.bucket_start, {
+  month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+}, locale.value))
 const cacheRate = computed(() => formatMonitorCacheRate(
-  latestMetrics.value.cache_rate,
-  latestMetrics.value.cache_rate_known,
+  latestSample.value?.metrics.cache_rate,
+  latestSample.value?.metrics.cache_rate_known,
 ))
-// The health flag is the backend truth for "does this bucket carry a graded
-// sample": the visitor API zeroes request counts during redaction without
-// touching health, so a viewer's healthy bucket arrives with request_count=0.
-const hasGradedHealth = computed(() => {
-  const overall = latestHealth.value?.overall
-  return overall === 'healthy' || overall === 'warning' || overall === 'critical'
+const availabilityPercent = computed(() => {
+  const sample = latestSample.value
+  return sample && sample.health.error_rate !== 'unknown' ? (1 - sample.metrics.error_rate) * 100 : null
 })
-// Unknown availability (health.error_rate = 'unknown', e.g. an empty 18-slot
-// position) and a zero-sample bucket both show "—" rather than 100%.
-const hasAvailability = computed(() => hasGradedHealth.value && latestHealth.value.error_rate !== 'unknown')
-const availabilityPercent = computed(() => hasAvailability.value
-  ? (1 - latestMetrics.value.error_rate) * 100
-  : null)
 const successRate = computed(() => availabilityPercent.value === null
   ? '—'
   : formatMonitorPercent(availabilityPercent.value / 100))
 const availabilityClass = computed(() => availabilityTextClass(availabilityPercent.value))
-const ttft = computed(() => formatMonitorMs(latestMetrics.value.ttft.p50_ms))
-const showInsufficientSample = computed(() => !hasGradedHealth.value)
+const ttft = computed(() => formatMonitorMs(latestSample.value?.metrics.ttft.p50_ms))
 </script>

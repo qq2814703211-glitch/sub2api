@@ -141,6 +141,25 @@ func TestChannelMonitorV3FailedProbeBucketKeepsCacheUnknown(t *testing.T) {
 	require.Equal(t, "critical", bucket.Health.Overall)
 }
 
+func TestChannelMonitorV3RowMetricsSkipTrailingEmptyBucket(t *testing.T) {
+	base := time.Date(2026, 10, 20, 10, 0, 0, 0, time.UTC)
+	groupID := int64(7)
+	matrix := &service.ChannelMonitorV2Matrix{Items: []service.ChannelMonitorV2MatrixRow{{
+		Platform: service.PlatformAnthropic,
+		GroupID:  &groupID,
+		Buckets:  []service.ChannelMonitorV2TrendPoint{{BucketStart: base.Add(5 * time.Minute)}},
+	}}}
+
+	samples := bucketV3ProbeSamplesByGroup(v3ProbeSamplesAt(groupID, base), 5)
+	applyV3ProbeFallbackToMatrix(matrix, samples, nil, 5, true)
+
+	row := matrix.Items[0]
+	require.Len(t, row.Buckets, 2)
+	require.Equal(t, row.Buckets[0].Metrics, row.Metrics)
+	require.Equal(t, row.Buckets[0].Health, row.Health)
+	require.Zero(t, row.Buckets[1].Metrics.RequestCount)
+}
+
 // The derived V2 config that carries the V3 scope must not impose a model
 // allow-list or a platform gate of its own: empty models == show every model.
 func TestChannelMonitorV3BoardConfigImposesNoAllowList(t *testing.T) {

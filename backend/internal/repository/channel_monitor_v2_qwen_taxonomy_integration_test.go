@@ -60,6 +60,14 @@ func TestChannelMonitorV2QwenErrorTaxonomyPostgres(t *testing.T) {
 			code: "Throttling", message: "Requests throttling triggered.", category: "rate_or_capacity", upstreamStatus: 429,
 		},
 		{
+			name: "403_account_balance", rawPlatform: "qwen", platform: "qwen",
+			code: "Forbidden", message: "Insufficient account balance", category: "quota_or_balance", upstreamStatus: 403,
+		},
+		{
+			name: "403_takes_precedence_over_auth", rawPlatform: "qwen", platform: "qwen",
+			code: "invalid_api_key", message: "Invalid API key", category: "upstream_forbidden", upstreamStatus: 403,
+		},
+		{
 			name: "429_takes_precedence", rawPlatform: "qwen", platform: "qwen",
 			code: "data_inspection_failed", message: contentMessage, category: "rate_or_capacity", upstreamStatus: 429,
 		},

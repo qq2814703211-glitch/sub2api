@@ -71,33 +71,50 @@ func TestChannelMonitorV3UpdateConfigPersistsPerGroupProbes(t *testing.T) {
 	require.Error(t, err, "shared probe must be rejected by the CHECK constraint")
 }
 
-func TestChannelMonitorV3OrganicTrafficIncludesOnlyCurrentRealErrors(t *testing.T) {
+func TestChannelMonitorV3OrganicTrafficMatchesBoardRequests(t *testing.T) {
+	db, client := newIsolatedIntegrationDB(t)
 	ctx := t.Context()
-	group := mustCreateGroup(t, integrationEntClient, &service.Group{Name: t.Name(), Platform: service.PlatformOpenAI})
-	t.Cleanup(func() {
-		_, err := integrationDB.Exec(`DELETE FROM ops_error_logs WHERE group_id = $1`, group.ID)
-		require.NoError(t, err)
-		require.NoError(t, integrationEntClient.Group.DeleteOneID(group.ID).Exec(context.Background()))
-	})
-	repo := NewChannelMonitorV3Repository(integrationDB)
+	group := mustCreateGroup(t, client, &service.Group{Name: t.Name(), Platform: service.PlatformOpenAI})
+	user := mustCreateUser(t, client, &service.User{})
+	key := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, GroupID: &group.ID})
+	account := mustCreateAccount(t, client, &service.Account{Name: t.Name(), Platform: group.Platform})
+	repo := NewChannelMonitorV3Repository(db)
 	start := time.Date(2026, 11, 8, 10, 0, 0, 0, time.UTC)
 	observedAt := start.Add(4 * time.Minute)
 	addError := func(at time.Time, agent string) {
 		t.Helper()
-		_, err := integrationDB.ExecContext(ctx, `INSERT INTO ops_error_logs
+		_, err := db.ExecContext(ctx, `INSERT INTO ops_error_logs
 			(created_at, platform, group_id, error_phase, error_type, error_owner, status_code, user_agent)
 			VALUES ($1, 'openai', $2, 'upstream', 'api_error', 'provider', 502, $3)`, at, group.ID, agent)
+		require.NoError(t, err)
+	}
+	addUsage := func(at time.Time, id, agent string, cost int, requestType service.RequestType) {
+		t.Helper()
+		_, err := db.ExecContext(ctx, `INSERT INTO usage_logs
+			(created_at, user_id, api_key_id, account_id, group_id, request_id, model, user_agent, actual_cost, request_type)
+			VALUES ($1, $2, $3, $4, $5, $6, 'fixture-model', $7, $8, $9)`,
+			at, user.ID, key.ID, account.ID, group.ID, id, agent, cost, requestType)
 		require.NoError(t, err)
 	}
 	addError(start.Add(-time.Second), "ordinary-client")
 	addError(start.Add(time.Second), service.ProbeUserAgent)
 	addError(observedAt.Add(time.Second), "ordinary-client")
+	addUsage(start, "probe-usage", service.ProbeUserAgent, 1, service.RequestTypeStream)
+	addUsage(start, "placeholder", "ordinary-client", 0, service.RequestTypeSync)
+	addUsage(start, "policy-billing", "ordinary-client", 1, service.RequestTypeCyberBlocked)
+	addUsage(observedAt, "future-usage", "ordinary-client", 1, service.RequestTypeStream)
 	busy, err := repo.GroupHasOrganicTraffic(ctx, group.ID, start, observedAt)
 	require.NoError(t, err)
-	require.False(t, busy)
+	require.False(t, busy, "excluded usage rows must not suppress a probe")
 
 	addError(start, "ordinary-client")
 	busy, err = repo.GroupHasOrganicTraffic(ctx, group.ID, start, observedAt)
 	require.NoError(t, err)
 	require.True(t, busy, "a recorded real request failure is still real traffic")
+
+	start = observedAt
+	observedAt = start.Add(time.Second)
+	busy, err = repo.GroupHasOrganicTraffic(ctx, group.ID, start, observedAt)
+	require.NoError(t, err)
+	require.True(t, busy, "a recorded real request success suppresses a probe")
 }

@@ -4,6 +4,7 @@ export default {
     title: '渠道状态',
     description: 'V3 混合监控',
     updatedTo: '更新至 {time}',
+    sampleTime: '样本 {time}',
     partialCoverage: '部分历史覆盖',
     loadFailed: '渠道状态加载失败',
     cacheRate: '缓存率',

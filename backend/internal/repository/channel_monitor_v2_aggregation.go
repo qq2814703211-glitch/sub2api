@@ -12,6 +12,7 @@ import (
 // Platform is derived from group/account (usage_logs has no provider column on upstream schema).
 const channelMonitorV2PlatformSQL = `lower(` + usageLogEffectivePlatformExpr + `)`
 const channelMonitorV2ModelSQL = `COALESCE(NULLIF(TRIM(ul.requested_model), ''), NULLIF(TRIM(ul.model), ''), 'unknown')`
+const channelMonitorV2UsageRequestTypeSQL = `COALESCE(ul.request_type, 0) NOT IN (4, 6)`
 
 // Tiered retention balances UI windows against storage:
 //
@@ -190,7 +191,7 @@ INSERT INTO channel_monitor_v2_metrics_1m (
 )
 SELECT date_trunc('minute', ul.created_at), %s, COALESCE(ul.group_id, 0), %s,
        COUNT(DISTINCT COALESCE(NULLIF(ul.request_id, ''), 'usage:' || ul.id::text))
-         FILTER (WHERE COALESCE(ul.request_type, 0) NOT IN (4, 6) AND ` + usageLogSuccessFilterUL + `),
+         FILTER (WHERE ` + channelMonitorV2UsageRequestTypeSQL + ` AND ` + usageLogSuccessFilterUL + `),
        COALESCE(SUM(ul.input_tokens) FILTER (WHERE ` + usageLogSuccessFilterUL + `), 0),
        COALESCE(SUM(ul.output_tokens) FILTER (WHERE ` + usageLogSuccessFilterUL + `), 0),
        COALESCE(SUM(ul.cache_creation_tokens) FILTER (WHERE ` + usageLogSuccessFilterUL + `), 0),
@@ -214,7 +215,7 @@ INSERT INTO channel_monitor_v2_user_metrics_1m (
 )
 SELECT date_trunc('minute', ul.created_at), %s, COALESCE(ul.group_id, 0), %s, ul.user_id,
        COUNT(DISTINCT COALESCE(NULLIF(ul.request_id, ''), 'usage:' || ul.id::text))
-         FILTER (WHERE COALESCE(ul.request_type, 0) NOT IN (4, 6) AND ` + usageLogSuccessFilterUL + `),
+         FILTER (WHERE ` + channelMonitorV2UsageRequestTypeSQL + ` AND ` + usageLogSuccessFilterUL + `),
        COALESCE(SUM(ul.input_tokens) FILTER (WHERE ` + usageLogSuccessFilterUL + `), 0),
        COALESCE(SUM(ul.output_tokens) FILTER (WHERE ` + usageLogSuccessFilterUL + `), 0),
        COALESCE(SUM(ul.cache_creation_tokens) FILTER (WHERE ` + usageLogSuccessFilterUL + `), 0),
@@ -374,7 +375,8 @@ DO UPDATE SET error_requests = EXCLUDED.error_requests`
 
 const channelMonitorV2ErrorCategorySQL = `CASE
     -- Keep in lockstep with service.ClassifyChannelMonitorV2Error needles.
-    WHEN status_code = 403 OR upstream_status_code = 403 THEN 'upstream_forbidden'
+    WHEN status_code = 403 OR upstream_status_code = 403 THEN
+        CASE WHEN strpos(text, 'insufficient account balance') > 0 THEN 'quota_or_balance' ELSE 'upstream_forbidden' END
     WHEN status_code = 429 OR upstream_status_code = 429 THEN 'rate_or_capacity'
     WHEN status_code = 529 OR upstream_status_code = 529 THEN 'upstream_5xx'
     WHEN platform = 'qwen' AND vendor_code = 'datainspectionfailed' THEN 'content_policy'

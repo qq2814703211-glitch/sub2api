@@ -124,7 +124,7 @@ WITH usage AS MATERIALIZED (
            ` + channelMonitorV2PlatformSQL + ` AS platform, ul.group_id, COALESCE(g.name, '') AS group_name,
            ` + channelMonitorV2ModelSQL + ` AS model,
            COALESCE(NULLIF(ul.request_id, ''), 'usage:' || ul.id::text) AS request_id,
-           COALESCE(ul.request_type, 0) NOT IN (4, 6) AS count_request,
+           ` + channelMonitorV2UsageRequestTypeSQL + ` AS count_request,
            ul.input_tokens, ul.output_tokens, ul.cache_creation_tokens, ul.cache_read_tokens,
            ul.first_token_ms, ul.duration_ms
     FROM usage_logs ul
