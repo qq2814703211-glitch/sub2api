@@ -10,9 +10,18 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/payment"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/usdt"
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
+
+func decimalMustFromString(t *testing.T, raw string) decimal.Decimal {
+	t.Helper()
+	value, err := decimal.NewFromString(raw)
+	require.NoError(t, err)
+	return value
+}
 
 func gc320Q01NetworkRegistry(t *testing.T) {
 	seen := map[string]bool{}
@@ -234,6 +243,11 @@ func gc320Q04Quote(t *testing.T) {
 		QuoteFetchedAt: now.Add(-10 * time.Second).Format(time.RFC3339Nano), QuoteExpiresAt: now.Add(50 * time.Second).Format(time.RFC3339Nano),
 	})
 	require.NoError(t, err)
+	// inverse input: usdt_per_cny = 1/7 truncates the reciprocal to 18 digits
+	// (0.142857142857142857), so 70 * that = 9.99999999999999999 USDT. The
+	// payable is floored at the asset precision: 9.999999 * 10^6 with the
+	// 0.0001 tail step added to the first slot (9.9999 / 10.0000 are the
+	// first two slot candidates). The base itself is never rounded up.
 	inv, err := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
 		Currency: "CNY", BaseAmountFiat: "70.00", PayAmountFiat: "70.00",
 		CreditBaseAmount: "70.00", ExpectedCredit: "70.00",
@@ -241,10 +255,9 @@ func gc320Q04Quote(t *testing.T) {
 		QuoteSource: "binance-p2p", QuoteTradeType: "BUY",
 		QuoteFetchedAt: now.Add(-10 * time.Second).Format(time.RFC3339Nano), QuoteExpiresAt: now.Add(50 * time.Second).Format(time.RFC3339Nano),
 	})
-	// 70 * (1/7) = 9.99999999999999999 cannot be represented exactly at 6 decimals; the
-	// parser refuses to round it instead of approximating a charge.
-	require.Nil(t, inv, "inexact reciprocal must be rejected, not approximated")
-	require.Error(t, err)
+	require.NoError(t, err)
+	require.Equal(t, "9.999999", inv.BaseUSDT, "70 * truncated 1/7 floors at 6 decimals")
+	require.Equal(t, "9999999", inv.BaseRawUnits)
 	// 70/7 = 10 exactly
 	require.Equal(t, "10", fwd.BaseUSDT)
 	require.Equal(t, "10000000", fwd.BaseRawUnits)
@@ -271,21 +284,118 @@ func gc320Q04Quote(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "https://ai.glorycode.best:19443/rates/cny.json", gotURL)
 
-	// A division that does not terminate must be refused, not silently carried
-	// as a truncated decimal that happens to look exact after shifting to the
-	// asset precision. 70/3 = 23.333... has no exact raw-unit encoding at any
-	// asset precision; accepting it charges an approximated amount.
-	for _, decimals := range []int{6, 18} {
-		inexact, inErr := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
+	// A division that does not terminate is a normal quote: the payable is
+	// floored at the asset's minimal unit. 70/3 = 23.333... -> 23.333333 at
+	// 6 decimals (23333333 raw) and 23.333333333333333333 at 18 decimals
+	// (23333333333333333333 raw). The bracket check inside the helper proves
+	// raw*3 <= 70*10^d < (raw+1)*3.
+	for _, tc := range []struct {
+		decimals int
+		raw      string
+		usdt     string
+	}{
+		{6, "23333333", "23.333333"},
+		{18, "23333333333333333333", "23.333333333333333333"},
+	} {
+		floored, floorErr := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
 			Currency: "CNY", BaseAmountFiat: "70.00", PayAmountFiat: "70.00",
 			CreditBaseAmount: "70.00", ExpectedCredit: "70.00",
-			CNYPerUSDT: "3", Step: "0.0001", MaxTailSteps: 100, AssetDecimals: decimals,
+			CNYPerUSDT: "3", Step: "0.0001", MaxTailSteps: 100, AssetDecimals: tc.decimals,
 			QuoteSource: "binance-p2p", QuoteTradeType: "BUY",
 			QuoteFetchedAt: now.Add(-10 * time.Second).Format(time.RFC3339Nano), QuoteExpiresAt: now.Add(50 * time.Second).Format(time.RFC3339Nano),
 		})
-		require.Error(t, inErr, "70/3 has no exact encoding at %d decimals and must be refused", decimals)
-		require.Nil(t, inexact, "no approximated plan may be returned at %d decimals", decimals)
+		require.NoError(t, floorErr, "70/3 must floor, not be refused, at %d decimals", tc.decimals)
+		require.NotNil(t, floored)
+		require.Equal(t, tc.raw, floored.BaseRawUnits, "70/3 floored raw at %d decimals", tc.decimals)
+		require.Equal(t, tc.usdt, floored.BaseUSDT, "70/3 floored decimal at %d decimals", tc.decimals)
+		lower := decimalMustFromString(t, tc.raw).Mul(decimalMustFromString(t, "3"))
+		scaled := decimalMustFromString(t, "70").Shift(int32(tc.decimals))
+		upper := decimalMustFromString(t, tc.raw).Add(decimalMustFromString(t, "1")).Mul(decimalMustFromString(t, "3"))
+		require.True(t, !lower.GreaterThan(scaled) && scaled.LessThan(upper),
+			"bracket raw*3 <= 70*10^%d < (raw+1)*3 must hold", tc.decimals)
 	}
+
+	// Production quote regression: cny_per_usdt 6.63 with cny.usdt
+	// 0.15082956259426847 (2026-12-27 live document). 6.63 = 3*13*17 does not
+	// terminate; every amount must floor, never raise INVALID_QUOTE.
+	prod := func(decimals int, fiat string) *NativeUsdtAmounts {
+		out, prodErr := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
+			Currency: "CNY", BaseAmountFiat: fiat, PayAmountFiat: fiat,
+			CreditBaseAmount: fiat, ExpectedCredit: fiat,
+			CNYPerUSDT: "6.63", Step: "0.0001", MaxTailSteps: 100, AssetDecimals: decimals,
+			QuoteSource: "binance-p2p", QuoteTradeType: "BUY",
+			QuoteFetchedAt: now.Add(-10 * time.Second).Format(time.RFC3339Nano), QuoteExpiresAt: now.Add(50 * time.Second).Format(time.RFC3339Nano),
+		})
+		require.NoError(t, prodErr, "production 6.63 quote must floor for %s CNY", fiat)
+		require.NotNil(t, out)
+		return out
+	}
+	for _, tc := range []struct {
+		fiat string
+		raw  string
+		usdt string
+	}{
+		{"10", "1508295", "1.508295"},
+		{"50", "7541478", "7.541478"},
+		{"100", "15082956", "15.082956"},
+		{"0.01", "1508", "0.001508"},
+		{"6.63", "1000000", "1"},
+		{"13.26", "2000000", "2"},
+	} {
+		got := prod(6, tc.fiat)
+		require.Equal(t, tc.raw, got.BaseRawUnits, "%s CNY at 6 decimals", tc.fiat)
+		require.Equal(t, tc.usdt, got.BaseUSDT, "%s CNY decimal at 6 decimals", tc.fiat)
+		// exactness of the floor: raw*6.63 <= fiat*10^6 < (raw+1)*6.63
+		rawDec := decimalMustFromString(t, tc.raw)
+		rate := decimalMustFromString(t, "6.63")
+		fiatDec := decimalMustFromString(t, tc.fiat).Shift(6)
+		require.True(t, !rawDec.Mul(rate).GreaterThan(fiatDec))
+		require.True(t, rawDec.Add(decimalMustFromString(t, "1")).Mul(rate).GreaterThan(fiatDec))
+	}
+	// The boundary 6.63 CNY must be exactly 1 USDT (raw 1000000), never one
+	// unit more or less (this is the off-by-one the 16-digit reciprocal or a
+	// 60-digit DivRound truncation would produce: 999999 raw at 6 decimals,
+	// 999999999999999956 at 18).
+	require.Equal(t, "1000000", prod(6, "6.63").BaseRawUnits, "6.63 CNY is exactly 1 USDT at 6 decimals")
+	require.Equal(t, "1000000000000000000", prod(18, "6.63").BaseRawUnits,
+		"6.63 CNY is exactly 1 USDT at 18 decimals")
+	require.Equal(t, "1508295625942684766", prod(18, "10").BaseRawUnits,
+		"10 CNY at 18 decimals floors to the exact 154-bit raw unit")
+	// The same 6.63 document parsed end-to-end: the exact directions must pick
+	// cny_per_usdt and not the truncated cny.usdt reciprocal.
+	now = time.Date(2026, 12, 27, 13, 52, 0, 0, time.UTC)
+	live := []byte(`{"cny":{"usdt":0.15082956259426847},"cny_per_usdt":6.63,"source":"binance-p2p","trade_type":"BUY","fetched_at":"2026-12-27T13:51:50Z","expires_at":"2026-12-27T13:53:00Z"}`)
+	liveQuote, err := parseNativeUsdtRateDocument(live, now)
+	require.NoError(t, err)
+	liveCNY, liveUSDT, err := nativeUsdtQuoteExactDirections(liveQuote, now)
+	require.NoError(t, err)
+	require.Equal(t, "6.63", liveCNY)
+	require.Equal(t, "", liveUSDT, "cny_per_usdt direction wins when present")
+	liveAmounts, err := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
+		Currency: "CNY", BaseAmountFiat: "10.00", PayAmountFiat: "10.00",
+		CreditBaseAmount: "10.00", ExpectedCredit: "10.00",
+		CNYPerUSDT: liveCNY, USDTPerCNY: liveUSDT, Step: "0.0001", MaxTailSteps: 100, AssetDecimals: 6,
+		QuoteSource: liveQuote.Source, QuoteTradeType: liveQuote.TradeType,
+		QuoteFetchedAt: liveQuote.FetchedAt.UTC().Format(time.RFC3339Nano),
+		QuoteExpiresAt: liveQuote.ExpiresAt.UTC().Format(time.RFC3339Nano),
+	})
+	require.NoError(t, err)
+	require.Equal(t, "1508295", liveAmounts.BaseRawUnits)
+
+	// A payable that floors to zero is refused with INVALID_AMOUNT: the
+	// smallest 0.01 CNY against an absurd quote of 1000000 CNY/USDT is
+	// 1508 raw at 6 decimals (still positive); force zero with a quote large
+	// enough to swallow it.
+	zero, zeroErr := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
+		Currency: "CNY", BaseAmountFiat: "0.01", PayAmountFiat: "0.01",
+		CreditBaseAmount: "0.01", ExpectedCredit: "0.01",
+		CNYPerUSDT: "10000000000", Step: "0.0001", MaxTailSteps: 100, AssetDecimals: 6,
+		QuoteSource: "binance-p2p", QuoteTradeType: "BUY",
+		QuoteFetchedAt: now.Add(-10 * time.Second).Format(time.RFC3339Nano), QuoteExpiresAt: now.Add(50 * time.Second).Format(time.RFC3339Nano),
+	})
+	require.Nil(t, zero)
+	require.Error(t, zeroErr)
+	require.Equal(t, "INVALID_AMOUNT", infraerrors.Reason(zeroErr))
 
 	// A terminating division is still accepted and stays exact.
 	exact, exactErr := calculateNativeUsdtAmounts(nativeUsdtAmountInput{

@@ -3,6 +3,7 @@ package service
 import (
 	"fmt"
 	"math"
+	"math/big"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/payment"
@@ -82,23 +83,32 @@ func rawUnitsToDecimal(raw decimal.Decimal, decimals int) decimal.Decimal {
 	return raw.Shift(-int32(decimals))
 }
 
-// divideNativeUsdtExactly divides two amounts and refuses a quotient that is
-// not exact. decimal.Div truncates at DivisionPrecision (16 digits), which can
-// produce a value that looks integral after shifting to 18 decimals even though
-// the true quotient has infinitely many digits (70/3 = 23.333...). Such a value
-// is an approximation and must never be charged, so the division is carried at
-// high precision and verified by multiplying back.
-func divideNativeUsdtExactly(numerator, denominator decimal.Decimal) (decimal.Decimal, error) {
+// floorNativeUsdtRawUnits returns floor(numerator / denominator) as an exact
+// integer decimal and proves the result with the bracket check
+// raw*denominator <= numerator < (raw+1)*denominator.
+//
+// The quotient is computed on exact big.Rat values rather than through
+// decimal.Div, whose DivisionPrecision (16 digits) truncation can land one
+// raw unit off when shifted to 18 decimals (a live 6.63 quote would turn a
+// 1.000000 USDT payable into 0.999999... and floor to 999999). The bracket
+// check is the guard: if it ever fails the caller gets an error and no
+// amount is charged.
+func floorNativeUsdtRawUnits(numerator, denominator decimal.Decimal) (decimal.Decimal, error) {
 	if !denominator.IsPositive() {
 		return decimal.Decimal{}, fmt.Errorf("divisor must be positive")
 	}
-	const precision = int32(60)
-	quotient := numerator.DivRound(denominator, precision)
-	if !quotient.Mul(denominator).Equal(numerator) {
-		return decimal.Decimal{}, fmt.Errorf("quotient of %s / %s does not terminate",
-			numerator.String(), denominator.String())
+	if numerator.IsNegative() {
+		return decimal.Decimal{}, fmt.Errorf("numerator must be non-negative")
 	}
-	return quotient, nil
+	quotient := new(big.Rat).Quo(numerator.Rat(), denominator.Rat())
+	raw := decimal.NewFromBigInt(new(big.Int).Quo(quotient.Num(), quotient.Denom()), 0)
+	lower := raw.Mul(denominator)
+	upper := raw.Add(decimal.NewFromInt(1)).Mul(denominator)
+	if lower.GreaterThan(numerator) || !upper.GreaterThan(numerator) {
+		return decimal.Decimal{}, fmt.Errorf("floor of %s / %s did not verify: raw=%s",
+			numerator.String(), denominator.String(), raw.String())
+	}
+	return raw, nil
 }
 
 // calculateNativeUsdtAmounts builds the frozen amount plan for a native USDT
@@ -160,17 +170,23 @@ func calculateNativeUsdtAmounts(input nativeUsdtAmountInput) (*NativeUsdtAmounts
 		return nil, infraerrors.ServiceUnavailable("NATIVE_USDT_QUOTE_UNAVAILABLE", "native usdt quote is unavailable")
 	}
 
-	var baseUSDT decimal.Decimal
+	// The payable base is rounded DOWN to the asset's minimal unit. A quote
+	// whose division has infinitely many digits (6.63 = 3*13*17) is a normal
+	// market quote, not an error: every fiat amount has a well defined floor.
+	// Only a base that floors to zero is refused.
+	scaledFiat := fiatPay.Shift(int32(input.AssetDecimals))
+	var baseRaw decimal.Decimal
 	switch {
 	case cnyPerUSDTRaw != "":
 		cnyPerUSDT, parseErr := decimal.NewFromString(cnyPerUSDTRaw)
 		if parseErr != nil || !cnyPerUSDT.IsPositive() {
 			return nil, infraerrors.BadRequest("INVALID_QUOTE", "cny_per_usdt must be positive")
 		}
-		baseUSDT, err = divideNativeUsdtExactly(fiatPay, cnyPerUSDT)
+		baseRaw, err = floorNativeUsdtRawUnits(scaledFiat, cnyPerUSDT)
 		if err != nil {
-			return nil, infraerrors.BadRequest("INVALID_QUOTE",
-				"payable USDT is not exactly representable from this quote").
+			return nil, infraerrors.InternalServer("NATIVE_USDT_AMOUNT_INVARIANT",
+				"payable USDT floor could not be verified").
+				WithCause(err).
 				WithMetadata(map[string]string{
 					"cny_per_usdt": cnyPerUSDT.String(),
 					"pay_amount":   fiatPay.String(),
@@ -181,16 +197,10 @@ func calculateNativeUsdtAmounts(input nativeUsdtAmountInput) (*NativeUsdtAmounts
 		if parseErr != nil || !usdtPerCNY.IsPositive() {
 			return nil, infraerrors.BadRequest("INVALID_QUOTE", "usdt_per_cny must be positive")
 		}
-		baseUSDT = fiatPay.Mul(usdtPerCNY)
+		baseRaw = scaledFiat.Mul(usdtPerCNY).Floor()
 	}
-
-	// Round the base payable DOWN to the asset's representable precision only
-	// when the exact value has more digits than the asset supports; the tail
-	// allocator then adds whole steps. Refuse to approximate the base when it
-	// cannot be encoded as an exact raw unit at all.
-	baseRaw, err := decimalToRawUnits(baseUSDT, input.AssetDecimals)
-	if err != nil {
-		return nil, infraerrors.BadRequest("INVALID_AMOUNT", "payable USDT cannot be represented exactly at the asset precision")
+	if !baseRaw.IsPositive() {
+		return nil, infraerrors.BadRequest("INVALID_AMOUNT", "payable USDT rounds down to zero at the asset precision")
 	}
 	stepRaw, err := decimalToRawUnits(step, input.AssetDecimals)
 	if err != nil {
