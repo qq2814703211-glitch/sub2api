@@ -29,6 +29,7 @@ func RegisterPaymentRoutes(
 	paymentHandler *handler.PaymentHandler,
 	webhookHandler *handler.PaymentWebhookHandler,
 	adminPaymentHandler *admin.PaymentHandler,
+	nativeUsdtHandler *admin.NativeUsdtHandler,
 	jwtAuth middleware.JWTAuthMiddleware,
 	adminAuth middleware.AdminAuthMiddleware,
 	auditLog middleware.AuditLogMiddleware,
@@ -58,6 +59,9 @@ func RegisterPaymentRoutes(
 			orders.POST("/:id/cancel", paymentHandler.CancelOrder)
 			orders.POST("/:id/refund-request", paymentHandler.RequestRefund)
 			orders.GET("/refund-eligible-providers", paymentHandler.GetRefundEligibleProviders)
+			// In-site USDT hash lookup: only the tx hash is accepted; the
+			// order's frozen intent supplies network/address/amount.
+			orders.POST("/:id/verify-tx", paymentHandler.VerifyNativeUsdtTx)
 		}
 	}
 
@@ -119,6 +123,18 @@ func RegisterPaymentRoutes(
 			adminOrders.POST("/:id/retry", adminPaymentHandler.RetryFulfillment)
 			adminOrders.POST("/:id/refund", adminPaymentHandler.ProcessRefund)
 			adminOrders.POST("/:id/refund/query", adminPaymentHandler.QueryAndFinalizeRefund)
+		}
+
+		// In-site native USDT channel: scan status/trigger and per-order chain
+		// evidence. Settings live on the existing admin/settings sub-resource.
+		// The admin payment group already carries admin auth, audit log and the
+		// compliance guard.
+		nativeUsdt := adminGroup.Group("/native-usdt")
+		{
+			nativeUsdt.GET("/scan-status", nativeUsdtHandler.ScanStatus)
+			nativeUsdt.POST("/scan", nativeUsdtHandler.ScanOnce)
+			nativeUsdt.GET("/orders/:id/evidence", nativeUsdtHandler.OrderChainEvidence)
+			nativeUsdt.POST("/orders/:id/retry", nativeUsdtHandler.RetryFulfillment)
 		}
 
 		// Subscription Plans

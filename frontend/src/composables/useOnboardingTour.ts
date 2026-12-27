@@ -2,6 +2,7 @@ import { onMounted, onUnmounted, nextTick } from 'vue'
 import { driver, type Driver, type DriveStep } from 'driver.js'
 import 'driver.js/dist/driver.css'
 import { useAuthStore as useUserStore } from '@/stores/auth'
+import { useAppStore } from '@/stores/app'
 import { useOnboardingStore } from '@/stores/onboarding'
 import { useI18n } from 'vue-i18n'
 import { getAdminSteps, getUserSteps } from '@/components/Guide/steps'
@@ -15,6 +16,7 @@ export function useOnboardingTour(options: OnboardingOptions) {
   const { t } = useI18n()
   const userStore = useUserStore()
   const onboardingStore = useOnboardingStore()
+  const appStore = useAppStore()
   const storageVersion = 'v4_interactive' // Bump version for new tour type
 
   // Timing constants for better maintainability
@@ -284,6 +286,26 @@ export function useOnboardingTour(options: OnboardingOptions) {
            element = document.querySelector(step.element) as HTMLElement
         }
 
+        // A mounted rail may still be off-screen and inert on phones. Recompute
+        // the highlight after the drawer transition, without delaying click binding.
+        const rail = element?.closest('#console-navigation')
+        if (window.innerWidth < 1024) {
+          appStore.setMobileOpen(Boolean(rail))
+          if (rail) {
+            void nextTick(async () => {
+              await Promise.allSettled(rail.getAnimations().map(animation => animation.finished))
+              if (!element || !driverInstance || driverInstance.getActiveElement() !== element) return
+              // Reserve the bottom of the drawer for the tour card, including
+              // personal links near the end of a long administrator menu.
+              const nav = element.closest('nav')
+              if (nav && element.getBoundingClientRect().bottom > window.innerHeight / 2) {
+                nav.scrollTop += element.getBoundingClientRect().top - nav.getBoundingClientRect().top
+              }
+              driverInstance.refresh()
+            })
+          }
+        }
+
         if (isInteractiveStep(step) && element) {
           const htmlElement = element as HTMLElement
 
@@ -398,6 +420,7 @@ export function useOnboardingTour(options: OnboardingOptions) {
       },
 
       onDestroyed: () => {
+        if (appStore.mobileOpen) appStore.setMobileOpen(false)
         cleanupClickListener()
         // 清理全局监听器 (由此处唯一管理)
         if (globalKeyboardHandler) {

@@ -232,6 +232,38 @@ func groupBillsOpenAIFastAtStandard(apiKey *APIKey, account *Account, serviceTie
 // 两者不互相遮蔽：告警出现即说明有请求绕过了预检，需要排查而不是靠记账阶段补拒。
 //
 
+const cacheExceedsInputReason = "provider cache tokens exceed input tokens"
+
+func (usage OpenAIUsage) invalidMeterReason(missingInput bool) string {
+	if usage.meterIssue != "" {
+		return usage.meterIssue
+	}
+	if reason := invalidProviderCounts(usage.InputTokens, usage.OutputTokens, usage.CacheReadInputTokens,
+		usage.CacheCreationInputTokens, usage.ImageInputTokens, usage.ImageOutputTokens, usage.ImageCacheReadTokens); reason != "" {
+		return reason
+	}
+	// OpenAI input is inclusive of cache reads and writes. Anthropic's native
+	// input counter is exclusive, so this invariant is specific to this format.
+	if !missingInput && (usage.CacheReadInputTokens > usage.InputTokens || usage.CacheCreationInputTokens > usage.InputTokens-usage.CacheReadInputTokens) {
+		return cacheExceedsInputReason
+	}
+	return ""
+}
+
+func (result *OpenAIForwardResult) invalidTokenUsage(missingInput bool) (OpenAIUsage, string) {
+	for i, turn := range result.TurnUsages {
+		if reason := turn.invalidMeterReason(false); reason != "" {
+			return turn, fmt.Sprintf("turn %d: %s", i+1, reason)
+		}
+	}
+	if parts := result.Usage.hostedSnapshot; parts != nil {
+		if reason := parts.base.invalidMeterReason(false); reason != "" {
+			return parts.base, reason
+		}
+	}
+	return result.Usage, result.Usage.invalidMeterReason(missingInput)
+}
+
 func (usage OpenAIUsage) billingUsageTokens() UsageTokens {
 	creationTokens := usage.CacheCreationInputTokens
 	if creationTokens <= 0 {
@@ -358,66 +390,13 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 
 	var cost *CostBreakdown
-	concreteBillingModel := forwardResultBillingModel(result.Model, result.UpstreamModel)
-	if result.BillingModel != "" {
-		concreteBillingModel = strings.TrimSpace(result.BillingModel)
-	}
-	if apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite &&
-		strings.TrimSpace(result.UpstreamModel) != "" &&
-		strings.EqualFold(concreteBillingModel, strings.TrimSpace(result.Model)) &&
-		!strings.EqualFold(strings.TrimSpace(result.Model), strings.TrimSpace(result.UpstreamModel)) &&
-		(s.billingService == nil || !s.billingService.HasIdentifiedPositiveTokenPricing(result.Model)) {
-		concreteBillingModel = strings.TrimSpace(result.UpstreamModel)
-	}
-	billingModel := concreteBillingModel
-	if input.BillingModelSource == BillingModelSourceChannelMapped && input.ChannelMappedModel != "" && input.ChannelMappedModel != input.OriginalModel {
-		billingModel = input.ChannelMappedModel
-	}
-	if input.BillingModelSource == BillingModelSourceRequested && input.OriginalModel != "" {
-		billingModel = input.OriginalModel
-	}
-	if apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite &&
-		concreteBillingModel != "" && billingModel != concreteBillingModel &&
-		!compositeAliasHasExplicitChannelPrice(s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey), billingModel) {
-		billingModel = concreteBillingModel
-	}
-	billingModel = s.billingService.forRequest(ctx).catalogBillingModel(ctx, s.resolver, apiKey, billingModel, result.UpstreamModel, input.ChannelUsageFields)
-	// Some protocol adapters already set BillingModel to the vendor SKU. A new catalog
-	// quote must not bypass an existing commercial card on the selected public name.
-	if s.billingService.forRequest(ctx).exactCatalogUnit(billingModel) != nil && (input.BillingModelSource == "" || (input.BillingModelSource == BillingModelSourceChannelMapped && input.ChannelMappedModel == input.OriginalModel)) && result.Model != billingModel && s.resolveOpenAIChannelPricing(ctx, result.Model, apiKey) != nil {
-		billingModel = result.Model
-	}
-	billingModels := usageBillingModelCandidates(
-		billingModel,
-		concreteBillingModel,
-		result.BillingModel,
-		input.ChannelMappedModel,
-		input.OriginalModel,
-		result.UpstreamModel,
-		result.Model,
-	)
-	billingModels = s.filterCNProviderBillingModelCandidates(ctx, account, apiKey, billingModels)
+	billingModels := s.openAIBillingModelsForResult(ctx, apiKey, account, result, input.ChannelUsageFields)
 	serviceTier := ""
 	if result.ServiceTier != nil {
 		serviceTier = strings.TrimSpace(*result.ServiceTier)
 	}
 	longContextBillingGate := openAILongContextBillingGate(billingAccount)
 	modelLongContextExempt := openAISubscriptionLongContextExempt(billingAccount, result)
-	cost, err = s.calculateOpenAIRecordUsageCost(
-		ctx,
-		result,
-		apiKey,
-		billingModels,
-		multiplier,
-		imageMultiplier,
-		videoMultiplier,
-		baseMultiplier,
-		tokens,
-		serviceTier,
-		longContextBillingGate,
-		modelLongContextExempt,
-		pricingAt,
-	)
 	recordTariffIssue := func(err error) error {
 		// Synthetic create-time unit probes have no settled usage to preserve.
 		if ctx.Value(videoPreparedUsageKey{}) != nil {
@@ -445,6 +424,36 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		}
 		return recordTariffUsageIssue(ctx, s.usageLogRepo, err, user, apiKey, account, evidence)
 	}
+	isVideoUsage := isGrokVideoUsageResult(result, billingModels)
+	missingInputWithCache := result.Usage.InputTokens == 0 && (tokens.CacheReadTokens > 0 || tokens.CacheCreationTokens > 0) &&
+		len(result.TurnUsages) == 0 && result.Usage.hostedSnapshot == nil && toolSKU == "" &&
+		!result.ImageEndpoint && result.MediaUsage == nil && result.FrozenVideoQuote == nil &&
+		result.Usage.ImageInputTokens == 0 && result.Usage.ImageOutputTokens == 0 &&
+		usageIncompleteWithMissingInput(result, isVideoUsage, nil)
+	if invalid, reason := result.invalidTokenUsage(missingInputWithCache); reason != "" {
+		// Preserve the provider counts before cache subtraction; ordinary usage
+		// rows and monetary deduplication keys are reserved for settled usage.
+		tokens = invalid.billingUsageTokens()
+		tokens.InputTokens = invalid.InputTokens
+		tokens.ImageInputTokens = invalid.ImageInputTokens
+		tokens.CacheCreationTokens = invalid.CacheCreationInputTokens
+		return recordTariffIssue(&TariffPriceIssue{Model: firstUsageBillingModel(billingModels), Reason: reason})
+	}
+	cost, err = s.calculateOpenAIRecordUsageCost(
+		ctx,
+		result,
+		apiKey,
+		billingModels,
+		multiplier,
+		imageMultiplier,
+		videoMultiplier,
+		baseMultiplier,
+		tokens,
+		serviceTier,
+		longContextBillingGate,
+		modelLongContextExempt,
+		pricingAt,
+	)
 	if err != nil {
 		if isTariffPriceIssue(err) {
 			return recordTariffIssue(err)
@@ -531,6 +540,15 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		}
 	}
 
+	if missingInputWithCache {
+		// Keep the observed counters for reconciliation, but never apply a
+		// partial quote to the wallet, quota, account stats or billing dedup.
+		if cost != nil && !usageIncompleteWithMissingInput(result, isVideoUsage, &cost.BillingMode) {
+			return recordTariffIssue(&TariffPriceIssue{Model: firstUsageBillingModel(billingModels), Reason: cacheExceedsInputReason})
+		}
+		cost = &CostBreakdown{BillingMode: string(BillingModeToken)}
+	}
+
 	// Determine billing type
 	isSubscriptionBilling := subscription != nil && apiKey.Group != nil && apiKey.Group.IsSubscriptionType()
 	billingType := BillingTypeBalance
@@ -582,6 +600,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		RequestedReasoningEffort: coalesceRequestedReasoningEffort(result.RequestedReasoningEffort, result.ReasoningEffort),
 		InboundEndpoint:          optionalTrimmedStringPtr(input.InboundEndpoint),
 		UpstreamEndpoint:         optionalTrimmedStringPtr(input.UpstreamEndpoint),
+		UsageEstimated:           result.UsageEstimated,
 		InputTokens:              actualInputTokens,
 		OutputTokens:             result.Usage.OutputTokens,
 		CacheCreationTokens:      result.Usage.CacheCreationInputTokens,
@@ -600,7 +619,6 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		ImageSizeBreakdown:       imageSizeBreakdown,
 		NativeCompactionV2:       input.NativeCompactionV2,
 	}
-	isVideoUsage := isGrokVideoUsageResult(result, billingModels)
 	if isVideoUsage {
 		usageLog.VideoCount = result.VideoCount
 		usageLog.VideoResolution = optionalTrimmedStringPtr(NormalizeVideoBillingResolutionOrDefault(result.VideoResolution))
@@ -641,6 +659,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	usageLog.OpenAIWSMode = result.OpenAIWSMode
 	usageLog.DurationMs = &durationMs
 	usageLog.FirstTokenMs = result.FirstTokenMs
+	usageLog.PricingAt = &pricingAt
 	usageLog.CreatedAt = time.Now()
 	// 设置渠道信息
 	usageLog.ChannelID = optionalInt64Ptr(input.ChannelID)
@@ -685,10 +704,17 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	// 读不到，或非流式响应体被取消读取）：显式标记 billing_mode=usage_incomplete，
 	// 让这条请求在 usage_logs 里有行可对账，而不是静默变成 0/0/0 或整条消失。
 	// token 列保持真实零值，不估算、不伪造；对账侧按 upstream_request_id 回填。
-	if usageIncompleteWithoutAnyUsage(result, isVideoUsage, usageLog.BillingMode) ||
-		usageIncompleteWithMissingInput(result, isVideoUsage, usageLog.BillingMode) {
+	// A video quote probes a single output unit before the provider has sent any input usage.
+	if ctx.Value(videoPreparedUsageKey{}) == nil &&
+		(usageIncompleteWithoutAnyUsage(result, isVideoUsage, usageLog.BillingMode) ||
+			usageIncompleteWithMissingInput(result, isVideoUsage, usageLog.BillingMode)) {
 		incompleteMode := string(BillingModeUsageIncomplete)
 		usageLog.BillingMode = &incompleteMode
+		if missingInputWithCache {
+			writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
+			s.deferredService.ScheduleLastUsedUpdate(account.ID)
+			return nil
+		}
 	}
 
 	// 计算账号统计定价费用（使用最终上游模型匹配自定义规则）
@@ -958,7 +984,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 	}
 	if isGrokVideoUsageResult(result, billingModels) {
 		if resolved := s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey); resolved == nil || resolved.Mode != BillingModeToken {
-			return s.calculateOpenAIVideoCost(ctx, billingModel, apiKey, result, videoMultiplier), nil
+			return s.calculateOpenAIVideoCost(ctx, billingModel, apiKey, result, videoMultiplier)
 		}
 	}
 	if result != nil && result.AudioUsage != nil {
@@ -980,10 +1006,10 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 		// 分组显式开启按张计费且来自图片端点时强制走图片计费；否则渠道 token 定价优先。
 		// 混合的 Responses/Chat/WS 请求即使产出了图片，也不能因开关丢失文本 token 费用。
 		if imageCountBillingApplies(apiKey, result.ImageEndpoint) {
-			return s.calculateOpenAIImageCost(ctx, billingModel, apiKey, result, imageMultiplier), nil
+			return s.calculateOpenAIImageCost(ctx, billingModel, apiKey, result, imageMultiplier)
 		}
 		if resolved := s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey); resolved == nil || resolved.Mode != BillingModeToken {
-			return s.calculateOpenAIImageCost(ctx, billingModel, apiKey, result, imageMultiplier), nil
+			return s.calculateOpenAIImageCost(ctx, billingModel, apiKey, result, imageMultiplier)
 		}
 	}
 
@@ -1070,6 +1096,56 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 
 func isGrokVideoBillingModel(model string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "grok-imagine-video")
+}
+
+func (s *OpenAIGatewayService) openAIBillingModelsForResult(ctx context.Context, apiKey *APIKey, account *Account, result *OpenAIForwardResult, fields ChannelUsageFields) []string {
+	concreteBillingModel := forwardResultBillingModel(result.Model, result.UpstreamModel)
+	if result.BillingModel != "" {
+		concreteBillingModel = strings.TrimSpace(result.BillingModel)
+	}
+	if result.ImageEndpoint && result.BillingModel == "" && strings.TrimSpace(result.UpstreamModel) != "" {
+		// The image forwarder leaves the display model on the result. Its
+		// selected account's mapped model owns the price unless a commercial
+		// card covers the display model or the channel pins another identity.
+		if s.resolveOpenAIChannelPricing(ctx, result.Model, apiKey) == nil {
+			concreteBillingModel = strings.TrimSpace(result.UpstreamModel)
+		}
+	}
+	if apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite &&
+		strings.TrimSpace(result.UpstreamModel) != "" &&
+		strings.EqualFold(concreteBillingModel, strings.TrimSpace(result.Model)) &&
+		!strings.EqualFold(strings.TrimSpace(result.Model), strings.TrimSpace(result.UpstreamModel)) &&
+		(s.billingService == nil || !s.billingService.HasIdentifiedPositiveTokenPricing(result.Model)) {
+		concreteBillingModel = strings.TrimSpace(result.UpstreamModel)
+	}
+	billingModel := concreteBillingModel
+	if fields.BillingModelSource == BillingModelSourceChannelMapped && fields.ChannelMappedModel != "" && fields.ChannelMappedModel != fields.OriginalModel {
+		billingModel = fields.ChannelMappedModel
+	}
+	if fields.BillingModelSource == BillingModelSourceRequested && fields.OriginalModel != "" {
+		billingModel = fields.OriginalModel
+	}
+	if apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite &&
+		concreteBillingModel != "" && billingModel != concreteBillingModel &&
+		!compositeAliasHasExplicitChannelPrice(s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey), billingModel) {
+		billingModel = concreteBillingModel
+	}
+	billingModel = s.billingService.forRequest(ctx).catalogBillingModel(ctx, s.resolver, apiKey, billingModel, result.UpstreamModel, fields)
+	// Some protocol adapters already set BillingModel to the vendor SKU. A new catalog
+	// quote must not bypass an existing commercial card on the selected public name.
+	if s.billingService.forRequest(ctx).exactCatalogUnit(billingModel) != nil && (fields.BillingModelSource == "" || (fields.BillingModelSource == BillingModelSourceChannelMapped && fields.ChannelMappedModel == fields.OriginalModel)) && result.Model != billingModel && s.resolveOpenAIChannelPricing(ctx, result.Model, apiKey) != nil {
+		billingModel = result.Model
+	}
+	billingModels := usageBillingModelCandidates(
+		billingModel,
+		concreteBillingModel,
+		result.BillingModel,
+		fields.ChannelMappedModel,
+		fields.OriginalModel,
+		result.UpstreamModel,
+		result.Model,
+	)
+	return s.filterCNProviderBillingModelCandidates(ctx, account, apiKey, billingModels)
 }
 
 func isGrokVideoUsageResult(result *OpenAIForwardResult, billingModels []string) bool {
@@ -1310,7 +1386,7 @@ func (s *OpenAIGatewayService) calculateOpenAIImageCost(
 	apiKey *APIKey,
 	result *OpenAIForwardResult,
 	multiplier float64,
-) *CostBreakdown {
+) (*CostBreakdown, error) {
 	sizeTier := NormalizeImageBillingTierOrDefault(result.ImageSize)
 	resolved := s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey)
 	if resolved != nil && resolved.Source == PricingSourceGroup &&
@@ -1323,18 +1399,26 @@ func (s *OpenAIGatewayService) calculateOpenAIImageCost(
 			ReasoningEffort: optionalStringValue(result.ReasoningEffort),
 		})
 		if err == nil {
-			return cost
+			return cost, nil
+		}
+		// GC320 F03/F04: a group price card in a unit-priced mode owns the
+		// customer price for this request. A missing size tier must fail closed
+		// here (the same ResolvedPricing.resolveRequestUnitPrice decision
+		// admission uses) instead of falling through to the flat columns or the
+		// built-in model defaults, which would charge a price nobody configured.
+		if !resolved.usesMediaPricing() {
+			return nil, err
 		}
 	}
 	groupConfig := imagePriceConfigFromAPIKey(apiKey)
 	if apiKeyHasConfiguredImagePrice(apiKey, sizeTier) {
-		return s.billingService.forRequest(ctx).CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier)
+		return s.billingService.forRequest(ctx).CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier), nil
 	}
 	if refreshed := s.apiKeyWithFreshGroupMediaPricing(ctx, apiKey); refreshed != apiKey {
 		apiKey = refreshed
 		groupConfig = imagePriceConfigFromAPIKey(apiKey)
 		if apiKeyHasConfiguredImagePrice(apiKey, sizeTier) {
-			return s.billingService.forRequest(ctx).CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier)
+			return s.billingService.forRequest(ctx).CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier), nil
 		}
 	}
 	if resolved != nil && resolved.Source == PricingSourceChannel &&
@@ -1353,12 +1437,15 @@ func (s *OpenAIGatewayService) calculateOpenAIImageCost(
 			Resolved:        resolved,
 		})
 		if err == nil {
-			return cost
+			return cost, nil
+		}
+		if !resolved.usesMediaPricing() {
+			return nil, err
 		}
 		logger.LegacyPrintf("service.openai_gateway", "Calculate image channel cost failed: %v", err)
 	}
 
-	return s.billingService.forRequest(ctx).CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier)
+	return s.billingService.forRequest(ctx).CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier), nil
 }
 
 func (s *OpenAIGatewayService) calculateOpenAIVideoCost(
@@ -1367,7 +1454,7 @@ func (s *OpenAIGatewayService) calculateOpenAIVideoCost(
 	apiKey *APIKey,
 	result *OpenAIForwardResult,
 	multiplier float64,
-) *CostBreakdown {
+) (*CostBreakdown, error) {
 	videoCount := result.VideoCount
 	if videoCount <= 0 {
 		videoCount = 1
@@ -1395,18 +1482,24 @@ func (s *OpenAIGatewayService) calculateOpenAIVideoCost(
 		}
 		cost, err := s.billingService.CalculateCostUnified(input)
 		if err == nil {
-			return cost
+			return cost, nil
+		}
+		// A group card in a unit-priced mode owns the tier decision: a missing
+		// resolution tier fails closed here instead of falling through to the
+		// built-in per-second defaults.
+		if !resolved.usesMediaPricing() {
+			return nil, err
 		}
 	}
 	groupConfig := videoPriceConfigFromAPIKey(apiKey)
 	if apiKeyHasConfiguredVideoPrice(apiKey, billingModel, resolution) {
-		return s.billingService.forRequest(ctx).CalculateVideoCost(billingModel, resolution, videoCount, durationSeconds, groupConfig, multiplier)
+		return s.billingService.forRequest(ctx).CalculateVideoCost(billingModel, resolution, videoCount, durationSeconds, groupConfig, multiplier), nil
 	}
 	if refreshed := s.apiKeyWithFreshGroupMediaPricing(ctx, apiKey); refreshed != apiKey {
 		apiKey = refreshed
 		groupConfig = videoPriceConfigFromAPIKey(apiKey)
 		if apiKeyHasConfiguredVideoPrice(apiKey, billingModel, resolution) {
-			return s.billingService.forRequest(ctx).CalculateVideoCost(billingModel, resolution, videoCount, durationSeconds, groupConfig, multiplier)
+			return s.billingService.forRequest(ctx).CalculateVideoCost(billingModel, resolution, videoCount, durationSeconds, groupConfig, multiplier), nil
 		}
 	}
 	if resolved != nil && resolved.Source == PricingSourceChannel &&
@@ -1432,12 +1525,15 @@ func (s *OpenAIGatewayService) calculateOpenAIVideoCost(
 		})
 		if err == nil {
 			cost.BillingMode = string(BillingModeVideo)
-			return cost
+			return cost, nil
+		}
+		if !resolved.usesMediaPricing() {
+			return nil, err
 		}
 		logger.LegacyPrintf("service.openai_gateway", "Calculate video channel cost failed: %v", err)
 	}
 
-	return s.billingService.forRequest(ctx).CalculateVideoCost(billingModel, resolution, videoCount, durationSeconds, groupConfig, multiplier)
+	return s.billingService.forRequest(ctx).CalculateVideoCost(billingModel, resolution, videoCount, durationSeconds, groupConfig, multiplier), nil
 }
 
 func (s *OpenAIGatewayService) apiKeyWithFreshGroupMediaPricing(ctx context.Context, apiKey *APIKey) *APIKey {

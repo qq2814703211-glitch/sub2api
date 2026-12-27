@@ -256,7 +256,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	// 获取订阅信息（可能为nil）- 提前获取用于后续检查
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
-	routeState := newKeyRouteBindingState(c, apiKey, h.gatewayService, h.billingCacheService)
+	routeState := newKeyRouteAdmissionState(c, apiKey, h.gatewayService, h.billingCacheService)
 	defer routeState.Close()
 
 	// 非流式：客户端断开后继续等上游跑完并计费，期间保持并发名额（见 prepareNonStreamDisconnectDrain）
@@ -286,19 +286,6 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		h.handleStreamingAwareError(c, status, code, message, streamStarted)
 		return
 	}
-
-	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
-	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
-	if err != nil {
-		reqLog.Info("gateway.inflight_reservation_rejected", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
-		}
-		h.handleStreamingAwareError(c, status, code, message, streamStarted)
-		return
-	}
-	defer inflightRelease()
 
 	// 设置请求所属分组 ID（用于渠道级功能判断，如 WebSearch 模拟）
 	parsedReq.GroupID = apiKey.GroupID
@@ -444,6 +431,25 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					}
 					return
 				}
+			}
+
+			// GC320 F02: admit on the selected account's own billing identity
+			// (settlement reads the same identity) after protocol checks.
+			billingModel := h.gatewayAttemptBillingModel(c.Request.Context(), c, apiKey, account, reqModel, channelMapping)
+			if admitRequestPrice(c, h.gatewayService, apiKey, service.PriceCheckInput{Model: billingModel}, writeAnthropicPriceError) {
+				if selection.Acquired && selection.ReleaseFunc != nil {
+					selection.ReleaseFunc()
+				}
+				return
+			}
+			if err := routeState.reserveAdmittedAttempt(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(billingModel, body)); err != nil {
+				selectionReleaseFunc(selection)()
+				status, code, message, retryAfter := billingErrorDetails(err)
+				if retryAfter > 0 {
+					c.Header("Retry-After", strconv.Itoa(retryAfter))
+				}
+				h.handleStreamingAwareError(c, status, code, message, streamStarted)
+				return
 			}
 
 			// 3. 获取账号并发槽位
@@ -963,6 +969,31 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					} else {
 						sendMockInterceptResponse(c, reqModel, interceptType)
 					}
+					return
+				}
+			}
+
+			// GC320 F02: admit on the selected account's own billing identity
+			// (settlement reads the same identity) after pool policy checks.
+			if account != nil {
+				attemptAdmitMapping := schedChannelMapping
+				if isPoolAttempt {
+					attemptAdmitMapping = attemptPolicy.Mapping
+				}
+				admitMapping := resolveBillingChannelMappingForAttempt(currentAPIKey, schedAPIKey, channelMapping, attemptAdmitMapping)
+				billingModel := h.gatewayAttemptBillingModel(c.Request.Context(), c, schedAPIKey, account, reqModel, admitMapping)
+				if admitRequestPrice(c, h.gatewayService, schedAPIKey, service.PriceCheckInput{Model: billingModel}, writeAnthropicPriceError) {
+					releaseCompositePoolSelection(selection)
+					h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
+					return
+				}
+				if err := routeState.reserveAdmittedAttempt(c, h.billingCacheService, h.gatewayService, schedAPIKey, currentSubscription, tokenInflightEstimate(billingModel, body)); err != nil {
+					selectionReleaseFunc(selection)()
+					status, code, message, retryAfter := billingErrorDetails(err)
+					if retryAfter > 0 {
+						c.Header("Retry-After", strconv.Itoa(retryAfter))
+					}
+					h.handleStreamingAwareError(c, status, code, message, streamStarted)
 					return
 				}
 			}
@@ -1514,12 +1545,14 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		if apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
 			models = apiKey.Group.ModelAllowlist.FilterForListing(models)
 		}
+		h.installImageProtocolDecorator(c, apiKey, groupID, platform)
 		writeModelsList(c, platform, filter.FilterIDs(models))
 		return
 	}
 
 	// Get available models from account configurations for the selected group platform.
 	availableModels := h.gatewayService.GetAvailableModels(c.Request.Context(), groupID, platform)
+	h.installImageProtocolDecorator(c, apiKey, groupID, platform)
 	if platform == service.PlatformAnthropic {
 		var group *service.Group
 		if apiKey != nil {

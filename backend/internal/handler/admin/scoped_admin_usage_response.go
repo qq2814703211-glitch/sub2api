@@ -66,6 +66,7 @@ func scopedAdminUsageLogResponse(record *service.UsageLog) gin.H {
 		"ip_address":                   usage.IPAddress,
 		"session_id":                   usage.SessionID,
 		"cache_ttl_overridden":         usage.CacheTTLOverridden,
+		"usage_estimated":              usage.UsageEstimated,
 		"billing_mode":                 usage.BillingMode,
 		"created_at":                   usage.CreatedAt,
 		"upstream_model":               usage.UpstreamModel,

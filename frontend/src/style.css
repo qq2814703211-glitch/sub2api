@@ -650,13 +650,23 @@
   }
 
   /* ============ 侧边栏 ============ */
+  .console-rail {
+    width: min(80vw, 18.5rem);
+  }
+  @media (min-width: 640px) and (max-width: 1023px) {
+    .console-rail { width: 20rem; }
+  }
+  @media (min-width: 1024px) {
+    .console-shell .console-rail { width: var(--console-rail); }
+    .console-panel { margin-left: var(--console-rail); }
+  }
+
   .sidebar {
     @apply fixed inset-y-0 left-0 z-40;
-    @apply w-64 bg-white dark:bg-dark-950;
+    @apply bg-white dark:bg-dark-950;
     @apply border-r border-gray-200 dark:border-dark-800;
     @apply flex flex-col;
-    @apply transition-transform duration-300;
-    transition-property: width, transform;
+    @apply transition-transform duration-200 motion-reduce:transition-none;
   }
 
   .sidebar-header {
@@ -910,3 +920,78 @@ html.home-particle-debug [data-testid='home-particle-background'] {
   inset: 0 !important;
   z-index: 2147483000 !important;
 }
+
+/* Only the console owns the dock; keep public pages and the studio independent. */
+html:has(.console-shell .drawer-scrim, .console-palette[open]) { overflow: hidden; }
+.console-shell :is(button, a, [tabindex], .input):focus-visible,
+.sidebar-flyout a:focus-visible, .console-palette :focus-visible {
+  outline: 2px solid #ffac75; outline-offset: -2px;
+}
+.console-shell .sidebar-link-active { color: #ffac75; background: #36261e; }
+.console-shell header.glass { height: 64px; }
+#console-account > div > button { width: 100%; min-width: 0; }
+#console-account > div > button > .text-left { display: block; min-width: 0; flex: 1; }
+#console-account .text-left > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#console-account .dropdown, #console-resources > div > .absolute {
+  inset: auto auto calc(100% + 6px) 0; max-height: calc(100dvh - 160px); max-width: calc(100vw - 32px);
+  overflow-y: auto; overflow-wrap: anywhere; background: #1b1d21; z-index: 55;
+}
+#console-resources > a { display: flex; min-height: 36px; }
+#console-resources > a span { display: inline; }
+.rail-compact #console-account > div > button > :not(:first-child),
+.rail-compact #console-resources > a span, .rail-compact #console-resources button > div { display: none; }
+.rail-compact #console-account button, .rail-compact #console-resources > a { justify-content: center; }
+@media (max-width: 639px) {
+  .console-tools > a { padding-inline: 6px; }
+  .console-tools > button { flex-shrink: 0; }
+}
+
+.console-shell .table-scroll-container.card { border-radius: 18px; }
+.console-shell :is(.layout-section-fixed, #console-actions) .btn:not(.btn-sm),
+.console-shell :is(input.input:not([type='checkbox'], [type='radio']), .select-trigger, .date-picker-trigger),
+body:has(.console-shell) .modal-content :is(input.input, .select-trigger, .date-picker-trigger) {
+  min-height: var(--console-control-height, 36px); padding-block: var(--console-control-pad, 6px);
+  line-height: 1.25rem; border-radius: 12px;
+}
+@media (min-width: 1024px) {
+  .console-shell, body:has(.console-shell) .modal-content {
+    --console-control-height: 32px;
+    --console-control-pad: 5px;
+  }
+  body:has(.console-shell) .modal-content { border-radius: 24px; }
+}
+.console-shell .layout-section-fixed .btn > svg { margin-right: 0; }
+.console-shell .btn:disabled { cursor: not-allowed; opacity: .5; }
+.console-shell :is(#console-actions, .table-page-layout) .btn-primary, body:has(.console-shell) .modal-content .btn-primary {
+  background-color: #b84400; color: white;
+}
+.console-shell :is(#console-actions, .table-page-layout) .btn-primary:hover:enabled, body:has(.console-shell) .modal-content .btn-primary:hover:enabled { background-color: #a63b00; }
+@media (min-width: 1024px) and (max-width: 1199px) {
+  .console-tools > a span, #console-actions .btn-secondary span { display: none; }
+}
+
+/* Chart.js keeps the previous inline width for one debounce after a breakpoint. */
+.console-content:not(.p-0) .card canvas { max-inline-size: 100%; }
+.console-content:not(.p-0) .grid > :has(canvas) { min-width: 0; }
+.console-content .date-picker-trigger { max-width: 100%; }
+.console-content .flex:has(> * > .date-picker-trigger) { max-width: 100%; }
+.console-content .flex > :has(> .date-picker-trigger) { min-width: 0; }
+/* Leave space for driver.js to place the tour above or below its target. */
+@media (max-width: 1023px) {
+  body:has(#console-navigation .driver-active-element) .theme-tour-popover {
+    inset: auto 0 12px !important; margin-inline: auto !important;
+    max-height: 44dvh; display: flex !important; flex-direction: column;
+  }
+  body:has(.console-shell) .theme-tour-popover .driver-popover-description {
+    max-height: 24dvh; overflow-y: auto; overscroll-behavior: contain;
+  }
+  body:has(.console-shell) .theme-tour-popover .footer-shortcuts { display: none !important; }
+  body:has(.console-shell) .theme-tour-popover .driver-popover-footer {
+    flex-wrap: wrap; gap: 8px; padding: 12px !important;
+  }
+}
+html[data-universe-theme='cosmos'] body:has(.console-shell) .theme-tour-popover .driver-popover-description [style*="background:"] {
+  background: var(--universe-hover) !important; color: var(--universe-foreground) !important;
+}
+body:has(.console-shell) .theme-tour-popover .driver-popover-next-btn { background: #b84400 !important; }
+body:has(.console-shell) .theme-tour-popover .driver-popover-description-hint { color: #a6adb8; }

@@ -1,15 +1,23 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useMediaQuery } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import Select from '@/components/common/Select.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
-import { opsAPI, type OpsOpenAITokenStatsResponse, type OpsOpenAITokenStatsTimeRange } from '@/api/admin/ops'
+import {
+  opsAPI,
+  type OpsOpenAITokenStatsParams,
+  type OpsOpenAITokenStatsResponse,
+  type OpsOpenAITokenStatsTimeRange
+} from '@/api/admin/ops'
 import { formatNumber } from '@/utils/format'
 
 interface Props {
   platformFilter?: string
   groupIdFilter?: number | null
+  timeRange?: OpsOpenAITokenStatsTimeRange
+  customStartTime?: string | null
+  customEndTime?: string | null
   refreshToken: number
 }
 
@@ -29,11 +37,13 @@ const loading = ref(false)
 const errorMessage = ref('')
 const response = ref<OpsOpenAITokenStatsResponse | null>(null)
 
-const timeRange = ref<OpsOpenAITokenStatsTimeRange>('30d')
+const localTimeRange = ref<Exclude<OpsOpenAITokenStatsTimeRange, 'custom'>>('30d')
+const activeTimeRange = computed(() => props.timeRange ?? localTimeRange.value)
 const viewMode = ref<ViewMode>('topn')
 const topN = ref<number>(20)
 const page = ref<number>(1)
 const pageSize = ref<number>(20)
+let requestSequence = 0
 
 const items = computed(() => response.value?.items ?? [])
 const total = computed(() => response.value?.total ?? 0)
@@ -80,11 +90,17 @@ function formatInt(v?: number | null): string {
   return formatNumber(Math.round(v))
 }
 
-function buildParams() {
-  const params: Record<string, any> = {
-    time_range: timeRange.value,
+function buildParams(): OpsOpenAITokenStatsParams | null {
+  const params: OpsOpenAITokenStatsParams = {
+    time_range: activeTimeRange.value,
     platform: props.platformFilter || undefined,
     group_id: typeof props.groupIdFilter === 'number' && props.groupIdFilter > 0 ? props.groupIdFilter : undefined
+  }
+
+  if (params.time_range === 'custom') {
+    if (!props.customStartTime || !props.customEndTime) return null
+    params.start_time = props.customStartTime
+    params.end_time = props.customEndTime
   }
 
   if (viewMode.value === 'topn') {
@@ -97,27 +113,43 @@ function buildParams() {
 }
 
 async function loadData() {
-  loading.value = true
+  const request = ++requestSequence
+  const params = buildParams()
   errorMessage.value = ''
+  if (!params) {
+    response.value = null
+    loading.value = false
+    return
+  }
+
+  loading.value = true
   try {
-    response.value = await opsAPI.getOpenAITokenStats(buildParams())
-    // 防御：若 total 变化导致当前页超出最大页，则回退到末页并重新拉取一次。
+    const result = await opsAPI.getOpenAITokenStats(params)
+    if (request !== requestSequence) return
+    response.value = result
+    // 当前页超出最大页时，回退到末页，由下方的 watch 重新请求。
     if (viewMode.value === 'pagination' && page.value > totalPages.value) {
       page.value = totalPages.value
-      response.value = await opsAPI.getOpenAITokenStats(buildParams())
     }
   } catch (err: any) {
+    if (request !== requestSequence) return
     console.error('[OpsOpenAITokenStatsCard] Failed to load data', err)
     response.value = null
     errorMessage.value = err?.message || t('admin.ops.openaiTokenStats.failedToLoad')
   } finally {
-    loading.value = false
+    if (request === requestSequence) loading.value = false
   }
 }
 
+onBeforeUnmount(() => {
+  requestSequence += 1
+})
+
 watch(
   () => ({
-    timeRange: timeRange.value,
+    timeRange: activeTimeRange.value,
+    customStartTime: activeTimeRange.value === 'custom' ? props.customStartTime : undefined,
+    customEndTime: activeTimeRange.value === 'custom' ? props.customEndTime : undefined,
     viewMode: viewMode.value,
     topN: topN.value,
     page: page.value,
@@ -131,6 +163,8 @@ watch(
     // 先只重置页码，等待下一次 watch（仅 page 变化）再发起请求。
     const filtersChanged = !prev ||
       next.timeRange !== prev.timeRange ||
+      next.customStartTime !== prev.customStartTime ||
+      next.customEndTime !== prev.customEndTime ||
       next.viewMode !== prev.viewMode ||
       next.pageSize !== prev.pageSize ||
       next.platform !== prev.platform ||
@@ -164,8 +198,8 @@ function onNextPage() {
         {{ t('admin.ops.openaiTokenStats.title') }}
       </h3>
       <div class="flex flex-wrap items-center gap-2">
-        <div class="w-36">
-          <Select v-model="timeRange" :options="timeRangeOptions" />
+        <div v-if="props.timeRange === undefined" class="w-36">
+          <Select v-model="localTimeRange" :options="timeRangeOptions" />
         </div>
         <div class="w-36">
           <Select v-model="viewMode" :options="viewModeOptions" />

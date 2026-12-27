@@ -11,6 +11,7 @@ import {
 } from './auth'
 import type {
   User,
+  PersonalKeyStatus,
   ChangePasswordRequest,
   NotifyEmailEntry,
   UserAuthProvider,
@@ -192,6 +193,23 @@ export async function transferAffiliateQuota(): Promise<AffiliateTransferRespons
 export async function getMyPlatformQuotas(): Promise<PlatformQuotasResponse> {
   const { data } = await apiClient.get<PlatformQuotasResponse>('/user/platform-quotas')
   return data
+}
+
+const personalPath = '/user/personal-api-key'
+type Verification = { password: string } | { totp_code: string } | { email_code: string }
+export const personalKeyAPI = {
+  async generate(allow_api_key_write: boolean, verification: Verification) {
+    return (await apiClient.post<{ key: string; status: PersonalKeyStatus; regenerated: boolean }>(personalPath, { allow_api_key_write, verification })).data
+  },
+  async setScope(allow_api_key_write: boolean, verification?: Verification) {
+    return (await apiClient.put<PersonalKeyStatus>(personalPath, { allow_api_key_write, ...(verification && { verification }) })).data
+  },
+  async remove() {
+    return (await apiClient.delete<{ deleted: boolean }>(personalPath)).data
+  },
+  async status() {
+    return (await apiClient.get<PersonalKeyStatus>(personalPath)).data
+  },
 }
 
 export const userAPI = {

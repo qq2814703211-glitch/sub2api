@@ -7,14 +7,20 @@
       <template v-else>
         <!-- Tab Switcher (hide during payment and subscription confirm) -->
         <div v-if="tabs.length > 1 && paymentPhase === 'select' && !selectedPlan" class="flex space-x-1 rounded-xl bg-gray-100 p-1 ring-2 ring-primary-500 ring-offset-2 ring-offset-white dark:bg-dark-800 dark:ring-offset-dark-900">
-          <button v-for="tab in tabs" :key="tab.key"
+          <button v-for="tab in tabs" :key="tab.key" :disabled="submitting"
             class="flex-1 rounded-lg px-4 py-2.5 text-sm font-medium transition-colors duration-150"
             :class="activeTab === tab.key ? 'bg-primary-600 text-white shadow-sm dark:bg-primary-600 dark:text-white' : 'text-gray-600 hover:text-gray-800 dark:text-gray-300 dark:hover:text-white'"
             @click="activeTab = tab.key">{{ tab.label }}</button>
         </div>
         <!-- Payment in progress (shared by recharge and subscription) -->
         <template v-if="paymentPhase === 'paying'">
+          <NativeUsdtCheckout
+            v-if="nativeUsdtOrderId"
+            :order-id="nativeUsdtOrderId"
+            @updated="onNativeUsdtOrderUpdated"
+          />
           <PaymentStatusPanel
+            v-else
             :order-id="paymentState.orderId"
             :amount="paymentState.amount"
             :pay-amount="paymentState.payAmount"
@@ -30,6 +36,11 @@
             @success="onPaymentSuccess"
             @settled="onPaymentSettled"
           />
+          <div v-if="nativeUsdtOrderId" class="flex flex-wrap gap-3">
+            <button type="button" class="btn btn-secondary min-h-11" @click="leaveNativeUsdtCheckout">{{ t('payment.result.backToRecharge') }}</button>
+            <button type="button" class="btn btn-secondary min-h-11" @click="router.push('/orders')">{{ t('payment.result.viewOrders') }}</button>
+            <button v-if="nativeUsdtCompleted" type="button" class="btn btn-primary min-h-11" @click="openNativeUsdtResult">{{ t('payment.nativeUsdt.viewResult') }}</button>
+          </div>
         </template>
         <!-- Tab content (select phase) -->
         <template v-else>
@@ -85,7 +96,7 @@
             <div class="card p-6">
               <!-- 充值赠送活动文案（后台 Markdown 配置，空则不渲染） -->
               <div
-                v-if="renderedBonusNotice"
+                v-if="renderedBonusNotice && !isNativeUsdt"
                 class="mb-5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-relaxed text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-100 [&_a]:font-medium [&_a]:underline [&_h1]:text-base [&_h1]:font-semibold [&_h2]:text-base [&_h2]:font-semibold [&_h3]:text-sm [&_h3]:font-semibold [&_ol]:my-1 [&_ol]:ml-5 [&_ol]:list-decimal [&_p]:my-1 [&_strong]:font-semibold [&_ul]:my-1 [&_ul]:ml-5 [&_ul]:list-disc"
                 data-testid="recharge-bonus-notice"
                 v-html="renderedBonusNotice"
@@ -106,8 +117,17 @@
               <PaymentMethodSelector
                 :methods="methodOptions"
                 :selected="selectedMethod"
+                :disabled="submitting"
                 @select="selectedMethod = $event"
               />
+              <div v-if="isNativeUsdt" class="mt-4 border-t border-gray-200 pt-4 dark:border-dark-700" data-testid="native-usdt-network-select">
+                <label for="native-usdt-network" class="input-label">{{ t('payment.nativeUsdt.chooseNetwork') }}</label>
+                <select id="native-usdt-network" v-model="selectedNativeUsdtNetwork" class="input mt-1 min-h-11 w-full" :disabled="nativeUsdtNetworks.length === 0 || submitting">
+                  <option value="" disabled>{{ t('payment.nativeUsdt.chooseNetwork') }}</option>
+                  <option v-for="network in nativeUsdtNetworks" :key="network.key" :value="network.key">{{ network.display_name }} · {{ network.chain_identity }}</option>
+                </select>
+                <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">{{ t('payment.nativeUsdt.networkSelectionHint') }}</p>
+              </div>
             </div>
             <div v-if="selectedMethod === 'epusdt'" class="card p-6">
               <p class="mt-2 text-xs text-amber-600 dark:text-amber-300">{{ t('payment.epusdtNetworkHint') }}</p>
@@ -138,7 +158,7 @@
                   <span class="font-medium text-red-600 dark:text-red-400">+${{ bonusQuote.bonus.toFixed(2) }}</span>
                 </div>
                 <div v-if="showCreditedBalance" class="flex justify-between" :class="{ 'border-t border-gray-200 pt-2 dark:border-dark-600': !showActualPay && !showBonusRow }" data-testid="recharge-credited-row">
-                  <span class="text-gray-500 dark:text-gray-400">{{ t('payment.creditedBalance') }}</span>
+                  <span class="text-gray-500 dark:text-gray-400">{{ t(isNativeUsdt ? 'payment.nativeUsdt.creditAmount' : 'payment.creditedBalance') }}</span>
                   <span :class="bonusQuote.percent > 0 ? 'font-semibold text-gray-900 dark:text-white' : 'text-gray-900 dark:text-white'">${{ creditedAmount.toFixed(2) }}</span>
                 </div>
                 <p v-if="balanceRechargeMultiplier !== 1" class="border-t border-gray-200 pt-2 text-xs text-gray-500 dark:border-dark-600 dark:text-gray-400">
@@ -166,6 +186,7 @@
                 </div>
               </div>
             </div>
+            <p v-if="isNativeUsdt && errorMessage" class="text-sm text-red-700 dark:text-red-300" role="alert">{{ errorMessage }}</p>
             <button :class="['btn w-full py-3 text-base font-medium', paymentButtonClass]" :disabled="!canSubmit || submitting" @click="handleSubmitRecharge">
               <span v-if="submitting" class="flex items-center justify-center gap-2">
                 <span class="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent"></span>
@@ -350,11 +371,11 @@ import { useSubscriptionStore } from '@/stores/subscriptions'
 import { useAppStore } from '@/stores'
 import { FeatureFlags, resolveFeatureFlag } from '@/utils/featureFlags'
 import { paymentAPI } from '@/api/payment'
-import { extractApiErrorMessage, extractI18nErrorMessage } from '@/utils/apiError'
+import { extractApiErrorCode, extractApiErrorMessage, extractI18nErrorMessage } from '@/utils/apiError'
 import { isMobileDevice } from '@/utils/device'
 import { hasPeakRate, formatPeakRateWindow, serverTimezoneLabel, type PeakRateFields } from '@/utils/peak-rate'
 import { buildExternalCardPurchaseUrl, externalCardPurchaseDisplayName, normalizeExternalCardPurchaseDisplayMode } from '@/utils/externalCardPurchase'
-import type { SubscriptionPlan, CheckoutInfoResponse, CreateOrderResult, EpusdtRateQuote, OrderType } from '@/types/payment'
+import type { SubscriptionPlan, CheckoutInfoResponse, CreateOrderResult, EpusdtRateQuote, OrderType, PaymentOrder } from '@/types/payment'
 import { formatBalanceRechargeMultiplier, formatRechargeBonusNumber, normalizeRechargeBonusMode, normalizeRechargeBonusTiers, quoteRechargeBonus } from '@/utils/rechargeBonus'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import AmountInput from '@/components/payment/AmountInput.vue'
@@ -374,6 +395,8 @@ import {
 import { platformAccentBarClass, platformBadgeLightClass, platformBadgeClass, platformTextClass, platformLabel } from '@/utils/platformColors'
 import SubscriptionPlanCard from '@/components/payment/SubscriptionPlanCard.vue'
 import PaymentStatusPanel from '@/components/payment/PaymentStatusPanel.vue'
+import NativeUsdtCheckout from '@/components/payment/NativeUsdtCheckout.vue'
+import type { NativeUsdtNetwork } from '@/types/payment'
 import Icon from '@/components/icons/Icon.vue'
 import { DEFAULT_PAYMENT_CURRENCY, formatPaymentAmount, normalizePaymentCurrency } from '@/components/payment/currency'
 import { planValiditySuffix as validitySuffixOf } from '@/components/payment/validity'
@@ -413,7 +436,15 @@ const errorHintMessage = ref('')
 const activeTab = ref<'recharge' | 'subscription' | 'external'>('recharge')
 const amount = ref<number | null>(null)
 const selectedMethod = ref('')
+const selectedNativeUsdtNetwork = ref('')
+const nativeUsdtOrderId = ref(0)
+const nativeUsdtCompleted = ref(false)
+const nativeOrderStorageKey = computed(() => 'glorycode.native-usdt.active-order.' + (user.value?.id ?? 'current'))
+const nativeNetworkStorageKey = computed(() => 'glorycode.native-usdt.network.' + (user.value?.id ?? 'current'))
+const nativeAttemptStorageKey = computed(() => 'glorycode.native-usdt.attempt.' + (user.value?.id ?? 'current'))
+let paymentViewDisposed = false
 const isEpusdt = computed(() => selectedMethod.value === 'epusdt')
+const isNativeUsdt = computed(() => selectedMethod.value === 'native_usdt')
 const selectedPlan = ref<SubscriptionPlan | null>(null)
 const previewImage = ref('')
 const externalCardFrameFailed = ref(false)
@@ -642,12 +673,26 @@ watch(tabs, (available) => {
 
 const visibleMethods = computed(() => {
   const methods = getVisibleMethods(checkout.value.methods)
-  if (checkout.value.epusdt_enabled !== true) delete methods.epusdt
+  if (checkout.value.epusdt_enabled !== true || checkout.value.native_usdt_enabled === true) delete methods.epusdt
+  if (checkout.value.native_usdt_enabled !== true || nativeUsdtNetworks.value.length === 0) delete methods.native_usdt
   return methods
+})
+const nativeUsdtNetworks = computed<NativeUsdtNetwork[]>(() => checkout.value.native_usdt_enabled ? (checkout.value.native_usdt_networks ?? []) : [])
+watch(selectedMethod, (next, previous) => {
+  if (next === 'native_usdt' || previous === 'native_usdt') errorMessage.value = ''
+})
+watch(selectedNativeUsdtNetwork, network => {
+  if (network && nativeUsdtNetworks.value.some(item => item.key === network)) {
+    localStorage.setItem(nativeNetworkStorageKey.value, network)
+  }
 })
 const enabledMethods = computed(() => Object.keys(visibleMethods.value))
 const validAmount = computed(() => amount.value ?? 0)
 const balanceRechargeMultiplier = computed(() => {
+  if (isNativeUsdt.value) {
+    const nativeMultiplier = checkout.value.native_usdt_balance_multiplier ?? 1
+    return Number.isFinite(nativeMultiplier) && nativeMultiplier > 0 ? nativeMultiplier : 1
+  }
   const multiplier = isEpusdt.value ? (checkout.value.epusdt_balance_multiplier ?? 1) : checkout.value.balance_recharge_multiplier
   return Number.isFinite(multiplier) && multiplier > 0 ? multiplier : 1
 })
@@ -656,7 +701,7 @@ const subscriptionUsdToCnyRate = computed(() => {
   const rate = checkout.value.subscription_usd_to_cny_rate
   return Number.isFinite(rate) && rate > 0 ? rate : 0
 })
-const rechargeBonusTiers = computed(() => isEpusdt.value ? [] : normalizeRechargeBonusTiers(checkout.value.recharge_bonus_tiers))
+const rechargeBonusTiers = computed(() => isEpusdt.value || isNativeUsdt.value ? [] : normalizeRechargeBonusTiers(checkout.value.recharge_bonus_tiers))
 const rechargeBonusMode = computed(() => normalizeRechargeBonusMode(checkout.value.recharge_bonus_mode))
 
 // Adaptive grid: center single card, 2-col for 2 plans, 3-col for 3+
@@ -679,6 +724,7 @@ function amountFitsMethod(amt: number, methodType: string): boolean {
 // Visible methods decide the amount range shown to users.
 const globalMinAmount = computed(() => {
   if (isEpusdt.value) return checkout.value.epusdt_min_amount ?? 0
+  if (isNativeUsdt.value) return selectedLimit.value?.single_min ?? 0
   const limits = Object.values(visibleMethods.value)
   if (limits.length === 0) return 0
   if (limits.some(limit => limit.single_min <= 0)) return 0
@@ -686,6 +732,7 @@ const globalMinAmount = computed(() => {
 })
 const globalMaxAmount = computed(() => {
   if (isEpusdt.value) return checkout.value.epusdt_max_amount ?? 0
+  if (isNativeUsdt.value) return selectedLimit.value?.single_max ?? 0
   const limits = Object.values(visibleMethods.value)
   if (limits.length === 0) return 0
   if (limits.some(limit => limit.single_max <= 0)) return 0
@@ -759,7 +806,7 @@ const payBaseAmount = computed(() => bonusQuote.value.payBase)
 const discountAmount = computed(() => roundPaymentAmount(validAmount.value - payBaseAmount.value, selectedCurrency.value))
 const creditedAmount = computed(() => bonusQuote.value.credited)
 const showBonusRow = computed(() => bonusQuote.value.mode !== 'discount' && bonusQuote.value.bonus > 0)
-const showCreditedBalance = computed(() => isEpusdt.value || balanceRechargeMultiplier.value !== 1 || bonusQuote.value.percent > 0)
+const showCreditedBalance = computed(() => isEpusdt.value || isNativeUsdt.value || balanceRechargeMultiplier.value !== 1 || bonusQuote.value.percent > 0)
 
 const epusdtRateReady = computed(() => {
   if (epusdtCurrency.value !== 'CNY' || !epusdtRate.value || epusdtRateLoading.value) return false
@@ -858,7 +905,11 @@ const methodOptions = computed<PaymentMethodOption[]>(() =>
   })
 )
 
-const feeRate = computed(() => isEpusdt.value ? (checkout.value.epusdt_fee_rate ?? 0) : (checkout.value.recharge_fee_rate ?? 0))
+const feeRate = computed(() => {
+  if (isEpusdt.value) return checkout.value.epusdt_fee_rate ?? 0
+  if (isNativeUsdt.value) return selectedLimit.value?.fee_rate ?? 0
+  return checkout.value.recharge_fee_rate ?? 0
+})
 const feeAmount = computed(() =>
   feeRate.value > 0 && payBaseAmount.value > 0
     ? Math.ceil(((payBaseAmount.value * feeRate.value) / 100) * 100) / 100
@@ -901,6 +952,7 @@ const canSubmit = computed(() =>
       && amountError.value === ''
       && (epusdtCurrency.value !== 'CNY' || epusdtRateReady.value)
     ))
+    && (!isNativeUsdt.value || nativeUsdtNetworks.value.some(network => network.key === selectedNativeUsdtNetwork.value))
 )
 
 const subPaymentAmount = computed(() => {
@@ -928,7 +980,7 @@ function subscriptionTotalAmountForCurrency(value: number, currency: string): nu
 // Subscription-specific: method options based on gateway pay amount
 const subMethodOptions = computed<PaymentMethodOption[]>(() => {
   const price = selectedPlan.value?.price ?? 0
-  return enabledMethods.value.filter(type => type !== 'epusdt').map((type) => {
+  return enabledMethods.value.filter(type => type !== 'epusdt' && type !== 'native_usdt').map((type) => {
     const ml = visibleMethods.value[type]
     const currency = normalizePaymentCurrency(ml?.currency)
     return {
@@ -1023,7 +1075,93 @@ async function handleSubmitRecharge() {
     }
   }
   if (!canSubmit.value) return
+  if (isNativeUsdt.value) {
+    await createNativeUsdtOrder()
+    return
+  }
   await createOrder(validAmount.value, 'balance')
+}
+
+async function createNativeUsdtOrder() {
+  if (submitting.value || !selectedNativeUsdtNetwork.value || !canSubmit.value) return
+  submitting.value = true
+  errorMessage.value = ''
+  errorHintMessage.value = ''
+  nativeUsdtOrderId.value = 0
+  nativeUsdtCompleted.value = false
+  const network = selectedNativeUsdtNetwork.value
+  const amount = validAmount.value
+  const orderStorage = nativeOrderStorageKey.value
+  try {
+    const attemptStorage = nativeAttemptStorageKey.value
+    const previous = readNativeOrderAttempt(attemptStorage)
+    const key = previous?.network === network && previous.amount === amount ? previous.key : crypto.randomUUID()
+    sessionStorage.setItem(attemptStorage, JSON.stringify({ key, network, amount }))
+    const result = await paymentStore.createOrder({
+      amount,
+      payment_type: 'native_usdt',
+      order_type: 'balance',
+      network,
+      idempotency_key: key,
+    }) as CreateOrderResult
+    if (!result.native_usdt || result.payment_type !== 'native_usdt' || !Number.isSafeInteger(result.order_id) || result.order_id <= 0) {
+      errorMessage.value = t('payment.nativeUsdt.instructionMissing')
+      return
+    }
+    localStorage.setItem(orderStorage, String(result.order_id))
+    sessionStorage.removeItem(attemptStorage)
+    if (paymentViewDisposed) return
+    nativeUsdtOrderId.value = result.order_id
+    paymentPhase.value = 'paying'
+  } catch (error: unknown) {
+    if (paymentViewDisposed) return
+    const code = extractApiErrorCode(error)
+    errorMessage.value = code === 'INVALID_QUOTE'
+      ? t('payment.nativeUsdt.quoteInvalid')
+      : extractI18nErrorMessage(error, t, 'payment.errors', t('payment.nativeUsdt.createFailed'))
+    if (code === 'NATIVE_USDT_NETWORK_UNAVAILABLE') {
+      try {
+        checkout.value = (await paymentAPI.getCheckoutInfo()).data
+      } catch {
+        // Keep the selected network so the user can inspect or retry it.
+      }
+    }
+  } finally {
+    submitting.value = false
+  }
+}
+
+interface NativeOrderAttempt { key: string; network: string; amount: number }
+
+function readNativeOrderAttempt(storageKey: string): NativeOrderAttempt | null {
+  try {
+    const raw = sessionStorage.getItem(storageKey)
+    if (!raw) return null
+    const attempt: Partial<NativeOrderAttempt> | null = JSON.parse(raw)
+    if (!attempt || typeof attempt.key !== 'string' || typeof attempt.network !== 'string' || typeof attempt.amount !== 'number') return null
+    return { key: attempt.key, network: attempt.network, amount: attempt.amount }
+  } catch {
+    return null
+  }
+}
+
+function onNativeUsdtOrderUpdated(order: PaymentOrder) {
+  nativeUsdtCompleted.value = order.status === 'COMPLETED'
+}
+
+function leaveNativeUsdtCheckout() {
+  if (localStorage.getItem(nativeOrderStorageKey.value) === String(nativeUsdtOrderId.value)) {
+    localStorage.removeItem(nativeOrderStorageKey.value)
+  }
+  nativeUsdtOrderId.value = 0
+  nativeUsdtCompleted.value = false
+  paymentPhase.value = 'select'
+}
+
+function openNativeUsdtResult() {
+  const orderId = nativeUsdtOrderId.value
+  leaveNativeUsdtCheckout()
+  void router.push({ path: '/payment/result', query: { order_id: String(orderId), native_usdt: '1' } })
 }
 
 async function confirmSubscribe() {
@@ -1363,9 +1501,20 @@ async function resumeWechatPaymentFromQuery() {
 
 onMounted(async () => {
   try {
+    const rememberedNativeOrderId = Number(localStorage.getItem(nativeOrderStorageKey.value))
+    if (Number.isSafeInteger(rememberedNativeOrderId) && rememberedNativeOrderId > 0 && !hasWechatResumeQuery(route.query)) {
+      nativeUsdtOrderId.value = rememberedNativeOrderId
+      paymentPhase.value = 'paying'
+    }
     if (internalPaymentEnabled.value) {
       const res = await paymentAPI.getCheckoutInfo()
       checkout.value = res.data
+    }
+    const rememberedNetwork = localStorage.getItem(nativeNetworkStorageKey.value)
+    if (nativeUsdtNetworks.value.some(network => network.key === rememberedNetwork)) {
+      selectedNativeUsdtNetwork.value = rememberedNetwork || ''
+    } else if (!rememberedNetwork && nativeUsdtNetworks.value.length === 1) {
+      selectedNativeUsdtNetwork.value = nativeUsdtNetworks.value[0].key
     }
     if (enabledMethods.value.length) {
       const order: readonly string[] = METHOD_ORDER
@@ -1375,6 +1524,13 @@ onMounted(async () => {
         return (ai === -1 ? 999 : ai) - (bi === -1 ? 999 : bi)
       })
       selectedMethod.value = sorted[0]
+    }
+    const interruptedNative = readNativeOrderAttempt(nativeAttemptStorageKey.value)
+    if (!nativeUsdtOrderId.value && visibleMethods.value.native_usdt && interruptedNative
+      && nativeUsdtNetworks.value.some(network => network.key === interruptedNative.network)) {
+      selectedMethod.value = 'native_usdt'
+      selectedNativeUsdtNetwork.value = interruptedNative.network
+      amount.value = interruptedNative.amount
     }
     if (typeof window !== 'undefined') {
       if (hasWechatResumeQuery(route.query)) {
@@ -1391,7 +1547,7 @@ onMounted(async () => {
       )
       if (restored && internalPaymentEnabled.value) {
         paymentState.value = restored
-        paymentPhase.value = 'paying'
+        if (!nativeUsdtOrderId.value) paymentPhase.value = 'paying'
         const restoredMethod = normalizeVisibleMethod(restored.paymentType)
           || (visibleMethods.value[restored.paymentType] ? restored.paymentType : '')
         if (restoredMethod) {
@@ -1401,7 +1557,7 @@ onMounted(async () => {
         removeRecoverySnapshot()
       }
     }
-    if (internalPaymentEnabled.value) await resumeWechatPaymentFromQuery()
+    if (internalPaymentEnabled.value && !nativeUsdtOrderId.value) await resumeWechatPaymentFromQuery()
     // balance_disabled → the tabs watcher above moves activeTab to the subscription tab (when enabled).
     // Handle renewal navigation: ?tab=subscription&group=123 (ignored when subscriptions are disabled)
     if (route.query.tab === 'subscription' && internalPaymentEnabled.value && subscriptionEnabled.value) {
@@ -1426,6 +1582,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  paymentViewDisposed = true
   clearEpusdtRateTimer()
   epusdtRateRequestId.value += 1
 })

@@ -65,9 +65,10 @@ func TestHasResolvableTokenPricing(t *testing.T) {
 	ctx := context.Background()
 
 	require.True(t, svc.hasResolvableTokenPricing(ctx, "claude-sonnet-4", apiKey))
-	// 注意：含家族词的名字（all/claude）会被价格表家族兜底解析为"有价"，
-	// 这正是 compositeBillableModel 必须先于通用兜底拦截别名的原因。
-	require.True(t, svc.hasResolvableTokenPricing(ctx, "all/claude", apiKey))
+	// 未定价的公开别名即使含家族词也不可借价；已批准的具体模型仍可计费。
+	require.False(t, svc.hasResolvableTokenPricing(ctx, "all/claude", apiKey))
+	require.True(t, svc.hasResolvableTokenPricing(ctx, "anthropic/claude-sonnet-4", apiKey))
+	require.Equal(t, "claude-opus-4-7", svc.billableModelWithFallback(ctx, apiKey, "all/claude", "claude-opus-4-7"))
 	require.False(t, svc.hasResolvableTokenPricing(ctx, "team/best", apiKey))
 	require.False(t, svc.hasResolvableTokenPricing(ctx, "", apiKey))
 

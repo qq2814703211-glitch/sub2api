@@ -21,6 +21,8 @@ export interface OpsRequestDetailsPreset {
 interface Props {
   modelValue: boolean
   timeRange: string
+  windowStart?: string
+  windowEnd?: string
   preset: OpsRequestDetailsPreset
   platform?: string
   groupId?: number | null
@@ -58,12 +60,16 @@ function formatLatency(row: OpsRequestDetail): string {
 }
 
 const rangeLabel = computed(() => {
+  if (props.timeRange === 'custom' && props.windowStart && props.windowEnd) {
+    return [props.windowStart, props.windowEnd].map(time => new Date(time).toLocaleString()).join(' – ')
+  }
   const minutes = parseTimeRangeMinutes(props.timeRange)
   if (minutes >= 60) return t('admin.ops.requestDetails.rangeHours', { n: Math.round(minutes / 60) })
   return t('admin.ops.requestDetails.rangeMinutes', { n: minutes })
 })
 
 function buildTimeParams(): Pick<OpsRequestDetailsParams, 'start_time' | 'end_time'> {
+  if (props.windowStart && props.windowEnd) return { start_time: props.windowStart, end_time: props.windowEnd }
   const minutes = parseTimeRangeMinutes(props.timeRange)
   const endTime = new Date()
   const startTime = new Date(endTime.getTime() - minutes * 60 * 1000)
@@ -121,6 +127,8 @@ watch(
 watch(
   () => [
     props.timeRange,
+    props.windowStart,
+    props.windowEnd,
     props.platform,
     props.groupId,
     props.preset.kind,

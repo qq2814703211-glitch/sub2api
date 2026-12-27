@@ -137,9 +137,6 @@ func (s *OpsService) CreateAlertSilence(ctx context.Context, input *OpsAlertSile
 	if input.RuleID <= 0 {
 		return nil, infraerrors.BadRequest("INVALID_RULE_ID", "invalid rule id")
 	}
-	if strings.TrimSpace(input.Platform) == "" {
-		return nil, infraerrors.BadRequest("INVALID_PLATFORM", "invalid platform")
-	}
 	if input.Until.IsZero() {
 		return nil, infraerrors.BadRequest("INVALID_UNTIL", "invalid until")
 	}
@@ -160,9 +157,6 @@ func (s *OpsService) IsAlertSilenced(ctx context.Context, ruleID int64, platform
 	}
 	if ruleID <= 0 {
 		return false, infraerrors.BadRequest("INVALID_RULE_ID", "invalid rule id")
-	}
-	if strings.TrimSpace(platform) == "" {
-		return false, nil
 	}
 	return s.opsRepo.IsAlertSilenced(ctx, ruleID, platform, groupID, region, now)
 }

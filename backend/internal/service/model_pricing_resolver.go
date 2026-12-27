@@ -32,6 +32,10 @@ type ResolvedPricing struct {
 	// 按次/图片模式：默认价格（未命中层级时使用）
 	DefaultPerRequestPrice float64
 
+	// 按次/图片模式：卡上是否显式写了 PerRequestPrice（含显式 0 免费）。
+	// 与 DefaultPerRequestPrice 分开放，用来区分「显式 0 免费」与「卡上没有默认价」。
+	defaultPerRequestPriceSet bool
+
 	// 来源标识
 	Source string // "channel", "litellm", "fallback"
 
@@ -371,6 +375,7 @@ func (r *ModelPricingResolver) applyRequestTierOverrides(chPricing *ChannelModel
 	resolved.RequestTiers = filterValidIntervals(chPricing.Intervals)
 	if chPricing.PerRequestPrice != nil {
 		resolved.DefaultPerRequestPrice = *chPricing.PerRequestPrice
+		resolved.defaultPerRequestPriceSet = true
 	}
 }
 
@@ -488,7 +493,61 @@ func intervalToModelPricing(iv *PricingInterval, base *ModelPricing, chPricing *
 	return pricing
 }
 
-// GetRequestTierPrice 根据层级标签获取按次价格
+// hasDefaultPerRequestPrice reports whether a default per-request price exists
+// on this resolution. The unexported flag is the authoritative signal for an
+// explicit 0 free default set from a card; a non-zero scalar also counts so
+// hand-constructed ResolvedPricing values (pre-resolved callers/tests) keep
+// their default instead of being read as "no price".
+func (r *ResolvedPricing) hasDefaultPerRequestPrice() bool {
+	return r != nil && (r.defaultPerRequestPriceSet || r.DefaultPerRequestPrice != 0)
+}
+
+// resolveRequestUnitPrice 是按次/图片/视频模式唯一的档位取价函数（准入与结算同源）。
+// 它按结算顺序解析：① 请求点名的 SizeTier → ② 命中 context 区间档 → ③ 卡上显式默认按次价。
+// 返回 (price, ok)：ok=false 表示这一请求在卡上没有任何可信售价（必须按缺价拒绝）；
+// ok=true 且 price==0 是显式 0 免费，不得再落到默认按次价。
+// 若卡是按命名尺寸档报价的（存在带 TierLabel 的档），请求点名的档不在卡上时必须
+// 拒绝，不得用 context 区间或默认价顶替（那正是 0.000000 静默漏收的来源）；
+// 只按 token 上下文分档的卡（所有档 TierLabel 为空）仍按上下文取档。
+func (r *ResolvedPricing) resolveRequestUnitPrice(tierLabel string, totalContextTokens int) (float64, bool) {
+	if r == nil {
+		return 0, false
+	}
+	tierLabel = strings.TrimSpace(tierLabel)
+	if tierLabel != "" {
+		for _, tier := range r.RequestTiers {
+			if strings.EqualFold(strings.TrimSpace(tier.TierLabel), tierLabel) && tier.PerRequestPrice != nil {
+				return *tier.PerRequestPrice, true
+			}
+		}
+		if r.hasLabeledRequestTiers() {
+			return 0, false
+		}
+	}
+	if iv := FindMatchingInterval(r.RequestTiers, totalContextTokens); iv != nil && iv.PerRequestPrice != nil {
+		return *iv.PerRequestPrice, true
+	}
+	if r.hasDefaultPerRequestPrice() {
+		return r.DefaultPerRequestPrice, true
+	}
+	return 0, false
+}
+
+// hasLabeledRequestTiers reports whether the card prices by named size tier.
+func (r *ResolvedPricing) hasLabeledRequestTiers() bool {
+	for _, tier := range r.RequestTiers {
+		if strings.TrimSpace(tier.TierLabel) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// GetRequestTierPrice 根据层级标签获取按次价格。
+//
+// Deprecated: 仅保留给既有测试与兼容调用；返回 0 无法区分「缺档」与「显式 0 免费」。
+// 准入（CheckRequestPrice）与结算（calculatePerRequestCost）一律走
+// ResolvedPricing.resolveRequestUnitPrice 的 (price, ok) 三态，不要再用本函数取价。
 func (r *ModelPricingResolver) GetRequestTierPrice(resolved *ResolvedPricing, tierLabel string) float64 {
 	for _, tier := range resolved.RequestTiers {
 		if tier.TierLabel == tierLabel && tier.PerRequestPrice != nil {
@@ -498,7 +557,10 @@ func (r *ModelPricingResolver) GetRequestTierPrice(resolved *ResolvedPricing, ti
 	return 0
 }
 
-// GetRequestTierPriceByContext 根据 context token 数获取按次价格
+// GetRequestTierPriceByContext 根据 context token 数获取按次价格。
+//
+// Deprecated: 同 GetRequestTierPrice，缺档与显式 0 不可区分；准入与结算统一走
+// ResolvedPricing.resolveRequestUnitPrice。
 func (r *ModelPricingResolver) GetRequestTierPriceByContext(resolved *ResolvedPricing, totalContextTokens int) float64 {
 	iv := FindMatchingInterval(resolved.RequestTiers, totalContextTokens)
 	if iv != nil && iv.PerRequestPrice != nil {

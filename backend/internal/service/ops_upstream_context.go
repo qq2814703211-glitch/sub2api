@@ -75,7 +75,36 @@ const (
 	OpsClientBusinessLimitedReasonLocalFeatureGate        = "local_feature_gate"
 	OpsClientBusinessLimitedReasonLocalPolicyDenied       = "local_policy_denied"
 	OpsClientBusinessLimitedReasonLocalModelConfiguration = "local_model_configuration"
+
+	// OpsSLAOutcomeKey 保存拒绝源显式登记的 SLA 终因（初判）。只有真正的拒绝点
+	// （余额、订阅、入口鉴权、用户额度、缺价）知道自己拒绝的确切原因，因此由它们
+	// 直接登记；ops_error_logger 读取后交给最终上游字段复核，不再按状态码猜测。
+	OpsSLAOutcomeKey = "ops_sla_outcome"
 )
+
+// MarkOpsSLAOutcome 由拒绝源登记结构化终因；已登记的值不被后续写入覆盖。
+func MarkOpsSLAOutcome(c *gin.Context, outcome OpsSLAOutcome) {
+	if c == nil || !outcome.Known() {
+		return
+	}
+	if existing := OpsSLAOutcomeFromContext(c); existing.Known() {
+		return
+	}
+	c.Set(OpsSLAOutcomeKey, outcome)
+}
+
+// OpsSLAOutcomeFromContext 返回拒绝源登记的终因；未登记时为空串。
+func OpsSLAOutcomeFromContext(c *gin.Context) OpsSLAOutcome {
+	if c == nil {
+		return ""
+	}
+	value, ok := c.Get(OpsSLAOutcomeKey)
+	if !ok {
+		return ""
+	}
+	outcome, _ := value.(OpsSLAOutcome)
+	return NormalizeOpsSLAOutcome(string(outcome))
+}
 
 func MarkResponseCommitted(c *gin.Context) { c.Set(ResponseCommittedKey, true) }
 

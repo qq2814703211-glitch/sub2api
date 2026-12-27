@@ -58,9 +58,21 @@ type OpsDashboardOverview struct {
 	ErrorCountTotal      int64 `json:"error_count_total"`
 	BusinessLimitedCount int64 `json:"business_limited_count"`
 
-	ErrorCountSLA     int64 `json:"error_count_sla"`
-	RequestCountTotal int64 `json:"request_count_total"`
-	RequestCountSLA   int64 `json:"request_count_sla"`
+	ErrorCountSLA int64 `json:"error_count_sla"`
+	// SLAUnknownCount 是归属不足（证据不足以归因）的错误数，单列量化；
+	// 它们既不计入 SLA 失败分子，也不改写成成功的业务拒绝。
+	SLAUnknownCount int64 `json:"sla_unknown_count"`
+	// SLAOutcomeVersion 是本响应所用的终因口径版本（见 service.OpsSLAOutcomeVersion）。
+	// 当响应里仍含无法从原始明细重建的旧版聚合桶时，这里会降到旧版号（通常 0），
+	// 表示数值仍来自历史口径而非已按新版重算。
+	SLAOutcomeVersion int `json:"sla_outcome_version"`
+	// SLALegacyBucketCount 是「旧版且明细已不可证、只能保留旧值」的预聚合桶数；
+	// 非零即表示响应含历史口径桶，调用方必须如实展示为历史口径。
+	SLALegacyBucketCount int64 `json:"sla_legacy_bucket_count"`
+	// SLARebuiltBucketCount 是「旧版或缺失、但已按当前规则从原始明细重建」的桶数。
+	SLARebuiltBucketCount int64 `json:"sla_rebuilt_bucket_count"`
+	RequestCountTotal     int64 `json:"request_count_total"`
+	RequestCountSLA       int64 `json:"request_count_sla"`
 
 	TokenConsumed int64 `json:"token_consumed"`
 

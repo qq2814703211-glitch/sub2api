@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { BufferAttribute, BufferGeometry, Color } from 'three'
-import { createEngineScratch, type EmissionTable } from '../ParticleEngine'
+import { createEngineScratch, type EmissionTable } from '../legacyEmission'
 import { createCometBody, EmittedTail } from '../emittedTail'
 import { writeCometFlowBasis } from '../cometFlow'
 

@@ -14,6 +14,7 @@ import type {
   EpusdtRateQuote,
   PaymentOrder
 } from '@/types/payment'
+import type { NativeUsdtVerifyResult } from '@/types/payment'
 import type { BasePaginationResponse } from '@/types'
 
 export interface PublicOrderVerifyResult {
@@ -63,6 +64,10 @@ export const paymentAPI = {
   /** Get a specific order by ID */
   getOrder(id: number) {
     return apiClient.get<PaymentOrder>(`/payment/orders/${id}`)
+  },
+
+  verifyNativeUsdtTx(id: number, txHash: string) {
+    return apiClient.post<NativeUsdtVerifyResult>(`/payment/orders/${id}/verify-tx`, { tx_hash: txHash })
   },
 
   /** Cancel a pending order */

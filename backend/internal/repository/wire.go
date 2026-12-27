@@ -26,6 +26,17 @@ func ProvideConcurrencyCache(rdb *redis.Client, cfg *config.Config) service.Conc
 	return NewConcurrencyCache(rdb, cfg.Gateway.ConcurrencySlotTTLMinutes, waitTTLSeconds)
 }
 
+// ProvideUpstreamMonitorRepository 创建上游监控仓储（upmon_* 表由 935 迁移建好）。
+func ProvideUpstreamMonitorRepository(db *sql.DB) *UpstreamMonitorRepository {
+	return NewUpstreamMonitorRepository(db)
+}
+
+// ProvideUpstreamMonitorNotifyStore 把 upmon_email_rules / upmon_events /
+// upmon_mail_outbox 暴露成 service 侧的通知存储接口，避免 service 反向依赖 repository。
+func ProvideUpstreamMonitorNotifyStore(repo *UpstreamMonitorRepository) service.UpMonNotifyStore {
+	return NewUpstreamMonitorNotifyStore(repo)
+}
+
 // ProvideGitHubReleaseClient 创建 GitHub Release 客户端
 // 从配置中读取代理设置，支持国内服务器通过代理访问 GitHub
 func ProvideGitHubReleaseClient(cfg *config.Config) service.GitHubReleaseClient {
@@ -68,6 +79,12 @@ var ProviderSet = wire.NewSet(
 	NewUserRepository,
 	NewMCPOAuthRepository,
 	NewAPIKeyRepository,
+	NewUserPersonalAPIKeyRepository,
+	NewUserTrafficKeyOptionsRepository,
+	// 接口绑定：UserTrafficKeyOptionsRepository 返回接口值，需显式 bind 到
+	// service.UserTrafficKeyOptionReader（handler 注入目标）。
+	wire.Bind(new(service.UserTrafficKeyOptionReader), new(UserTrafficKeyOptionsRepository)),
+	NewTeamCollaborationRepository,
 	NewGroupRepository,
 	NewAdminGroupRepository,
 	NewCompositeModelRouteRepository,
@@ -79,6 +96,17 @@ var ProviderSet = wire.NewSet(
 	NewRedeemCodeRepository,
 	NewPromoCodeRepository,
 	NewAnnouncementRepository,
+	ProvideUpstreamMonitorRepository,
+	ProvideUpstreamMonitorNotifyStore,
+	NewUpMonRefreshStore,
+	NewUpMonRepoLease,
+	NewUpMonAccountCostSource,
+	NewUpMonAdminRepositoryAdapter,
+	NewUpMonAdminOpsAdapter,
+	wire.Bind(new(service.UpMonRefreshStore), new(*UpMonRefreshStore)),
+	wire.Bind(new(service.UpMonLease), new(*UpMonRepoLease)),
+	wire.Bind(new(service.UpMonAdminRepository), new(*UpMonAdminRepositoryAdapter)),
+	wire.Bind(new(service.UpMonAdminOpsRepository), new(*UpMonAdminOpsAdapter)),
 	NewAnnouncementReadRepository,
 	NewUsageLogRepository,
 	NewUsageBillingRepository,

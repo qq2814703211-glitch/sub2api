@@ -58,6 +58,8 @@ type OpsErrorDistributionItem struct {
 	Total           int64 `json:"total"`
 	SLA             int64 `json:"sla"`
 	BusinessLimited int64 `json:"business_limited"`
+	// SLAUnknown 是该状态码下归属不足（证据不足以归因）的条数，单列量化。
+	SLAUnknown int64 `json:"sla_unknown"`
 }
 
 type OpsErrorDistributionResponse struct {

@@ -365,7 +365,11 @@
             <span class="inline-flex items-center gap-1 text-sm font-mono text-gray-700 dark:text-gray-300">
               <span>{{ formatMultiplier(row.rate_multiplier ?? 1) }}x</span>
               <span
-                v-if="row.extra?.upstream_billing_rate_sync_enabled === true"
+                v-if="row.upstream_monitor_binding"
+                :title="row.upstream_monitor_binding.group_name"
+              >{{ t(row.upstream_monitor_binding.anomaly ? 'admin.upstreamMonitor.anomaly' : 'admin.upstreamMonitor.bound') }}</span>
+              <span
+                v-else-if="row.extra?.upstream_billing_rate_sync_enabled === true"
                 class="inline-flex cursor-help text-emerald-600 dark:text-emerald-400"
                 :aria-label="t('admin.accounts.upstreamBilling.syncedRateTooltip')"
                 :title="t('admin.accounts.upstreamBilling.syncedRateTooltip')"
@@ -1329,16 +1333,21 @@ const applyUpstreamBillingRateSnapshots = async (
     if (!item) return account
     const nextSnapshot = item.snapshot ?? null
     const previousSnapshot = account.extra?.upstream_billing_probe ?? null
-    if (JSON.stringify(previousSnapshot) === JSON.stringify(nextSnapshot)) return account
+    const binding = item.upstream_monitor_binding === undefined
+      ? account.upstream_monitor_binding
+      : item.upstream_monitor_binding
+    const nextRate = item.rate_multiplier ?? nextSnapshot?.synced_rate_multiplier ?? account.rate_multiplier
+    if (JSON.stringify(previousSnapshot) === JSON.stringify(nextSnapshot) &&
+        JSON.stringify(account.upstream_monitor_binding) === JSON.stringify(binding) &&
+        nextRate === account.rate_multiplier) return account
 
     const nextExtra = { ...(account.extra ?? {}) }
     if (nextSnapshot) nextExtra.upstream_billing_probe = nextSnapshot
     else delete nextExtra.upstream_billing_probe
     const nextAccount = {
       ...account,
-      ...(typeof nextSnapshot?.synced_rate_multiplier === 'number'
-        ? { rate_multiplier: nextSnapshot.synced_rate_multiplier }
-        : {}),
+      upstream_monitor_binding: binding,
+      rate_multiplier: nextRate,
       extra: nextExtra
     }
     syncAccountRefs(nextAccount)
@@ -1506,6 +1515,8 @@ const inAutoRefreshSilentWindow = () => {
 const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
   return (
     current.updated_at !== next.updated_at ||
+    current.rate_multiplier !== next.rate_multiplier ||
+    JSON.stringify(current.upstream_monitor_binding) !== JSON.stringify(next.upstream_monitor_binding) ||
     current.current_concurrency !== next.current_concurrency ||
     current.current_window_cost !== next.current_window_cost ||
     current.active_sessions !== next.active_sessions ||

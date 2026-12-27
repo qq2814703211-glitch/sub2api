@@ -368,11 +368,12 @@ export async function getMyApiKeyUsage(
 }
 
 export async function getDashboardSnapshotV2(
-  params?: UsageDashboardSnapshotV2Params
+  params?: UsageDashboardSnapshotV2Params,
+  signal?: AbortSignal
 ): Promise<UsageDashboardSnapshotV2Response> {
   const { data } = await apiClient.get<UsageDashboardSnapshotV2Response>(
     '/usage/dashboard/snapshot-v2',
-    { params }
+    { params, signal }
   )
   return data
 }
@@ -425,7 +426,29 @@ export async function getMyErrorDetail(id: number): Promise<UserErrorRequestDeta
   return data
 }
 
+export interface TrafficKey { id: number; name: string; deleted: boolean }
+export interface TrafficReport {
+  summary: { inflight: number; settled: number; errors: number }
+  inflight: { truncated: boolean; limit: number; items: Array<{
+    request_id: string; api_key_name: string; model: string; stream: boolean; started_at: string; elapsed_ms: number
+  }> }
+  settled: { pages: number; items: Array<{
+    id: number; request_id: string; started_at: string; duration_ms: number; actual_cost: number
+  }> }
+  errors: { visible: boolean; pages: number; items: UserErrorRequest[] }
+}
+export async function traffic(params: {
+  state: 'all' | 'settled' | 'error'; hours: number; api_key_id?: number; model?: string; page: number; page_size: number
+}, signal: AbortSignal) {
+  return (await apiClient.get<TrafficReport>('/usage/traffic', { params, signal })).data
+}
+export async function trafficKeys(q: string, signal: AbortSignal) {
+  return (await apiClient.get<{ items: TrafficKey[] }>('/usage/traffic/keys', { params: { q }, signal })).data
+}
+
 export const usageAPI = {
+  traffic,
+  trafficKeys,
   list,
   query,
   getStats,

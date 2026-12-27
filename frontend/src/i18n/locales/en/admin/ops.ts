@@ -185,7 +185,9 @@ export default {
           requestsWithFirstToken: 'Requests With First Token'
         }
       },
+      slaHistoryNotice: 'Includes historical totals. Some details have expired.',
       fullscreen: {
+        exit: 'Exit fullscreen',
         enter: 'Enter Fullscreen'
       },
       diagnosis: {
@@ -290,6 +292,7 @@ export default {
       },
       // Error Details Modal
       errorDetails: {
+        upstreamErrorsExcl429529: 'Upstream Errors (excl 429/529)',
         upstreamErrors: 'Upstream Errors',
         requestErrors: 'Request Errors',
         unresolved: 'Unresolved',
@@ -815,7 +818,7 @@ export default {
         outputTps: 'Percentiles of each valid usage record’s output tokens / total duration, including first-token wait, within the selected time, platform and group. Output may include reasoning tokens; they are not added again. P50 is the median; P5/P10 show slower requests. Higher is faster. Excludes images, Live and records without positive output or duration. Samples come from retained usage logs; — means no samples or temporarily unavailable statistics.',
         totalRequests: 'Total number of requests (including both successful and failed requests) in the selected time window.',
         throughputTrend: 'Requests/QPS + Tokens/TPS in the selected window.',
-        switchRateTrend: 'Trend of account switches / total requests over the last 5 hours (avg switches).',
+        switchRateTrend: 'Trend of account switches / total requests over the selected time range (avg switches).',
         latencyHistogram: 'Request duration distribution (ms) for successful requests.',
         errorTrend: 'Error counts over time (SLA scope excludes business limits; upstream excludes 429/529).',
         errorDistribution: 'Error distribution by status code (SLA scope, excluding business limits).',

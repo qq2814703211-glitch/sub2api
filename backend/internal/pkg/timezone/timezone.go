@@ -25,6 +25,12 @@ func Init(tz string) error {
 		tz = "Asia/Shanghai" // Default timezone
 	}
 
+	// Initializing another application with the same configuration must not
+	// rewrite time.Local while other goroutines are using time.Now.
+	if tzName == tz {
+		return nil
+	}
+
 	loc, err := time.LoadLocation(tz)
 	if err != nil {
 		return fmt.Errorf("invalid timezone %q: %w", tz, err)

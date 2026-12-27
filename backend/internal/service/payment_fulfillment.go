@@ -225,12 +225,27 @@ func claimEpusdtBlockTransactionForCurrency(ctx context.Context, client *dbent.C
 	if client == nil {
 		return 0, errors.New("nil payment client")
 	}
+	// Shared serialisation point with the native_usdt claim path: on
+	// PostgreSQL the caller's transaction takes a tx-scoped advisory lock on
+	// the canonical tx hash before ANY claim lookup/insert, so two processes
+	// racing for the same on-chain transfer are arbitrated by the database
+	// instead of the cross-table check-then-insert window.
+	if err := lockPaymentEvidenceTx(ctx, client, blockID); err != nil {
+		return 0, err
+	}
 	historicalOrderID, err := historicalEpusdtBlockClaim(ctx, client, blockID)
 	if err != nil {
 		return 0, err
 	}
 	if historicalOrderID != 0 && historicalOrderID != orderID {
 		return historicalOrderID, nil
+	}
+	// New->old direction of the cross-channel interlock: a transfer already
+	// claimed by a native_usdt order must never fund an EPUSDT-era order too.
+	if nativeOwner, nativeErr := nativeUsdtClaimConflict(ctx, client, blockID, orderID); nativeErr != nil {
+		return 0, nativeErr
+	} else if nativeOwner != 0 {
+		return nativeOwner, nil
 	}
 	if err := claimEpusdtTradeNumber(ctx, client, blockID, orderID, tradeNo); err != nil {
 		return 0, err

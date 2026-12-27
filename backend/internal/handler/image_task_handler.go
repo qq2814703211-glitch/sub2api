@@ -26,6 +26,16 @@ type AsyncImageHandler struct {
 	execute func(platform string, c *gin.Context)
 }
 
+type asyncImageAdmissionKey struct{}
+
+// acceptAsyncImage creates the task once a real provider attempt is admitted.
+// On failover the accepted task keeps its identity and the new attempt still
+// passes its own price check before it can reach the provider.
+func acceptAsyncImage(c *gin.Context) bool {
+	accept, _ := c.Request.Context().Value(asyncImageAdmissionKey{}).(func() bool)
+	return accept == nil || accept()
+}
+
 func NewAsyncImageHandler(tasks *service.ImageTaskService, openAI *OpenAIGatewayHandler) *AsyncImageHandler {
 	h := &AsyncImageHandler{tasks: tasks, openAI: openAI}
 	h.execute = h.executeWithGateway
@@ -100,7 +110,6 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 	if !h.checkSecurityAuditBeforeSubmit(c, apiKey, platform, body) {
 		return
 	}
-
 	taskCtx, recorder, cancel, err := newAsyncImageContext(c, body, h.tasks.ExecutionTimeout())
 	if err != nil {
 		if !middleware2.RejectRequestBodyMemoryOverload(c, err) {
@@ -108,28 +117,95 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		}
 		return
 	}
-	task, err := h.tasks.Create(c.Request.Context(), service.ImageTaskOwner{UserID: apiKey.UserID, APIKeyID: apiKey.ID})
-	if err != nil {
-		cancel()
-		imageTaskError(c, err)
+	accepted := make(chan *service.ImageTask, 1)
+	done := make(chan struct{})
+	submitCtx := c.Request.Context()
+	var task *service.ImageTask
+	accept := func() bool {
+		if task != nil {
+			return true
+		}
+		if submitCtx.Err() != nil {
+			return false
+		}
+		created, err := h.tasks.Create(submitCtx, service.ImageTaskOwner{UserID: apiKey.UserID, APIKeyID: apiKey.ID})
+		if err != nil {
+			imageTaskError(taskCtx, err)
+			return false
+		}
+		task = created
+		accepted <- created
+		return true
+	}
+	taskCtx.Request = taskCtx.Request.WithContext(context.WithValue(taskCtx.Request.Context(), asyncImageAdmissionKey{}, accept))
+	go func() {
+		defer close(done)
+		defer cancel()
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				logger.L().Error("image_task.execution_panicked", zap.Any("panic", recovered))
+				if task != nil {
+					h.failTask(task.ID, http.StatusInternalServerError, imageTaskErrorPayload("api_error", "image generation task panicked"))
+				} else {
+					imageTaskJSONError(taskCtx, http.StatusInternalServerError, "api_error", "image generation task panicked")
+				}
+			}
+		}()
+		// Lightweight handler fixtures supply their own executor and no account
+		// scheduler. The production gateway accepts at its checked attempt.
+		if h.openAI == nil && !accept() {
+			return
+		}
+		h.execute(platform, taskCtx)
+		if task != nil {
+			h.finishTask(task.ID, taskCtx, recorder)
+		}
+	}()
+	var submitted *service.ImageTask
+	select {
+	case submitted = <-accepted:
+	case <-done:
+		select {
+		case submitted = <-accepted:
+		default:
+			c.Header("Cache-Control", "no-store")
+			if recorder.Code < 400 {
+				imageTaskJSONError(c, http.StatusServiceUnavailable, "api_error", "image task could not be admitted")
+				return
+			}
+			for _, key := range []string{"Retry-After", "WWW-Authenticate"} {
+				if value := recorder.Header().Get(key); value != "" {
+					c.Header(key, value)
+				}
+			}
+			// Before acceptance the original request owns the error and its SLA classification.
+			if service.HasOpsClientBusinessLimited(taskCtx) {
+				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReason(taskCtx))
+			}
+			if errorType, code := service.OpsLocalErrorType(taskCtx); errorType != "" || code != "" {
+				service.SetOpsLocalErrorType(c, errorType, code)
+			}
+			c.Data(recorder.Code, "application/json", recorder.Body.Bytes())
+			return
+		}
+	case <-submitCtx.Done():
 		return
 	}
 
-	pollURL := imageTaskPollURL(c.Request.URL.Path, task.ID)
+	pollURL := imageTaskPollURL(c.Request.URL.Path, submitted.ID)
 	c.Header("Cache-Control", "no-store")
 	c.Header("Location", pollURL)
 	c.Header("Retry-After", "3")
 	c.JSON(http.StatusAccepted, gin.H{
-		"id":         task.ID,
-		"task_id":    task.TaskID,
-		"object":     task.Object,
-		"status":     task.Status,
-		"created_at": task.CreatedAt,
-		"expires_at": task.ExpiresAt,
+		"id":         submitted.ID,
+		"task_id":    submitted.TaskID,
+		"object":     submitted.Object,
+		"status":     submitted.Status,
+		"created_at": submitted.CreatedAt,
+		"expires_at": submitted.ExpiresAt,
 		"poll_url":   pollURL,
 	})
 
-	go h.run(task.ID, platform, taskCtx, recorder, cancel)
 }
 
 func (h *AsyncImageHandler) checkSecurityAuditBeforeSubmit(c *gin.Context, apiKey *service.APIKey, platform string, body []byte) bool {
@@ -227,16 +303,7 @@ func (h *AsyncImageHandler) executeWithGateway(platform string, c *gin.Context) 
 	h.openAI.Images(c)
 }
 
-func (h *AsyncImageHandler) run(taskID, platform string, taskCtx *gin.Context, recorder *httptest.ResponseRecorder, cancel context.CancelFunc) {
-	defer cancel()
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			logger.L().Error("image_task.execution_panicked", zap.String("task_id", taskID), zap.Any("panic", recovered))
-			h.failTask(taskID, http.StatusInternalServerError, imageTaskErrorPayload("api_error", "image generation task panicked"))
-		}
-	}()
-
-	h.execute(platform, taskCtx)
+func (h *AsyncImageHandler) finishTask(taskID string, taskCtx *gin.Context, recorder *httptest.ResponseRecorder) {
 	body := bytes.TrimSpace(recorder.Body.Bytes())
 	if err := taskCtx.Request.Context().Err(); err != nil && len(body) == 0 {
 		h.failTask(taskID, http.StatusGatewayTimeout, imageTaskErrorPayload("timeout_error", "image generation task timed out"))

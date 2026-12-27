@@ -190,6 +190,8 @@ func (UsageLog) Fields() []ent.Field {
 			Default(time.Now).
 			Immutable().
 			SchemaType(map[string]string{dialect.Postgres: "timestamptz"}),
+		field.Time("pricing_at").Optional().Nillable().Comment("请求计价时刻，用于上游绑定区间和业务日归属"),
+		field.Bool("usage_estimated").Default(false).Comment("截断流的用量来自本地估算"),
 	}
 }
 

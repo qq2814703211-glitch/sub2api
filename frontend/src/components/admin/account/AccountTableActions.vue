@@ -6,13 +6,16 @@
     </button>
     <slot name="after"></slot>
     <slot name="beforeCreate"></slot>
-    <button @click="$emit('create')" class="btn btn-primary">{{ t('admin.accounts.createAccount') }}</button>
+    <ConsolePrimaryAction>
+      <button @click="$emit('create')" class="btn btn-primary">{{ t('admin.accounts.createAccount') }}</button>
+    </ConsolePrimaryAction>
     <slot name="afterCreate"></slot>
   </div>
 </template>
 
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
+import ConsolePrimaryAction from '@/components/layout/ConsolePrimaryAction.vue'
 import Icon from '@/components/icons/Icon.vue'
 
 defineProps(['loading'])

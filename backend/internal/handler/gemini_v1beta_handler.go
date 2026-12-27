@@ -439,7 +439,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 
 	// Get subscription (may be nil)
 	subscription, _ := middleware.GetSubscriptionFromContext(c)
-	routeState := newKeyRouteBindingState(c, apiKey, h.gatewayService, h.billingCacheService)
+	routeState := newKeyRouteAdmissionState(c, apiKey, h.gatewayService, h.billingCacheService)
 	defer routeState.Close()
 
 	// For Gemini native API, do not send Claude-style ping frames.
@@ -472,19 +472,6 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		googleErrorWithType(c, status, code, "", message)
 		return
 	}
-
-	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
-	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(modelName, body))
-	if err != nil {
-		reqLog.Info("gemini.inflight_reservation_rejected", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
-		}
-		googleErrorWithType(c, status, code, "", message)
-		return
-	}
-	defer inflightRelease()
 
 	// 3) select account (sticky session based on request body)
 	// 优先使用 Gemini CLI 的会话标识（privileged-user-id + tmp 目录哈希）
@@ -688,6 +675,31 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			return
 		}
 		setOpsSelectedAccount(c, account.ID, account.Platform)
+
+		if action != "countTokens" {
+			input := service.PriceCheckInput{Model: h.gatewayAttemptBillingModel(c.Request.Context(), c, apiKey, account, reqModel, channelMapping)}
+			estimate := tokenInflightEstimate(input.Model, body)
+			if service.GeminiRequestIsImageOutput(body, urlModel, reqModel, modelName) {
+				input.MediaMeter = service.MediaMeterImage
+				input.SizeTier = service.ExtractGeminiImageSizeTier(body)
+				input.RequestCount = 1
+				estimate.Kind = service.InflightEstimateImage
+				estimate.Units = 1
+			}
+			if admitRequestPrice(c, h.gatewayService, apiKey, input, writeGeminiPriceError) {
+				selectionReleaseFunc(selection)()
+				return
+			}
+			if err := routeState.reserveAdmittedAttempt(c, h.billingCacheService, h.gatewayService, apiKey, subscription, estimate); err != nil {
+				selectionReleaseFunc(selection)()
+				status, code, message, retryAfter := billingErrorDetails(err)
+				if retryAfter > 0 {
+					c.Header("Retry-After", strconv.Itoa(retryAfter))
+				}
+				googleErrorWithType(c, status, code, "", message)
+				return
+			}
+		}
 
 		// 检测账号切换：如果粘性会话绑定的账号与当前选择的账号不同，清除 thoughtSignature
 		// 注意：Gemini 原生 API 的 thoughtSignature 与具体上游账号强相关；跨账号透传会导致 400。

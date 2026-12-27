@@ -98,14 +98,56 @@ func (s *OpenAIGatewayService) ChargeGrokViolationFeeIfNeeded(ctx context.Contex
 		BalanceCost:     cost,
 		APIKeyQuotaCost: cost,
 	}
-	if _, err := s.usageBillingRepo.Apply(ctx, cmd); err != nil {
+	result, err := s.usageBillingRepo.Apply(ctx, cmd)
+	if err != nil {
 		slog.Warn("grok_violation_fee_apply_failed",
 			"request_id", requestID, "model", model, "error", err)
 		return false
 	}
-
+	// gc320 B3（#2327 同根缺口）：这条直调 Apply 的收费路径同样可能把团队预算/
+	// 成员配额打满（团队 Key 由 usage_billing_repo.go 的 resolveTeamIDForBillingTx
+	// 走团队钱包），必须按结果驱逐认证快照，否则打满后仍按旧快照放行。
+	// 失效器取自服务实例本身：生产装配点 handler.ProvideOpenAIGatewayHandler 已用
+	// SetVideoBillingAuthCache(apiKeyService) 注入与认证中间件同一份 *APIKeyService
+	// （与 cached content 路径的注入同一口径），故真实拒绝收费链无需调用方传参。
+	if teamID := teamIDFromAPIKey(in.APIKey); teamID > 0 {
+		evictTeamAuthCachesForBillingResult(ctx, s.violationFeeAuthInvalidator(in), teamID, in.APIKey.User.ID, result)
+	}
 	s.recordGrokViolationFeeUsageLog(ctx, in, cost, multiplier)
 	return true
+}
+
+// teamIDFromAPIKey 返回团队 Key 的团队 ID（个人 Key 返回 0）。
+func teamIDFromAPIKey(key *APIKey) int64 {
+	if key == nil || key.TeamID == nil || *key.TeamID <= 0 {
+		return 0
+	}
+	return *key.TeamID
+}
+
+// apiKeyAuthInvalidatorFrom 从收费输入里的 APIKeyService 取认证缓存失效能力。
+// 生产装配下服务实例自身已持有同一份 *APIKeyService（见 violationFeeAuthInvalidator），
+// 该函数仅作独立构造测试的兜底。
+func apiKeyAuthInvalidatorFrom(updater APIKeyQuotaUpdater) APIKeyAuthCacheInvalidator {
+	inv, ok := updater.(APIKeyAuthCacheInvalidator)
+	if !ok {
+		return nil
+	}
+	return inv
+}
+
+// violationFeeAuthInvalidator 选出本次收费后驱逐认证快照用的失效器。
+//
+// 生产装配点 handler.ProvideOpenAIGatewayHandler 已把与认证中间件同一份
+// *APIKeyService 注入服务实例（SetVideoBillingAuthCache，与 video billing 及
+// cached content 路径同一口径），故优先用服务实例自身持有的这一份，作用域
+// 正是「正在校验该 Key 的那份 L1/L2 缓存」；仅当独立构造的测试显式填了
+// in.APIKeyService 时才退回该字段。
+func (s *OpenAIGatewayService) violationFeeAuthInvalidator(in GrokViolationFeeInput) APIKeyAuthCacheInvalidator {
+	if s != nil && s.videoBillingAuthCache != nil {
+		return s.videoBillingAuthCache
+	}
+	return apiKeyAuthInvalidatorFrom(in.APIKeyService)
 }
 
 // recordGrokViolationFeeUsageLog writes the audit row for a charged fee. Failures

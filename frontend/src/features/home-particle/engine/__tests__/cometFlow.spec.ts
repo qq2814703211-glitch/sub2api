@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { Vector3 } from 'three'
 import { createChoreography } from '../choreography'
-import { createEmissionTable, fillEmissionTable } from '../ParticleEngine'
+import { createEmissionTable, fillEmissionTable } from '../legacyEmission'
 import { writeCometFlowBasis, writeCometFlowBasisFromAxis } from '../cometFlow'
 
 const options = { brandCount: 28, amplitudeX: 2.56, swayY: 0, swayZ: 0 }

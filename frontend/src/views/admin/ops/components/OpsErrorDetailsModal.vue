@@ -4,7 +4,7 @@ import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
 import OpsErrorLogTable from './OpsErrorLogTable.vue'
-import { opsAPI, type OpsErrorLog } from '@/api/admin/ops'
+import { opsAPI, type OpsErrorListQueryParams, type OpsErrorLog, type OpsRequestScope, type OpsUpstreamScope } from '@/api/admin/ops'
 import { buildOpsErrorTimeParams } from '../utils/opsErrorParams'
 
 interface Props {
@@ -15,6 +15,10 @@ interface Props {
   platform?: string
   groupId?: number | null
   errorType: 'request' | 'upstream'
+  initialView?: 'errors' | 'excluded' | 'all'
+  initialCodes?: number[]
+  requestScope?: OpsRequestScope
+  upstreamScope?: OpsUpstreamScope
   resumeState?: boolean
 }
 
@@ -34,13 +38,15 @@ const page = ref(1)
 const pageSize = ref(10)
 
 const q = ref('')
-const statusCode = ref<number | 'other' | null>(null)
+const statusCode = ref<number | 'other' | 'selected' | null>(null)
 const phase = ref<string>('')
 const errorOwner = ref<string>('')
 const viewMode = ref<'errors' | 'excluded' | 'all'>('errors')
 
 
+const scopedUpstream = computed(() => props.errorType === 'upstream' && props.upstreamScope === 'excl_rate_limit')
 const modalTitle = computed(() => {
+  if (scopedUpstream.value) return t('admin.ops.errorDetails.upstreamErrorsExcl429529')
   return props.errorType === 'upstream' ? t('admin.ops.errorDetails.upstreamErrors') : t('admin.ops.errorDetails.requestErrors')
 })
 
@@ -48,7 +54,8 @@ const statusCodeSelectOptions = computed(() => {
   const codes = [400, 401, 403, 404, 409, 422, 429, 500, 502, 503, 504, 529]
   return [
     { value: null, label: t('common.all') },
-    ...codes.map((c) => ({ value: c, label: String(c) })),
+    ...(props.initialCodes?.length ? [{ value: 'selected', label: props.initialCodes.join(', ') }] : []),
+    ...codes.filter(c => props.initialCodes?.length !== 1 || props.initialCodes[0] !== c).map((c) => ({ value: c, label: String(c) })),
     { value: 'other', label: t('admin.ops.errorDetails.statusCodeOther') || 'Other' }
   ]
 })
@@ -96,123 +103,91 @@ function onSort(nextSortBy: string, nextSortOrder: 'asc' | 'desc') {
   sortBy.value = nextSortBy
   sortOrder.value = nextSortOrder
   page.value = 1
-  void fetchErrorLogs()
 }
 
-async function fetchErrorLogs() {
-  if (!props.show) return
+const search = ref('')
+const query = computed(() => {
+  const params: OpsErrorListQueryParams & { request_scope?: OpsRequestScope; upstream_scope?: OpsUpstreamScope } = {
+    page: page.value,
+    page_size: pageSize.value,
+    view: viewMode.value,
+    sort_by: sortBy.value,
+    sort_order: sortOrder.value,
+    ...buildOpsErrorTimeParams(props.timeRange, props.customStartTime, props.customEndTime)
+  }
 
+  const platform = String(props.platform || '').trim()
+  if (platform) params.platform = platform
+  if (typeof props.groupId === 'number' && props.groupId > 0) params.group_id = props.groupId
+
+  if (props.errorType === 'request' && props.requestScope) params.request_scope = props.requestScope
+  if (scopedUpstream.value) params.upstream_scope = props.upstreamScope
+  if (search.value) params.q = search.value
+  if (statusCode.value === 'selected' && props.initialCodes?.length) params.status_codes = props.initialCodes.join(',')
+  else if (statusCode.value === 'other') params.status_codes_other = '1'
+  else if (typeof statusCode.value === 'number') params.status_codes = String(statusCode.value)
+
+  const phaseVal = String(phase.value || '').trim()
+  if (phaseVal) params.phase = phaseVal
+
+  const ownerVal = String(errorOwner.value || '').trim()
+  if (ownerVal) params.error_owner = ownerVal
+
+  return params
+})
+
+function resetFilters() {
+  q.value = ''
+  search.value = ''
+  statusCode.value = props.initialCodes?.length ? 'selected' : null
+  phase.value = props.errorType === 'upstream' && !scopedUpstream.value ? 'upstream' : ''
+  errorOwner.value = ''
+  viewMode.value = props.initialView ?? 'errors'
+  page.value = 1
+}
+
+watch(() => props.show, (open) => {
+  if (!open || props.resumeState) return
+  rows.value = []
+  total.value = 0
+  pageSize.value = 10
+  sortBy.value = 'created_at'
+  sortOrder.value = 'desc'
+  resetFilters()
+}, { immediate: true })
+
+watch([q, () => props.show], ([text, open], _, onCleanup) => {
+  if (!open || text.trim() === search.value) return
+  const timer = window.setTimeout(() => { search.value = text.trim() }, 350)
+  onCleanup(() => window.clearTimeout(timer))
+})
+
+watch([statusCode, phase, errorOwner, viewMode, search, pageSize,
+  () => props.timeRange, () => props.customStartTime, () => props.customEndTime,
+  () => props.platform, () => props.groupId], () => { page.value = 1 })
+
+// Coalesce opening, scope and filter changes; ignore a late response after closing.
+watch([() => props.show, () => props.errorType, query], async ([open, kind, params], old, onCleanup) => {
+  if (!open || (!old[0] && props.resumeState && !loading.value)) return
+  let current = true
+  onCleanup(() => { current = false })
   loading.value = true
   try {
-    const params: Record<string, any> = {
-      page: page.value,
-      page_size: pageSize.value,
-      view: viewMode.value,
-      sort_by: sortBy.value,
-      sort_order: sortOrder.value
-    }
-    Object.assign(params, buildOpsErrorTimeParams(props.timeRange, props.customStartTime, props.customEndTime))
-
-    if (props.timeRange === 'custom') {
-      if (props.customStartTime && props.customEndTime) {
-        params.start_time = props.customStartTime
-        params.end_time = props.customEndTime
-        delete params.time_range
-      } else {
-        // Safety fallback: avoid sending time_range=custom (backend doesn't support it)
-        params.time_range = '1h'
-      }
-    }
-
-    const platform = String(props.platform || '').trim()
-    if (platform) params.platform = platform
-    if (typeof props.groupId === 'number' && props.groupId > 0) params.group_id = props.groupId
-
-    if (q.value.trim()) params.q = q.value.trim()
-    if (statusCode.value === 'other') params.status_codes_other = '1'
-    else if (typeof statusCode.value === 'number') params.status_codes = String(statusCode.value)
-
-    const phaseVal = String(phase.value || '').trim()
-    if (phaseVal) params.phase = phaseVal
-
-    const ownerVal = String(errorOwner.value || '').trim()
-    if (ownerVal) params.error_owner = ownerVal
-
-
-    const res = props.errorType === 'upstream'
+    const res = kind === 'upstream'
       ? await opsAPI.listUpstreamErrors(params)
       : await opsAPI.listRequestErrors(params)
+    if (!current) return
     rows.value = res.items || []
     total.value = res.total || 0
   } catch (err) {
+    if (!current) return
     console.error('[OpsErrorDetailsModal] Failed to fetch error logs', err)
     rows.value = []
     total.value = 0
   } finally {
-    loading.value = false
+    if (current) loading.value = false
   }
-}
-
-  function resetFilters() {
-    q.value = ''
-    statusCode.value = null
-    phase.value = props.errorType === 'upstream' ? 'upstream' : ''
-    errorOwner.value = ''
-    viewMode.value = 'errors'
-    page.value = 1
-    fetchErrorLogs()
-  }
-
-
-watch(
-  () => props.show,
-  (open) => {
-    if (!open) return
-    if (props.resumeState) return
-    page.value = 1
-    pageSize.value = 10
-    resetFilters()
-  }
-)
-
-watch(
-  () => [props.timeRange, props.customStartTime, props.customEndTime, props.platform, props.groupId] as const,
-  () => {
-    if (!props.show) return
-    page.value = 1
-    fetchErrorLogs()
-  }
-)
-
-watch(
-  () => [page.value, pageSize.value] as const,
-  () => {
-    if (!props.show) return
-    fetchErrorLogs()
-  }
-)
-
-let searchTimeout: number | null = null
-watch(
-  () => q.value,
-  () => {
-    if (!props.show) return
-    if (searchTimeout) window.clearTimeout(searchTimeout)
-    searchTimeout = window.setTimeout(() => {
-      page.value = 1
-      fetchErrorLogs()
-    }, 350)
-  }
-)
-
-watch(
-  () => [statusCode.value, phase.value, errorOwner.value, viewMode.value] as const,
-  () => {
-    if (!props.show) return
-    page.value = 1
-    fetchErrorLogs()
-  }
-)
+}, { immediate: true, flush: 'post' })
 </script>
 
 <template>

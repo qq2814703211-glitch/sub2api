@@ -31,6 +31,11 @@
           <p v-if="isPending" class="mt-2 text-sm text-gray-500 dark:text-gray-400">
             {{ t('payment.result.processingHint') }}
           </p>
+          <p v-if="nativeOrder && isSuccess && walletBalance !== null" class="mt-2 text-sm text-gray-700 dark:text-gray-300" data-testid="native-usdt-result-wallet">{{ t('payment.currentBalance') }}: {{ walletBalance }}</p>
+          <p v-if="rechargeRecord" class="mt-2 text-xs text-gray-500 dark:text-gray-400" data-testid="native-usdt-result-record">
+            {{ t('payment.nativeUsdt.rechargeRecord', { id: rechargeRecord.id }) }} · {{ formatOrderDateTime(rechargeRecord.completed_at || rechargeRecord.created_at) }}
+          </p>
+          <button v-if="nativeResultContext && (nativeReadError || (isPending && refreshAttempts >= STATUS_REFRESH_MAX_ATTEMPTS))" type="button" class="btn btn-secondary mt-3" @click="retryNativeStatus">{{ t('payment.nativeUsdt.orderReadRetry') }}</button>
         </div>
         <!-- Order Info -->
         <div v-if="order" class="rounded-xl border border-gray-200 bg-white p-5 dark:border-dark-700 dark:bg-dark-800">
@@ -42,6 +47,11 @@
             <div v-if="order.out_trade_no" class="flex justify-between">
               <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.orderNo') }}</span>
               <span class="font-medium text-gray-900 dark:text-white">{{ order.out_trade_no }}</span>
+            </div>
+            <div v-if="nativeOrder?.native_usdt" class="space-y-2">
+              <div class="flex flex-wrap justify-between gap-2"><span class="text-gray-500 dark:text-gray-400">{{ t('payment.nativeUsdt.network') }}</span><span>{{ nativeOrder.native_usdt.network_display_name }}</span></div>
+              <div class="flex flex-wrap justify-between gap-2"><span class="text-gray-500 dark:text-gray-400">{{ t('payment.nativeUsdt.payable') }}</span><span class="font-mono">{{ nativeOrder.native_usdt.payable_usdt }} USDT</span></div>
+              <div class="flex flex-wrap justify-between gap-2"><span class="text-gray-500 dark:text-gray-400">{{ t('payment.nativeUsdt.creditAmount') }}</span><span>{{ walletUnit }}{{ nativeOrder.native_usdt.credit_amount }}</span></div>
             </div>
             <div v-if="hasAmountFields(order)" class="flex justify-between">
               <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.baseAmount') }}</span>
@@ -115,8 +125,10 @@ import { useAuthStore } from '@/stores/auth'
 import { paymentAPI } from '@/api/payment'
 import type { PublicOrderVerifyResult } from '@/api/payment'
 import type { OrderStatus, PaymentOrder } from '@/types/payment'
-import { formatPaymentAmount, normalizePaymentCurrency } from '@/components/payment/currency'
+import { currencySymbol, formatPaymentAmount, normalizePaymentCurrency } from '@/components/payment/currency'
 import { normalizePaymentMethodForDisplay, paymentMethodI18nKey } from './paymentUx'
+import { isNativeUsdtCredited } from '@/components/payment/nativeUsdtTx'
+import { formatOrderDateTime } from '@/components/payment/orderUtils'
 
 const i18n = useI18n()
 const { t } = i18n
@@ -130,6 +142,10 @@ type ResolvedOrder = PaymentOrder | PublicOrderVerifyResult
 const order = ref<ResolvedOrder | null>(null)
 const loading = ref(true)
 const currency = ref('CNY')
+const nativeWalletAmount = ref<number | null>(null)
+const rechargeRecord = ref<PaymentOrder | null>(null)
+const nativeReadError = ref(false)
+const walletUnit = currencySymbol('USD')
 
 interface ReturnInfo {
   outTradeNo: string
@@ -146,6 +162,7 @@ const STATUS_REFRESH_MAX_ATTEMPTS = 15
 
 let statusRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let userBalanceRefreshStarted = false
+let disposed = false
 const refreshAttempts = ref(0)
 
 /** 充值金额 = pay_amount / (1 + fee_rate/100)，fee_rate=0 时等于 pay_amount */
@@ -172,13 +189,20 @@ const localeCode = computed(() => {
   }
   return undefined
 })
+const nativeOrder = computed(() => hasPaymentType(order.value) && order.value.payment_type === 'native_usdt' ? order.value : null)
+const walletBalance = computed(() => {
+  const value = nativeWalletAmount.value
+  return typeof value === 'number' ? new Intl.NumberFormat(localeCode.value, { maximumFractionDigits: 8 }).format(value) : null
+})
+const nativeResultContext = computed(() => readRouteQueryString('native_usdt') === '1' || !!nativeOrder.value)
 
 const isSuccess = computed(() => {
+  if (nativeResultContext.value) return isNativeUsdtCredited(nativeOrder.value?.status)
   return isSuccessStatus(order.value?.status)
 })
 
 const isPending = computed(() => {
-  return isPendingStatus(order.value?.status)
+  return isPendingStatus(order.value?.status, nativeResultContext.value)
 })
 
 const statusTitle = computed(() => {
@@ -188,6 +212,7 @@ const statusTitle = computed(() => {
   if (isPending.value) {
     return t('payment.result.processing')
   }
+  if (nativeResultContext.value && !nativeOrder.value) return t('payment.nativeUsdt.readFailed')
   return t('payment.result.failed')
 })
 
@@ -216,9 +241,16 @@ function refreshUserBalanceForSuccessfulOrder(nextOrder: ResolvedOrder | null): 
   }
 
   userBalanceRefreshStarted = true
-  void authStore.refreshUser().catch(() => {
-    // The order result remains authoritative even if refreshing profile data fails.
-  })
+  if (hasPaymentType(nextOrder) && nextOrder.payment_type === 'native_usdt') {
+    void authStore.refreshUser().then(profile => {
+      if (!disposed) nativeWalletAmount.value = profile.balance
+    }).catch(() => {})
+    void paymentAPI.getMyOrders({ page: 1, page_size: 10, status: 'COMPLETED' }).then(({ data }) => {
+      if (!disposed) rechargeRecord.value = data.items?.find(item => item.id === nextOrder.id && item.status === 'COMPLETED') ?? null
+    }).catch(() => {})
+  } else {
+    void authStore.refreshUser().catch(() => {})
+  }
 }
 
 function hasOrderId(nextOrder: ResolvedOrder | null): nextOrder is PaymentOrder {
@@ -251,8 +283,9 @@ function isSuccessStatus(status: string | null | undefined): boolean {
   return SUCCESS_STATUSES.has(normalizeOrderStatus(status))
 }
 
-function isPendingStatus(status: string | null | undefined): boolean {
-  return PENDING_STATUSES.has(normalizeOrderStatus(status))
+function isPendingStatus(status: string | null | undefined, native = false): boolean {
+  const normalized = normalizeOrderStatus(status)
+  return PENDING_STATUSES.has(normalized) || (native && (normalized === 'PAID' || normalized === 'RECHARGING'))
 }
 
 function readRouteQueryString(key: string): string {
@@ -339,35 +372,63 @@ function clearRecoverySnapshot(): void {
 }
 
 function clearRecoverySnapshotForTerminalStatus(status: string | null | undefined): void {
-  if (!status) return
-  if (!isPendingStatus(status)) {
+  if (!status || nativeResultContext.value) return
+  if (!isPendingStatus(status, nativeResultContext.value)) {
     clearRecoverySnapshot()
   }
 }
 
 function scheduleStatusRefresh(refreshOrder: (() => Promise<ResolvedOrder | null>) | null): void {
   clearStatusRefreshTimer()
-  if (!refreshOrder || !isPending.value || refreshAttempts.value >= STATUS_REFRESH_MAX_ATTEMPTS) {
+  if (disposed || !refreshOrder || !isPending.value || refreshAttempts.value >= STATUS_REFRESH_MAX_ATTEMPTS) {
     return
   }
 
   statusRefreshTimer = setTimeout(async () => {
     refreshAttempts.value += 1
     const refreshedOrder = await refreshOrder()
+    if (disposed) return
     if (refreshedOrder) {
       setResolvedOrder(refreshedOrder)
       clearRecoverySnapshotForTerminalStatus(refreshedOrder.status)
     }
 
-    if (isPendingStatus(order.value?.status)) {
+    if (isPending.value) {
       scheduleStatusRefresh(refreshOrder)
     }
   }, STATUS_REFRESH_INTERVAL_MS)
 }
 
+async function readNativeResult(): Promise<PaymentOrder | null> {
+  const orderId = Number(readRouteQueryString('order_id'))
+  if (!Number.isSafeInteger(orderId) || orderId <= 0) return null
+  try {
+    const next = await paymentStore.pollOrderStatus(orderId)
+    return next?.id === orderId && next.payment_type === 'native_usdt' ? next : null
+  } catch {
+    return null
+  }
+}
+
+async function retryNativeStatus() {
+  clearStatusRefreshTimer()
+  loading.value = true
+  const next = await readNativeResult()
+  if (disposed) return
+  nativeReadError.value = !next
+  if (next) setResolvedOrder(next)
+  refreshAttempts.value = 0
+  if (isPending.value) scheduleStatusRefresh(readNativeResult)
+  loading.value = false
+}
+
 onMounted(async () => {
   const resumeToken = readRouteQueryString('resume_token')
   const routeOrderId = Number(readRouteQueryString('order_id')) || 0
+  if (nativeResultContext.value) {
+    await retryNativeStatus()
+    return
+  }
   let outTradeNo = readRouteQueryString('out_trade_no')
   let orderId = 0
   let resumeTokenLookupFailed = false
@@ -457,7 +518,7 @@ onMounted(async () => {
     return null
   }
 
-  if (isPendingStatus(order.value?.status)) {
+  if (isPending.value) {
     scheduleStatusRefresh(refreshOrder)
   } else if (order.value) {
     clearRecoverySnapshotForTerminalStatus(order.value.status)
@@ -468,6 +529,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   clearStatusRefreshTimer()
 })
 </script>

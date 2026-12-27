@@ -94,6 +94,7 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		nil, // scheduledTestRunner
 		nil, // backupSvc
 		nil, // paymentOrderExpiry
+		nil, // nativeUsdtScanRunner
 		nil, // channelMonitorRunner
 		nil, // channelMonitorV2Aggregator
 		nil, // quotaFlusher
@@ -107,6 +108,8 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		nil, // keyUsage
 		nil, // settingService
 		nil, // ticketService
+		nil, // upMonScheduler
+		nil, // upMonNotify (delivery loop not started in this test)
 	)
 
 	require.NotPanics(t, func() {

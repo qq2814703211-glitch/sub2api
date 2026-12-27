@@ -87,6 +87,7 @@ type AuthService struct {
 	defaultSubAssigner    DefaultSubscriptionAssigner
 	userPlatformQuotaRepo UserPlatformQuotaRepository
 	mcpGrantRevoker       MCPGrantRevoker
+	personalAPIKeyRevoker UserPersonalAPIKeyRevoker
 }
 
 type CaptchaProof struct {
@@ -162,6 +163,28 @@ func (s *AuthService) SetAliyunCaptchaService(aliyunCaptchaService *AliyunCaptch
 
 func (s *AuthService) SetMCPGrantRevoker(revoker MCPGrantRevoker) {
 	s.mcpGrantRevoker = revoker
+}
+
+// SetPersonalAPIKeyRevoker 注入个人接口密钥撤销器（安全事件后无条件吊销 uak_）。
+func (s *AuthService) SetPersonalAPIKeyRevoker(revoker UserPersonalAPIKeyRevoker) {
+	s.personalAPIKeyRevoker = revoker
+}
+
+// RevokePersonalAPIKeyQuietly 尽力吊销目标用户的个人接口密钥（uak_）。
+// 失败只记日志、不回滚已完成的安全状态变更——与既有 RevokeAllUserSessions 同款
+// best-effort 语义：密码/2FA 状态已改，不能因附属清理失败而回退。
+func (s *AuthService) RevokePersonalAPIKeyQuietly(ctx context.Context, userID int64, reason string) {
+	if s == nil || s.personalAPIKeyRevoker == nil || userID <= 0 {
+		return
+	}
+	deleted, err := s.personalAPIKeyRevoker.Revoke(ctx, userID)
+	if err != nil {
+		logger.LegacyPrintf("service.auth", "[Auth] Failed to revoke personal API key after %s for user %d: %v", reason, userID, err)
+		return
+	}
+	if deleted {
+		logger.LegacyPrintf("service.auth", "[Auth] Revoked personal API key after %s for user %d", reason, userID)
+	}
 }
 
 // Register 用户注册，返回token和用户
@@ -1693,6 +1716,9 @@ func (s *AuthService) ResetPassword(ctx context.Context, email, token, newPasswo
 		logger.LegacyPrintf("service.auth", "[Auth] Failed to revoke refresh tokens for user %d: %v", user.ID, err)
 		// Don't return error - password was already changed successfully
 	}
+
+	// 重置密码属账号找回/应急恢复：同步吊销个人接口密钥，防止遗留 uak_ 继续访问。
+	s.RevokePersonalAPIKeyQuietly(ctx, user.ID, "password reset")
 
 	logger.LegacyPrintf("service.auth", "[Auth] Password reset successful for user: %s", email)
 	return nil

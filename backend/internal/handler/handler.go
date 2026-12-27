@@ -25,6 +25,8 @@ type AdminHandlers struct {
 	Promo                  *admin.PromoHandler
 	Setting                *admin.SettingHandler
 	Ops                    *admin.OpsHandler
+	UpstreamMonitor        *admin.UpstreamMonitorHandler
+	UpstreamMonitorEmail   *admin.UpstreamMonitorEmailHandler
 	System                 *admin.SystemHandler
 	Subscription           *admin.SubscriptionHandler
 	Usage                  *admin.UsageHandler
@@ -41,6 +43,7 @@ type AdminHandlers struct {
 	ContentModeration      *admin.ContentModerationHandler
 	PromptAudit            *securityaudit.PromptAdminHandler
 	Payment                *admin.PaymentHandler
+	NativeUsdt             *admin.NativeUsdtHandler
 	Affiliate              *admin.AffiliateHandler
 	Compliance             *admin.ComplianceHandler
 	AuditLog               *admin.AuditLogHandler
@@ -54,6 +57,8 @@ type Handlers struct {
 	MCPOAuth         *MCPOAuthHandler
 	APIKey           *APIKeyHandler
 	Usage            *UsageHandler
+	UserTraffic      *UserTrafficHandler
+	PersonalAPIKey   *PersonalAPIKeyHandler
 	Redeem           *RedeemHandler
 	Subscription     *SubscriptionHandler
 	Announcement     *AnnouncementHandler
@@ -73,6 +78,8 @@ type Handlers struct {
 	AsyncImage       *AsyncImageHandler
 	BatchImage       *BatchImageHandler
 	Ticket           *TicketHandler
+	Team             *TeamCollaborationHandler
+	AdminTeam        *AdminTeamHandler
 }
 
 // BuildInfo contains build-time information

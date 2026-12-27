@@ -14,3 +14,10 @@ export function departureSeconds(
   if (phase === 'travel') return scatterSeconds * (1 - COALESCE_END) + p * legSeconds
   return 0
 }
+// Elapsed time within the existing beat. Phase labels must never gate the draw.
+export function flowSeconds(phase:CometPhase,q:number,leg:number,gather:number,hold:number,scatter:number){
+ if(phase==='travel')return q*leg
+ if(phase==='gather')return leg+q*gather
+ if(phase==='hold')return leg+gather+q*hold
+ return leg+gather+hold+q*scatter
+}

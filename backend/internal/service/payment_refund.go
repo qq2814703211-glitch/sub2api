@@ -180,6 +180,10 @@ func (s *PaymentService) RequestRefund(ctx context.Context, oid, uid int64, reas
 	return nil
 }
 
+func requiresOfflineRefund(order *dbent.PaymentOrder) bool {
+	return isNativeUsdtOrder(order) || payment.GetBasePaymentType(order.PaymentType) == payment.TypeEpusdt
+}
+
 func (s *PaymentService) validateRefundRequest(ctx context.Context, oid, uid int64) (*dbent.PaymentOrder, error) {
 	o, err := s.entClient.PaymentOrder.Get(ctx, oid)
 	if err != nil {
@@ -194,7 +198,7 @@ func (s *PaymentService) validateRefundRequest(ctx context.Context, oid, uid int
 	if o.Status != OrderStatusCompleted {
 		return nil, infraerrors.BadRequest("INVALID_STATUS", "only completed orders can request refund")
 	}
-	if payment.GetBasePaymentType(o.PaymentType) == payment.TypeEpusdt {
+	if requiresOfflineRefund(o) {
 		return nil, infraerrors.BadRequest("REFUND_UNSUPPORTED", "USDT refunds require offline support")
 	}
 	// Check provider instance allows user refund
@@ -218,7 +222,7 @@ func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float
 	if !psSliceContains(ok, o.Status) {
 		return nil, nil, infraerrors.BadRequest("INVALID_STATUS", "order status does not allow refund")
 	}
-	if payment.GetBasePaymentType(o.PaymentType) == payment.TypeEpusdt {
+	if requiresOfflineRefund(o) {
 		return nil, nil, infraerrors.BadRequest("REFUND_UNSUPPORTED", "USDT refunds require offline support")
 	}
 	// Check provider instance allows admin refund
@@ -311,6 +315,9 @@ func (s *PaymentService) invalidateRefundBalanceCache(ctx context.Context, userI
 }
 
 func (s *PaymentService) ExecuteRefund(ctx context.Context, p *RefundPlan) (*RefundResult, error) {
+	if p.Order != nil && requiresOfflineRefund(p.Order) {
+		return nil, infraerrors.BadRequest("REFUND_UNSUPPORTED", "USDT refunds require offline support")
+	}
 	c, err := s.entClient.PaymentOrder.Update().Where(paymentorder.IDEQ(p.OrderID), paymentorder.StatusIn(OrderStatusCompleted, OrderStatusRefundRequested, OrderStatusRefundFailed)).SetStatus(OrderStatusRefunding).Save(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("lock: %w", err)
@@ -443,6 +450,9 @@ func (s *PaymentService) QueryAndFinalizeRefund(ctx context.Context, oid int64) 
 		return nil, infraerrors.BadRequest("INVALID_STATUS", "only refund pending orders can be finalized")
 	}
 
+	if requiresOfflineRefund(o) {
+		return nil, infraerrors.BadRequest("REFUND_UNSUPPORTED", "USDT refunds require offline support")
+	}
 	prov, err := s.getRefundProvider(ctx, o)
 	if err != nil {
 		return nil, fmt.Errorf("get refund provider: %w", err)

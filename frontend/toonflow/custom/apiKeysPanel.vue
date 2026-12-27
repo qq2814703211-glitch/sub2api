@@ -325,6 +325,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  for (const controller of Object.values(verification)) controller?.abort();
   unsubscribe?.();
 });
 
@@ -377,6 +378,9 @@ function onSelectKey(field: "textKeyId" | "imageKeyId" | "videoKeyId" | "audioKe
     audioKeyId: "audio",
   };
   const role = roleMap[field];
+  verification[role]?.abort();
+  delete verification[role];
+  verifyingMap[role] = false;
   statusMap[role].state = "idle";
   statusMap[role].text = "";
 
@@ -437,15 +441,21 @@ function getKeyIdForRole(role: SiteKeyRole): number | null {
   return selectedAudioKeyId.value;
 }
 
+const verification: Partial<Record<SiteKeyRole, AbortController>> = {};
 async function verifyKey(role: SiteKeyRole) {
   const keyId = getKeyIdForRole(role);
   const keyObj = hostKeys.value.find((k) => k.id === keyId);
   if (!keyId || !keyObj?.key) return;
   verifyingMap[role] = true;
+  verification[role]?.abort();
   const controller = new AbortController();
+  verification[role] = controller;
+  const current = () => verification[role] === controller && getKeyIdForRole(role) === keyId &&
+    hostKeys.value.some(k => k.id === keyId && k.key === keyObj.key);
   const timer = window.setTimeout(() => controller.abort(), 15000);
   try {
     const res = await verifySiteKey(keyObj.key, role, controller.signal);
+    if (!current()) return;
     updateDiscoveredModelsFromStudio(keyId, res.models, res.meta);
     statusMap[role].state = res.ok ? "ok" : "error";
     statusMap[role].text = res.ok ? `${res.modelCount} ${translate("个模型")}` : translate("不可用");
@@ -473,11 +483,15 @@ async function verifyKey(role: SiteKeyRole) {
       ElMessage.warning(translate("该密钥未从 /models 返回可用模型"));
     }
   } catch {
+    if (!current()) return;
     statusMap[role].state = "error";
     statusMap[role].text = translate("校验失败");
   } finally {
     window.clearTimeout(timer);
-    verifyingMap[role] = false;
+    if (verification[role] === controller) {
+      delete verification[role];
+      verifyingMap[role] = false;
+    }
   }
 }
 </script>

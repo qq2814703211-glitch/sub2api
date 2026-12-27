@@ -675,11 +675,10 @@ func TestGrokResponseAuditResponseModelRejectsUnknownHigherAndConflict(t *testin
 	t.Run("unknown price", func(t *testing.T) {
 		svc := newOpenAIRecordUsageServiceForTest(&openAIRecordUsageLogRepoStub{}, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
 		require.False(t, svc.billingService.HasIdentifiedTokenPricing("grok-4.5-build"))
-		baselineCost, err := svc.billingService.CalculateCost("grok-4.3", tokens, 1)
-		require.NoError(t, err)
-		familyCost, err := svc.billingService.CalculateCost("grok-4.5-build", tokens, 1)
-		require.NoError(t, err)
-		require.NotEqual(t, baselineCost.TotalCost, familyCost.TotalCost)
+		// GC320D04：未知 Grok 型号不再继承 grok-4.6 价卡，无自身价即拒绝结算；
+		// 审计响应名不认识时必须回落基线模型价，绝不能按猜来的价提高账单。
+		_, err := svc.billingService.CalculateCost("grok-4.5-build", tokens, 1)
+		require.ErrorIs(t, err, ErrModelPricingUnavailable)
 
 		require.InDelta(t, record(t, "grok-4.3", "", false), record(t, "grok-4.3", "grok-4.5-build", false), 1e-12)
 	})

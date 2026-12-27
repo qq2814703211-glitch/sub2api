@@ -38,6 +38,7 @@ type openAIRawStreamTerminalState struct {
 	sawDone         bool
 	sawUsage        bool
 	sawFinishReason bool
+	deltaText       strings.Builder
 }
 
 // ObserveDataLine 从单行 SSE `data:` 载荷中提取终止信号。payload 需已 TrimSpace。
@@ -53,16 +54,53 @@ func (t *openAIRawStreamTerminalState) ObserveDataLine(payload string) {
 	if usage := gjson.Get(payload, "usage"); usage.Exists() && usage.IsObject() {
 		t.sawUsage = true
 	}
-	if t.sawFinishReason {
+	if t.Terminated() {
 		return
 	}
 	for _, choice := range gjson.Get(payload, "choices").Array() {
+		// 通过当前 choices 遍历累计上游原文，跨帧拼好后再分词，避免把截断的词重复计费。
+		t.appendDelta(choice.Get("delta"))
 		// finish_reason 为 null 时 String() 返回空串，不算终止。
 		if strings.TrimSpace(choice.Get("finish_reason").String()) != "" {
 			t.sawFinishReason = true
 			return
 		}
 	}
+}
+
+func (t *openAIRawStreamTerminalState) appendDelta(delta gjson.Result) {
+	appendText := func(value gjson.Result) {
+		if value.Type == gjson.String {
+			t.deltaText.WriteString(value.Str)
+		}
+	}
+	appendText(delta.Get("content"))
+	appendText(delta.Get("reasoning_content"))
+	appendText(delta.Get("reasoning"))
+	for _, call := range delta.Get("tool_calls").Array() {
+		appendText(call.Get("function.arguments"))
+	}
+	appendText(delta.Get("function_call.arguments"))
+	appendText(delta.Get("refusal"))
+}
+
+func estimateRawChatUsage(model string, body []byte, output string) (OpenAIUsage, error) {
+	codec, err := openAIInputTokensCodecForModel(model)
+	if err != nil {
+		return OpenAIUsage{}, err
+	}
+	in, err := codec.Count(string(body))
+	if err != nil {
+		return OpenAIUsage{}, err
+	}
+	out, err := codec.Count(output)
+	if err != nil {
+		return OpenAIUsage{}, err
+	}
+	if in <= 0 || out <= 0 {
+		return OpenAIUsage{}, errors.New("empty raw chat token estimate")
+	}
+	return OpenAIUsage{InputTokens: in, OutputTokens: out}, nil
 }
 
 // Terminated 表示上游给出过终止信号。

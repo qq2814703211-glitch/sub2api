@@ -163,6 +163,37 @@ func TestWrapUsageRecordTaskContext_HandsReservationToBillingTask(t *testing.T) 
 	require.Equal(t, 0, cache.count())
 }
 
+type searchInflightGroups struct {
+	service.GroupRepository
+	group *service.Group
+}
+
+func (r searchInflightGroups) GetByIDLite(_ context.Context, id int64) (*service.Group, error) {
+	if id != r.group.ID {
+		return nil, service.ErrGroupNotFound
+	}
+	return r.group, nil
+}
+
+type searchInflightAccounts struct {
+	service.AccountRepository
+	account service.Account
+}
+
+func (r searchInflightAccounts) ListSchedulableByGroupIDAndPlatform(_ context.Context, groupID int64, platform string) ([]service.Account, error) {
+	if groupID == r.account.GroupIDs[0] && platform == r.account.Platform {
+		return []service.Account{r.account}, nil
+	}
+	return nil, nil
+}
+
+func (r searchInflightAccounts) GetByID(_ context.Context, id int64) (*service.Account, error) {
+	if id != r.account.ID {
+		return nil, service.ErrNoAvailableAccounts
+	}
+	return &r.account, nil
+}
+
 // 新接入的端点（独立 web_search）：在途预留超过余额时拒绝，且不残留预留。
 func TestWebSearch_RejectsWhenInflightExceedsBalance(t *testing.T) {
 	cache := newHandlerInflightCache(1.5)
@@ -171,18 +202,23 @@ func TestWebSearch_RejectsWhenInflightExceedsBalance(t *testing.T) {
 	billingCache := service.NewBillingCacheService(cache, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billingCache.Stop)
 	billing := service.NewBillingService(cfg, nil)
-	gw := service.NewGatewayService(
-		nil, nil, nil, nil, nil, nil, nil, nil, cfg, nil, nil, billing, nil, nil,
-		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, service.NewModelPricingResolver(nil, billing), nil, nil, nil,
-	)
-	h := &GatewayHandler{gatewayService: gw, billingCacheService: billingCache}
-
 	groupID := int64(3)
 	perK := 1000.0 // $1 per search
 	apiKey := &service.APIKey{
 		ID: 9, User: &service.User{ID: 42, Balance: 1.5}, GroupID: &groupID,
 		Group: &service.Group{ID: groupID, Platform: service.PlatformGrok, RateMultiplier: 1, SearchPricePer1k: &perK},
 	}
+
+	// The price and reservation now use the selected account and final group.
+	accounts := searchInflightAccounts{account: service.Account{
+		ID: 11, Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey, GroupIDs: []int64{groupID},
+		Status: service.StatusActive, Schedulable: true, Concurrency: 1,
+	}}
+	gw := service.NewGatewayService(
+		accounts, searchInflightGroups{group: apiKey.Group}, nil, nil, nil, nil, nil, nil, cfg, nil, nil, billing, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, service.NewModelPricingResolver(nil, billing), nil, nil, nil,
+	)
+	h := &GatewayHandler{gatewayService: gw, billingCacheService: billingCache}
 
 	// Another in-flight request of this user already holds $1.
 	held, err := billingCache.ReserveInflight(context.Background(), apiKey.User, apiKey.Group, nil, 1.0)

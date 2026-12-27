@@ -29,5 +29,6 @@ func newStubPricingServiceFromJSON(t *testing.T, body string) *PricingService {
 	data, err := s.parsePricingData([]byte(body))
 	require.NoError(t, err)
 	s.pricingData = data
+	s.pricingFold = priceSyncFoldCatalogKeys(data)
 	return s
 }

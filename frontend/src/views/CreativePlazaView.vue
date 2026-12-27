@@ -139,6 +139,7 @@ function buildHostContext(): Sub2ApiToonflowContext {
         Array.isArray(list)
           ? list.map((item) => ({
               ...item,
+              ...(item.imageProtocols ? { imageProtocols: [...item.imageProtocols] } : {}),
               ...(item.reasoningEfforts
                 ? { reasoningEfforts: item.reasoningEfforts.map((e) => ({ ...e })) }
                 : {}),
@@ -155,6 +156,9 @@ function syncHostContextToStudio(): void {
   postToonflowMessage(studioFrameRef.value, 'syncContext', ctx)
 }
 
+const discoveryTickets = new Map<number, symbol>()
+let refreshGeneration = 0
+
 async function discoverModelsForKeyIds(keyIds: Array<number | null | undefined>, force = false): Promise<void> {
   const uniqueIds = [
     ...new Set(keyIds.filter((id): id is number => typeof id === 'number' && Number.isFinite(id) && id > 0)),
@@ -165,7 +169,11 @@ async function discoverModelsForKeyIds(keyIds: Array<number | null | undefined>,
     toFetch.map(async (keyId) => {
       const keyObj = ownKeys.value.find((k) => k.id === keyId)
       if (!keyObj) return
+      const ticket = Symbol()
+      discoveryTickets.set(keyId, ticket)
       const { models, meta } = await discoverModelDetailsForKey(keyObj.key)
+      if (ticket !== discoveryTickets.get(keyId)) return
+      discoveryTickets.delete(keyId)
       discoveredModels[keyId] = models
       discoveredModelMeta[keyId] = meta
     }),
@@ -173,9 +181,16 @@ async function discoverModelsForKeyIds(keyIds: Array<number | null | undefined>,
 }
 
 async function refreshKeysAndModels(): Promise<void> {
+  const generation = ++refreshGeneration
   loadingKeys.value = true
   try {
     const keys = await listActiveUserApiKeys()
+    if (generation !== refreshGeneration) return
+    discoveryTickets.clear()
+    for (const id of Object.keys(discoveredModels).map(Number)) {
+      delete discoveredModels[id]
+      delete discoveredModelMeta[id]
+    }
     ownKeys.value = keys
     if (keys.length) {
       const defaultId = findInheritedImageGenKeyId(keys) ?? keys[0]!.id
@@ -193,7 +208,7 @@ async function refreshKeysAndModels(): Promise<void> {
     )
     syncHostContextToStudio()
   } finally {
-    loadingKeys.value = false
+    if (generation === refreshGeneration) loadingKeys.value = false
   }
 }
 
@@ -293,6 +308,8 @@ function handleStudioDiscoveredModelsUpdate(payload: Record<string, unknown>): v
   const meta = Array.isArray(payload.meta)
     ? (payload.meta as DiscoveredModelMeta[])
     : models.map((id) => ({ id }))
+  if (!ownKeys.value.some(key => key.id === keyId)) return
+  discoveryTickets.delete(keyId)
   discoveredModels[keyId] = models
   discoveredModelMeta[keyId] = meta
   syncHostContextToStudio()
@@ -358,6 +375,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  ++refreshGeneration
+  discoveryTickets.clear()
   window.removeEventListener('message', onWindowMessage)
   window.removeEventListener('sub2api:creative-plaza-home', onCreativePlazaHomeEvent)
   themeObserver?.disconnect()

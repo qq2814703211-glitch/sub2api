@@ -250,12 +250,9 @@ func (s *OpsAlertEvaluatorService) evaluateOnce(interval time.Duration) {
 
 			// Scoped silencing: if a matching silence exists, skip creating a firing event.
 			if s.opsService != nil {
-				platform := strings.TrimSpace(scopePlatform)
-				region := scopeRegion
-				if platform != "" {
-					if ok, err := s.opsService.IsAlertSilenced(ctx, rule.ID, platform, scopeGroupID, region, now); err == nil && ok {
-						continue
-					}
+				// Empty platform denotes the rule's site-wide scope, never a wildcard.
+				if ok, err := s.opsService.IsAlertSilenced(ctx, rule.ID, scopePlatform, scopeGroupID, scopeRegion, now); err == nil && ok {
+					continue
 				}
 			}
 
@@ -279,7 +276,7 @@ func (s *OpsAlertEvaluatorService) evaluateOnce(interval time.Duration) {
 				Description:    buildOpsAlertDescription(rule, metricValue, windowMinutes, scopePlatform, scopeGroupID),
 				MetricValue:    float64Ptr(metricValue),
 				ThresholdValue: float64Ptr(rule.Threshold),
-				Dimensions:     buildOpsAlertDimensions(scopePlatform, scopeGroupID),
+				Dimensions:     buildOpsAlertDimensions(scopePlatform, scopeGroupID, scopeRegion),
 				FiredAt:        now,
 				CreatedAt:      now,
 			}
@@ -637,13 +634,16 @@ func compareMetric(value float64, operator string, threshold float64) bool {
 	}
 }
 
-func buildOpsAlertDimensions(platform string, groupID *int64) map[string]any {
+func buildOpsAlertDimensions(platform string, groupID *int64, region *string) map[string]any {
 	dims := map[string]any{}
 	if strings.TrimSpace(platform) != "" {
 		dims["platform"] = strings.TrimSpace(platform)
 	}
 	if groupID != nil && *groupID > 0 {
 		dims["group_id"] = *groupID
+	}
+	if region != nil && strings.TrimSpace(*region) != "" {
+		dims["region"] = strings.TrimSpace(*region)
 	}
 	if len(dims) == 0 {
 		return nil

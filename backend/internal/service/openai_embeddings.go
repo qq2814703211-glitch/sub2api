@@ -214,30 +214,13 @@ func extractOpenAIEmbeddingsUsage(body []byte) OpenAIUsage {
 	if !usage.Exists() || !usage.IsObject() {
 		return OpenAIUsage{}
 	}
-	inputTokens := firstPositiveGJSONInt(
-		usage.Get("prompt_tokens"),
-		usage.Get("input_tokens"),
-		usage.Get("total_tokens"),
-	)
-	outputTokens := firstPositiveGJSONInt(
-		usage.Get("completion_tokens"),
-		usage.Get("output_tokens"),
-	)
-	cacheReadTokens := openAICacheReadTokensFromUsage(usage)
-	cacheCreationTokens := openAICacheCreationTokensFromUsage(usage)
-	// 多模态 embedding（如 doubao-embedding-vision）回传图文 token 拆分，
-	// 用于图文不同价计费；纯文本 embedding 该字段为 0，行为不变。
-	imageInputTokens := firstPositiveGJSONInt(
-		usage.Get("prompt_tokens_details.image_tokens"),
-		usage.Get("input_tokens_details.image_tokens"),
-	)
-	return OpenAIUsage{
-		InputTokens:              inputTokens,
-		ImageInputTokens:         imageInputTokens,
-		OutputTokens:             outputTokens,
-		CacheReadInputTokens:     cacheReadTokens,
-		CacheCreationInputTokens: cacheCreationTokens,
-	}
+	var parsed OpenAIUsage
+	parsed.InputTokens = parsed.firstPositiveTokenCount(usage, "prompt_tokens", "input_tokens", "total_tokens")
+	parsed.OutputTokens = parsed.firstPositiveTokenCount(usage, "completion_tokens", "output_tokens")
+	parsed.CacheReadInputTokens = parsed.openAICacheReadTokensFromUsage(usage)
+	parsed.CacheCreationInputTokens = parsed.openAICacheCreationTokensFromUsage(usage)
+	parsed.ImageInputTokens = parsed.firstPositiveTokenCount(usage, "prompt_tokens_details.image_tokens", "input_tokens_details.image_tokens")
+	return parsed
 }
 
 func firstPositiveGJSONInt(values ...gjson.Result) int {

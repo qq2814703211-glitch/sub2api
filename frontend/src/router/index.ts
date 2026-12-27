@@ -168,6 +168,22 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/docs',
+    name: 'Docs',
+    component: () => import('@/views/public/DocsView.vue'),
+    meta: { requiresAuth: false, title: 'Documentation', titleKey: 'docs.title' }
+  },
+  {
+    path: '/agent-setup/:agent?',
+    redirect: ({ params, query, hash }) => ({
+      path: '/docs', hash,
+      query: {
+        page: 'agent-setup', agent: params.agent ? String(params.agent) : query.agent,
+        device: query.device, os: query.os, protocol: query.protocol
+      }
+    })
+  },
+  {
     path: '/legal/:documentId',
     name: 'LegalDocument',
     component: () => import('@/views/public/LegalDocumentView.vue'),
@@ -214,6 +230,24 @@ const routes: RouteRecordRaw[] = [
       titleKey: 'dashboard.title',
       descriptionKey: 'dashboard.welcomeMessage'
     }
+  },
+  {
+    path: '/teams',
+    name: 'Teams',
+    component: () => import('@/views/user/TeamsView.vue'),
+    meta: { requiresAuth: true, requiresAdmin: false, title: 'Teams', titleKey: 'teams.title', requiresTeams: true }
+  },
+  {
+    path: '/teams/invite/:token',
+    name: 'TeamInviteAccept',
+    component: () => import('@/views/user/TeamInviteAcceptView.vue'),
+    meta: { requiresAuth: false, requiresAdmin: false, title: 'TeamInviteAccept', titleKey: 'teams.preview' }
+  },
+  {
+    path: '/teams/:id',
+    name: 'TeamWorkspace',
+    component: () => import('@/views/user/TeamWorkspaceView.vue'),
+    meta: { requiresAuth: true, requiresAdmin: false, title: 'TeamWorkspace', titleKey: 'teams.workspace', requiresTeams: true }
   },
   {
     path: '/keys',
@@ -509,6 +543,12 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/teams',
+    name: 'AdminTeams',
+    component: () => import('@/views/admin/TeamsView.vue'),
+    meta: { requiresAuth: true, requiresAdmin: true, title: 'AdminTeams', titleKey: 'teams.adminTitle' }
+  },
+  {
     path: '/admin/users',
     name: 'AdminUsers',
     component: () => import('@/views/admin/UsersView.vue'),
@@ -547,6 +587,12 @@ const routes: RouteRecordRaw[] = [
       titleKey: 'admin.channels.title',
       descriptionKey: 'admin.channels.description'
     }
+  },
+  {
+    path: '/admin/upstream-monitor',
+    name: 'AdminUpstreamMonitor',
+    component: () => import('@/views/admin/UpstreamMonitorView.vue'),
+    meta: { requiresAuth: true, requiresAdmin: true, title: 'Upstream Monitor', titleKey: 'nav.upstreamMonitor' }
   },
   {
     path: '/admin/channels/monitor',
@@ -837,6 +883,12 @@ const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes,
   scrollBehavior(_to, _from, savedPosition) {
+    // DocsView positions dynamic sections after client selection and rendering.
+    if (_to.name === 'Docs') {
+      // A smooth restoration can otherwise finish after the next hash navigation.
+      if (_to.hash) return false
+      return { ...(savedPosition ?? { top: 0 }), behavior: 'instant' }
+    }
     // Scroll to saved position when using browser back/forward
     if (savedPosition) {
       return savedPosition
@@ -850,6 +902,8 @@ const router = createRouter({
  * Navigation guard: Authentication check
  */
 let authInitialized = false
+let initialProfile: Promise<void> | undefined
+const simpleRestrictedPaths = ['/admin/subscriptions', '/admin/redeem', '/subscriptions', '/redeem']
 
 // 初始化导航加载状态和预加载
 const navigationLoading = useNavigationLoadingState()
@@ -891,9 +945,13 @@ router.beforeEach(async (to, _from, next) => {
 
   // Restore auth state from localStorage on first navigation (page refresh)
   if (!authInitialized) {
-    authStore.checkAuth()
+    initialProfile = authStore.checkAuth()
     authInitialized = true
   }
+  // run_mode only comes from /auth/me on reload; do not delay unrelated pages.
+  const restrictedInSimple = to.meta.requiresTeams || to.name === 'AdminTeams' ||
+    simpleRestrictedPaths.some(path => to.path.startsWith(path))
+  if (restrictedInSimple) await initialProfile
 
   // Set page title
   const appStore = useAppStore()
@@ -1012,7 +1070,7 @@ router.beforeEach(async (to, _from, next) => {
   // 公共设置可能尚未加载（App.vue 的 onMounted 异步拉取晚于首次导航，且纯静态部署
   // 无 __APP_CONFIG__ 注入）。此时 cachedPublicSettings 为空会把 payment/risk_control
   // 误判为“未启用”而错误拦截，故这里先确保设置加载完成。
-  if ((to.meta.requiresPayment || to.meta.requiresExternalCardPurchase || to.meta.requiresRiskControl || to.meta.requiresSubscription) && !appStore.publicSettingsLoaded) {
+  if ((to.meta.requiresPayment || to.meta.requiresExternalCardPurchase || to.meta.requiresRiskControl || to.meta.requiresSubscription || to.meta.requiresTeams) && !appStore.publicSettingsLoaded) {
     try {
       await appStore.fetchPublicSettings()
     } catch (error) {
@@ -1053,20 +1111,15 @@ router.beforeEach(async (to, _from, next) => {
     return
   }
 
-  // 简易模式下限制访问某些页面
-  if (authStore.isSimpleMode) {
-    const restrictedPaths = [
-      '/admin/subscriptions',
-      '/admin/redeem',
-      '/subscriptions',
-      '/redeem'
-    ]
+  if (to.meta.requiresTeams && appStore.cachedPublicSettings?.teams_enabled === false) {
+    next(authStore.isAdmin ? '/admin/dashboard' : '/dashboard')
+    return
+  }
 
-    if (restrictedPaths.some((path) => to.path.startsWith(path))) {
-      // 简易模式下访问受限页面,重定向到仪表板
-      next(authStore.isAdmin ? '/admin/dashboard' : '/dashboard')
-      return
-    }
+  // 简易模式下限制访问某些页面
+  if (authStore.isSimpleMode && restrictedInSimple) {
+    next(authStore.isAdmin ? '/admin/dashboard' : '/dashboard')
+    return
   }
 
   // Backend mode: admin gets full access, non-admin blocked

@@ -15,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/google/uuid"
 	"github.com/google/wire"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
@@ -121,8 +122,8 @@ func ProvideOAuthRefreshAPI(accountRepo AccountRepository, tokenCache GeminiToke
 	return NewOAuthRefreshAPI(accountRepo, tokenCache)
 }
 
-func ProvideBatchImageModelPricingResolver(resolver *ModelPricingResolver) *BatchImageModelPricingResolver {
-	return &BatchImageModelPricingResolver{Resolver: resolver}
+func ProvideBatchImageModelPricingResolver(resolver *ModelPricingResolver, apiKeyRepo APIKeyRepository, groupRepo GroupRepository) *BatchImageModelPricingResolver {
+	return &BatchImageModelPricingResolver{Resolver: resolver, APIKeyRepo: apiKeyRepo, GroupRepo: groupRepo}
 }
 
 func ProvideBatchImageCleanupService(repo BatchImageRepository, accountRepo AccountRepository, cfg *config.Config) *BatchImageCleanupService {
@@ -993,8 +994,11 @@ func ProvideBillingCacheService(
 	rateRepo UserGroupRateRepository,
 	cfg *config.Config,
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
+	teamRepo TeamRepository,
 ) *BillingCacheService {
-	return NewBillingCacheService(cache, userRepo, subRepo, apiKeyRepo, rpmCache, rateRepo, cfg, userPlatformQuotaRepo)
+	svc := NewBillingCacheService(cache, userRepo, subRepo, apiKeyRepo, rpmCache, rateRepo, cfg, userPlatformQuotaRepo)
+	svc.SetTeamRepository(teamRepo)
+	return svc
 }
 
 // ProvideAPIKeyService wires APIKeyService and connects rate-limit cache invalidation.
@@ -1015,6 +1019,20 @@ func ProvideAPIKeyService(
 	return svc
 }
 
+// ProvideTeamService 构造团队服务并注入认证缓存失效能力（gc320 B3）。
+//
+// 这是业务构造点：TeamService 的写路径（reset-quota / 暂停 / 移除 / 退出 /
+// 管理端停用 / 改预算 / 充值提现 / 解散）在写成功后必须同步驱逐认证快照，
+// 否则已预热的快照会在 TTL 内继续按旧结论拒绝或放行（#2290 / #2327）。
+//
+// 注入的是与认证中间件同一个 *APIKeyService 实例——它同时持有 L1/L2 缓存和
+// 驱逐能力，因此驱逐必然作用于「正在校验同一 Key 的那份缓存」。
+func ProvideTeamService(teamRepo TeamRepository, settingService *SettingService, apiKeyService *APIKeyService) *TeamService {
+	svc := NewTeamService(teamRepo, settingService)
+	svc.SetAuthCacheInvalidator(apiKeyService)
+	return svc
+}
+
 // ProviderSet is the Wire provider set for all services
 var ProviderSet = wire.NewSet(
 	// Core services
@@ -1023,6 +1041,7 @@ var ProviderSet = wire.NewSet(
 	NewUserService,
 	NewMCPOAuthService,
 	ProvideAPIKeyService,
+	ProvideTeamService,
 	ProvideAPIKeyAuthCacheInvalidator,
 	ProvideAuthCacheInvalidationWorker,
 	NewGroupService,
@@ -1095,6 +1114,10 @@ var ProviderSet = wire.NewSet(
 	ProvideOpsScheduledReportService,
 	NewEmailService,
 	NewNotificationEmailService,
+	ProvideUpMonNotifyService,
+	ProvideUpMonRefreshService,
+	ProvideUpMonAdminService,
+	ProvideUpMonScheduler,
 	ProvideEmailQueueService,
 	ProvideTicketService,
 	NewTurnstileService,
@@ -1125,6 +1148,13 @@ var ProviderSet = wire.NewSet(
 	NewUserAttributeService,
 	NewUsageCache,
 	NewTotpService,
+	NewUserPersonalAPIKeyService,
+	// SettingService 提供 IsPersonalAPIKeyEnabled / GetPanelRateLimitSettingsCached，
+	// 满足 UserPersonalAPIKeySettingReader；显式 bind 避免 wire 找不到接口实现。
+	wire.Bind(new(UserPersonalAPIKeySettingReader), new(*SettingService)),
+	// PA05 接线：以哨兵类型为依赖，迫使 wire 在启动装配时把 uak_ 撤销器
+	// 注入 AuthService（重置密码）/ UserService（改密）/ TotpService（关闭 2FA）。
+	ProvidePersonalAPIKeyRevokeWiring,
 	NewErrorPassthroughService,
 	NewTLSFingerprintProfileService,
 	ProvidePluginManager,
@@ -1145,6 +1175,7 @@ var ProviderSet = wire.NewSet(
 	ProvidePaymentConfigService,
 	ProvidePaymentService,
 	ProvidePaymentOrderExpiryService,
+	ProvideNativeUsdtScanRunner,
 	ProvideBalanceNotifyService,
 	ProvideChannelMonitorService,
 	ProvideChannelMonitorRunner,
@@ -1176,11 +1207,49 @@ func ProvideUserPlatformQuotaUsageFlusher(cfg *config.Config, cache BillingCache
 
 // ProvidePaymentConfigService wraps NewPaymentConfigService to accept the named
 // payment.EncryptionKey type instead of raw []byte, avoiding Wire ambiguity.
-func ProvidePaymentConfigService(entClient *dbent.Client, settingRepo SettingRepository, key payment.EncryptionKey) *PaymentConfigService {
-	return NewPaymentConfigService(entClient, settingRepo, []byte(key))
+func ProvidePaymentConfigService(entClient *dbent.Client, settingRepo SettingRepository, key payment.EncryptionKey, encryptor SecretEncryptor) *PaymentConfigService {
+	svc := NewPaymentConfigService(entClient, settingRepo, []byte(key))
+	if len(key) == payment.AES256KeySize {
+		svc.nativeUsdtEncryptor = encryptor
+	}
+	return svc
 }
 
-// ProvideBalanceNotifyService creates BalanceNotifyService
+// ProvideUpMonNotifyService 组装上游监控邮件通知服务：邮件发送复用现有
+// EmailService（同一份 SMTP），不新建通知渠道或第二套发信通道。
+func ProvideUpMonNotifyService(store UpMonNotifyStore, emailService *EmailService, cfg *config.Config) *UpMonNotifyService {
+	svc := &UpMonNotifyService{Store: store}
+	if emailService != nil {
+		svc.Mailer = emailService
+	}
+	if cfg != nil {
+		svc.SiteURL = strings.TrimSpace(cfg.Server.FrontendURL)
+	}
+	if BackgroundJobsEnabled() {
+		svc.StartDelivery(context.Background())
+	}
+	return svc
+}
+
+func ProvideUpMonRefreshService(store UpMonRefreshStore, lease UpMonLease, notify *UpMonNotifyService) *UpMonRefreshService {
+	sink := UpMonRefreshResultsSinkFunc(func(ctx context.Context, results []*UpMonRefreshResult) error {
+		_, err := notify.OnRefreshResults(ctx, results)
+		return err
+	})
+	return &UpMonRefreshService{Store: store, Lease: lease, Owner: uuid.NewString(), Results: NewUpMonRefreshResultsHook(sink)}
+}
+
+func ProvideUpMonAdminService(repo UpMonAdminRepository, ops UpMonAdminOpsRepository, refresh *UpMonRefreshService) *UpMonAdminService {
+	return &UpMonAdminService{Repo: repo, Ops: ops, Refresh: refresh}
+}
+
+func ProvideUpMonScheduler(refresh *UpMonRefreshService, locks LeaderLockCache) *UpMonScheduler {
+	scheduler := &UpMonScheduler{Refresh: refresh, locks: locks, Interval: time.Second}
+	if BackgroundJobsEnabled() {
+		scheduler.Start(context.Background())
+	}
+	return scheduler
+}
 func ProvideBalanceNotifyService(emailService *EmailService, settingRepo SettingRepository, accountRepo AccountRepository, notificationEmailService *NotificationEmailService) *BalanceNotifyService {
 	svc := NewBalanceNotifyService(emailService, settingRepo, accountRepo)
 	svc.SetNotificationEmailService(notificationEmailService)

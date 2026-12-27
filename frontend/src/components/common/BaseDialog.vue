@@ -11,7 +11,7 @@
         @click.self="handleClose"
       >
         <!-- Modal panel -->
-        <div ref="dialogRef" :class="['modal-content', widthClasses]" @click.stop>
+        <div ref="dialogRef" tabindex="-1" :class="['modal-content', widthClasses]" @click.stop>
           <!-- Header -->
           <div class="modal-header">
             <h3 :id="dialogId" class="modal-title">
@@ -19,7 +19,7 @@
             </h3>
             <button
               v-if="showCloseButton"
-              @click="emit('close')"
+              type="button" @click="emit('close')"
               class="-mr-2 rounded-xl p-2 text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500/30 focus-visible:ring-offset-2 dark:text-dark-400 dark:hover:bg-dark-700 dark:hover:text-dark-300 dark:focus-visible:ring-offset-dark-900"
               aria-label="Close modal"
             >
@@ -110,9 +110,27 @@ const handleClose = () => {
   }
 }
 
-const handleEscape = (event: KeyboardEvent) => {
-  if (props.show && props.closeOnEscape && event.key === 'Escape' && [...openDialogs].pop() === dialogId) {
+function controls() {
+  const elements = dialogRef.value?.querySelectorAll<HTMLElement>(
+    'button:enabled, [href], input:enabled:not([type="hidden"]), select:enabled, textarea:enabled, [tabindex]'
+  )
+  return Array.from(elements ?? []).filter(el => el.tabIndex >= 0 && !el.closest('[hidden], [inert]') &&
+    (!el.checkVisibility || el.checkVisibility({ visibilityProperty: true })))
+}
+
+const handleDialogKey = (event: KeyboardEvent) => {
+  if (event.defaultPrevented || event.isComposing || !props.show || [...openDialogs].pop() !== dialogId) return
+  if (props.closeOnEscape && event.key === 'Escape') {
+    event.preventDefault()
     emit('close')
+  } else if (event.key === 'Tab') {
+    const items = controls()
+    const index = items.indexOf(document.activeElement as HTMLElement)
+    if (index < 0 || (event.shiftKey ? index === 0 : index === items.length - 1)) {
+      event.preventDefault()
+      const target = event.shiftKey ? items[items.length - 1] : items[0]
+      ;(target ?? dialogRef.value)?.focus()
+    }
   }
 }
 
@@ -137,16 +155,15 @@ watch(
       if (modalBodyRef.value) {
         modalBodyRef.value.scrollTop = 0
       }
-      if (dialogRef.value) {
-        const firstFocusable = dialogRef.value.querySelector<HTMLElement>(
-          'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
-        )
-        firstFocusable?.focus()
+      if ([...openDialogs].pop() === dialogId) {
+        const target = controls()[0] ?? dialogRef.value
+        target?.focus({ preventScroll: true })
       }
     } else {
+      const wasTop = [...openDialogs].pop() === dialogId
       updateScrollLock(false)
       // 恢复之前的焦点
-      if (previousActiveElement && typeof previousActiveElement.focus === 'function') {
+      if (wasTop && previousActiveElement && typeof previousActiveElement.focus === 'function') {
         previousActiveElement.focus()
       }
       previousActiveElement = null
@@ -156,12 +173,22 @@ watch(
 )
 
 onMounted(() => {
-  document.addEventListener('keydown', handleEscape)
+  document.addEventListener('keydown', handleDialogKey)
 })
 
 onUnmounted(() => {
-  document.removeEventListener('keydown', handleEscape)
-  // 确保组件卸载时移除滚动锁定
+  document.removeEventListener('keydown', handleDialogKey)
+  if ([...openDialogs].pop() === dialogId) previousActiveElement?.focus({ preventScroll: true })
   updateScrollLock(false)
 })
 </script>
+
+<style scoped>
+.modal-content { max-height: min(92dvh, 100dvh - 16px); border-radius: 18px; overflow-wrap: anywhere; }
+.modal-header, .modal-footer { max-height: 26dvh; gap: 8px; overflow-y: auto; }
+.modal-header button { flex-shrink: 0; margin-right: 0; }
+.modal-footer { flex-wrap: wrap; }
+.modal-body { min-height: 0; overscroll-behavior: contain; }
+.modal-content :deep(:focus-visible) { outline: 2px solid #c24a00; outline-offset: -2px; }
+:global(html[data-universe-theme='cosmos'] .modal-content :focus-visible) { outline: 2px solid #ffac75; outline-offset: -2px; }
+</style>

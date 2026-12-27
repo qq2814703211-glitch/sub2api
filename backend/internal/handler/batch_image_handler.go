@@ -45,6 +45,35 @@ func (h *BatchImageHandler) Submit(c *gin.Context) {
 	if sessionID := service.ExtractClientSessionID(c); sessionID != "" {
 		req.SessionID = &sessionID
 	}
+	// GC320 F05: keep the original 400/403 priority. Request validation and the
+	// group permission run before the pricing gate so an invalid payload or a
+	// group that may not run batch images still gets its own error rather than
+	// 503 model_price_unavailable — and neither path creates a job, hold or
+	// upstream work.
+	if h.service != nil {
+		if err := h.service.ValidateSubmitPreflight(c.Request.Context(), owner, req); err != nil {
+			batchImageError(c, err)
+			return
+		}
+	}
+	// GC320 F05: pre-send pricing gate for batch image submission. Same
+	// customer price sources settlement uses: Group.GetImagePrice(size) first,
+	// then the catalog image price / model-specific built-in default. Runs
+	// before Submit creates a job, holds balance or queues upstream work.
+	if apiKey, ok := middleware.GetAPIKeyFromContext(c); ok && apiKey != nil && h.openAI != nil {
+		sizeTier := strings.TrimSpace(req.ImageSize)
+		if sizeTier == "" {
+			sizeTier = "1K"
+		}
+		if h.openAI.admitOpenAIPrice(c, apiKey, service.PriceCheckInput{
+			Model:        strings.TrimSpace(req.Model),
+			SizeTier:     sizeTier,
+			RequestCount: len(req.Items),
+			MediaMeter:   service.MediaMeterImage,
+		}, writeBatchImagePriceError) {
+			return
+		}
+	}
 	got, err := h.service.Submit(c.Request.Context(), owner, req, c.GetHeader("Idempotency-Key"))
 	if err != nil {
 		var modBlocked *accountModerationBlockedError

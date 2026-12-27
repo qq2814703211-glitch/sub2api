@@ -59,7 +59,7 @@ function harness(reducedMotion = false) {
   const engine = new ParticleEngine({
     container, brands: [{ slug: 'fixture', label: 'Fixture' }], reducedMotion,
     quality: { particleCount: 128, starCount: 0 }, onError,
-    targetSource: { get: () => null, ensure: () => null, prefetch() {}, dispose() {} },
+    targetSource: { get: () => ({targets:new Float32Array(384),strokeDepth:new Float32Array(128),anchorCount:128}), ensure: () => null, prefetch() {}, dispose() {} },
   })
   engines.push(engine)
   return { engine, access: engine as unknown as Access, onError, container }
@@ -72,13 +72,13 @@ function frame(now: number) {
 }
 
 describe('cold start program preparation', () => {
-  it('prepares the real hidden coma/tail programs and first-use reflection before scheduling any animation', () => {
+  it('prepares the real pending flow program and first-use reflection before scheduling any animation', () => {
     const { engine, access } = harness()
     const { scene, camera } = engine.debugScene
     const programs = new Map<object, ReturnType<typeof vi.fn>>()
-    const hidden = ['comet-coma-volume', 'comet-tail-volume'].map(name => scene.getObjectByName(name)!)
+    const hidden = ['energy-wisp'].map(name => scene.getObjectByName(name)!)
     expect(hidden.every(object => object && !object.visible)).toBe(true)
-    expect(engine.tailPoints.geometry.getAttribute('color').array.every(value => value === 0)).toBe(true)
+    expect(engine.debugScene.points.geometry.getAttribute('color').array.every(value => value === 0)).toBe(true)
     scene.traverse(object => {
       if ('material' in object) programs.set(object, vi.fn())
     })
@@ -98,7 +98,7 @@ describe('cold start program preparation', () => {
     expect(compile).toHaveBeenCalledTimes(1)
     expect(compile).toHaveBeenCalledWith(scene, camera)
     expect(access.renderer.info.programs).toHaveLength(programs.size)
-    expect(programs.has(engine.tailPoints)).toBe(true)
+    expect(programs.has(engine.debugScene.points)).toBe(true)
     for (const object of hidden) expect(programs.has(object)).toBe(true)
     for (const program of access.renderer.info.programs!) expect(program.getUniforms).toHaveBeenCalledTimes(1)
     expect(scene.toJSON()).toEqual(before)

@@ -377,10 +377,13 @@ const (
 type InflightEstimateRequest struct {
 	// NativeToolSKU is a billing identity, independent of the scheduling model.
 	NativeToolSKU string
-	Model         string
-	BodyBytes     int
-	MaxTokens     int
-	Kind          InflightEstimateKind
+	// SelectedBillingModel was resolved against an admitted account and group.
+	// Do not re-map it or estimate it using other candidate accounts.
+	SelectedBillingModel bool
+	Model                string
+	BodyBytes            int
+	MaxTokens            int
+	Kind                 InflightEstimateKind
 	// Turns 多轮服务端循环（如 video_read）的最大推理轮次数；<=1 表示普通单轮。
 	Turns int
 	// ExtraTurnBodyBytes 后续轮次（turn >= 1）附加的帧/工具上下文预算字节数。
@@ -775,6 +778,9 @@ func (d inflightEstimateDeps) estimate(ctx context.Context, apiKey *APIKey, req 
 	if textRate <= 0 && imageRate <= 0 {
 		// 免费分组：不计费，也无需预留。
 		return 0, true
+	}
+	if req.SelectedBillingModel {
+		return d.estimateOne(ctx, apiKey, req.Model, req, textRate, imageRate), true
 	}
 	composite := apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite
 	if composite {

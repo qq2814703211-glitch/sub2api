@@ -30,6 +30,8 @@ func ProvideAdminHandlers(
 	promoHandler *admin.PromoHandler,
 	settingHandler *admin.SettingHandler,
 	opsHandler *admin.OpsHandler,
+	upstreamMonitorHandler *admin.UpstreamMonitorHandler,
+	upstreamMonitorEmailHandler *admin.UpstreamMonitorEmailHandler,
 	systemHandler *admin.SystemHandler,
 	subscriptionHandler *admin.SubscriptionHandler,
 	usageHandler *admin.UsageHandler,
@@ -46,6 +48,7 @@ func ProvideAdminHandlers(
 	contentModerationHandler *admin.ContentModerationHandler,
 	promptAuditHandler *securityaudit.PromptAdminHandler,
 	paymentHandler *admin.PaymentHandler,
+	nativeUsdtHandler *admin.NativeUsdtHandler,
 	affiliateHandler *admin.AffiliateHandler,
 	complianceHandler *admin.ComplianceHandler,
 	auditLogHandler *admin.AuditLogHandler,
@@ -98,6 +101,8 @@ func ProvideAdminHandlers(
 		Promo:                  promoHandler,
 		Setting:                settingHandler,
 		Ops:                    opsHandler,
+		UpstreamMonitor:        upstreamMonitorHandler,
+		UpstreamMonitorEmail:   upstreamMonitorEmailHandler,
 		System:                 systemHandler,
 		Subscription:           subscriptionHandler,
 		Usage:                  usageHandler,
@@ -114,6 +119,7 @@ func ProvideAdminHandlers(
 		ContentModeration:      contentModerationHandler,
 		PromptAudit:            promptAuditHandler,
 		Payment:                paymentHandler,
+		NativeUsdt:             nativeUsdtHandler,
 		Affiliate:              affiliateHandler,
 		Compliance:             complianceHandler,
 		AuditLog:               auditLogHandler,
@@ -144,6 +150,9 @@ func ProvideGatewayHandler(
 	h := NewGatewayHandler(gatewayService, openAIGatewayService, geminiCompatService, antigravityGatewayService,
 		userService, concurrencyService, billingCacheService, usageService, apiKeyService, usageRecordWorkerPool,
 		errorPassthroughService, contentModerationService, userMsgQueueService, cfg, settingService)
+	// gc320 B3：cached content 等直调 usageBillingRepo.Apply 的收费路径在团队
+	// 预算/成员配额打满后必须驱逐认证快照；注入与认证中间件同一个 apiKeyService。
+	gatewayService.SetAuthCacheInvalidator(apiKeyService)
 	h.securityAuditCoordinator = coordinator
 	h.geminiCachedContentService = geminiCachedContentService
 	h.openAIHandler = openAIHandler
@@ -220,6 +229,8 @@ func ProvideHandlers(
 	mcpOAuthHandler *MCPOAuthHandler,
 	apiKeyHandler *APIKeyHandler,
 	usageHandler *UsageHandler,
+	userTrafficHandler *UserTrafficHandler,
+	personalAPIKeyHandler *PersonalAPIKeyHandler,
 	redeemHandler *RedeemHandler,
 	subscriptionHandler *SubscriptionHandler,
 	announcementHandler *AnnouncementHandler,
@@ -239,6 +250,8 @@ func ProvideHandlers(
 	asyncImageHandler *AsyncImageHandler,
 	batchImageHandler *BatchImageHandler,
 	ticketHandler *TicketHandler,
+	teamHandler *TeamCollaborationHandler,
+	adminTeamHandler *AdminTeamHandler,
 	_ *service.IdempotencyCoordinator,
 	_ *service.IdempotencyCleanupService,
 	_ *service.OpenAIQuotaAutoResetService,
@@ -249,6 +262,8 @@ func ProvideHandlers(
 		MCPOAuth:         mcpOAuthHandler,
 		APIKey:           apiKeyHandler,
 		Usage:            usageHandler,
+		UserTraffic:      userTrafficHandler,
+		PersonalAPIKey:   personalAPIKeyHandler,
 		Redeem:           redeemHandler,
 		Subscription:     subscriptionHandler,
 		Announcement:     announcementHandler,
@@ -268,6 +283,8 @@ func ProvideHandlers(
 		AsyncImage:       asyncImageHandler,
 		BatchImage:       batchImageHandler,
 		Ticket:           ticketHandler,
+		Team:             teamHandler,
+		AdminTeam:        adminTeamHandler,
 	}
 }
 
@@ -279,6 +296,8 @@ var ProviderSet = wire.NewSet(
 	NewMCPOAuthHandler,
 	NewAPIKeyHandler,
 	NewUsageHandler,
+	NewUserTrafficHandler,
+	NewPersonalAPIKeyHandler,
 	NewRedeemHandler,
 	NewSubscriptionHandler,
 	NewAnnouncementHandler,
@@ -297,6 +316,8 @@ var ProviderSet = wire.NewSet(
 	NewAsyncImageHandler,
 	ProvideBatchImageHandler,
 	NewTicketHandler,
+	NewTeamCollaborationHandler,
+	NewAdminTeamHandler,
 
 	// Admin handlers
 	admin.NewDashboardHandler,
@@ -317,6 +338,8 @@ var ProviderSet = wire.NewSet(
 	admin.NewPromoHandler,
 	ProvideAdminSettingHandler,
 	admin.NewOpsHandler,
+	admin.NewUpstreamMonitorHandler,
+	admin.NewUpstreamMonitorEmailHandler,
 	ProvideSystemHandler,
 	admin.NewSubscriptionHandler,
 	admin.NewUsageHandler,
@@ -332,6 +355,7 @@ var ProviderSet = wire.NewSet(
 	admin.NewChannelMonitorV3Handler,
 	admin.NewContentModerationHandler,
 	admin.NewPaymentHandler,
+	admin.NewNativeUsdtHandler,
 	admin.NewAffiliateHandler,
 	admin.NewComplianceHandler,
 	admin.NewAuditLogHandler,

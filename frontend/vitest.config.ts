@@ -6,6 +6,9 @@ export default defineConfig({
   plugins: [vue()],
   resolve: {
     alias: {
+      '@toonflow/i18n/vue': resolve(__dirname, 'toonflow/upstream/packages/i18n/src/vue.ts'),
+      '@/stores/workspace': resolve(__dirname, 'toonflow/upstream/apps/web/src/stores/workspace'),
+      '@host': resolve(__dirname, 'src'),
       '@': resolve(__dirname, 'src'),
       'vue-i18n': 'vue-i18n/dist/vue-i18n.runtime.esm-bundler.js'
     }

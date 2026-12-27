@@ -89,7 +89,7 @@ func (h *OpenAIGatewayHandler) deepSeekTools(c *gin.Context, tool string) {
 		}
 	}
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
-	routeState := newKeyRouteBindingState(c, apiKey, h.gatewayService, h.billingCacheService)
+	routeState := newKeyRouteAdmissionState(c, apiKey, h.gatewayService, h.billingCacheService)
 	defer routeState.Close()
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 
@@ -118,17 +118,6 @@ func (h *OpenAIGatewayHandler) deepSeekTools(c *gin.Context, tool string) {
 		return
 	}
 	c.Request = c.Request.WithContext(ctx)
-	estimate := service.InflightEstimateRequest{NativeToolSKU: sku, Units: input.units, Model: sku}
-	done, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, estimate)
-	if err != nil {
-		status, code, msg, retry := billingErrorDetails(err)
-		if retry > 0 {
-			c.Header("Retry-After", strconv.Itoa(retry))
-		}
-		h.errorResponse(c, status, code, msg)
-		return
-	}
-	defer done()
 	sessionHash := h.gatewayService.GenerateSessionHashWithFallback(c, nil, "")
 	excluded := map[int64]struct{}{}
 	vetoes := 0
@@ -165,6 +154,18 @@ func (h *OpenAIGatewayHandler) deepSeekTools(c *gin.Context, tool string) {
 		}
 		apiKey = routed
 		setOpsSelectedAccount(c, account.ID, account.Platform)
+		if err := h.gatewayService.CheckToolRequestPrice(c.Request.Context(), apiKey, sku, input.units); err != nil {
+			selectionReleaseFunc(selection)()
+			markPriceUnavailable(c)
+			writeOpenAIPriceError(c, err)
+			return
+		}
+		estimate := service.InflightEstimateRequest{NativeToolSKU: sku, Units: input.units, Model: sku}
+		if !reserveSelectedPrice(c, routeState, h.billingCacheService, h.gatewayService, apiKey, subscription, estimate, selectionReleaseFunc(selection), func(status int, code, message string) {
+			h.errorResponse(c, status, code, message)
+		}) {
+			return
+		}
 		release, slot := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, false, &streamStarted, reqLog)
 		if slot == openAISlotAcquireProfitVetoed {
 			if !recordOpenAIProfitVeto(excluded, account.ID, &vetoes) {

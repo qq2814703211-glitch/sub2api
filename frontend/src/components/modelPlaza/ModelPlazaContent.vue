@@ -6,6 +6,10 @@
       <p class="mt-1.5 text-sm text-gray-500 dark:text-dark-400">{{ t('modelPlaza.description') }}</p>
     </div>
 
+    <div class="plaza-basis space-y-2 break-words text-sm leading-relaxed text-gray-800 dark:text-gray-200">
+      <p v-for="line in pricingNotes" :key="line">{{ line }}</p>
+    </div>
+
     <!-- 全局价格说明(管理员配置,Markdown) -->
     <div
       v-if="descriptionHtml"
@@ -92,10 +96,32 @@ const searchQuery = ref('')
 
 const searchActive = computed(() => searchQuery.value.trim() !== '')
 
+const pricingNotes = computed(() => [t('modelPlaza.topUp'), t('modelPlaza.overseas'), t('modelPlaza.domestic')])
+
 const descriptionHtml = computed(() => {
   const md = props.response?.description?.trim()
   if (!md) return ''
-  return DOMPurify.sanitize(marked.parse(md) as string)
+  // Match rendered text, including Markdown emphasis. Preserve surrounding links and custom copy.
+  const body = DOMPurify.sanitize(marked.parse(md) as string, { RETURN_DOM: true })
+  if (!body) return ''
+  for (const note of pricingNotes.value) {
+    let start: number
+    while ((start = (body.textContent ?? '').indexOf(note)) !== -1) {
+      const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT)
+      let offset = 0
+      for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+        const end = offset + node.length
+        if (end > start) node.deleteData(Math.max(0, start - offset), start + note.length - Math.max(start, offset))
+        if (end >= start + note.length) break
+        offset = end
+      }
+    }
+  }
+  body.normalize()
+  body.querySelectorAll('strong, em, p, li, ul, ol').forEach(el => {
+    if (!el.textContent?.trim() && !el.querySelector('img, hr')) el.remove()
+  })
+  return DOMPurify.sanitize(body.innerHTML).trim()
 })
 
 /** 生效倍率 = 用户专属倍率 ?? 分组默认倍率。 */

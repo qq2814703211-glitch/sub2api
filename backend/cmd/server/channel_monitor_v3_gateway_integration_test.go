@@ -85,7 +85,7 @@ func TestChannelMonitorV3GatewayPostgres(t *testing.T) {
 			w.Header().Set("X-Request-Id", requestID)
 			if body.Stream {
 				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = fmt.Fprintf(w, "data: {\"id\":%q,\"object\":\"chat.completion.chunk\",\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"1\"}}]}\n\ndata: [DONE]\n\n", requestID, model)
+				_, _ = fmt.Fprintf(w, "data: {\"id\":%q,\"object\":\"chat.completion.chunk\",\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"1\"}}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":100,\"total_tokens\":1100}}\n\ndata: [DONE]\n\n", requestID, model)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -151,6 +151,15 @@ func TestChannelMonitorV3GatewayPostgres(t *testing.T) {
 	require.NoError(t, err)
 	subProbe, err := repository.NewChannelMonitorV3Repository(db).EnsureProbeKey(ctx, subscriptionGroup)
 	require.NoError(t, err)
+	// A regular credit account also needs a valid subscription on a subscription group.
+	grantSubscription := func(uid int64) int64 {
+		t.Helper()
+		var id int64
+		require.NoError(t, db.QueryRowContext(ctx, `INSERT INTO user_subscriptions (user_id,group_id,starts_at,expires_at)
+			VALUES ($1,$2,NOW()-INTERVAL '1 day',NOW()+INTERVAL '1 day') RETURNING id`, uid, subscriptionGroup).Scan(&id))
+		return id
+	}
+	probeSubID := grantSubscription(subProbe.UserID)
 	require.Equal(t, initial.UserID, subProbe.UserID)
 	require.NotEqual(t, initial.KeyID, subProbe.KeyID)
 	require.Equal(t, int64(1), standardCalls.Load())
@@ -160,10 +169,24 @@ func TestChannelMonitorV3GatewayPostgres(t *testing.T) {
 	var samples, loggedProbes, probeSubscriptions int
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM channel_monitor_v3_probe_samples WHERE model=$1 AND status='operational' AND ttft_ms IS NOT NULL`, model).Scan(&samples))
 	require.Equal(t, 3, samples)
-	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_logs WHERE user_id=$1`, initial.UserID).Scan(&loggedProbes))
-	require.Zero(t, loggedProbes)
+	var standardCost, probeSubCost, ordinaryBalance, ordinaryDaily, actualSubCost float64
+	require.Eventually(t, func() bool {
+		return db.QueryRowContext(ctx, `SELECT COUNT(*),
+			COALESCE(SUM(actual_cost) FILTER (WHERE group_id=$2 AND subscription_id IS NULL),0),
+			COALESCE(SUM(actual_cost) FILTER (WHERE group_id=$3 AND subscription_id=$4),0)
+			FROM usage_logs WHERE user_id=$1 AND group_id IN ($2,$3)`, initial.UserID, standardGroup, subscriptionGroup, probeSubID).
+			Scan(&loggedProbes, &standardCost, &probeSubCost) == nil && loggedProbes == 3
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Positive(t, standardCost)
+	require.Positive(t, probeSubCost)
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT daily_usage_usd FROM user_subscriptions WHERE id=$1`, probeSubID).Scan(&actualSubCost))
+	require.InDelta(t, probeSubCost, actualSubCost, 1e-8)
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_subscriptions WHERE user_id=$1`, initial.UserID).Scan(&probeSubscriptions))
-	require.Zero(t, probeSubscriptions)
+	require.Equal(t, 1, probeSubscriptions)
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT balance FROM users WHERE id=$1`, standard).Scan(&ordinaryBalance))
+	require.Equal(t, 10.0, ordinaryBalance)
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT daily_usage_usd FROM user_subscriptions WHERE id=$1`, subID).Scan(&ordinaryDaily))
+	require.Zero(t, ordinaryDaily)
 	t.Logf("ordinary gateway reached both upstreams with one system identity; samples=%d, system usage rows=%d, system subscriptions=%d", samples, loggedProbes, probeSubscriptions)
 
 	stallStandard.Store(true)
@@ -256,6 +279,8 @@ func TestChannelMonitorV3GatewayPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, subProbe.UserID, recovered.UserID)
 	require.NotEqual(t, subProbe.KeyID, recovered.KeyID)
+	post(recovered.Key, http.StatusForbidden)
+	grantSubscription(recovered.UserID)
 	post(recovered.Key, http.StatusOK)
 	var activeSystems, ordinaryKeys int
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE signup_source='channel_monitor_v3' AND status='active'`).Scan(&activeSystems))

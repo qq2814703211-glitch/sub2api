@@ -235,6 +235,7 @@ type OpenAIUsage struct {
 	CacheReadInputTokens        int `json:"cache_read_input_tokens,omitempty"`
 	ImageOutputTokens           int `json:"image_output_tokens,omitempty"`
 	// Immutable request-local component snapshots; never serialized/persisted.
+	meterIssue     string                     // Invalid provider counters survive conversion to the compatibility response.
 	hostedSnapshot *openAIHostedUsageSnapshot `json:"-"`
 
 	// Per-turn service-tier metadata for multi-turn loops (e.g. server-side video_read)
@@ -273,6 +274,7 @@ type OpenAIForwardResult struct {
 	// UpstreamHeaders 是直接上游的响应头，用于按账户配置解析上游请求标识。
 	UpstreamHeaders http.Header
 	Usage           OpenAIUsage
+	UsageEstimated  bool // Locally counted after a partial raw Chat Completions stream.
 	// TurnUsages preserves per-turn usage slices for server-side multi-turn loops
 	// (such as video_read) so context-tier pricing evaluates each turn individually
 	// while Usage retains the client-facing aggregate totals.

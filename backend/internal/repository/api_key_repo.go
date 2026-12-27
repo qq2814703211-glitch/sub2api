@@ -252,7 +252,15 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 		}
 		return nil, err
 	}
-	return r.withGroupRoutes(ctx, apiKeyEntityToService(m))
+	out, err := r.withGroupRoutes(ctx, apiKeyEntityToService(m))
+	if err != nil {
+		return nil, err
+	}
+	// gc320 B1：团队 Key 必须带回 team_id 与团队/成员准入上下文。
+	if err := r.loadTeamContextForAuth(ctx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (r *apiKeyRepository) update(ctx context.Context, key *service.APIKey, fields service.APIKeyUpdateFields) error {

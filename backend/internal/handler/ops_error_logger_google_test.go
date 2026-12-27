@@ -129,7 +129,19 @@ func TestOpsWrappedUpstreamForbiddenExcludedFromSLA(t *testing.T) {
 	require.Equal(t, http.StatusBadGateway, entry.StatusCode)
 	require.Equal(t, http.StatusForbidden, *entry.UpstreamStatusCode)
 	require.Equal(t, "provider", entry.ErrorOwner)
-	require.True(t, entry.IsBusinessLimited)
+	// GC320 G02：403 不再无条件升级成业务限制。没有内容策略/欠费文本证据时，
+	// 上游 403 保持 provider 归属，由终因判定（FinalizeOpsSLAOutcome）按证据归入
+	// 真实上游失败或未知，而不是一律排除出 SLA。
+	require.False(t, entry.IsBusinessLimited, "无策略文本的上游 403 不再无条件标为业务限制")
+
+	policy := recordGoogleFormatOpsError(t, func(c *gin.Context) {
+		service.SetOpsUpstreamError(c, http.StatusForbidden, "request blocked by content policy", "")
+		c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"type": "upstream_error", "message": "upstream failed"}})
+	})
+	require.Equal(t, http.StatusBadGateway, policy.StatusCode)
+	require.Equal(t, http.StatusForbidden, *policy.UpstreamStatusCode)
+	require.Equal(t, "provider", policy.ErrorOwner)
+	require.True(t, policy.IsBusinessLimited, "带内容策略文本证据的上游 403 仍是策略拒绝（排除）")
 }
 
 func TestSetOpsLocalErrorTypeClearsRequestScopedMark(t *testing.T) {

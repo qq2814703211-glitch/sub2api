@@ -67,8 +67,11 @@ func TestParseOpsOpenAITokenStatsDuration(t *testing.T) {
 		want  time.Duration
 		ok    bool
 	}{
+		{input: "5m", want: 5 * time.Minute, ok: true},
 		{input: "30m", want: 30 * time.Minute, ok: true},
 		{input: "1h", want: time.Hour, ok: true},
+		{input: "6h", want: 6 * time.Hour, ok: true},
+		{input: "24h", want: 24 * time.Hour, ok: true},
 		{input: "1d", want: 24 * time.Hour, ok: true},
 		{input: "15d", want: 15 * 24 * time.Hour, ok: true},
 		{input: "30d", want: 30 * 24 * time.Hour, ok: true},
@@ -149,6 +152,50 @@ func TestParseOpsOpenAITokenStatsFilter_InvalidParams(t *testing.T) {
 
 		_, err := parseOpsOpenAITokenStatsFilter(c)
 		require.Error(t, err, "url=%s", rawURL)
+	}
+}
+
+func TestParseOpsOpenAITokenStatsFilter_CustomRange(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 125000000, time.UTC)
+	end := start.Add(30 * 24 * time.Hour)
+	const prefix = "/?time_range=custom&platform=openai&group_id=12&top_n=50"
+	startParam := "&start_time=" + start.Format(time.RFC3339Nano)
+	endParam := "&end_time=" + end.Format(time.RFC3339Nano)
+
+	tests := []struct {
+		name   string
+		params string
+		err    string
+	}{
+		{name: "exactly 30 days", params: startParam + endParam},
+		{name: "missing start", params: endParam, err: "start_time and end_time are required"},
+		{name: "missing end", params: startParam, err: "start_time and end_time are required"},
+		{name: "missing both", err: "start_time and end_time are required"},
+		{name: "malformed start", params: "&start_time=invalid" + endParam, err: "cannot parse"},
+		{name: "malformed end", params: startParam + "&end_time=invalid", err: "cannot parse"},
+		{name: "reversed", params: "&start_time=" + end.Format(time.RFC3339Nano) + "&end_time=" + start.Format(time.RFC3339Nano), err: "start_time must be <= end_time"},
+		{name: "exceeds 30 days", params: startParam + "&end_time=" + end.Add(time.Nanosecond).Format(time.RFC3339Nano), err: "max window is 30 days"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodGet, prefix+tt.params, nil)
+			filter, err := parseOpsOpenAITokenStatsFilter(c)
+			if tt.err != "" {
+				require.ErrorContains(t, err, tt.err)
+				require.Nil(t, filter)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "custom", filter.TimeRange)
+			require.Equal(t, start, filter.StartTime)
+			require.Equal(t, end, filter.EndTime)
+			require.Equal(t, "openai", filter.Platform)
+			require.NotNil(t, filter.GroupID)
+			require.EqualValues(t, 12, *filter.GroupID)
+			require.Equal(t, 50, filter.TopN)
+		})
 	}
 }
 

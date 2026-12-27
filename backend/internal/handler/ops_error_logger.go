@@ -215,13 +215,19 @@ func enqueueOpsErrorLog(ops *service.OpsService, entry *service.OpsInsertErrorLo
 	}
 	// Upstream attribution is finalized after client-error classification. Use
 	// the final attempt only; an earlier 403 must not hide a later outage.
+	//
+	// 403 不再无条件升级成“业务限制”：同一个 403 可能是上游账号失效（真实故障，
+	// 计入 SLA）、内容策略拒绝（排除）或用户余额不足（排除，由拒绝源显式登记）。
+	// 这里只补旧口径无法从错误体识别的策略文本，终因由 FinalizeOpsSLAOutcome
+	// 在最终上游字段合并后按证据判定。
 	if !entry.IsBusinessLimited && entry.UpstreamStatusCode != nil {
 		upstreamMessage := ""
 		if entry.UpstreamErrorMessage != nil {
 			upstreamMessage = *entry.UpstreamErrorMessage
 		}
-		entry.IsBusinessLimited = *entry.UpstreamStatusCode == http.StatusForbidden ||
-			(!isOpsCapacityStatus(entry.StatusCode) && isOpsPolicyLimited(entry.ErrorType, "", *entry.UpstreamStatusCode, upstreamMessage))
+		if !isOpsCapacityStatus(entry.StatusCode) && isOpsPolicyLimitedText(entry.ErrorType, "", upstreamMessage) {
+			entry.IsBusinessLimited = true
+		}
 	}
 	entry.UserAgent = normalizeOpsPersistentUserAgent(entry.UserAgent)
 	if entry.ErrorBody != "" {
@@ -1285,10 +1291,18 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 
 			ErrorPhase:        phase,
 			ErrorType:         normalizedType,
+			ErrorCode:         parsed.Code,
 			Severity:          classifyOpsSeverity(normalizedType, status),
 			StatusCode:        status,
 			IsBusinessLimited: isBusinessLimited,
-			IsCountTokens:     isCountTokensRequest(c),
+			// 网关侧业务限制的结构化原因（若有）供终因判定使用，避免只凭
+			// 状态码/文案猜归属。
+			ClientBusinessLimitedReason: service.OpsClientBusinessLimitedReason(c),
+			IsCountTokens:               isCountTokensRequest(c),
+
+			// 拒绝源（余额/订阅/入口鉴权/额度/缺价）登记的终因优先；未登记时
+			// 由 OpsService 在最终上游字段合并后统一复核。
+			SLAOutcome: service.OpsSLAOutcomeFromContext(c),
 
 			ErrorMessage: parsed.Message,
 			// Sanitize each SSE data payload before the body enters the async queue.
@@ -1310,6 +1324,14 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 			}
 		}
 		suppressOpsUpstreamAttributionForLocalModelConfiguration(c, entry)
+		// A compatibility writer can strip the policy code from the client
+		// envelope. Only use the mark on a matching final upstream refusal.
+		if mark := service.GetOpsOpenAISafety(c); mark != nil && entry.StatusCode == http.StatusForbidden &&
+			entry.ErrorPhase == "upstream" && entry.UpstreamStatusCode != nil && *entry.UpstreamStatusCode == mark.UpstreamStatus &&
+			mark.UpstreamStatus == http.StatusForbidden && mark.Code == "content_policy_violation" && !entry.SLAOutcome.Known() {
+			entry.SLAOutcome = service.OpsSLAOutcomeContentPolicyRejected
+			entry.IsBusinessLimited = true
+		}
 
 		if apiKey != nil {
 			entry.APIKeyID = &apiKey.ID
@@ -1392,6 +1414,8 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, finalStatu
 	entry.IsCountTokens = isCountTokensRequest(c)
 	entry.CreatedAt = time.Now()
 	entry.ErrorMessage = "Recovered upstream error"
+	// 重试过程中的上游错误，最终请求已成功：以最终请求结果为准，不记一次失败。
+	entry.SLAOutcome = service.OpsSLAOutcomeRecoveredAttempt
 	if lastStage == string(service.GatewayFailureStageAccountAuth) {
 		entry.ErrorPhase = string(service.GatewayFailureStageAccountAuth)
 		entry.ErrorMessage = "Recovered account authentication failure"
@@ -1598,12 +1622,26 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 		}(),
 		UserAgent: c.GetHeader("User-Agent"),
 
-		ErrorPhase:        phase,
-		ErrorType:         normalizedType,
-		Severity:          classifyOpsSeverity(normalizedType, classifyStatus),
-		StatusCode:        recordedStatus,
-		IsBusinessLimited: isBusinessLimited,
-		IsCountTokens:     isCountTokensRequest(c),
+		ErrorPhase:                  phase,
+		ErrorType:                   normalizedType,
+		ErrorCode:                   streamErr.Code,
+		Severity:                    classifyOpsSeverity(normalizedType, classifyStatus),
+		StatusCode:                  recordedStatus,
+		IsBusinessLimited:           isBusinessLimited,
+		ClientBusinessLimitedReason: service.OpsClientBusinessLimitedReason(c),
+		IsCountTokens:               isCountTokensRequest(c),
+
+		// 带内失败的终因同为结构化口径：请求级结果按本地拒绝登记，其余交给
+		// 最终上游字段复核（2xx 内的流断流仍是真实失败）。
+		SLAOutcome: func() service.OpsSLAOutcome {
+			if outcome := service.OpsSLAOutcomeFromContext(c); outcome.Known() {
+				return outcome
+			}
+			if streamErr.RequestScoped {
+				return service.OpsSLAOutcomeClientRequestInvalid
+			}
+			return ""
+		}(),
 
 		ErrorMessage: streamErr.Message,
 		ErrorBody:    errorBody,
@@ -2354,6 +2392,13 @@ func isOpsPolicyLimited(errType, code string, status int, message string) bool {
 	if errType == "rate_limit_error" && strings.Contains(strings.ToLower(message), "upstream") {
 		return false
 	}
+	return isOpsPolicyLimitedText(errType, code, message)
+}
+
+// isOpsPolicyLimitedText 只按错误类型与文本判断内容策略拒绝，不看状态码。
+// 上游 403 既可能是内容策略，也可能是上游账号失效/欠费；只有文本证据才能把
+// 它归为策略拒绝，其余由 SLA 终因按最终上游证据区分。
+func isOpsPolicyLimitedText(errType, code, message string) bool {
 	errType = strings.ToLower(errType)
 	if strings.Contains(errType, "cyber_policy") || strings.Contains(errType, "content_policy") {
 		return true

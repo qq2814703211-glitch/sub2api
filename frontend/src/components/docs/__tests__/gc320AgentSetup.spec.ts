@@ -1,0 +1,83 @@
+import { expect, it } from 'vitest'
+import { openDocs } from './openDocs'
+
+it('Z01 keeps client, platform and anchor when following old bookmarks', async () => {
+  const { history, wrapper } = await openDocs('/docs')
+  await history.push('/agent-setup/codex?os=cmd#pick-your-agent')
+  expect(history.currentRoute.value).toMatchObject({ path: '/docs', hash: '#pick-your-agent',
+    query: { page: 'agent-setup', agent: 'codex', os: 'cmd' } })
+  await history.push('/agent-setup')
+  expect(history.currentRoute.value.fullPath).toBe('/docs?page=agent-setup')
+  wrapper.unmount()
+})
+it('Z02 lists desktop workflows and every mobile platform, with client-specific Gemini suffixes', async () => {
+  const { wrapper, history } = await openDocs('/agent-setup?device=desktop')
+  for (const name of ['Claude Code','Codex','Gemini CLI','Grok Build','OpenCode','Claude Desktop','OpenClaw','CC Switch','Cursor','VS Code','Hermes','Oh My Pi']) {
+    expect(wrapper.get('article').text(), name).toContain(name)
+  }
+  for (const [id, base] of [['chatbox','edge'], ['kelivo','edge/v1beta'], ['rikkahub','edge/v1beta'], ['cherry-studio-mobile','edge/v1beta']]) {
+    await history.push(`/agent-setup/${id}?protocol=gemini`)
+    expect(wrapper.get('[data-base]').text()).toBe('https://gateway.test/' + base)
+    expect(wrapper.get('article').text()).toContain('HarmonyOS')
+  }
+  wrapper.unmount()
+})
+it('Z03 chooses OS syntax and clears other client overrides', async () => {
+  const { wrapper, history } = await openDocs('/agent-setup/claude-code?os=unix')
+  expect(wrapper.find('.setup pre').exists()).toBe(true)
+  expect(wrapper.get('.setup').text()).toContain('export ANTHROPIC_BASE_URL="https://gateway.test/edge"')
+  await history.push('/agent-setup/gemini-cli?os=powershell')
+  expect(wrapper.get('.setup').text()).toContain('$env:GEMINI_API_KEY = $env:API_KEY')
+  expect(wrapper.get('.setup').text()).not.toContain('ANTHROPIC_BASE_URL')
+  await history.push('/agent-setup/grok-build?os=cmd')
+  expect(wrapper.get('.setup').text()).toContain('set "GROK_MODELS_BASE_URL=https://gateway.test/edge/v1"')
+  expect(wrapper.get('.setup').text()).toContain('set "XAI_API_KEY=%API_KEY%"')
+  await history.push('/agent-setup/codex?os=cmd')
+  expect(wrapper.get('.setup').text()).toContain('wire_api = "responses"')
+  expect(wrapper.get('.setup').text()).not.toContain('GROK_MODELS_BASE_URL')
+  wrapper.unmount()
+})
+it('Z04 walks through setup and generates a real model discovery command per protocol', async () => {
+  const { wrapper, history } = await openDocs('/agent-setup/codex?os=unix')
+  expect(wrapper.find('.walkthrough').exists()).toBe(true)
+  expect(wrapper.get('.walkthrough').text()).toContain('1 / 4')
+  await wrapper.get('.walkthrough button:last-child').trigger('click')
+  expect(wrapper.get('.walkthrough').text()).toContain('2 / 4')
+  expect(wrapper.get('#verify pre').text()).toContain('https://gateway.test/edge/v1/models')
+  await history.push('/agent-setup/gemini-cli?os=powershell')
+  expect(wrapper.get('#verify pre').text()).toContain('Invoke-RestMethod')
+  expect(wrapper.get('#verify pre').text()).toContain('x-goog-api-key')
+  expect(wrapper.get('#verify pre').text()).toContain('https://gateway.test/edge/v1beta/models')
+  wrapper.unmount()
+})
+it('Z01 preserves the client, protocol and shell for section links, never free text', async () => {
+  const { wrapper, history } = await openDocs('/docs?page=codex&os=cmd&token=ignored')
+  expect(wrapper.find('.setup').exists()).toBe(true)
+  expect(wrapper.get('.setup h3').text()).toBe('Codex')
+  await history.push('/agent-setup/openclaw?os=cmd&protocol=claude&token=ignored')
+  expect(wrapper.get('.rail a[href$="#verify"]').attributes('href')).toBe('/docs?page=agent-setup&agent=openclaw&os=cmd&protocol=claude#verify')
+  await history.push('/agent-setup/chatbox#mobile-apps')
+  expect(wrapper.find('#mobile-apps').exists()).toBe(true)
+  await history.push('/agent-setup/grok-build?os=unix')
+  expect(wrapper.get('#commands').text()).toContain('[endpoints]')
+  wrapper.unmount()
+})
+it('Z02 search lands on the requested client and uses the right native URL', async () => {
+  const { wrapper, history } = await openDocs('/docs')
+  await wrapper.get('input[type=search]').setValue('Kelivo')
+  expect(wrapper.find('.results a[href*="agent=kelivo"]').exists()).toBe(true)
+  await history.push('/agent-setup/opencode?protocol=gemini')
+  expect(wrapper.get('[data-base]').text()).toBe('https://gateway.test/edge/v1beta')
+  expect(wrapper.get('#commands').text()).toContain('@ai-sdk/google')
+  wrapper.unmount()
+})
+it('Z03 targets verification for GUI clients and never carries obsolete shell sections', async () => {
+  const { wrapper, history } = await openDocs('/agent-setup/cursor')
+  expect(wrapper.get('.setup a[href*=powershell]').attributes('href')).toMatch(/#verify$/)
+  expect(wrapper.find('#commands').exists()).toBe(false)
+  await history.push('/agent-setup/grok-build?os=unix')
+  expect(wrapper.get('.setup a[href*=powershell]').attributes('href')).toMatch(/#commands$/)
+  await history.push('/docs?page=opencode&protocol=gemini')
+  expect(wrapper.get('.setup h3').text()).toBe('OpenCode')
+  wrapper.unmount()
+})

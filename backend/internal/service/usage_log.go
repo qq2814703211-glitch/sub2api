@@ -101,6 +101,14 @@ func ApplyLegacyRequestFields(requestType RequestType, fallbackStream bool, fall
 	}
 }
 
+// UsageRequestError links the usage row to its owner-checked error detail.
+// Only the public error summary is available in a usage list.
+type UsageRequestError struct {
+	ID         int64  `json:"id"`
+	StatusCode int    `json:"status_code"`
+	Message    string `json:"message"`
+}
+
 type UsageLog struct {
 	// PriceTrace accompanies the structured billing audit and durable job JSON.
 	// It is not an SQL column or part of the idempotency fingerprint.
@@ -129,7 +137,10 @@ type UsageLog struct {
 	// ModelMappingChain 模型映射链，如 "a→b→c"
 	ModelMappingChain *string
 	// BillingTier 计费层级标签（per_request/image 模式）
-	BillingTier *string
+	BillingTier    *string
+	UsageEstimated bool
+	PricingAt      *time.Time         `json:"-"` // 旧账按 CreatedAt 归属。
+	RequestError   *UsageRequestError `json:"-" gorm:"-"`
 	// BillingMode 计费模式：token/image
 	BillingMode  *string
 	BillingUnits *float64 // measured quantity for explicit catalog unit billing

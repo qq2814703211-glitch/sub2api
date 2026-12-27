@@ -600,10 +600,12 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 				h.Models[k] = m
 			}
 			// An explicit operator edit takes ownership of the SKU's pricing.
-			// Clear the unverified legacy ownership flag and diagnosis so the
-			// next edit can proceed and the UI drops the obsolete explanation.
+			// Discard legacy ownership diagnostics. A manual price does not
+			// resolve a verified contradiction in the automatic tariff.
 			m.External = false
-			m.Issue = ""
+			if !officialContradictedTariff(m.Issue) {
+				m.Issue = ""
+			}
 			m.Mode = "manual"
 			m.PreserveRestoreProjection = false
 			// A card created before the first automatic collection has no

@@ -1,3 +1,6 @@
+import type { DiscoveredModelMeta } from "../../src/features/creative/modelDiscovery";
+export type { DiscoveredModelMeta } from "../../src/features/creative/modelDiscovery";
+
 export interface Sub2ApiKeyInfo {
   id: number;
   name: string;
@@ -5,13 +8,6 @@ export interface Sub2ApiKeyInfo {
   platform?: string;
   groupName?: string;
   models?: string[];
-}
-
-export interface DiscoveredModelMeta {
-  id: string;
-  supportsReasoningEffort?: boolean;
-  reasoningEffort?: string;
-  reasoningEfforts?: { value: string; label?: string; default?: boolean }[];
 }
 
 export interface Sub2ApiUserInfo {
@@ -137,6 +133,7 @@ export function updateHostContext(
     currentContext.defaultAudioModel,
     currentContext.rewriteModel,
     currentContext.discoveredModels,
+    currentContext.discoveredModelMeta,
   ]);
   currentContext = {
     ...currentContext,
@@ -164,6 +161,7 @@ export function updateHostContext(
     currentContext.defaultAudioModel,
     currentContext.rewriteModel,
     currentContext.discoveredModels,
+    currentContext.discoveredModelMeta,
   ]);
   if (typeof window !== "undefined") {
     if (prevKeysSig !== nextKeysSig) {

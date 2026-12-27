@@ -6,6 +6,7 @@ import { formatPaymentAmount } from '@/components/payment/currency'
 import AmountInput from '@/components/payment/AmountInput.vue'
 import SubscriptionPlanCard from '@/components/payment/SubscriptionPlanCard.vue'
 import PaymentMethodSelector from '@/components/payment/PaymentMethodSelector.vue'
+import NativeUsdtCheckout from '@/components/payment/NativeUsdtCheckout.vue'
 import en from '@/i18n/locales/en'
 import zh from '@/i18n/locales/zh'
 import type { CheckoutInfoResponse, MethodLimit, SubscriptionPlan } from '@/types/payment'
@@ -1325,5 +1326,100 @@ describe('PaymentView external card purchase', () => {
     await wrapper.get('[data-testid="external-card-shop-frame"]').trigger('error')
     expect(wrapper.get('[data-testid="external-card-shop-new-window"]').exists()).toBe(true)
     wrapper.unmount()
+  })
+})
+
+describe('V02 native USDT payment entry', () => {
+  const network = (key: string, displayName: string, chainIdentity: string) => ({
+    key, display_name: displayName, chain_identity: chainIdentity, family: key === 'tron' ? 'tron' : 'evm',
+    asset_contract: 'local-fixture-only', asset_decimals: 6, min_confirmations: 3, step: '0.0001',
+  })
+  const networks = [network('binance', 'BNB Smart Chain', 'evm:56'), network('tron', 'TRON', 'tron:mainnet')]
+  const mounted: Array<ReturnType<typeof shallowMount>> = []
+
+  beforeEach(() => {
+    window.localStorage.clear()
+    window.sessionStorage.clear()
+    routeState.query = {}
+    routerPush.mockReset()
+    createOrder.mockReset()
+    getCheckoutInfo.mockReset()
+    getEpusdtRate.mockReset()
+    fetchActiveSubscriptions.mockReset().mockResolvedValue(undefined)
+    appStoreState.setPublicSettings(undefined)
+  })
+  afterEach(() => {
+    mounted.splice(0).forEach(wrapper => wrapper.unmount())
+    vi.restoreAllMocks()
+    window.localStorage.clear()
+    window.sessionStorage.clear()
+  })
+
+  function setCheckout(networks: NonNullable<CheckoutInfoResponse['native_usdt_networks']>) {
+    const { data } = checkoutInfoWithPlansFixture()
+    const method = { ...data.methods.wxpay, currency: 'CNY' }
+    getCheckoutInfo.mockResolvedValue({ data: {
+      ...data, methods: { ...data.methods, alipay: { ...method }, epusdt: { ...method }, native_usdt: { ...method, display_name: 'USDT' } },
+      epusdt_enabled: true, native_usdt_enabled: true, native_usdt_networks: networks, native_usdt_balance_multiplier: 1.5,
+    } })
+  }
+
+  async function mountCheckout() {
+    const wrapper = shallowMount(PaymentView, { global: { stubs: { AppLayout: { template: '<main><slot /></main>' }, Teleport: true } } })
+    mounted.push(wrapper)
+    await flushPromises()
+    return wrapper
+  }
+
+  it('shows only one USDT method, preserves fiat methods and requires choosing an available network', async () => {
+    setCheckout(networks)
+    const wrapper = await mountCheckout()
+    const selector = wrapper.getComponent(PaymentMethodSelector)
+    expect(selector.props('methods').map(method => method.type)).toEqual(['wxpay', 'alipay', 'native_usdt'])
+    wrapper.getComponent(AmountInput).vm.$emit('update:modelValue', 70)
+    selector.vm.$emit('select', 'native_usdt')
+    await flushPromises()
+    expect(wrapper.getComponent(AmountInput).props('multiplier')).toBe(1.5)
+    expect(wrapper.findAll('#native-usdt-network option').map(option => option.element.value)).toEqual(['', 'binance', 'tron'])
+    const button = () => wrapper.findAll('button').find(item => item.text().includes('payment.createOrder'))!
+    expect(button().attributes('disabled')).toBeDefined()
+    await wrapper.get('#native-usdt-network').setValue('tron')
+    expect(button().attributes('disabled')).toBeUndefined()
+    createOrder.mockResolvedValue({ order_id: 42, payment_type: 'native_usdt', native_usdt: { payable_usdt: '10.0001' } })
+    const open = vi.spyOn(window, 'open')
+    await button().trigger('click')
+    await flushPromises()
+    expect(createOrder).toHaveBeenCalledTimes(1)
+    expect(createOrder).toHaveBeenCalledWith({ amount: 70, order_type: 'balance', payment_type: 'native_usdt', network: 'tron', idempotency_key: expect.any(String) })
+    expect(open).not.toHaveBeenCalled()
+    expect(getEpusdtRate).not.toHaveBeenCalled()
+    expect(wrapper.getComponent(NativeUsdtCheckout).props('orderId')).toBe(42)
+    const restored = await mountCheckout()
+    expect(restored.getComponent(NativeUsdtCheckout).props('orderId')).toBe(42)
+  })
+
+  it('leaves a disabled remembered network unselected and reuses an idempotency key after timeout', async () => {
+    window.localStorage.setItem('glorycode.native-usdt.network.current', 'tron')
+    setCheckout([networks[0]])
+    const wrapper = await mountCheckout()
+    wrapper.getComponent(AmountInput).vm.$emit('update:modelValue', 70)
+    wrapper.getComponent(PaymentMethodSelector).vm.$emit('select', 'native_usdt')
+    await flushPromises()
+    const button = () => wrapper.findAll('button').find(item => item.text().includes('payment.createOrder'))!
+    expect(button().attributes('disabled')).toBeDefined()
+    await wrapper.get('#native-usdt-network').setValue('binance')
+    createOrder.mockRejectedValueOnce({ status: 0, code: 'ECONNABORTED' })
+    createOrder.mockResolvedValueOnce({ order_id: 43, payment_type: 'native_usdt', native_usdt: { payable_usdt: '10.0002' } })
+    await button().trigger('click')
+    await flushPromises()
+    expect(wrapper.find('native-usdt-checkout-stub').exists()).toBe(false)
+    const resumed = await mountCheckout()
+    expect(resumed.get('#native-usdt-network').element.value).toBe('binance')
+    expect(resumed.getComponent(AmountInput).props('modelValue')).toBe(70)
+    await resumed.findAll('button').find(item => item.text().includes('payment.createOrder'))!.trigger('click')
+    await flushPromises()
+    expect(createOrder).toHaveBeenCalledTimes(2)
+    expect(createOrder.mock.calls[1][0]).toEqual(createOrder.mock.calls[0][0])
+    expect(resumed.getComponent(NativeUsdtCheckout).props('orderId')).toBe(43)
   })
 })

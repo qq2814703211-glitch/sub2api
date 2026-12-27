@@ -145,6 +145,7 @@ func provideCleanup(
 	scheduledTestRunner *service.ScheduledTestRunnerService,
 	backupSvc *service.BackupService,
 	paymentOrderExpiry *service.PaymentOrderExpiryService,
+	nativeUsdtScanRunner *service.NativeUsdtScanRunner,
 	channelMonitorRunner *service.ChannelMonitorRunner,
 	channelMonitorV2Aggregator *service.ChannelMonitorV2Aggregator,
 	quotaFlusher *service.UserPlatformQuotaUsageFlusher,
@@ -158,6 +159,8 @@ func provideCleanup(
 	keyUsage *keyusage.Runtime,
 	settingService *service.SettingService,
 	ticketService *service.TicketService,
+	upMonScheduler *service.UpMonScheduler,
+	upMonNotify *service.UpMonNotifyService,
 ) func() {
 	return provideAppLifecycle(
 		entClient,
@@ -202,6 +205,7 @@ func provideCleanup(
 		scheduledTestRunner,
 		backupSvc,
 		paymentOrderExpiry,
+		nativeUsdtScanRunner,
 		channelMonitorRunner,
 		channelMonitorV2Aggregator,
 		quotaFlusher,
@@ -214,6 +218,9 @@ func provideCleanup(
 		pluginManager,
 		keyUsage,
 		ticketService,
+		upMonScheduler,
+		upMonNotify,
+		nil, // Legacy cleanup callers do not construct a moderation service.
 	).Cleanup
 }
 func provideAppLifecycle(
@@ -259,6 +266,7 @@ func provideAppLifecycle(
 	scheduledTestRunner *service.ScheduledTestRunnerService,
 	backupSvc *service.BackupService,
 	paymentOrderExpiry *service.PaymentOrderExpiryService,
+	nativeUsdtScanRunner *service.NativeUsdtScanRunner,
 	channelMonitorRunner *service.ChannelMonitorRunner,
 	channelMonitorV2Aggregator *service.ChannelMonitorV2Aggregator,
 	quotaFlusher *service.UserPlatformQuotaUsageFlusher,
@@ -271,6 +279,9 @@ func provideAppLifecycle(
 	pluginManager *service.PluginManager,
 	keyUsage *keyusage.Runtime,
 	ticketService *service.TicketService,
+	upMonScheduler *service.UpMonScheduler,
+	upMonNotify *service.UpMonNotifyService,
+	moderation *service.ContentModerationService,
 ) *AppLifecycle {
 	type cleanupStep struct {
 		name string
@@ -306,6 +317,13 @@ func provideAppLifecycle(
 		{"TicketService", func() error {
 			if ticketService != nil {
 				ticketService.Stop()
+			}
+			return nil
+		}},
+		{"UpstreamMonitor", func() error {
+			upMonScheduler.Stop()
+			if upMonNotify != nil {
+				upMonNotify.StopDelivery()
 			}
 			return nil
 		}},
@@ -420,6 +438,18 @@ func provideAppLifecycle(
 		{"PaymentOrderExpiryService", func() error {
 			if paymentOrderExpiry != nil {
 				paymentOrderExpiry.Stop()
+			}
+			return nil
+		}},
+		{"ContentModeration", func() error {
+			if moderation != nil {
+				moderation.Stop()
+			}
+			return nil
+		}},
+		{"NativeUsdtScanRunner", func() error {
+			if nativeUsdtScanRunner != nil {
+				nativeUsdtScanRunner.Stop()
 			}
 			return nil
 		}},

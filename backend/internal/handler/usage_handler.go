@@ -93,9 +93,20 @@ func (h *UsageHandler) userUsageLogs(c *gin.Context, records []service.UsageLog)
 	}
 
 	acceptLanguage := c.GetHeader("Accept-Language")
+	// Resolve the same permission as /usage/errors once, only on pages with refusals.
+	var errorViewChecked, errorViewAllowed bool
 	out := make([]dto.UsageLog, 0, len(records))
 	for i := range records {
 		item := dto.UsageLogFromService(&records[i]).Localized(acceptLanguage)
+		if records[i].RequestError != nil {
+			if !errorViewChecked {
+				errorViewAllowed = h.settingService != nil && h.settingService.IsUserErrorViewAllowed(c.Request.Context())
+				errorViewChecked = true
+			}
+			if errorViewAllowed {
+				item.RequestError = records[i].RequestError
+			}
+		}
 		if records[i].ChannelID != nil && exposed[*records[i].ChannelID] {
 			item.ApplyResponseModel(&records[i])
 		}

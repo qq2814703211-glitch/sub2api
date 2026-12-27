@@ -1,5 +1,5 @@
 <template>
-  <div v-if="!isDesktopViewport" class="space-y-3">
+  <div v-if="!isDesktopViewport" :aria-busy="loading" class="table-cards min-w-0 space-y-3">
     <template v-if="loading">
       <div v-for="i in 5" :key="i" class="rounded-lg border border-gray-200 bg-white p-4 dark:border-dark-700 dark:bg-dark-900">
         <div class="space-y-3">
@@ -93,7 +93,7 @@
   <div
     v-else
     ref="tableWrapperRef"
-    class="table-wrapper"
+    class="table-wrapper" :aria-busy="loading"
     :class="{
       'actions-expanded': actionsExpanded,
       'is-scrollable': isScrollable
@@ -121,6 +121,9 @@
             v-for="(column, index) in columns"
             :key="column.key"
             scope="col"
+            :tabindex="column.sortable ? 0 : undefined"
+            @keydown.enter.self.prevent="column.sortable && handleSort(column.key)"
+            @keydown.space.self.prevent="column.sortable && handleSort(column.key)"
             :aria-sort="column.sortable ? getColumnAriaSort(column.key) : undefined"
             :class="[
               'sticky-header-cell py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500 dark:text-dark-400',
@@ -953,7 +956,7 @@ defineExpose({
 <style scoped>
 /* 表格横向滚动 */
 .table-wrapper {
-  --select-col-width: 52px; /* 勾选列宽度：px-6 (24px*2) + checkbox (16px) */
+  --select-col-width: 52px;
   position: relative;
   overflow-x: auto;
   overflow-y: auto;
@@ -1093,6 +1096,20 @@ tbody tr:hover .sticky-col {
 </style>
 
 <style>
+/* A scrolling cell must not show through a pinned cell or header. */
+html[data-universe-theme='cosmos'] .console-shell .table-wrapper.table-wrapper table thead th.sticky-header-cell,
+html[data-universe-theme='cosmos'] .console-shell .table-wrapper.table-wrapper table tbody tr td.sticky-col {
+  background-color: #181a1e;
+}
+.console-shell .table-wrapper { overscroll-behavior-inline: contain; max-width: 100%; }
+.console-shell .table-wrapper th.sticky-header-cell { height: 45px; padding: 8px; }
+.console-shell .table-wrapper tr[data-row-id] > td { padding: 8px; }
+.console-shell .table-wrapper :is(td, th).sticky-col-left-first { width: var(--select-col-width); min-width: var(--select-col-width); }
+.console-shell .table-cards [data-field] { overflow-wrap: anywhere; }
+.console-shell .table-cards [data-field] > :last-child { max-width: 100%; min-width: 0; }
+@media (max-width: 1023px) {
+  .console-shell .table-wrapper .sticky-col { left: auto; right: auto; }
+}
 /* Cosmos overrides scoped sticky paints without changing table positioning. */
 html[data-universe-theme='cosmos'] .table-wrapper.table-wrapper .table-header {
   background-color: transparent;

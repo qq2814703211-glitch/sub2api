@@ -864,6 +864,27 @@ export default {
         providerStripe: 'Stripe',
         providerAirwallex: 'Airwallex',
         providerEpusdt: 'EPUSDT',
+        nativeUsdt: {
+          assetDecimals: 'USDT · {decimals} 位小数',
+          saveFailed: '未能保存 USDT 配置。',
+          save: '保存 USDT 设置',
+          status: {
+            available: '接收新订单',
+            disabled: '已停用',
+            no_address: '缺少有效收款地址',
+            not_configured: '待配置',
+            unsupported: '适配器不可用',
+          },
+          errors: {
+            INVALID_USDT_ADDRESS: '请输入适用于该网络的有效收款地址。',
+            INVALID_USDT_RPC_URL: '请输入该网络的有效 HTTP 或 HTTPS 节点地址。',
+            INVALID_CONFIRMATIONS: '确认数须在 1 至 1000 之间。',
+            NATIVE_USDT_VERSION_CONFLICT: '另一位管理员已更新 USDT 配置，请刷新后再保存。',
+          },
+          title: '站内 USDT', hint: '配置已支持网络和统一收款地址。已创建订单继续使用原冻结指令。', enabled: '启用站内 USDT',
+          balance_multiplier: '余额倍率', fee_rate: '手续费（%）', min_amount: '最低人民币金额', max_amount: '最高人民币金额（0 不限）', daily_limit: '每日人民币限额（0 不限）', grace_minutes: '付款宽限分钟', max_tail_steps: '金额尾差上限步数', cooldown_minutes: '地址复用冷却分钟', step: '支付金额步进',
+          quoteUrl: '报价 URL', quoteTtlSeconds: '报价有效期（秒）', clearQuoteUrl: '清除已配置的报价 URL', networks: '收款网络', networkEnabled: '接收新订单', receiveAddress: '统一收款地址', confirmations: '所需确认数', rpcUrl: 'RPC URL', clearRpcUrl: '清除已配置的 RPC URL', configured: '已配置，服务端不会回传 URL。', notConfigured: '未配置', urlConfigured: '已有 URL 配置', adapterUnavailable: '该网络没有可用的已核验适配器，不能接收新订单。', networkStatus: '网络状态：{status}', version: '网络配置版本 {version}', loadFailed: '无法读取站内 USDT 设置。', saved: '站内 USDT 设置已保存。'
+        },
         epusdt: {
           title: 'USDT 余额充值',
           description: 'USDT 各网络和网关实例共用 CNY/USD 币种规则，与其他充值渠道独立。',

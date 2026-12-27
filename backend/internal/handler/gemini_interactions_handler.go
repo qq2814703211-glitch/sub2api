@@ -94,6 +94,8 @@ func (h *GatewayHandler) GeminiV1BetaInteractions(c *gin.Context) {
 
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, modelName)
 	reqModel := modelName
+	interactionsImageMeter := service.GeminiRequestIsImageOutput(body, urlModel, reqModel, channelMapping.MappedModel)
+	interactionsSizeTier := service.ExtractGeminiImageSizeTier(body)
 	if geminiImageGenerationRejected(c, apiKey, body, urlModel, reqModel, channelMapping.MappedModel) {
 		googleError(c, http.StatusBadRequest, service.ImageGenerationPermissionMessage())
 		return
@@ -135,17 +137,8 @@ func (h *GatewayHandler) GeminiV1BetaInteractions(c *gin.Context) {
 		return
 	}
 
-	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(modelName, body))
-	if err != nil {
-		reqLog.Info("gemini.interactions.inflight_reservation_rejected", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
-		}
-		googleErrorWithType(c, status, code, "", message)
-		return
-	}
-	defer inflightRelease()
+	routeState := keyRouteBindingState{}
+	defer routeState.Close()
 
 	sessionKey := buildGeminiInteractionSessionKey(apiKey.ID, reqModel, body)
 	var sessionBoundAccountID int64
@@ -224,6 +217,30 @@ func (h *GatewayHandler) GeminiV1BetaInteractions(c *gin.Context) {
 			return
 		}
 		setOpsSelectedAccount(c, account.ID, account.Platform)
+		// GC320 F02/F03: admit the selected account's billing identity after the
+		// compatibility check, before any concurrency slot, reservation or upstream call.
+		admitInput := service.PriceCheckInput{Model: h.gatewayAttemptBillingModel(c.Request.Context(), c, apiKey, account, reqModel, channelMapping)}
+		estimate := tokenInflightEstimate(admitInput.Model, body)
+		if interactionsImageMeter {
+			admitInput.MediaMeter = service.MediaMeterImage
+			admitInput.SizeTier = interactionsSizeTier
+			admitInput.RequestCount = 1
+			estimate.Kind = service.InflightEstimateImage
+			estimate.Units = 1
+		}
+		if admitRequestPrice(c, h.gatewayService, apiKey, admitInput, writeGeminiPriceError) {
+			selectionReleaseFunc(selection)()
+			return
+		}
+		if err := routeState.reserveAdmittedAttempt(c, h.billingCacheService, h.gatewayService, apiKey, subscription, estimate); err != nil {
+			selectionReleaseFunc(selection)()
+			status, code, message, retryAfter := billingErrorDetails(err)
+			if retryAfter > 0 {
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+			}
+			googleErrorWithType(c, status, code, "", message)
+			return
+		}
 
 		accountReleaseFunc := selection.ReleaseFunc
 		if !selection.Acquired {

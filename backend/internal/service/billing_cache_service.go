@@ -37,6 +37,15 @@ var (
 	ErrUserPlatformDailyQuotaExhausted   = infraerrors.TooManyRequests("USER_PLATFORM_DAILY_QUOTA_EXHAUSTED", "Daily usage quota exhausted for this platform.")
 	ErrUserPlatformWeeklyQuotaExhausted  = infraerrors.TooManyRequests("USER_PLATFORM_WEEKLY_QUOTA_EXHAUSTED", "Weekly usage quota exhausted for this platform.")
 	ErrUserPlatformMonthlyQuotaExhausted = infraerrors.TooManyRequests("USER_PLATFORM_MONTHLY_QUOTA_EXHAUSTED", "Monthly usage quota exhausted for this platform.")
+
+	// 团队 Key 准入闸门错误码（gc320 B1，按参考 8847cdeb 的 billing_cache_service.go:41-45）。
+	// 团队 Key 绝不走个人余额分支：余额不足、成员配额、团队日/月预算都在准入处拒绝，
+	// 而不是先放行再扣成负数。429 与上面 user×platform 配额同口径（暂时性用尽、可重试恢复）。
+	ErrInsufficientTeamBalance      = infraerrors.TooManyRequests("INSUFFICIENT_TEAM_BALANCE", "Insufficient team balance")
+	ErrTeamMemberQuotaExhausted     = infraerrors.TooManyRequests("TEAM_MEMBER_QUOTA_EXHAUSTED", "Team member quota exhausted")
+	ErrTeamBudgetExhausted          = infraerrors.TooManyRequests("TEAM_BUDGET_EXHAUSTED", "Team budget limit exceeded")
+	ErrTeamSubscriptionDenied       = infraerrors.Forbidden("TEAM_SUBSCRIPTION_NOT_SUPPORTED", "Subscription groups are not supported for team API keys")
+	ErrTeamSelfOperatedNotSupported = infraerrors.Forbidden("TEAM_GROUP_NOT_SUPPORTED", "Team API keys are not supported on this group")
 )
 
 // subscriptionCacheData 订阅缓存数据结构（内部使用）
@@ -114,6 +123,9 @@ type BillingCacheService struct {
 	cfg                   *config.Config
 	circuitBreaker        *billingCircuitBreaker
 	userPlatformQuotaRepo UserPlatformQuotaRepository
+	// teamRepo 团队准入钱包读取（gc320 B1）。nil 表示未装配团队能力：
+	// 此时团队 Key 的余额闸门按「读不到团队钱包」拒绝，绝不回退到个人余额。
+	teamRepo TeamRepository
 
 	cacheWriteChan     chan cacheWriteTask
 	cacheWriteWg       sync.WaitGroup
@@ -760,22 +772,32 @@ func (s *BillingCacheService) CheckBillingEligibility(ctx context.Context, user 
 	}
 
 	// 判断计费模式
-	isSubscriptionMode := group != nil && group.IsSubscriptionType() && subscription != nil
-
-	if isSubscriptionMode {
-		if err := s.checkSubscriptionEligibility(ctx, user.ID, group, subscription); err != nil {
+	isTeamKey := apiKey != nil && apiKey.TeamID != nil && *apiKey.TeamID > 0
+	if isTeamKey {
+		// 团队 Key 绝不走个人余额分支（gc320 B1）：个人余额、个人订阅、
+		// user×platform 配额都是个人计费主体的闸门，用在团队 Key 上会让
+		// 「团队有钱但成员个人余额为 0」被挡死，也会让「团队空钱包」放行后扣负。
+		if err := s.checkTeamBillingEligibility(ctx, apiKey, group); err != nil {
 			return err
 		}
 	} else {
-		if err := s.checkBalanceEligibility(ctx, user); err != nil {
-			return err
-		}
-	}
+		isSubscriptionMode := group != nil && group.IsSubscriptionType() && subscription != nil
 
-	// user × platform quota 仅在 standard（余额）模式生效；订阅模式豁免
-	if !isSubscriptionMode {
-		if err := s.checkUserPlatformQuotaEligibility(ctx, user.ID, platform); err != nil {
-			return err
+		if isSubscriptionMode {
+			if err := s.checkSubscriptionEligibility(ctx, user.ID, group, subscription); err != nil {
+				return err
+			}
+		} else {
+			if err := s.checkBalanceEligibility(ctx, user); err != nil {
+				return err
+			}
+		}
+
+		// user × platform quota 仅在 standard（余额）模式生效；订阅模式豁免
+		if !isSubscriptionMode {
+			if err := s.checkUserPlatformQuotaEligibility(ctx, user.ID, platform); err != nil {
+				return err
+			}
 		}
 	}
 

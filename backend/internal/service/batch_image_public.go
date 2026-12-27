@@ -199,6 +199,21 @@ func NewBatchImagePublicService(repo BatchImageRepository, accountRepo AccountRe
 	}
 }
 
+// ValidateSubmitPreflight runs the same feature gate, request validation and
+// group permission checks Submit uses, without creating a job, holding balance
+// or touching an upstream. Handlers call it before the pricing gate so an
+// invalid request (400) or a group that may not run batch images (403) keeps
+// its own error instead of being reported as 503 model_price_unavailable.
+func (s *BatchImagePublicService) ValidateSubmitPreflight(ctx context.Context, owner BatchImageOwner, req BatchImageSubmitRequest) error {
+	if !s.enabled() {
+		return ErrBatchImageDisabled
+	}
+	if _, err := s.validateSubmitRequest(req); err != nil {
+		return err
+	}
+	return s.ensureGroupAllowsBatchImage(ctx, owner.GroupID)
+}
+
 func (s *BatchImagePublicService) Submit(ctx context.Context, owner BatchImageOwner, req BatchImageSubmitRequest, idempotencyKey string) (*BatchImagePublicBatch, error) {
 	if !s.enabled() {
 		return nil, ErrBatchImageDisabled
@@ -260,6 +275,11 @@ func (s *BatchImagePublicService) Submit(ctx context.Context, owner BatchImageOw
 	}
 	apiKeyID := owner.APIKeyID
 	accountID := account.ID
+	var groupID *int64
+	if owner.GroupID != nil {
+		groupIDValue := *owner.GroupID
+		groupID = &groupIDValue
+	}
 	holdID := BatchImageHoldRequestID(batchID)
 	holdAmount := pricingSnapshot.HoldAmount
 	job, err := s.Repo.CreateBatchImageJob(ctx, CreateBatchImageJobParams{
@@ -267,6 +287,7 @@ func (s *BatchImagePublicService) Submit(ctx context.Context, owner BatchImageOw
 		UserID:                  owner.UserID,
 		APIKeyID:                &apiKeyID,
 		AccountID:               &accountID,
+		GroupID:                 groupID,
 		Provider:                provider.Name(),
 		Model:                   normalized.Model,
 		TaskName:                normalized.TaskName,
@@ -630,6 +651,16 @@ func (s *BatchImagePublicService) ListModels(ctx context.Context, owner BatchIma
 	if err := s.ensureGroupAllowsBatchImage(ctx, owner.GroupID); err != nil {
 		return nil, err
 	}
+	// GC320 F05: pass the owner's group card into BatchImageUnitPrice so the
+	// listed models use the same Group/GroupID pricing source as submit.
+	var pricingGroup *Group
+	if owner.GroupID != nil && *owner.GroupID > 0 && s.GroupRepo != nil {
+		group, err := s.GroupRepo.GetByIDLite(ctx, *owner.GroupID)
+		if err != nil {
+			return nil, err
+		}
+		pricingGroup = group
+	}
 
 	modelsByProvider := make(map[string]map[string]struct{})
 	for _, providerName := range batchImageProviderSelectionOrder("") {
@@ -647,7 +678,8 @@ func (s *BatchImagePublicService) ListModels(ctx context.Context, owner BatchIma
 				continue
 			}
 			for _, model := range batchImageModelsFromAccountMapping(&account) {
-				if _, err := s.Pricing.BatchImageUnitPrice(ctx, &BatchImageJob{Provider: providerName, Model: model}); err != nil {
+				job := &BatchImageJob{Provider: providerName, Model: model, GroupID: owner.GroupID, Group: pricingGroup}
+				if _, err := s.Pricing.BatchImageUnitPrice(ctx, job); err != nil {
 					continue
 				}
 				if !account.IsModelSupported(model) {

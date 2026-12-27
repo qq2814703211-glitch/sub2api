@@ -22,6 +22,9 @@ const (
 	AuditAuthMethodPasskey     = "passkey"
 	// AuditAuthMethodMCPOAuth 标记管理 MCP 的 OAuth 访问令牌（机器凭证）。
 	AuditAuthMethodMCPOAuth = "mcp_oauth"
+	// AuditAuthMethodUserAPIKey 标记用户个人接口密钥（uak_）访问：机器凭证，权限受
+	// 方法×资源矩阵限制，与交互式 jwt 明确区分。
+	AuditAuthMethodUserAPIKey = "user_api_key"
 
 	// auditRequestBodyMaxBytes 请求体脱敏后入库的最大长度（字节），超出截断。
 	auditRequestBodyMaxBytes = 16 * 1024
@@ -39,6 +42,14 @@ const (
 	AuditActionSessionBindingMismatch = "auth.session_binding.mismatch"
 	AuditActionStepUpVerify           = "auth.step_up.verify"
 	AuditActionAuditLogClear          = "admin.audit_log.clear"
+
+	// 用户个人接口密钥（uak_）审计动作。只记脱敏前缀与元信息，永不记明文/哈希。
+	AuditActionUserPersonalAPIKeyCreate         = "user.personal_api_key.create"
+	AuditActionUserPersonalAPIKeyRegenerate     = "user.personal_api_key.regenerate"
+	AuditActionUserPersonalAPIKeyUpdate         = "user.personal_api_key.update"
+	AuditActionUserPersonalAPIKeyDelete         = "user.personal_api_key.delete"
+	AuditActionUserPersonalAPIKeyForbidden      = "user.personal_api_key.forbidden"
+	AuditActionUserPersonalAPIKeyRevokedByEvent = "user.personal_api_key.revoked_by_security_event"
 )
 
 // AuditLog 一条管理面操作审计记录。

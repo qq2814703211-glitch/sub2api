@@ -105,6 +105,8 @@ export interface HistoryItem {
   favorite: boolean
   time: string
   imageCount: number
+  /** Actual formats by image, including mixed candidate responses. */
+  imageFormats?: string[]
   /**
    * Only populated for export/import and for the transient in-memory copy.
    * The persisted metadata row keeps this empty and stores the pixels

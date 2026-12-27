@@ -152,6 +152,35 @@ func (h *PaymentHandler) GetCheckoutInfo(c *gin.Context) {
 	}
 
 	h.configService.FilterVisibleCheckoutMethods(limitsResp, cfg)
+
+	// Public in-site USDT parameters: only networks that may create new orders
+	// right now (enabled + valid canonical address). No RPC URL, no quote URL
+	// and no credential ever leaves this handler.
+	nativeCfg, _ := h.configService.GetNativeUsdtConfig(ctx)
+	var nativeNetworks []nativeUsdtPublicNetwork
+	nativeEnabled := false
+	nativeMultiplier := 1.0
+	nativeStep := ""
+	nativeMaxTail := 0
+	if nativeCfg != nil {
+		nativeEnabled = nativeCfg.Enabled
+		nativeMultiplier = nativeCfg.BalanceMultiplier
+		nativeStep = nativeCfg.Step
+		nativeMaxTail = nativeCfg.MaxTailSteps
+		for _, st := range h.configService.NativeUsdtAvailableNetworks(nativeCfg) {
+			nativeNetworks = append(nativeNetworks, nativeUsdtPublicNetwork{
+				Key:              st.Network.Key,
+				DisplayName:      st.Network.DisplayName,
+				Family:           string(st.Network.Family),
+				ChainIdentity:    st.Network.Identity(),
+				AssetContract:    st.Network.AssetContract,
+				AssetDecimals:    st.Network.AssetDecimals,
+				MinConfirmations: st.MinConfirmations,
+				Step:             st.Step,
+			})
+		}
+	}
+
 	response.Success(c, checkoutInfoResponse{
 		Methods:                       limitsResp.Methods,
 		GlobalMin:                     limitsResp.GlobalMin,
@@ -177,7 +206,26 @@ func (h *PaymentHandler) GetCheckoutInfo(c *gin.Context) {
 		EpusdtDailyLimit:              cfg.EpusdtDailyLimit,
 		EpusdtGraceMinutes:            cfg.EpusdtGraceMinutes,
 		EpusdtHelpText:                cfg.EpusdtHelpText,
+		NativeUsdtEnabled:             nativeEnabled,
+		NativeUsdtBalanceMultiplier:   nativeMultiplier,
+		NativeUsdtNetworks:            nativeNetworks,
+		NativeUsdtStep:                nativeStep,
+		NativeUsdtMaxTailSteps:        nativeMaxTail,
 	})
+}
+
+// nativeUsdtPublicNetwork is the user-facing description of one payable
+// network. It is derived from the frozen network registry, not from admin
+// settings, so a disabled or address-less network is simply absent.
+type nativeUsdtPublicNetwork struct {
+	Key              string `json:"key"`
+	DisplayName      string `json:"display_name"`
+	Family           string `json:"family"`
+	ChainIdentity    string `json:"chain_identity"`
+	AssetContract    string `json:"asset_contract"`
+	AssetDecimals    int    `json:"asset_decimals"`
+	MinConfirmations int    `json:"min_confirmations"`
+	Step             string `json:"step"`
 }
 
 type checkoutInfoResponse struct {
@@ -205,6 +253,14 @@ type checkoutInfoResponse struct {
 	EpusdtDailyLimit              float64                         `json:"epusdt_daily_limit"`
 	EpusdtGraceMinutes            int                             `json:"epusdt_grace_minutes"`
 	EpusdtHelpText                string                          `json:"epusdt_help_text"`
+	// In-site USDT channel: public parameters only. Networks lists the ones
+	// that may create new orders right now; an unavailable network is absent
+	// (never published with a stale address or silently swapped for another).
+	NativeUsdtEnabled           bool                      `json:"native_usdt_enabled"`
+	NativeUsdtBalanceMultiplier float64                   `json:"native_usdt_balance_multiplier"`
+	NativeUsdtNetworks          []nativeUsdtPublicNetwork `json:"native_usdt_networks"`
+	NativeUsdtStep              string                    `json:"native_usdt_step"`
+	NativeUsdtMaxTailSteps      int                       `json:"native_usdt_max_tail_steps"`
 }
 
 type checkoutPlan struct {
@@ -276,7 +332,12 @@ type CreateOrderRequest struct {
 	PaymentSource     string  `json:"payment_source"`
 	OrderType         string  `json:"order_type"`
 	RequestedNetwork  string  `json:"requested_network,omitempty"`
-	PlanID            int64   `json:"plan_id"`
+	// Network is the public name of requested_network for native_usdt orders
+	// (POST /payment/orders body uses `network`). When both are supplied
+	// requested_network wins so legacy callers keep their exact semantics.
+	Network        string `json:"network,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	PlanID         int64  `json:"plan_id"`
 	// IsMobile lets the frontend declare its mobile status directly. When
 	// nil we fall back to User-Agent heuristics (which miss iPadOS / some
 	// embedded browsers that strip the "Mobile" keyword).
@@ -325,8 +386,9 @@ func (h *PaymentHandler) CreateOrder(c *gin.Context) {
 		ReturnURL:        req.ReturnURL,
 		PaymentSource:    req.PaymentSource,
 		OrderType:        req.OrderType,
-		RequestedNetwork: req.RequestedNetwork,
+		RequestedNetwork: createOrderRequestedNetwork(req),
 		PlanID:           req.PlanID,
+		IdempotencyKey:   strings.TrimSpace(req.IdempotencyKey),
 		Locale:           c.GetHeader("Accept-Language"),
 	})
 	if err != nil {
@@ -334,6 +396,15 @@ func (h *PaymentHandler) CreateOrder(c *gin.Context) {
 		return
 	}
 	response.Success(c, result)
+}
+
+// createOrderRequestedNetwork resolves the network key from the two accepted
+// spellings: the legacy requested_network and the public `network` field.
+func createOrderRequestedNetwork(req CreateOrderRequest) string {
+	if v := strings.TrimSpace(req.RequestedNetwork); v != "" {
+		return v
+	}
+	return strings.TrimSpace(req.Network)
 }
 
 func applyWeChatPaymentResumeClaims(req *CreateOrderRequest, claims *service.WeChatPaymentResumeClaims) error {
@@ -416,7 +487,33 @@ func (h *PaymentHandler) GetOrder(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	response.Success(c, sanitizePaymentOrderForResponse(order))
+	view := sanitizePaymentOrderForResponse(order)
+	if isNativeUsdtPaymentOrder(order) {
+		nativeView, intentStatus, confs, nerr := h.paymentService.NativeUsdtOrderViewForOrder(c.Request.Context(), orderID)
+		if nerr != nil {
+			response.ErrorFrom(c, nerr)
+			return
+		}
+		view.NativeUsdt = nativeView
+		view.NativeUsdtIntentStatus = intentStatus
+		view.NativeUsdtConfirmations = confs
+	}
+	response.Success(c, view)
+}
+
+// isNativeUsdtPaymentOrder reports whether the order belongs to the in-site
+// USDT channel (payment_type or provider_key = native_usdt).
+func isNativeUsdtPaymentOrder(order *dbent.PaymentOrder) bool {
+	if order == nil {
+		return false
+	}
+	if strings.TrimSpace(order.PaymentType) == payment.TypeNativeUsdt {
+		return true
+	}
+	if order.ProviderKey != nil && strings.TrimSpace(*order.ProviderKey) == payment.TypeNativeUsdt {
+		return true
+	}
+	return false
 }
 
 // CancelOrder cancels a pending order for the authenticated user.
@@ -606,6 +703,42 @@ func publicOrderStatusPaid(status string) bool {
 	}
 }
 
+// NativeUsdtVerifyTxRequest is the ONLY client input accepted by verify-tx:
+// the chain hash. Order ownership, network, address, asset and amount all come
+// from the frozen intent, never from the request.
+type NativeUsdtVerifyTxRequest struct {
+	TxHash string `json:"tx_hash" binding:"required"`
+}
+
+// VerifyNativeUsdtTx handles POST /api/v1/payment/orders/:id/verify-tx.
+func (h *PaymentHandler) VerifyNativeUsdtTx(c *gin.Context) {
+	subject, ok := requireAuth(c)
+	if !ok {
+		return
+	}
+	orderID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || orderID <= 0 {
+		response.BadRequest(c, "Invalid order ID")
+		return
+	}
+	var req NativeUsdtVerifyTxRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	txHash := strings.TrimSpace(req.TxHash)
+	if len(txHash) < 32 || len(txHash) > 128 {
+		response.BadRequest(c, "Invalid transaction hash")
+		return
+	}
+	res, err := h.paymentService.VerifyNativeUsdtTx(c.Request.Context(), subject.UserID, orderID, txHash)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, res)
+}
+
 // VerifyOrderPublic keeps the legacy anonymous out_trade_no lookup available as
 // a compatibility path for older result pages and staggered deploys.
 // POST /api/v1/payment/public/orders/verify
@@ -686,6 +819,17 @@ type PaymentOrderResult struct {
 	RefundRequestReason *string    `json:"refund_request_reason,omitempty"`
 	PlanID              *int64     `json:"plan_id,omitempty"`
 	ProviderInstanceID  *string    `json:"provider_instance_id,omitempty"`
+	// NativeUsdt carries the frozen instruction (exact decimal strings) for a
+	// native_usdt order; nil for every legacy order so the old payload shape
+	// stays byte-identical.
+	NativeUsdt *service.NativeUsdtOrderView `json:"native_usdt,omitempty"`
+	// NativeUsdtConfirmations is the highest confirmation count observed for
+	// the order's claimed chain event; NativeUsdtIntentStatus is the frozen
+	// instruction state (awaiting_payment / verified / ...). Non-COMPLETED
+	// orders are never presented as credited on the strength of a chain event
+	// alone.
+	NativeUsdtConfirmations int    `json:"native_usdt_confirmations,omitempty"`
+	NativeUsdtIntentStatus  string `json:"native_usdt_intent_status,omitempty"`
 }
 
 func sanitizePaymentOrdersForResponse(orders []*dbent.PaymentOrder) []PaymentOrderResult {

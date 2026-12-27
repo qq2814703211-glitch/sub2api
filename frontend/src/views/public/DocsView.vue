@@ -1,0 +1,160 @@
+<script setup lang="ts">
+import { computed, ref, onMounted, onUnmounted, watch, nextTick } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { useI18n } from 'vue-i18n'
+import { setLocale } from '@/i18n'
+import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
+import DocsCopy from '@/components/docs/DocsCopy.vue'
+import { useDocsClient } from '@/composables/useDocsClient'
+import { agentCommands } from '@/data/agentCommands'
+import { isFeatureFlagEnabled, FeatureFlags } from '@/utils/featureFlags'
+import { apiDocs } from '@/data/apiDocs'
+import { docsUrls, docLink } from '@/utils/docsUrl'
+import Icon from '@/components/icons/Icon.vue'
+import DocsSearchModal from '@/components/docs/DocsSearchModal.vue'
+import DocsCodeBlock from '@/components/docs/DocsCodeBlock.vue'
+import AgentSetupGuide from '@/components/docs/AgentSetupGuide.vue'
+import DocsIndex from '@/components/docs/DocsIndex.vue'
+import DocsBreadcrumbs from '@/components/docs/DocsBreadcrumbs.vue'
+import DocsMobileToc from '@/components/docs/DocsMobileToc.vue'
+
+const app = useAppStore()
+const auth = useAuthStore()
+const route = useRoute()
+const router = useRouter()
+const { t, locale } = useI18n()
+const urls = computed(() => docsUrls(app.apiBaseUrl))
+const pages = computed(() => apiDocs((zh, en) => locale.value === 'zh' ? zh : en, urls.value))
+const { legacy, mobile, client, mode, os, setupLink } = useDocsClient()
+const page = computed(() => pages.value.find(item => item.id === (legacy.value ? 'agent-setup' : route.query.page)) ?? pages.value[0])
+const toc = computed(() => {
+  const rows = page.value.sections.map(({ id, title }) => ({ id, title }))
+  if (page.value.id !== 'agent-setup') return rows
+  if (mobile.value) rows.push({ id: 'mobile-apps', title: t('docs.phones') })
+  rows.push({ id: mobile.value ? 'mobile-quickstart' : 'site-ccswitch-workflow', title: t('docs.demo') },
+    { id: 'verify', title: t('docs.verify') })
+  if (agentCommands(client.value.id, os.value, urls.value.root, mode.value, '').length) {
+    rows.push({ id: 'commands', title: t('docs.commands') })
+  }
+  if (mobile.value) rows.push({ id: 'mobile-protocols', title: t('docs.protocol') })
+  rows.push({ id: mobile.value ? 'mobile-faq' : 'troubleshooting', title: t('docs.faq') })
+  return rows
+})
+const dark = ref(document.documentElement.classList.contains('dark'))
+function toggleTheme() {
+  dark.value = document.documentElement.classList.toggle('dark')
+  try { localStorage.setItem('theme', dark.value ? 'dark' : 'light') } catch { /* session only */ }
+}
+function endpoint(title: string) {
+  const path = title.match(/(?:GET|POST) (\/(?:v1beta|v1|api\/v1)\/[^ ]+)/)?.[1]
+  if (!path) return ''
+  return path.startsWith('/api/v1/') ? location.origin + path : urls.value.root + path
+}
+const sections = computed(() => page.value.sections.map(part => ({ ...part, endpoint: endpoint(part.title) })))
+const index = computed(() => pages.value.indexOf(page.value))
+const active = ref('')
+const article = ref<HTMLElement>()
+function syncSection() {
+  const sections = toc.value.flatMap(({ id }) => article.value?.querySelector<HTMLElement>(`[id="${id}"]`) ?? [])
+  const bottom = window.scrollY > 0 && window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2
+  const atTop = sections.filter(el => el.getBoundingClientRect().top <= 100)
+  active.value = (bottom ? sections[sections.length - 1] : atTop[atTop.length - 1] ?? sections[0])?.id ?? ''
+}
+async function onNavigate() {
+  await nextTick()
+  const target = document.getElementById(route.hash.slice(1))
+  if (target && article.value?.contains(target)) {
+    if (target instanceof HTMLDetailsElement) target.open = true
+    // The initial navigation can run before the application has mounted RouterView.
+    target.scrollIntoView?.({ block: 'start', behavior: 'instant' })
+  }
+  syncSection()
+}
+watch(() => route.fullPath, onNavigate)
+onMounted(() => {
+  void onNavigate()
+  window.addEventListener('scroll', syncSection, { passive: true })
+})
+onUnmounted(() => window.removeEventListener('scroll', syncSection))
+function anchor(id: string) {
+  return page.value.id === 'agent-setup' ? setupLink(id) : docLink(page.value.id, id)
+}
+function sectionUrl(id: string) {
+  return new URL(router.resolve(anchor(id)).href, location.origin).href
+}
+function visible(path: string) {
+  if (path === '/model-plaza') return isFeatureFlagEnabled(FeatureFlags.modelPlaza)
+  if (path === '/purchase' || path === '/orders') {
+    return !auth.isSimpleMode && (isFeatureFlagEnabled(FeatureFlags.payment)
+      || (path === '/purchase' && isFeatureFlagEnabled(FeatureFlags.externalCardPurchase)))
+  }
+  return !auth.isSimpleMode || !['/docs/batch-image', '/usage'].includes(path)
+}
+</script>
+
+<template>
+  <div class="docs-center">
+    <header>
+      <div class="row frame">
+        <DocsMobileToc>
+          <nav class="section-nav" :aria-label="t('docs.sections')">
+            <RouterLink v-for="part in toc" :key="part.id" :to="anchor(part.id)">{{ part.title }}</RouterLink>
+          </nav>
+          <DocsIndex :current="page" :pages="pages" />
+        </DocsMobileToc>
+        <RouterLink to="/home" class="row brand" :aria-label="app.siteName">
+          <img :src="app.siteLogo || '/logo.svg'" alt="" width="30" height="30"><span>{{ app.siteName }}</span>
+        </RouterLink>
+        <RouterLink class="guide-link" :to="docLink('agent-setup')">{{ t('docs.setup') }}</RouterLink>
+        <div class="spacer" />
+        <DocsSearchModal :pages="pages" :urls="urls" />
+        <button class="theme-switch" :aria-label="t('docs.theme')" :aria-pressed="dark" @click="toggleTheme"><Icon :name="dark ? 'sun' : 'moon'" size="sm" /></button>
+        <button @click="setLocale(locale === 'zh' ? 'en' : 'zh')">{{ t('docs.language') }}</button>
+        <RouterLink class="primary" :to="auth.isAuthenticated ? '/keys' : '/login'">{{ t(auth.isAuthenticated ? 'docs.keys' : 'docs.signin') }}</RouterLink>
+      </div>
+    </header>
+    <main class="frame">
+      <DocsIndex class="rail" :current="page" :pages="pages" />
+      <article ref="article">
+        <DocsBreadcrumbs :page="page" />
+        <h1>{{ page.title }}</h1>
+        <section v-for="part in sections" :id="part.id" :key="part.id">
+          <h2><RouterLink :to="anchor(part.id)">{{ part.title }}</RouterLink>
+            <DocsCopy link :label="`${t('docs.link')} · ${part.title}`" :text="sectionUrl(part.id)" />
+          </h2>
+          <DocsCopy v-if="part.endpoint" class="copy-endpoint" :text="part.endpoint">
+            <code>{{ part.endpoint }}</code>
+          </DocsCopy>
+          <p>{{ part.text }}</p>
+          <AgentSetupGuide v-if="part.id === 'pick-your-agent'" :urls="urls" />
+          <table v-if="part.fields">
+            <thead><tr><th>{{ t(part.id === 'connection' ? 'docs.path' : 'docs.field') }}</th><th>{{ t(part.id === 'connection' ? 'docs.endpoint' : 'docs.value') }}</th></tr></thead>
+            <tbody><tr v-for="(value, name) in part.fields" :key="name"><th scope="row">
+              <DocsCopy small class="field-copy" :text="String(name)">{{ name }}</DocsCopy>
+            </th><td>
+              <DocsCopy v-if="part.id === 'connection'" small class="field-copy" :text="value">{{ value }}</DocsCopy>
+              <template v-else>{{ value }}</template>
+            </td></tr></tbody>
+          </table>
+          <DocsCodeBlock v-if="part.examples" :examples="part.examples" />
+          <div v-if="part.links" class="row actions">
+            <template v-for="(label, path) in part.links" :key="path">
+              <RouterLink v-if="visible(path)" :to="path">{{ label }} <Icon name="arrowRight" size="sm" /></RouterLink>
+            </template>
+          </div>
+        </section>
+        <footer class="row spread">
+          <RouterLink v-if="index" rel="prev" :to="docLink(pages[index-1].id)"><small>← {{ t('docs.back') }}</small>{{ pages[index-1].title }}</RouterLink>
+          <RouterLink v-if="pages[index+1]" rel="next" :to="docLink(pages[index+1].id)"><small>{{ t('docs.next') }} →</small>{{ pages[index+1].title }}</RouterLink>
+        </footer>
+      </article>
+      <nav class="section-nav rail" :aria-label="t('docs.sections')">
+        <h3>{{ t('docs.sections') }}</h3>
+        <RouterLink v-for="part in toc" :key="part.id" :to="anchor(part.id)" :class="{ selected: active === part.id }">{{ part.title }}</RouterLink>
+      </nav>
+    </main>
+  </div>
+</template>
+
+<style src="@/components/docs/docs.css"></style>

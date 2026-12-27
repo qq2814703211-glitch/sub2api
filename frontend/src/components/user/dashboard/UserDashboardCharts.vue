@@ -1,103 +1,97 @@
 <template>
-  <div class="space-y-6">
-    <!-- Date Range Filter -->
-    <div class="card p-4">
-      <div class="flex flex-wrap items-center gap-4">
-        <div class="flex items-center gap-2">
-          <span class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('dashboard.timeRange') }}:</span>
-          <DateRangePicker :start-date="startDate" :end-date="endDate" @update:startDate="$emit('update:startDate', $event)" @update:endDate="$emit('update:endDate', $event)" @change="$emit('dateRangeChange', $event)" />
-        </div>
-        <button @click="$emit('refresh')" :disabled="loading" class="btn btn-secondary">
-          {{ t('common.refresh') }}
+  <section class="card min-w-0 p-4 sm:p-5" :aria-label="t('dashboard.tokenUsageTrend')">
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <h2 class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('dashboard.tokenUsageTrend') }}</h2>
+        <p v-if="trend.length" class="mt-1 text-xl font-semibold tabular-nums text-gray-900 dark:text-white">
+          {{ total.toLocaleString() }} <span class="text-xs font-normal">{{ t('dashboard.tokens') }}</span>
+        </p>
+      </div>
+      <div class="flex rounded-xl bg-gray-100 p-1 dark:bg-dark-800">
+        <button v-for="mode in modes" :key="mode" type="button" :aria-pressed="selected === mode"
+          class="rounded-lg px-3 py-2 text-sm font-medium text-gray-700 focus-visible:outline-primary-600 dark:text-gray-200 max-sm:min-h-11"
+          :class="{ 'bg-white shadow-sm dark:bg-dark-600': selected === mode }" @click="selected = mode">
+          {{ t(`dashboard.${mode}`) }}
         </button>
-        <div class="ml-auto flex items-center gap-2">
-          <span class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('dashboard.granularity') }}:</span>
-          <div class="w-28">
-            <Select :model-value="granularity" :options="[{value:'day', label:t('dashboard.day')}, {value:'hour', label:t('dashboard.hour')}]" @update:model-value="$emit('update:granularity', $event)" @change="$emit('granularityChange')" />
-          </div>
-        </div>
       </div>
     </div>
-
-    <!-- Charts Grid -->
-    <div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
-      <!-- Model Distribution Chart -->
-      <div class="card relative overflow-hidden p-4">
-        <div v-if="loading" class="absolute inset-0 z-10 flex items-center justify-center bg-white/50 backdrop-blur-sm dark:bg-dark-800/50">
-          <LoadingSpinner size="md" />
-        </div>
-        <h3 class="mb-4 text-sm font-semibold text-gray-900 dark:text-white">{{ t('dashboard.modelDistribution') }}</h3>
-        <div class="flex flex-col items-center gap-4 sm:flex-row sm:gap-6">
-          <div class="h-48 w-48 shrink-0">
-            <Doughnut v-if="modelData" :data="modelData" :options="doughnutOptions" />
-            <div v-else class="flex h-full items-center justify-center text-sm text-gray-500 dark:text-gray-400">{{ t('dashboard.noDataAvailable') }}</div>
-          </div>
-          <div class="max-h-48 w-full min-w-0 flex-1 overflow-auto">
-            <table class="w-full text-xs">
-              <thead>
-                <tr class="text-gray-500 dark:text-gray-400">
-                  <th class="pb-2 text-left">{{ t('dashboard.model') }}</th>
-                  <th class="pb-2 text-right">{{ t('dashboard.requests') }}</th>
-                  <th class="pb-2 text-right">{{ t('dashboard.tokens') }}</th>
-                  <th class="pb-2 text-right">{{ t('dashboard.actual') }}</th>
-                  <th class="pb-2 text-right">{{ t('dashboard.standard') }}</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="model in models" :key="model.model" class="border-t border-gray-100 dark:border-dark-700">
-                  <td class="max-w-[100px] truncate py-1.5 font-medium text-gray-900 dark:text-white" :title="model.model">{{ model.model }}</td>
-                  <td class="py-1.5 text-right text-gray-600 dark:text-gray-400">{{ formatNumber(model.requests) }}</td>
-                  <td class="py-1.5 text-right text-gray-600 dark:text-gray-400">{{ formatTokens(model.total_tokens) }}</td>
-                  <td class="py-1.5 text-right text-green-600 dark:text-green-400">${{ formatCost(model.actual_cost) }}</td>
-                  <td class="py-1.5 text-right text-gray-500 dark:text-gray-400">${{ formatCost(model.cost) }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-
-      <!-- Token Usage Trend Chart -->
-      <TokenUsageTrend :trend-data="trend" :loading="loading" />
+    <div v-if="trend.length" class="relative h-60 sm:h-64" :class="{ 'cursor-pointer': !simple }">
+      <Line :data="data" :options="options" :aria-label="t('dashboard.tokenUsageTrend')" />
     </div>
-  </div>
+    <p v-else class="py-12 text-center text-sm text-gray-600 dark:text-gray-300">{{ t('dashboard.noDataAvailable') }}</p>
+  </section>
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
-import DateRangePicker from '@/components/common/DateRangePicker.vue'
-import Select from '@/components/common/Select.vue'
-import { Doughnut } from 'vue-chartjs'
-import TokenUsageTrend from '@/components/charts/TokenUsageTrend.vue'
-import type { TrendDataPoint, ModelStat } from '@/types'
-import { formatCostFixed as formatCost, formatNumberLocaleString as formatNumber, formatTokensK as formatTokens } from '@/utils/format'
-import { Chart as ChartJS, CategoryScale, LinearScale, PointElement, LineElement, ArcElement, Title, Tooltip, Legend, Filler } from 'chart.js'
-ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, ArcElement, Title, Tooltip, Legend, Filler)
+import { useRouter } from 'vue-router'
+import { Line } from 'vue-chartjs'
+import { Chart, CategoryScale, LinearScale, LineElement, PointElement, Tooltip, Legend, Filler, type ChartOptions } from 'chart.js'
+import type { TrendDataPoint } from '@/types'
+import { isDarkSurface } from '@/features/universe/theme'
 
-const props = defineProps<{ loading: boolean, startDate: string, endDate: string, granularity: string, trend: TrendDataPoint[], models: ModelStat[] }>()
-defineEmits(['update:startDate', 'update:endDate', 'update:granularity', 'dateRangeChange', 'granularityChange', 'refresh'])
+Chart.register(CategoryScale, LinearScale, LineElement, PointElement, Tooltip, Legend, Filler)
+const props = defineProps<{ trend: TrendDataPoint[]; simple: boolean }>()
 const { t } = useI18n()
+const router = useRouter()
+const modes = ['trendTotal', 'breakdown'] as const
+const selected = ref<typeof modes[number]>('trendTotal')
+const total = computed(() => props.trend.reduce((sum, p) => sum + p.total_tokens, 0))
 
-const modelData = computed(() => !props.models?.length ? null : {
-  labels: props.models.map((m: ModelStat) => m.model),
-  datasets: [{
-    data: props.models.map((m: ModelStat) => m.total_tokens),
-    backgroundColor: ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4', '#84cc16']
-  }]
-})
-
-const doughnutOptions = {
-  responsive: true,
-  maintainAspectRatio: false,
-  plugins: {
-    legend: { display: false },
-    tooltip: {
-      callbacks: {
-        label: (context: any) => `${context.label}: ${formatTokens(context.parsed)} tokens`
-      }
-    }
+function series(label: string, color: string, value: (p: TrendDataPoint) => number) {
+  return {
+    label: t(`dashboard.${label}`), data: props.trend.map(value), borderColor: color,
+    backgroundColor: `${color}22`, borderWidth: 2, pointRadius: props.trend.length > 40 ? 0 : 3,
+    tension: 0.2, fill: selected.value === 'trendTotal', yAxisID: 'y'
   }
 }
+
+const data = computed(() => ({
+  labels: props.trend.map(point => point.date),
+  datasets: selected.value === 'trendTotal'
+    ? [series('tokens', '#ff6708', p => p.total_tokens)]
+    : [
+        series('input', '#ff6708', p => p.input_tokens),
+        series('output', '#10b981', p => p.output_tokens),
+        series('cacheCreation', '#f59e0b', p => p.cache_creation_tokens),
+        series('cacheRead', '#a78bfa', p => p.cache_read_tokens),
+        { ...series('cacheHit', '#60a5fa', p => {
+          const prompt = p.input_tokens + p.cache_read_tokens + p.cache_creation_tokens
+          return prompt ? 100 * p.cache_read_tokens / prompt : 0
+        }), borderDash: [5, 5], yAxisID: 'percent' }
+      ]
+}))
+
+const options = computed<ChartOptions<'line'>>(() => {
+  const color = isDarkSurface() ? '#e5e7eb' : '#374151'
+  const breakdown = selected.value === 'breakdown'
+  return {
+    responsive: true, maintainAspectRatio: false, animation: false,
+    interaction: { intersect: false, mode: 'index' },
+    onClick: (_, points) => {
+      if (props.simple || !points.length) return
+      const day = props.trend[points[0].index].date.slice(0, 10)
+      void router.push({ path: '/usage', query: { start_date: day, end_date: day, granularity: 'hour' } })
+    },
+    plugins: {
+      legend: { display: breakdown, labels: { color, usePointStyle: true, boxWidth: 9, font: { size: 11 } } },
+      tooltip: {
+        backgroundColor: '#111827', callbacks: {
+          label: ctx => `${ctx.dataset.label}: ${ctx.dataset.yAxisID === 'percent' ? Number(ctx.raw).toFixed(1) + '%' : ctx.formattedValue}`,
+          footer: items => {
+            const point = props.trend[items[0].dataIndex]
+            return [`${t('dashboard.actual')}: $${point.actual_cost.toFixed(4)}`, `${t('dashboard.standard')}: $${point.cost.toFixed(4)}`]
+          }
+        }
+      }
+    },
+    scales: {
+      x: { ticks: { color, maxTicksLimit: 7, maxRotation: 30 }, grid: { display: false } },
+      y: { beginAtZero: true, ticks: { color, maxTicksLimit: 6 }, grid: { color: '#94a3b833' } },
+      percent: { display: breakdown, position: 'right', min: 0, max: 100,
+        ticks: { color, maxTicksLimit: 5, callback: value => `${value}%` }, grid: { display: false } }
+    }
+  }
+})
 </script>

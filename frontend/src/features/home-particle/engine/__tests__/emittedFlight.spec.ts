@@ -1,133 +1,49 @@
-import { describe, expect, it } from 'vitest'
-import { BufferAttribute, BufferGeometry, PerspectiveCamera, Points, PointsMaterial, Vector3 } from 'three'
-import { createEngineScratch, fillEmissionTable, paletteFor, ParticleEngine } from '../ParticleEngine'
-import { writeCometFlowBasis } from '../cometFlow'
-import { cometVisualFixture } from './cometVisualFixture'
-import type { ChoreographyState } from '../types'
-
-/** Real integration and upload; only WebGL construction is omitted. */
-function flight(light = false) {
-  const count = 1024
-  const scratch = createEngineScratch(count, 48)
-  const pool = scratch.emittedTail
-  const state: ChoreographyState = {
-    phase: 'travel', phaseProgress: 0.2, legIndex: 0, brandIndex: 0,
-    fromX: -2.56, toX: 2.56, headX: 4, headY: 1, headZ: 0,
+import { expect, it } from 'vitest'
+import { mountFlow } from './flowFixture'
+import { WispPath } from '../wispPath'
+it.each([-1, 1])('transports the section without normal flips, direction %d', (dir) => {
+  const path = new WispPath(-2.56 * dir, 2.56 * dir, 0, 16.2, 1.48)
+  const a = new Float64Array(12),
+    b = a.slice()
+  path.sample(0, a)
+  expect(a[0]).toBe(-2.56 * dir)
+  for (let i = 1; i <= 200; i++) {
+    path.sample(i / 200, b)
+    expect(Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2])).toBeCloseTo(path.length / 200, 4)
+    expect(a[6] * b[6] + a[7] * b[7] + a[8] * b[8]).toBeGreaterThan(0.99)
+    a.set(b)
   }
-  fillEmissionTable(scratch.tailTable, { sampleTrail(delay, out) {
-    out.x = state.headX - delay
-    out.y = state.headY
-    out.z = state.headZ
-  } }, scratch.probePoint)
-  const geometry = new BufferGeometry()
-  geometry.setAttribute('position', new BufferAttribute(scratch.positions, 3))
-  geometry.setAttribute('color', new BufferAttribute(scratch.colors, 4))
-  geometry.setAttribute('cometScale', new BufferAttribute(scratch.body.spriteScale, 1))
-  const tailGeometry = new BufferGeometry()
-  tailGeometry.setAttribute('position', new BufferAttribute(pool.positions, 3))
-  tailGeometry.setAttribute('color', new BufferAttribute(pool.colors, 4))
-  const camera = new PerspectiveCamera()
-  const engine = Object.assign(Object.create(ParticleEngine.prototype) as {
-    integrate(step: number, time: number, delta: number): void; upload(): void
-  }, {
-    ...cometVisualFixture(light),
-    scratch, camera, particleCount: count, choreography: { state }, geometry, tailGeometry,
-    palette: paletteFor(light), light, reducedMotion: false,
-    points: new Points(geometry, new PointsMaterial({ size: paletteFor(light).pointSize })), tailPoints: new Points(tailGeometry),
-    renderedPhase: 'travel', renderedHead: new Vector3(state.headX, state.headY, state.headZ), holdFade: 0,
-    pointer: { active: false, lastMove: 0 },
-  })
-  let time = 0
-  const update = (delta = 1 / 60) => {
-    time += delta
-    state.phaseProgress += delta / 6.5
-    engine.integrate(Math.min(delta * 60, 2), time, delta)
-    engine.upload()
+  expect(b[0]).toBeCloseTo(2.56 * dir)
+  expect(b[2]).toBe(16.2)
+})
+it('keeps degenerate sampling finite', () => {
+  const p = new WispPath(0, 0, 0, 0, 0),
+    a = new Float64Array(12)
+  for (let i = 0; i <= 256; i++) {
+    p.sample(i / 256, a)
+    expect(a.every(Number.isFinite)).toBe(true)
   }
-  update()
-  update()
-  return { scratch, pool, state, update, tailGeometry, camera }
-}
-
-describe('rendered independent tail birth and death', () => {
-  it('uploads a transparent death frame, then reuses only at the current nozzle', () => {
-    const { scratch, pool, state, update } = flight()
-    pool.age[0] = pool.life[0] - 0.0001
-    pool.positions.set([-30, 18, 3], 0)
-    update()
-    expect(pool.active[0]).toBe(2)
-    expect(pool.colors[3]).toBe(0)
-    expect(pool.positions[0]).toBe(-30)
-    const oldBirth = pool.birthTime[0]
-    state.headX = 7
-    for (let f = 0; f < 300 && pool.birthTime[0] === oldBirth; f++) update()
-    expect(pool.birthTime[0]).toBeGreaterThan(oldBirth)
-    expect(pool.age[0]).toBe(0)
-    expect(pool.colors[3]).toBe(0)
-    const basis = new Float64Array(9)
-    writeCometFlowBasis(basis, scratch.tailTable)
-    const head = [state.headX, state.headY, state.headZ]
-    for (let j = 0; j < 3; j++) {
-      const expected = head[j]! + basis[j]! * pool.aperture[0]! +
-        basis[j + 3]! * pool.aperture[1]! + basis[j + 6]! * pool.aperture[2]!
-      expect(pool.birthPosition[j]).toBe(Math.fround(expected))
-      expect(pool.positions[j]).toBe(pool.birthPosition[j])
-    }
-  })
-
-  it.each([false, true])('writes lifetime transparency into the final colour attribute (light=%s)', light => {
-    const { pool, update, tailGeometry } = flight(light)
-    pool.age[0] = pool.life[0] * 0.05
-    update(0)
-    const colors = tailGeometry.getAttribute('color').array
-    const earlyAlpha = colors[3]
-    pool.age[0] = pool.life[0] * 0.9999
-    update(0)
-    expect(earlyAlpha).toBeGreaterThan(0.1)
-    expect(colors[3] / earlyAlpha).toBeLessThan(0.01)
-    expect(colors[0]).toBeGreaterThan(0)
-  })
-
-  it('preserves birth acceleration and the same world trajectory through two different future inputs', () => {
-    const a = flight(), b = flight()
-    const birth = a.pool.birthPosition.slice(0, 3)
-    const velocity = a.pool.birthVelocity.slice(0, 3)
-    const acceleration = a.pool.birthAcceleration.slice(0, 3)
-    expect(Math.hypot(...acceleration)).toBeGreaterThan(0.1)
-    const bornAt = a.pool.birthTime[0]
-    for (const dt of [0.17, 0.29]) {
-      b.state.headX += 400; b.state.headY -= 80; b.state.headZ -= 600
-      b.camera.position.set(1000 * dt, -900, 250)
-      b.camera.rotation.set(dt, 0.8, 1.7)
-      b.scratch.tailTable.xyz.fill(100)
-      b.scratch.tailTable.vel.fill(-20)
-      b.scratch.tailTable.axis.set([0, 0, 1])
-      const age = a.pool.age[0]! + dt
-      a.update(dt); b.update(dt)
-      for (let j = 0; j < 3; j++) {
-        expect(a.pool.positions[j]).toBe(Math.fround(birth[j]! + velocity[j]! * age + 0.5 * acceleration[j]! * age * age))
-        expect(b.pool.positions[j]).toBe(a.pool.positions[j])
-        expect(b.pool.birthPosition[j]).toBe(birth[j])
-        expect(b.pool.birthVelocity[j]).toBe(velocity[j])
-        expect(b.pool.birthAcceleration[j]).toBe(acceleration[j])
-      }
-      expect(b.pool.birthTime[0]).toBe(bornAt)
-      expect(b.pool.colors.slice(0, 4)).toEqual(a.pool.colors.slice(0, 4))
-    }
-  })
-
-  it('lets the emitted tail die in place while the separate body gathers into the logo', () => {
-    const { scratch, pool, state, update } = flight()
-    const birth = pool.birthPosition.slice()
-    const bornAt = pool.birthTime.slice()
-    state.phase = 'gather'
-    state.phaseProgress = 0
-    update()
-    expect(pool.birthPosition).toEqual(birth)
-    expect(pool.birthTime).toEqual(bornAt)
-    state.phaseProgress = 1
-    update(3)
-    expect(pool.colors.filter((_, i) => i % 4 === 3).every(a => a === 0)).toBe(true)
-    for (let i = 0; i < scratch.colors.length / 4; i++) expect(scratch.colors[i * 4 + 3]).toBe(1)
-  })
+})
+it('decorrelates scatter, velocity, radius and longitudinal position, with dense nonempty centre', () => {
+  const h = mountFlow(true, 4, 5000)
+  h.advance(0.05)
+  const f = h.engine['flow'],
+    mean = (x: Float32Array) => x.reduce((a, b) => a + b, 0) / x.length
+  for (const attr of [f.phase, f.spin, f.radius]) {
+    const mx = mean(f.lengthwise),
+      my = mean(attr),
+      x = f.lengthwise.map((d) => d - mx),
+      y = attr.map((d) => d - my)
+    const dot = (a: Float32Array, b: Float32Array) => a.reduce((sum, v, i) => sum + v * b[i], 0)
+    expect(Math.abs(dot(x, y)) / Math.sqrt(dot(x, x) * dot(y, y))).toBeLessThan(0.12)
+  }
+  expect(f.radius.filter((x) => x < 0.1).length).toBeGreaterThan(200)
+  expect(Math.max(...f.radius)).toBeLessThan(0.82)
+})
+it('keeps each original ID alive rather than recycling it behind a nozzle', () => {
+  const h = mountFlow()
+  for (let i = 0; i < 96; i++) {
+    h.advance(0.25)
+    expect(h.rgba.every((x, k) => k % 4 !== 3 || x > 0)).toBe(true)
+  }
 })

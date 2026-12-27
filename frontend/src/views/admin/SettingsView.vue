@@ -7514,6 +7514,13 @@
           </div>
         </div>
 
+        <div v-if="typeof form.teams_enabled === 'boolean'" class="card flex items-center justify-between gap-4 p-6">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+            {{ t('teams.feature') }}
+          </h2>
+          <Toggle v-model="form.teams_enabled" :aria-label="t('teams.feature')" />
+        </div>
+
         <div class="card">
           <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
             <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
@@ -8729,6 +8736,8 @@
             </div>
           </div>
 
+          <NativeUsdtSettingsPanel v-if="activeTab === 'payment'" />
+
           <!-- 充值优惠阶梯（独立卡片，与服务商管理同级） -->
           <RechargeBonusTierEditor
             v-if="form.payment_enabled"
@@ -9174,6 +9183,9 @@
               </div>
             </div>
           </div>
+          <KeepAlive>
+            <UpstreamMonitorEmail v-if="activeTab === 'email'" />
+          </KeepAlive>
         </div>
         <!-- /Tab: Email -->
 
@@ -9304,6 +9316,7 @@ import {
   type SiteBillingMode,
 } from "@/utils/siteBillingMode";
 import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
+import UpstreamMonitorEmail from "./settings/UpstreamMonitorEmail.vue";
 import PaymentProviderList from "@/components/payment/PaymentProviderList.vue";
 import PaymentProviderDialog from "@/components/payment/PaymentProviderDialog.vue";
 import GroupBadge from "@/components/common/GroupBadge.vue";
@@ -9314,6 +9327,7 @@ import ImageUpload from "@/components/common/ImageUpload.vue";
 import BackupSettings from "@/views/admin/BackupView.vue";
 import EmailTemplateEditor from "@/views/admin/settings/EmailTemplateEditor.vue";
 import RechargeBonusTierEditor from "@/components/admin/settings/RechargeBonusTierEditor.vue";
+import NativeUsdtSettingsPanel from "@/components/admin/settings/NativeUsdtSettingsPanel.vue";
 import {
   normalizeRechargeBonusMode,
   normalizeRechargeBonusTiers,
@@ -10372,6 +10386,7 @@ const form = reactive<SettingsForm>({
   available_channels_enabled: false,
   // Subscription feature switch (user sidebar "My Subscriptions" entry)
   subscription_enabled: true,
+  teams_enabled: undefined,
   // Model Plaza feature switches + description
   model_plaza_enabled: false,
   model_plaza_require_auth: false,
@@ -12139,6 +12154,7 @@ async function saveSettings() {
       // Subscription feature switch
       subscription_enabled: form.subscription_enabled,
       // Model Plaza feature switches + description
+      teams_enabled: form.teams_enabled,
       model_plaza_enabled: form.model_plaza_enabled,
       model_plaza_require_auth: form.model_plaza_require_auth,
       model_plaza_description: form.model_plaza_description,

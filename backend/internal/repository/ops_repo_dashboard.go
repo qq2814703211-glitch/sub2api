@@ -115,7 +115,7 @@ func (r *opsRepository) getDashboardOverviewRaw(ctx context.Context, filter *ser
 		}
 	}
 
-	errorTotal, businessLimited, errorCountSLA, upstreamExcl, upstream429, upstream529, err := r.queryErrorCounts(ctx, filter, start, end)
+	errorTotal, businessLimited, errorCountSLA, slaUnknown, upstreamExcl, upstream429, upstream529, attemptFailures, err := r.queryErrorCounts(ctx, filter, start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +130,10 @@ func (r *opsRepository) getDashboardOverviewRaw(ctx context.Context, filter *ser
 
 	sla := safeDivideFloat64(float64(successCount), float64(requestCountSLA))
 	errorRate := safeDivideFloat64(float64(errorCountSLA), float64(requestCountSLA))
-	upstreamErrorRate := safeDivideFloat64(float64(upstreamExcl), float64(requestCountSLA))
+	// 上游错误率沿用基线独立口径：分子为原始行上游失败（排除 429/529），分母为
+	// 尝试级 request 数「成功 + 原始行非业务失败尝试」，不混用逻辑终态分母。
+	upstreamRequestCount := successCount + attemptFailures
+	upstreamErrorRate := safeDivideFloat64(float64(upstreamExcl), float64(upstreamRequestCount))
 
 	qpsCurrent, tpsCurrent, err := r.queryCurrentRates(ctx, filter, end)
 	if err != nil {
@@ -179,6 +182,8 @@ func (r *opsRepository) getDashboardOverviewRaw(ctx context.Context, filter *ser
 		ErrorCountTotal:      errorTotal,
 		BusinessLimitedCount: businessLimited,
 		ErrorCountSLA:        errorCountSLA,
+		SLAUnknownCount:      slaUnknown,
+		SLAOutcomeVersion:    opsSLAOutcomeVersion(),
 		RequestCountTotal:    requestCountTotal,
 		RequestCountSLA:      requestCountSLA,
 		TokenConsumed:        tokenConsumed,
@@ -212,6 +217,20 @@ type opsDashboardPartial struct {
 	errorCountTotal      int64
 	businessLimitedCount int64
 	errorCountSLA        int64
+	slaUnknownCount      int64
+
+	// 口径版本与重算取证：预聚合桶按构建时的规则版本落库，读取时必须区分
+	// 「当前版本桶」「可从原始明细证重建的旧桶」「明细已过期、只能保留旧值的桶」。
+	// 把三者混成同一份数字，就是让历史值冒充新口径重算结果。
+	slaOutcomeVersionSet  bool
+	slaOutcomeVersionMin  int
+	slaLegacyBucketCount  int64 // 旧版桶且明细已不可证，保留旧值并显式标示
+	slaRebuiltBucketCount int64 // 旧版桶且明细可证，已按当前规则从原始明细重建
+
+	// slaAttemptFailureCount 是「尝试级」非业务失败原始行数（status_code>=400 AND
+	// NOT is_business_limited），只作为上游错误率（排除 429/529）的分母成分，
+	// 与基线 66879ea 独立口径一致；不参与 SLA 的逻辑请求终态。
+	slaAttemptFailureCount int64
 
 	upstreamErrorCountExcl429529 int64
 	upstream429Count             int64
@@ -252,7 +271,10 @@ func (r *opsRepository) getDashboardOverviewPreaggregated(ctx context.Context, f
 			return nil, service.ErrOpsPreaggregatedNotPopulated
 		}
 	}
-	preagg := aggregateHourlyRows(preaggRows)
+	preagg, err := r.resolvePreaggSLAVersions(ctx, filter, preaggRows, aggFullStart, aggFullEnd)
+	if err != nil {
+		return nil, err
+	}
 
 	// 2) Raw head/tail fragments (at most ~1 hour each).
 	head := opsDashboardPartial{}
@@ -278,10 +300,24 @@ func (r *opsRepository) getDashboardOverviewPreaggregated(ctx context.Context, f
 	errorTotal := preagg.errorCountTotal + head.errorCountTotal + tail.errorCountTotal
 	businessLimited := preagg.businessLimitedCount + head.businessLimitedCount + tail.businessLimitedCount
 	errorCountSLA := preagg.errorCountSLA + head.errorCountSLA + tail.errorCountSLA
+	slaUnknown := preagg.slaUnknownCount + head.slaUnknownCount + tail.slaUnknownCount
 
 	upstreamExcl := preagg.upstreamErrorCountExcl429529 + head.upstreamErrorCountExcl429529 + tail.upstreamErrorCountExcl429529
 	upstream429 := preagg.upstream429Count + head.upstream429Count + tail.upstream429Count
 	upstream529 := preagg.upstream529Count + head.upstream529Count + tail.upstream529Count
+	// 上游错误率分母：尝试级（成功 + 原始行非业务失败尝试），与基线 66879ea 一致。
+	attemptFailures := preagg.slaAttemptFailureCount + head.slaAttemptFailureCount + tail.slaAttemptFailureCount
+
+	// 口径版本与取证标记：三段的版本取最小值（任一段是旧版都如实暴露），
+	// 重建/保留计数只来自预聚合稳定段（首尾半小时始终直接读原始明细）。
+	slaOutcomeVersion := opsSLAOutcomeVersion()
+	for _, part := range []opsDashboardPartial{preagg, head, tail} {
+		if part.slaOutcomeVersionSet && part.slaOutcomeVersionMin < slaOutcomeVersion {
+			slaOutcomeVersion = part.slaOutcomeVersionMin
+		}
+	}
+	slaLegacyBuckets := preagg.slaLegacyBucketCount
+	slaRebuiltBuckets := preagg.slaRebuiltBucketCount
 
 	tokenConsumed := preagg.tokenConsumed + head.tokenConsumed + tail.tokenConsumed
 
@@ -311,7 +347,8 @@ func (r *opsRepository) getDashboardOverviewPreaggregated(ctx context.Context, f
 
 	sla := safeDivideFloat64(float64(successCount), float64(requestCountSLA))
 	errorRate := safeDivideFloat64(float64(errorCountSLA), float64(requestCountSLA))
-	upstreamErrorRate := safeDivideFloat64(float64(upstreamExcl), float64(requestCountSLA))
+	// 上游错误率分母同样是尝试级（成功 + 原始行非业务失败尝试），不混用逻辑终态。
+	upstreamErrorRate := safeDivideFloat64(float64(upstreamExcl), float64(successCount+attemptFailures))
 	degraded := false
 
 	// Keep "current" rates as raw, to preserve realtime semantics.
@@ -358,13 +395,17 @@ func (r *opsRepository) getDashboardOverviewPreaggregated(ctx context.Context, f
 		Platform:  strings.TrimSpace(filter.Platform),
 		GroupID:   filter.GroupID,
 
-		SuccessCount:         successCount,
-		ErrorCountTotal:      errorTotal,
-		BusinessLimitedCount: businessLimited,
-		ErrorCountSLA:        errorCountSLA,
-		RequestCountTotal:    requestCountTotal,
-		RequestCountSLA:      requestCountSLA,
-		TokenConsumed:        tokenConsumed,
+		SuccessCount:          successCount,
+		ErrorCountTotal:       errorTotal,
+		BusinessLimitedCount:  businessLimited,
+		ErrorCountSLA:         errorCountSLA,
+		SLAUnknownCount:       slaUnknown,
+		SLAOutcomeVersion:     slaOutcomeVersion,
+		SLALegacyBucketCount:  slaLegacyBuckets,
+		SLARebuiltBucketCount: slaRebuiltBuckets,
+		RequestCountTotal:     requestCountTotal,
+		RequestCountSLA:       requestCountSLA,
+		TokenConsumed:         tokenConsumed,
 
 		SLA:                          roundTo4DP(sla),
 		ErrorRate:                    roundTo4DP(errorRate),
@@ -397,6 +438,11 @@ type opsHourlyMetricsRow struct {
 	errorCountTotal      int64
 	businessLimitedCount int64
 	errorCountSLA        int64
+	slaUnknownCount      int64
+	slaOutcomeVersion    int
+
+	// 尝试级非业务失败原始行数（原始表口径），仅用于上游错误率分母。
+	slaAttemptFailureCount int64
 
 	upstreamErrorCountExcl429529 int64
 	upstream429Count             int64
@@ -463,6 +509,9 @@ SELECT
   error_count_total,
   business_limited_count,
   error_count_sla,
+  sla_unknown_count,
+  sla_attempt_failure_count,
+  sla_outcome_version,
   upstream_error_count_excl_429_529,
   upstream_429_count,
   upstream_529_count,
@@ -499,6 +548,9 @@ ORDER BY bucket_start ASC`
 			&row.errorCountTotal,
 			&row.businessLimitedCount,
 			&row.errorCountSLA,
+			&row.slaUnknownCount,
+			&row.slaAttemptFailureCount,
+			&row.slaOutcomeVersion,
 			&row.upstreamErrorCountExcl429529,
 			&row.upstream429Count,
 			&row.upstream529Count,
@@ -525,6 +577,218 @@ ORDER BY bucket_start ASC`
 		return nil, err
 	}
 	return out, nil
+}
+
+// resolvePreaggSLAVersions 读取预聚合稳定段时按口径版本区分三类桶，并把结果
+// 汇成 partial：
+//
+//	当前版本桶（sla_outcome_version == 当前）  → 原样使用；
+//	旧版/缺桶且原始明细仍覆盖该小时             → 按当前规则从原始明细逐桶重建；
+//	旧版桶且原始明细已不覆盖（保留期已过/被删） → 保留旧值，计入 legacy 并显式标示。
+//
+// 绝不把「明细已过期」的旧桶冒充成已按新版重算的结果：那种桶的数值仍来自旧口径，
+// 只能通过 sla_legacy_bucket_count 暴露，并把响应的口径版本降到旧版号。
+func (r *opsRepository) resolvePreaggSLAVersions(ctx context.Context, filter *service.OpsDashboardFilter, rows []opsHourlyMetricsRow, start, end time.Time) (opsDashboardPartial, error) {
+	current := opsSLAOutcomeVersion()
+	if len(rows) == 0 {
+		// 预聚合在整段稳定窗口都没有任何桶：先判原始明细是否整体存在，避免对空窗
+		// 逐小时发查询；有原始数据再逐小时重建。
+		hasAny, err := r.rawErrorOrUsageExists(ctx, filter, start, end)
+		if err != nil {
+			return opsDashboardPartial{}, err
+		}
+		if !hasAny {
+			out := aggregateHourlyRows(nil)
+			out.slaOutcomeVersionSet = true
+			out.slaOutcomeVersionMin = current
+			return out, nil
+		}
+	}
+	byBucket := make(map[int64]int, len(rows))
+	for i := range rows {
+		byBucket[rows[i].bucketStart.UTC().Unix()] = i
+	}
+
+	adjusted := make([]opsHourlyMetricsRow, 0, len(rows)+4)
+	var rebuilt, legacy int64
+	minVersion := current
+
+	hourStart := start.UTC().Truncate(time.Hour)
+	hourEnd := end.UTC().Truncate(time.Hour)
+	for bucket := hourStart; bucket.Before(hourEnd); bucket = bucket.Add(time.Hour) {
+		bucket = bucket.UTC()
+		next := bucket.Add(time.Hour)
+
+		idx, ok := byBucket[bucket.Unix()]
+		if !ok {
+			// 缺桶：只在原始明细确实有该小时数据时按当前口径重建；否则维持空桶。
+			row, covered, err := r.rebuildHourRowFromRaw(ctx, filter, bucket, next)
+			if err != nil {
+				return opsDashboardPartial{}, err
+			}
+			if covered {
+				adjusted = append(adjusted, row)
+				rebuilt++
+			}
+			continue
+		}
+
+		row := rows[idx]
+		if row.slaOutcomeVersion >= current {
+			adjusted = append(adjusted, row)
+			continue
+		}
+		// Only a pre-versioned writer left the attempt column stale. The
+		// v1 column already counts raw attempts, independently of SLA.
+		if row.slaOutcomeVersion == 0 {
+			row.slaAttemptFailureCount = row.errorCountSLA
+		}
+		covered, err := r.hourlyEvidenceCovers(ctx, filter, bucket, next, row)
+		if err != nil {
+			return opsDashboardPartial{}, err
+		}
+		if covered {
+			// A v1 refusal affected successes and latency as well as the
+			// terminal error, so rebuild both sides from the same scope.
+			fresh, ok, err := r.rebuildHourRowFromRaw(ctx, filter, bucket, next)
+			if err != nil {
+				return opsDashboardPartial{}, err
+			}
+			if ok {
+				adjusted = append(adjusted, fresh)
+				rebuilt++
+				continue
+			}
+		}
+		adjusted = append(adjusted, row)
+		legacy++
+		if row.slaOutcomeVersion < minVersion {
+			minVersion = row.slaOutcomeVersion
+		}
+	}
+
+	out := aggregateHourlyRows(adjusted)
+	out.slaOutcomeVersionSet = true
+	out.slaOutcomeVersionMin = minVersion
+	out.slaLegacyBucketCount = legacy
+	out.slaRebuiltBucketCount = rebuilt
+	return out, nil
+}
+
+// rebuildHourRowFromRaw 在缺桶时按原始明细重建整个小时桶（含成功数、token 与
+// 延迟/首字延迟分位）；该小时无任何原始数据时返回 covered=false。
+func (r *opsRepository) rebuildHourRowFromRaw(ctx context.Context, filter *service.OpsDashboardFilter, start, end time.Time) (opsHourlyMetricsRow, bool, error) {
+	exists, err := r.rawErrorOrUsageExists(ctx, filter, start, end)
+	if err != nil {
+		return opsHourlyMetricsRow{}, false, err
+	}
+	if !exists {
+		return opsHourlyMetricsRow{}, false, nil
+	}
+
+	successCount, tokenConsumed, err := r.queryUsageCounts(ctx, filter, start, end)
+	if err != nil {
+		return opsHourlyMetricsRow{}, false, err
+	}
+	duration, ttft, ttftSample, err := r.queryUsageLatency(ctx, filter, start, end)
+	if err != nil {
+		if !isQueryTimeoutErr(err) {
+			return opsHourlyMetricsRow{}, false, err
+		}
+	}
+	errTotal, bizLimited, errSLA, unknown, upstreamExcl, upstream429, upstream529, attemptFailures, err :=
+		r.queryErrorCounts(ctx, filter, start, end)
+	if err != nil {
+		return opsHourlyMetricsRow{}, false, err
+	}
+
+	row := opsHourlyMetricsRow{
+		bucketStart:                  start.UTC(),
+		successCount:                 successCount,
+		ttftSampleCount:              ttftSample,
+		errorCountTotal:              errTotal,
+		businessLimitedCount:         bizLimited,
+		errorCountSLA:                errSLA,
+		slaUnknownCount:              unknown,
+		slaAttemptFailureCount:       attemptFailures,
+		slaOutcomeVersion:            opsSLAOutcomeVersion(),
+		upstreamErrorCountExcl429529: upstreamExcl,
+		upstream429Count:             upstream429,
+		upstream529Count:             upstream529,
+		tokenConsumed:                tokenConsumed,
+	}
+	fillHourlyLatencyColumns(&row, duration, ttft)
+	return row, true, nil
+}
+
+// Detail retention can expire each side independently. Compare the old usage
+// count before excluding refusals. Pre-versioned writers used a different error
+// count, so only the presence of their error detail can be checked.
+func (r *opsRepository) hourlyEvidenceCovers(ctx context.Context, filter *service.OpsDashboardFilter, start, end time.Time, row opsHourlyMetricsRow) (bool, error) {
+	if row.errorCountTotal > 0 {
+		where, args, _ := buildErrorWhere(filter, start, end, 1)
+		var n int64
+		q := `SELECT COUNT(*) FROM ops_error_logs ` + where + ` AND COALESCE(status_code, 0) >= 400`
+		if err := r.db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
+			return false, err
+		}
+		if n == 0 || (row.slaOutcomeVersion > 0 && n < row.errorCountTotal) {
+			return false, nil
+		}
+	}
+	if row.successCount == 0 {
+		return true, nil
+	}
+	join, where, args, _ := buildUsageScope(filter, start, end, 1)
+	var n int64
+	q := `SELECT COUNT(*) FROM usage_logs ul ` + join + ` ` + where
+	if err := r.db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
+		return false, err
+	}
+	return n >= row.successCount, nil
+}
+
+// rawErrorOrUsageExists 报告该小时窗口是否存在原始错误或成功日志。
+func (r *opsRepository) rawErrorOrUsageExists(ctx context.Context, filter *service.OpsDashboardFilter, start, end time.Time) (bool, error) {
+	join, where, args, _ := buildUsageWhere(filter, start, end, 1)
+	var usageExists bool
+	if err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_logs ul `+join+` `+where+` LIMIT 1)`, args...).Scan(&usageExists); err != nil {
+		return false, err
+	}
+	if usageExists {
+		return true, nil
+	}
+	where, args, _ = buildErrorWhere(filter, start, end, 1)
+	var errExists bool
+	if err := r.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ops_error_logs `+where+` LIMIT 1)`, args...).Scan(&errExists); err != nil {
+		return false, err
+	}
+	return errExists, nil
+}
+
+// fillHourlyLatencyColumns 把原始分位写进小时桶行，供近似延迟合并使用。
+func fillHourlyLatencyColumns(row *opsHourlyMetricsRow, duration, ttft service.OpsPercentiles) {
+	setInt := func(dst *sql.NullInt64, v *int) {
+		if v != nil {
+			*dst = sql.NullInt64{Int64: int64(*v), Valid: true}
+		}
+	}
+	setInt(&row.durationP50, duration.P50)
+	setInt(&row.durationP90, duration.P90)
+	setInt(&row.durationP95, duration.P95)
+	setInt(&row.durationP99, duration.P99)
+	if duration.Avg != nil {
+		row.durationAvg = sql.NullFloat64{Float64: float64(*duration.Avg), Valid: true}
+	}
+	setInt(&row.durationMax, duration.Max)
+	setInt(&row.ttftP50, ttft.P50)
+	setInt(&row.ttftP90, ttft.P90)
+	setInt(&row.ttftP95, ttft.P95)
+	setInt(&row.ttftP99, ttft.P99)
+	if ttft.Avg != nil {
+		row.ttftAvg = sql.NullFloat64{Float64: float64(*ttft.Avg), Valid: true}
+	}
+	setInt(&row.ttftMax, ttft.Max)
 }
 
 func aggregateHourlyRows(rows []opsHourlyMetricsRow) opsDashboardPartial {
@@ -566,6 +830,8 @@ func aggregateHourlyRows(rows []opsHourlyMetricsRow) opsDashboardPartial {
 		out.errorCountTotal += row.errorCountTotal
 		out.businessLimitedCount += row.businessLimitedCount
 		out.errorCountSLA += row.errorCountSLA
+		out.slaUnknownCount += row.slaUnknownCount
+		out.slaAttemptFailureCount += row.slaAttemptFailureCount
 
 		out.upstreamErrorCountExcl429529 += row.upstreamErrorCountExcl429529
 		out.upstream429Count += row.upstream429Count
@@ -701,7 +967,7 @@ func (r *opsRepository) queryRawPartial(ctx context.Context, filter *service.Ops
 		}
 	}
 
-	errorTotal, businessLimited, errorCountSLA, upstreamExcl, upstream429, upstream529, err := r.queryErrorCounts(ctx, filter, start, end)
+	errorTotal, businessLimited, errorCountSLA, slaUnknown, upstreamExcl, upstream429, upstream529, attemptFailures, err := r.queryErrorCounts(ctx, filter, start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -712,6 +978,8 @@ func (r *opsRepository) queryRawPartial(ctx context.Context, filter *service.Ops
 		errorCountTotal:              errorTotal,
 		businessLimitedCount:         businessLimited,
 		errorCountSLA:                errorCountSLA,
+		slaUnknownCount:              slaUnknown,
+		slaAttemptFailureCount:       attemptFailures,
 		upstreamErrorCountExcl429529: upstreamExcl,
 		upstream429Count:             upstream429,
 		upstream529Count:             upstream529,
@@ -916,35 +1184,75 @@ func (r *opsRepository) queryErrorCounts(ctx context.Context, filter *service.Op
 	errorTotal int64,
 	businessLimited int64,
 	errorCountSLA int64,
+	slaUnknown int64,
 	upstreamExcl429529 int64,
 	upstream429 int64,
 	upstream529 int64,
+	attemptFailures int64,
 	err error,
 ) {
 	where, args, _ := buildErrorWhere(filter, start, end, 1)
 
+	// 终态计数（SLA 失败 / 未知）按「逻辑请求终态」去重：同一租户同一非空请求标识
+	// 在同小时内多条终态只计一次，同小时已有成功 usage 的请求以成功为准（见
+	// service.OpsSLAErrorTerminalCTEsSQL）。
+	// 「全部错误总数 / 业务限制」保持原始行口径（H02/H03：与 ListErrorLogs 的 total
+	// 对齐，不随 SLA 终态去重收窄）。
+	// 上游错误率（排除 429/529）沿用独立定义，仍按原始行统计；其分母用「尝试级」
+	// 口径（成功 + 原始行 status_code>=400 AND NOT is_business_limited），与基线
+	// 66879ea 一致，不混用逻辑终态分母。
 	q := `
+WITH sla_scoped_errors AS (
+  SELECT * FROM ops_error_logs
+  ` + where + `
+)` + service.OpsSLAErrorTerminalCTEsSQL() + `
 SELECT
-  COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400), 0) AS error_total,
-  COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND is_business_limited), 0) AS business_limited,
-  COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND NOT is_business_limited), 0) AS error_sla,
-  COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) NOT IN (429, 529)), 0) AS upstream_excl,
-  COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND COALESCE(upstream_status_code, status_code, 0) = 429), 0) AS upstream_429,
-  COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND COALESCE(upstream_status_code, status_code, 0) = 529), 0) AS upstream_529
-FROM ops_error_logs
-` + where
+  a.error_total,
+  a.business_limited,
+  t.error_sla,
+  t.sla_unknown,
+  u.upstream_excl,
+  u.upstream_429,
+  u.upstream_529,
+  s.attempt_failures
+FROM (
+  SELECT
+    COALESCE(COUNT(*) FILTER (WHERE ` + opsSLAErrorFailurePredicate() + `), 0) AS error_sla,
+    COALESCE(COUNT(*) FILTER (WHERE ` + opsSLAErrorUnknownPredicate() + `), 0) AS sla_unknown
+  FROM sla_terminal_errors
+) t
+CROSS JOIN (
+  SELECT
+    COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400), 0) AS error_total,
+    COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND is_business_limited), 0) AS business_limited
+  FROM sla_scoped_errors
+) a
+CROSS JOIN (
+  SELECT
+    COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) NOT IN (429, 529)), 0) AS upstream_excl,
+    COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND COALESCE(upstream_status_code, status_code, 0) = 429), 0) AS upstream_429,
+    COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND COALESCE(upstream_status_code, status_code, 0) = 529), 0) AS upstream_529
+  FROM sla_scoped_errors
+) u
+CROSS JOIN (
+  -- 基线 66879ea 原 error_sla 谓词（原始行口径），只给上游错误率做分母。
+  SELECT COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND NOT is_business_limited), 0) AS attempt_failures
+  FROM sla_scoped_errors
+) s`
 
 	if err := r.db.QueryRowContext(ctx, q, args...).Scan(
 		&errorTotal,
 		&businessLimited,
 		&errorCountSLA,
+		&slaUnknown,
 		&upstreamExcl429529,
 		&upstream429,
 		&upstream529,
+		&attemptFailures,
 	); err != nil {
-		return 0, 0, 0, 0, 0, 0, err
+		return 0, 0, 0, 0, 0, 0, 0, 0, err
 	}
-	return errorTotal, businessLimited, errorCountSLA, upstreamExcl429529, upstream429, upstream529, nil
+	return errorTotal, businessLimited, errorCountSLA, slaUnknown, upstreamExcl429529, upstream429, upstream529, attemptFailures, nil
 }
 
 func (r *opsRepository) queryCurrentRates(ctx context.Context, filter *service.OpsDashboardFilter, end time.Time) (qpsCurrent float64, tpsCurrent float64, err error) {
@@ -954,7 +1262,7 @@ func (r *opsRepository) queryCurrentRates(ctx context.Context, filter *service.O
 	if err != nil {
 		return 0, 0, err
 	}
-	errorCount1m, _, _, _, _, _, err := r.queryErrorCounts(ctx, filter, windowStart, end)
+	errorCount1m, _, _, _, _, _, _, _, err := r.queryErrorCounts(ctx, filter, windowStart, end)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -1018,6 +1326,11 @@ func isQueryTimeoutErr(err error) bool {
 }
 
 func buildUsageWhere(filter *service.OpsDashboardFilter, start, end time.Time, startIndex int) (join string, where string, args []any, nextIndex int) {
+	join, where, args, nextIndex = buildUsageScope(filter, start, end, startIndex)
+	return join, where + " AND " + service.OpsUsageSuccessSQL, args, nextIndex
+}
+
+func buildUsageScope(filter *service.OpsDashboardFilter, start, end time.Time, startIndex int) (join string, where string, args []any, nextIndex int) {
 	platform := ""
 	groupID := (*int64)(nil)
 	if filter != nil {

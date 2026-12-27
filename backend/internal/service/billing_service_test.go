@@ -1570,28 +1570,34 @@ func TestCalculateCostUnified_GroupLongContextToggleUsesPresetLadder(t *testing.
 	require.InDelta(t, disabled.OutputCost*2, enabled.OutputCost, 1e-12)
 }
 
+// GC320D04：未知 Grok 型号不得冒用已知 Grok 卡（旧实现回退到 grok-4.6）。
+// 已知 Grok 卡片按自身价保留；未知文本/媒体/语音族一律 fail-closed。
 func TestGetModelPricing_UnknownGrokTextFallsBackToGrok46(t *testing.T) {
 	svc := newTestBillingService()
-	baseline, err := svc.GetModelPricing("grok-4.6")
-	require.NoError(t, err)
 
-	for _, model := range []string{"grok-5", "grok-5-latest", "x-ai/grok-7", "grok-4.7-beta"} {
-		pricing, err := svc.GetModelPricing(model)
-		require.NoError(t, err, "model %s", model)
-		require.InDelta(t, baseline.InputPricePerToken, pricing.InputPricePerToken, 1e-12, model)
-		require.InDelta(t, baseline.OutputPricePerToken, pricing.OutputPricePerToken, 1e-12, model)
-		require.InDelta(t, baseline.CacheReadPricePerToken, pricing.CacheReadPricePerToken, 1e-12, model)
+	// 正控：已知 Grok 型号仍按自己的价卡计价，四档不同数字分开钉。
+	known := []struct {
+		model  string
+		input  float64
+		output float64
+	}{
+		{"grok-4.6", 2e-6, 6e-6},
+		{"grok-4.7-fast", 4e-6, 12e-6},
+		{"grok-4.3", 1.25e-6, 2.5e-6},
+		{"grok-build-0.1", 1e-6, 2e-6},
+	}
+	for _, k := range known {
+		pricing, err := svc.GetModelPricing(k.model)
+		require.NoError(t, err, "model %s", k.model)
+		require.InDelta(t, k.input, pricing.InputPricePerToken, 1e-12, "%s input", k.model)
+		require.InDelta(t, k.output, pricing.OutputPricePerToken, 1e-12, "%s output", k.model)
 	}
 
-	// Per-unit media ids must not inherit the text card just because they carry
-	// a version number; they are billed by the image/video/audio paths instead.
-	for _, model := range []string{"grok-2-image-1212", "grok-2-audio", "grok-5-video", "x-ai/grok-6-image"} {
-		require.False(t, isGrokUnknownTextFamilyModel(model), "model %s", model)
-	}
-	// Multimodal chat models stay token billed.
-	require.True(t, isGrokUnknownTextFamilyModel("grok-2-vision-1212"))
-
+	// 未知 Grok 型号（含带版本号的文本与媒体族）不得冒用 grok-4.6 / 其它已知卡。
 	for _, model := range []string{
+		"grok-5", "grok-5-latest", "x-ai/grok-7", "grok-4.7-beta", "grok-99-unknown", "grok-4.9-preview",
+		"grok-2-image-1212", "grok-2-audio", "grok-5-video", "x-ai/grok-6-image",
+		"grok-2-vision-1212",
 		"grok-imagine-image-3.0",
 		"grok-imagine-video-2",
 		"grok-voice-latest",
@@ -1600,8 +1606,8 @@ func TestGetModelPricing_UnknownGrokTextFallsBackToGrok46(t *testing.T) {
 		"grok-speech-1",
 	} {
 		_, err := svc.GetModelPricing(model)
-		require.Error(t, err, "non-text grok family %s must not inherit grok-4.5 token rates", model)
-		require.ErrorIs(t, err, ErrModelPricingUnavailable)
+		require.ErrorIs(t, err, ErrModelPricingUnavailable, "unknown grok model %s must not inherit a known card", model)
+		require.False(t, svc.HasIdentifiedTokenPricing(model), "model %s", model)
 	}
 
 	// Known cards stay on their own rate, not the 4.5 family floor.

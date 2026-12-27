@@ -1,5 +1,5 @@
 <template>
-  <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+  <div class="grid grid-cols-1 gap-4 [overflow-wrap:anywhere] min-[400px]:grid-cols-2 lg:grid-cols-4">
     <div class="card p-4 flex items-center gap-3">
       <div class="rounded-lg bg-gray-100 p-2 dark:bg-dark-800 text-gray-500 dark:text-dark-300">
         <Icon name="document" size="md" />

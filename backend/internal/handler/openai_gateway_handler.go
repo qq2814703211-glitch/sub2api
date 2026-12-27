@@ -148,6 +148,9 @@ func openAIWSTurnBillingModel(result *service.OpenAIForwardResult, mapping servi
 	billingModel := ""
 	if result != nil {
 		billingModel = strings.TrimSpace(result.BillingModel)
+		if result.ImageCount > 0 && billingModel != "" {
+			return billingModel
+		}
 	}
 	if billingModel == "" {
 		billingModel = strings.TrimSpace(upstreamModel)
@@ -609,7 +612,19 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
+	// 4B：数值参数类型校验（拒在出网前）。缺失/null/非负整数放行。
+	if err := service.ValidateOpenAIRequestIntegerFields(body, "max_output_tokens", "max_tokens", "max_completion_tokens"); err != nil {
+		h.invalidOpenAIRequestIntegerFieldResponse(c, err)
+		return
+	}
 	previousResponseID := ingressFields.PreviousResponseID
+	// MiniMax 官方不支持 previous_response_id（传入即忽略、响应恒为 null）。
+	// 仅 MiniMax 单平台分组跳过格式/归属校验并清空该值，使调度器走普通选号；
+	// 出站 body 的字段删除见 openai_gateway_forward.go。其它平台语义不变。
+	miniMaxGroup := apiKey.Group != nil && apiKey.Group.Platform == service.PlatformMiniMax
+	if miniMaxGroup {
+		previousResponseID = ""
+	}
 	if previousResponseID != "" {
 		previousResponseIDKind := service.ClassifyOpenAIPreviousResponseIDKind(previousResponseID)
 		reqLog = reqLog.With(
@@ -721,7 +736,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	// Get subscription info (may be nil)
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
-	routeState := newKeyRouteBindingState(c, apiKey, h.gatewayService, h.billingCacheService)
+	routeState := newKeyRouteAdmissionState(c, apiKey, h.gatewayService, h.billingCacheService)
 	defer routeState.Close()
 	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
 
@@ -772,17 +787,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			inflightEstimate = tokenInflightEstimate(reqModel, body)
 		}
 	}
-	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, inflightEstimate)
-	if err != nil {
-		reqLog.Info("openai.inflight_reservation_rejected", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
-		}
-		h.handleStreamingAwareError(c, status, code, message, streamStarted)
-		return
-	}
-	defer inflightRelease()
 
 	// Generate session hash (header first; fallback to prompt_cache_key)
 	sessionHash := h.gatewayService.GenerateSessionHash(c, sessionHashBody)
@@ -1027,9 +1031,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			)
 			continue
 		}
-		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.openAISecurityAuditError) {
-			return
-		}
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		reqLog.Debug("openai.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
@@ -1090,6 +1091,29 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}
 		}
 
+		priceInput := service.PriceCheckInput{}
+		estimate := inflightEstimate
+		if service.IsGPTImageGenerationModel(reqModel) {
+			// The forwarder promotes an image-only model to a tool call. There is
+			// no separate customer-selected text SKU in this case.
+			priceInput, _ = service.OpenAIResponsesImagePrice(poolPolicyBody, reqModel)
+			estimate = service.InflightEstimateRequest{Kind: service.InflightEstimateImage, Units: 1, BodyBytes: len(poolPolicyBody)}
+		} else if imageIntent {
+			if err := checkResponsesImagePrice(attemptPolicy.AttemptCtx, h.gatewayService, apiKey, reqModel, poolPolicyBody); err != nil {
+				selectionReleaseFunc(selection)()
+				markPriceUnavailable(c)
+				h.handleStreamingAwareError(c, http.StatusServiceUnavailable, service.PriceCheckUnavailableCode, priceUnavailableMessage, streamStarted)
+				return
+			}
+		}
+		if !h.admitAndReserveOpenAIAttempt(c, attemptPolicy.AttemptCtx, routeState, apiKey, subscription, selection, reqModel, "", attemptPolicy.Mapping, priceInput, estimate, streamStarted) {
+			return
+		}
+
+		// Preserve the deferred moderation gate while the admitted reservation is held.
+		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.openAISecurityAuditError) {
+			return
+		}
 		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
 		if slotResult == openAISlotAcquireProfitVetoed {
 			// 利润终检否决：排除该账号重新选号，全池耗尽由下一轮选号报错；
@@ -1616,6 +1640,12 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	preferredMappedModel := resolveOpenAIMessagesDispatchMappedModel(c, apiKey, reqModel)
 	reqStream := gjson.GetBytes(body, "stream").Bool()
 
+	// 4B：/v1/messages 仅校验 max_tokens；非法类型按 Anthropic 错误格式 400，不出网。
+	if err := service.ValidateOpenAIRequestIntegerFields(body, "max_tokens"); err != nil {
+		h.invalidAnthropicRequestIntegerFieldResponse(c, err)
+		return
+	}
+
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
 
 	setOpsRequestContext(c, reqModel, reqStream)
@@ -1646,7 +1676,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	}
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
-	routeState := newKeyRouteBindingState(c, apiKey, h.gatewayService, h.billingCacheService)
+	routeState := newKeyRouteAdmissionState(c, apiKey, h.gatewayService, h.billingCacheService)
 	defer routeState.Close()
 	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
 
@@ -1670,18 +1700,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		h.anthropicStreamingAwareError(c, status, code, message, streamStarted)
 		return
 	}
-
-	// 余额模式在途预留（与计费同口径估算；计费任务扣减余额缓存后才释放）。
-	inflightDone, inflightErr := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
-	if inflightErr != nil {
-		status, code, message, retryAfter := billingErrorDetails(inflightErr)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
-		}
-		h.anthropicStreamingAwareError(c, status, code, message, streamStarted)
-		return
-	}
-	defer inflightDone()
 
 	sessionHash := h.gatewayService.GenerateSessionHash(c, body)
 	promptCacheKey := h.gatewayService.ExtractSessionID(c, body)
@@ -1817,6 +1835,10 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				selectionCtx = retryCtx
 				continue
 			}
+		}
+
+		if !h.admitAndReserveOpenAIAttempt(c, attemptPolicyMsg.AttemptCtx, routeState, apiKey, subscription, selection, reqModel, effectiveMappedModel, attemptPolicyMsg.Mapping, service.PriceCheckInput{}, tokenInflightEstimate(reqModel, body), streamStarted) {
+			return
 		}
 
 		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
@@ -3449,7 +3471,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	}
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
-	routeState := newKeyRouteBindingState(c, apiKey, h.gatewayService, h.billingCacheService)
+	routeState := newKeyRouteAdmissionState(c, apiKey, h.gatewayService, h.billingCacheService)
 	defer routeState.Close()
 	ctx = c.Request.Context()
 	requestPlatform := openAICompatibleRequestPlatform(ctx, apiKey)
@@ -3462,18 +3484,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "billing check failed")
 		return
 	}
-
-	// 余额模式在途预留（会话级）：按首帧估算一次，会话期间续期；每轮计费任务接管引用，
-	// 会话结束且所有轮次扣减落地后释放。
-	inflightCtx, inflightDone, inflightErr := reserveInflightBalanceCtx(ctx, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, firstMessage))
-	if inflightErr != nil {
-		reqLog.Info("openai.websocket_inflight_reservation_rejected", zap.Error(inflightErr))
-		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "billing check failed")
-		return
-	}
-	defer inflightDone()
-	ctx = inflightCtx
-
 	// A WebSocket may outlive a key's remaining spending window. Recheck
 	// after acquiring turn slots, including the first account-selection wait.
 	// Restrict this extra check to the opt-in mode so standard-mode RPM checks
@@ -3629,10 +3639,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 
 		account := selection.Account
 		wsAttemptCtx := ctx
+		wsAttemptMapping := channelMappingWS
 		if compositePoolAttemptPolicyApplies(c, apiKey) {
 			attemptPolicyWS := evaluateCompositePoolAttemptPolicy(
 				ctx, h.billingCacheService, h.gatewayService, apiKey, subscription, account, wsRouteModel, false)
 			wsAttemptCtx = attemptPolicyWS.AttemptCtx
+			wsAttemptMapping = attemptPolicyWS.Mapping
 			if attemptPolicyWS.Failure.denied() {
 				releaseCompositePoolSelection(selection)
 				if attemptPolicyWS.Failure.deniesPlatform() {
@@ -3742,6 +3754,33 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// Account selection starts a fresh upstream attempt. Clear any model
 		// captured by the previous failover account before credential lookup.
 		setOpsSelectedAccount(c, account.ID, account.Platform)
+		// GC320 F05: the first WS turn is admitted on the selected account's
+		// settlement identity, before any slot/bind/credential/upstream frame.
+		billingModel, priceErr := h.openAIAttemptPrice(c, wsAttemptCtx, apiKey, account, wsRouteModel, "", wsAttemptMapping, service.PriceCheckInput{})
+		if priceErr == nil && imageIntent {
+			priceErr = checkResponsesImagePrice(wsAttemptCtx, h.gatewayService, apiKey, wsRouteModel, firstMessage)
+		}
+		if priceErr != nil {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			markPriceUnavailable(c)
+			writeOpenAIWSPriceError(ctx, wsConn)
+			closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, service.PriceCheckUnavailableCode)
+			return
+		}
+		// Reserve the first turn only after the selected account's price is known.
+		// Its usage tasks retain the existing session reservation handoff.
+		c.Request = c.Request.WithContext(ctx)
+		if err := routeState.reserveAdmittedAttempt(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(billingModel, firstMessage)); err != nil {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "billing check failed")
+			return
+		}
+		ctx = c.Request.Context()
+		wsAttemptCtx = service.WithInflightReservation(wsAttemptCtx, service.InflightReservationFromContext(ctx))
 		currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
 		if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, apiKey.GroupID, sessionHash, account.ID); err != nil {
 			reqLog.Warn("openai.websocket_bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
@@ -3952,6 +3991,32 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				turnPricing.freeze(turnAt)
 				if turn == 1 {
 					return nil
+				}
+				// GC320 F05: each WS turn is a logical request. Re-check pricing on the
+				// turn's frozen catalog snapshot before any slot, upstream frame or
+				// usage record; a missing price closes the connection instead of
+				// letting the turn forward.
+				turnMappingForPrice := channelMappingWS
+				if snapshot := turnChannelMapping.Load(); snapshot != nil && snapshot.turn == turn {
+					turnMappingForPrice = snapshot.mapping
+				}
+				turnKey := turnBillingAPIKeys.forTurn(turn, apiKey)
+				cyberTurnBodiesMu.Lock()
+				turnBody := cyberTurnBodies[turn]
+				cyberTurnBodiesMu.Unlock()
+				turnModel := strings.TrimSpace(gjson.GetBytes(turnBody, "model").String())
+				if turnModel == "" {
+					turnModel = reqModel
+				}
+				if service.IsExplicitImageGenerationIntentValidated("/v1/responses", turnModel, turnBody) && checkResponsesImagePrice(turnCtx, h.gatewayService, turnKey, turnModel, turnBody) != nil {
+					markPriceUnavailable(c)
+					writeOpenAIWSPriceError(turnCtx, wsConn)
+					closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, service.PriceCheckUnavailableCode)
+					return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, service.PriceCheckUnavailableCode, service.ErrModelPricingUnavailable)
+				}
+				if admitOpenAIWSPrice(turnCtx, h.gatewayService, c, wsConn, turnKey, openAIWSAccountAdmissionModels(turnCtx, h.gatewayService, turnKey, account, turnMappingForPrice, turnModel, wsRouteModel)) {
+					closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, service.PriceCheckUnavailableCode)
+					return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, service.PriceCheckUnavailableCode, service.ErrModelPricingUnavailable)
 				}
 				// 防御式清理：避免异常路径下旧槽位覆盖导致泄漏。
 				releaseTurnSlots()
@@ -4892,6 +4957,30 @@ func (h *OpenAIGatewayHandler) errorResponse(c *gin.Context, status int, errType
 			"message": message,
 		},
 	})
+}
+
+// invalidOpenAIRequestIntegerFieldResponse 把 4B 数值参数校验错误按 OpenAI 错误结构
+// 回写：带 param 与 invalid_type / invalid_value，且拒绝发生在出网前。
+func (h *OpenAIGatewayHandler) invalidOpenAIRequestIntegerFieldResponse(c *gin.Context, err error) {
+	var fieldErr *service.ErrInvalidOpenAIRequestIntegerField
+	if errors.As(err, &fieldErr) {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": gin.H{
+				"type":    "invalid_request_error",
+				"message": fieldErr.Message,
+				"param":   fieldErr.Field,
+				"code":    fieldErr.Code,
+			},
+		})
+		return
+	}
+	h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+}
+
+// invalidAnthropicRequestIntegerFieldResponse 把 4B 数值参数校验错误按 Anthropic
+// 错误格式回写（/v1/messages），message 内指明字段名。
+func (h *OpenAIGatewayHandler) invalidAnthropicRequestIntegerFieldResponse(c *gin.Context, err error) {
+	h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 }
 
 // openAICompactKeepaliveInterval 复用流式 keepalive 配置作为 compact 下游

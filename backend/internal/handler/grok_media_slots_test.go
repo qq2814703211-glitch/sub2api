@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -263,7 +265,20 @@ func newGrokMediaSlotHandlerWithWrappedRepo(t *testing.T, oauth, mismatch bool, 
 		_, err := provider.GetAccessToken(context.Background(), &accounts[1])
 		require.NoError(t, err)
 	}
-	billingService := service.NewBillingService(cfg, nil)
+	// Pricing fixture: this harness previously left the catalog nil. The shared
+	// harness is used by tests whose only model name is "video"/"doubao-seedance"
+	// (not in the built-in fallback table), so a strict pricing admission would
+	// reject them before the behaviour under test. Seed a catalog row for those
+	// fixture names only; no assertion changes.
+	cfg.Default.RateMultiplier = 1
+	cfg.Pricing.DataDir = t.TempDir()
+	cfg.Pricing.UpdateIntervalHours = 24
+	require.NoError(t, os.WriteFile(filepath.Join(cfg.Pricing.DataDir, "model_pricing.json"),
+		[]byte(`{"video":{"input_cost_per_token":0.000002,"output_cost_per_token":0.000008},"doubao-seedance":{"input_cost_per_token":0.000002,"output_cost_per_token":0.000008}}`), 0600))
+	catalog := service.NewPricingService(cfg, nil)
+	require.NoError(t, catalog.Initialize())
+	t.Cleanup(catalog.Stop)
+	billingService := service.NewBillingService(cfg, catalog)
 	gateway := service.NewOpenAIGatewayService(accountRepo, nil, nil, nil, nil, nil, bindings, cfg, nil, concurrency, billingService, nil, nil, upstream, nil, nil, provider, service.NewModelPricingResolver(nil, billingService), nil, nil, nil, nil)
 	groupID := int64(24)
 	require.NoError(t, gateway.BindGrokMediaVideoRequestAccount(context.Background(), &groupID, "task", 10, 20, 1))

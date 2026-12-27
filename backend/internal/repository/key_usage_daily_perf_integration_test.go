@@ -33,6 +33,12 @@ func perfDB(t *testing.T) *sql.DB {
 	if dsn == "" {
 		t.Skip("PERF_DATABASE_URL not set")
 	}
+	previousZone := timezone.Name()
+	t.Cleanup(func() {
+		if err := timezone.Init(previousZone); err != nil {
+			t.Errorf("restore timezone: %v", err)
+		}
+	})
 	if err := timezone.Init("Asia/Shanghai"); err != nil {
 		t.Fatalf("timezone.Init: %v", err)
 	}

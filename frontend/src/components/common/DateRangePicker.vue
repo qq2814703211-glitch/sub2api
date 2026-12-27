@@ -1,7 +1,8 @@
 <template>
-  <div class="relative" ref="containerRef">
+  <div class="relative max-w-full" ref="containerRef" @keydown.esc="handleEscape">
     <button
       type="button"
+      ref="trigger" :disabled="disabled" :aria-expanded="isOpen"
       @click="toggle"
       :class="['date-picker-trigger', isOpen && 'date-picker-trigger-open']"
     >
@@ -21,13 +22,13 @@
     </button>
 
     <Transition name="date-picker-dropdown">
-      <div v-if="isOpen" class="date-picker-dropdown">
+      <div v-if="isOpen" class="date-picker-dropdown" ref="popup" :style="popupStyle">
         <!-- Quick presets -->
         <div class="date-picker-presets">
           <button
             v-for="preset in presets"
             :key="preset.value"
-            @click="selectPreset(preset)"
+            type="button" @click="selectPreset(preset)"
             :class="['date-picker-preset', isPresetActive(preset) && 'date-picker-preset-active']"
           >
             {{ t(preset.labelKey) }}
@@ -42,7 +43,7 @@
             <label class="date-picker-label">{{ t('dates.startDate') }}</label>
             <input
               type="date"
-              v-model="localStartDate"
+              v-model="localStartDate" :aria-label="t('dates.startDate')"
               :max="localEndDate || tomorrow()"
               class="date-picker-input"
               @change="onDateChange"
@@ -55,7 +56,7 @@
             <label class="date-picker-label">{{ t('dates.endDate') }}</label>
             <input
               type="date"
-              v-model="localEndDate"
+              v-model="localEndDate" :aria-label="t('dates.endDate')"
               :min="localStartDate"
               :max="tomorrow()"
               class="date-picker-input"
@@ -66,7 +67,7 @@
 
         <!-- Apply button -->
         <div class="date-picker-actions">
-          <button @click="apply" class="date-picker-apply">
+          <button type="button" :disabled="!canApply" @click="apply" class="date-picker-apply">
             {{ t('dates.apply') }}
           </button>
         </div>
@@ -87,6 +88,7 @@ interface DatePreset {
 }
 
 interface Props {
+  disabled?: boolean
   startDate: string
   endDate: string
 }
@@ -256,11 +258,32 @@ const onDateChange = () => {
   }
 }
 
+const trigger = ref<HTMLButtonElement>()
+const popup = ref<HTMLElement>()
+const popupStyle = ref({})
+const canApply = computed(() => !props.disabled && !!localStartDate.value && !!localEndDate.value &&
+  localStartDate.value <= localEndDate.value && localEndDate.value <= tomorrow())
+function positionPopup() {
+  if (!isOpen.value || !containerRef.value || !popup.value) return
+  const rect = containerRef.value.getBoundingClientRect()
+  const width = popup.value.offsetWidth
+  const height = Math.min(popup.value.scrollHeight + 2, window.innerHeight - 16)
+  const above = rect.bottom + 8 + height > innerHeight && rect.top > innerHeight - rect.bottom
+  const top = above ? rect.top - height - 8 : rect.bottom + 8
+  popupStyle.value = {
+    left: `${Math.max(8, Math.min(rect.left, innerWidth - width - 8)) - rect.left}px`,
+    top: `${Math.max(8, Math.min(top, innerHeight - height - 8)) - rect.top}px`
+  }
+}
+watch(() => props.disabled, disabled => { if (disabled) isOpen.value = false })
+watch(isOpen, positionPopup, { flush: 'post' })
 const toggle = () => {
+  if (props.disabled) return
   isOpen.value = !isOpen.value
 }
 
 const apply = () => {
+  if (!canApply.value) return
   emit('update:startDate', localStartDate.value)
   emit('update:endDate', localEndDate.value)
   emit('change', {
@@ -279,6 +302,8 @@ const handleClickOutside = (event: MouseEvent) => {
 
 const handleEscape = (event: KeyboardEvent) => {
   if (event.key === 'Escape' && isOpen.value) {
+    event.preventDefault()
+    trigger.value?.focus({ preventScroll: true })
     isOpen.value = false
   }
 }
@@ -311,11 +336,13 @@ watch(
 onMounted(() => {
   document.addEventListener('click', handleClickOutside)
   document.addEventListener('keydown', handleEscape)
+  window.addEventListener('resize', positionPopup)
   // Initialize active preset detection
   onDateChange()
 })
 
 onUnmounted(() => {
+  window.removeEventListener('resize', positionPopup)
   document.removeEventListener('click', handleClickOutside)
   document.removeEventListener('keydown', handleEscape)
 })
@@ -351,13 +378,20 @@ onUnmounted(() => {
 }
 
 .date-picker-dropdown {
-  @apply absolute left-0 z-[100] mt-2;
+  @apply absolute left-0 z-[100];
   @apply bg-white dark:bg-dark-800;
   @apply rounded-xl;
   @apply border border-gray-200 dark:border-dark-700;
   @apply shadow-pop shadow-black/10 dark:shadow-black/30;
-  @apply overflow-hidden;
-  @apply min-w-[320px];
+  width: min(22rem, 100vw - 16px);
+  max-height: calc(100dvh - 16px);
+  overflow: auto; overscroll-behavior: contain;
+}
+.date-picker-trigger:disabled, .date-picker-apply:disabled { opacity: .5; cursor: not-allowed; }
+@media (max-width: 420px) {
+  .date-picker-custom { flex-direction: column; }
+  .date-picker-field { width: 100%; }
+  .date-picker-custom .date-picker-separator { display: none; }
 }
 
 .date-picker-presets {
@@ -385,7 +419,7 @@ onUnmounted(() => {
 }
 
 .date-picker-field {
-  @apply flex-1;
+  @apply min-w-0 flex-1;
 }
 
 .date-picker-label {
@@ -419,7 +453,7 @@ onUnmounted(() => {
 
 .date-picker-apply {
   @apply rounded-lg px-4 py-1.5 text-sm font-medium;
-  @apply bg-primary-600 text-white;
+  @apply bg-primary-700 text-white;
   @apply hover:bg-primary-700;
   @apply transition-colors duration-150;
 }

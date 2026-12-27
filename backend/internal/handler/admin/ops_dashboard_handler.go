@@ -256,12 +256,24 @@ func parseOpsOpenAITokenStatsFilter(c *gin.Context) (*service.OpsOpenAITokenStat
 	if timeRange == "" {
 		timeRange = "30d"
 	}
-	dur, ok := parseOpsOpenAITokenStatsDuration(timeRange)
-	if !ok {
-		return nil, fmt.Errorf("invalid time_range")
+	var start, end time.Time
+	if timeRange == "custom" {
+		if strings.TrimSpace(c.Query("start_time")) == "" || strings.TrimSpace(c.Query("end_time")) == "" {
+			return nil, fmt.Errorf("invalid time range: start_time and end_time are required")
+		}
+		var err error
+		start, end, err = parseOpsTimeRange(c, "1h")
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		dur, ok := parseOpsOpenAITokenStatsDuration(timeRange)
+		if !ok {
+			return nil, fmt.Errorf("invalid time_range")
+		}
+		end = time.Now().UTC()
+		start = end.Add(-dur)
 	}
-	end := time.Now().UTC()
-	start := end.Add(-dur)
 
 	filter := &service.OpsOpenAITokenStatsFilter{
 		TimeRange: timeRange,
@@ -318,11 +330,15 @@ func parseOpsOpenAITokenStatsFilter(c *gin.Context) (*service.OpsOpenAITokenStat
 
 func parseOpsOpenAITokenStatsDuration(v string) (time.Duration, bool) {
 	switch strings.TrimSpace(v) {
+	case "5m":
+		return 5 * time.Minute, true
 	case "30m":
 		return 30 * time.Minute, true
 	case "1h":
 		return time.Hour, true
-	case "1d":
+	case "6h":
+		return 6 * time.Hour, true
+	case "24h", "1d":
 		return 24 * time.Hour, true
 	case "15d":
 		return 15 * 24 * time.Hour, true

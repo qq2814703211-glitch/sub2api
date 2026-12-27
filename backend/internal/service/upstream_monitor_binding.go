@@ -1,0 +1,150 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"strings"
+
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/shopspring/decimal"
+)
+
+// Upstream monitor binding contract (GloryCode 0.3.20, lane up-bind).
+//
+// A binding ties one local account to one pinned remote group (optionally one
+// remote key of the same channel) of an upstream-monitor channel. While a
+// binding is active it is the single writer of accounts.rate_multiplier: the
+// admin edit path applies the verified base rate inside the same transaction,
+// and every other writer (periodic probe, manual/bulk edit, duplicate, late
+// asynchronous settlement) has to fall back to the last trusted value instead
+// of overwriting it.
+//
+// Failure, un-pin, remote deletion and an unusable rate never zero the value,
+// never re-bind by name and never normalize: the last trusted value stays and
+// the relation is flagged as anomalous.
+
+var (
+	// ErrUpstreamMonitorGroupNotBindable rejects a binding target that is
+	// missing, not pinned, or not active.
+	ErrUpstreamMonitorGroupNotBindable = infraerrors.BadRequest(
+		"UPSTREAM_MONITOR_GROUP_NOT_BINDABLE",
+		"upstream monitor group is not available for binding; pin an active group first",
+	)
+	// ErrUpstreamMonitorRemoteKeyForeign rejects a remote key of another channel.
+	ErrUpstreamMonitorRemoteKeyForeign = infraerrors.BadRequest(
+		"UPSTREAM_MONITOR_REMOTE_KEY_FOREIGN",
+		"remote key belongs to another upstream monitor channel",
+	)
+	// ErrUpstreamMonitorRevisionConflict rejects a stale group revision.
+	ErrUpstreamMonitorRevisionConflict = infraerrors.Conflict(
+		"UPSTREAM_MONITOR_REVISION_CONFLICT",
+		"upstream monitor group changed since it was read; reload and retry",
+	)
+	// ErrUpstreamMonitorBindingRateConflict rejects a manual rate edited in the
+	// same request that sets a binding: the binding owns the rate.
+	ErrUpstreamMonitorBindingRateConflict = infraerrors.Conflict(
+		"UPSTREAM_MONITOR_BINDING_RATE_CONFLICT",
+		"account rate multiplier is owned by the upstream monitor binding; unbind first to set it manually",
+	)
+	// ErrUpstreamMonitorBindingInvalid rejects a syntactically unusable payload.
+	ErrUpstreamMonitorBindingInvalid = infraerrors.BadRequest(
+		"UPSTREAM_MONITOR_BINDING_INVALID",
+		"upstream monitor binding requires a group_id",
+	)
+	// ErrUpstreamMonitorBindingUnavailable reports a missing persistence layer.
+	ErrUpstreamMonitorBindingUnavailable = infraerrors.ServiceUnavailable(
+		"UPSTREAM_MONITOR_BINDING_UNAVAILABLE",
+		"upstream monitor binding store is unavailable",
+	)
+)
+
+// Binding anomaly/reason vocabulary shared by the write path, the read path and
+// the API projection. Absence and failure are different from an explicit value.
+const (
+	UpMonBindingAnomalyGroupMissing      = "group_missing"
+	UpMonBindingAnomalyGroupNeedsReview  = "group_needs_review"
+	UpMonBindingAnomalyGroupNotPinned    = "group_not_pinned"
+	UpMonBindingAnomalyRateMissing       = "rate_missing"
+	UpMonBindingAnomalyRateOutOfRange    = "rate_out_of_range"
+	UpMonBindingAnomalyRemoteKeyMissing  = "remote_key_missing"
+	UpMonBindingRateSourceBinding        = "upstream_monitor_binding"
+	UpMonBindingRateSourceManualRestored = "upstream_monitor_binding_unbound_restore"
+	// UpMonBindingRateSourceManual marks the pre-binding manual value so an
+	// explicit unbind restores exactly what the operator had configured.
+	UpMonBindingRateSourceManual = "manual"
+)
+
+// UpstreamMonitorBindingBaseRate converts a verified group base ratio into the
+// value a binding may write back into accounts.rate_multiplier. It reuses the
+// automatic write-back precision and range so a bound rate is never a value the
+// periodic probe would itself refuse. The second return value is the anomaly
+// reason, empty on success.
+func UpstreamMonitorBindingBaseRate(raw *decimal.Decimal) (float64, string) {
+	return upstreamMonitorBindingRate(raw)
+}
+
+// UpstreamMonitorBindingRate mirrors the automatic write-back range: the
+// accounts.rate_multiplier column is DECIMAL(10,4) and the binding path must
+// not admit a value the periodic probe would reject.
+func upstreamMonitorBindingRate(raw *decimal.Decimal) (float64, string) {
+	if raw == nil {
+		return 0, UpMonBindingAnomalyRateMissing
+	}
+	value, _ := raw.Float64()
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, UpMonBindingAnomalyRateOutOfRange
+	}
+	rounded := math.Round(value*upstreamBillingProbeAccountRateScale) / upstreamBillingProbeAccountRateScale
+	if rounded <= 0 || rounded > upstreamBillingRateSyncMaxMultiplier {
+		return 0, UpMonBindingAnomalyRateOutOfRange
+	}
+	return rounded, ""
+}
+
+// UpstreamMonitorBindingField parses the tri-state API field.
+//
+// The HTTP contract distinguishes three cases that must never be collapsed:
+//   - the key is absent  -> keep whatever relation is in force
+//   - the key is null    -> explicit unbind
+//   - the key is an object {group_id, remote_key_ref, revision} -> set/replace
+//
+// A present-but-empty payload is an error, not a silent unbind.
+func UpstreamMonitorBindingField(raw json.RawMessage) (*UpstreamMonitorBindingUpdate, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil, nil
+	}
+	if trimmed == "null" {
+		return &UpstreamMonitorBindingUpdate{Unbind: true}, nil
+	}
+	var payload struct {
+		GroupID      int64  `json:"group_id"`
+		RemoteKeyRef string `json:"remote_key_ref"`
+		Revision     int64  `json:"revision"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, ErrUpstreamMonitorBindingInvalid.WithCause(err)
+	}
+	if payload.GroupID <= 0 {
+		return nil, ErrUpstreamMonitorBindingInvalid
+	}
+	return &UpstreamMonitorBindingUpdate{
+		Target: &UpstreamMonitorBindingTarget{
+			GroupID:      payload.GroupID,
+			RemoteKeyRef: strings.TrimSpace(payload.RemoteKeyRef),
+			Revision:     payload.Revision,
+		},
+	}, nil
+}
+
+// UpstreamMonitorBindingReader is the read side used by the account list and
+// the rate quick-refresh, so both project the same effective source.
+type UpstreamMonitorBindingReader interface {
+	// ListActiveBindingStates returns the active binding state of the given
+	// accounts, keyed by account id. Absent accounts have no binding.
+	ListActiveBindingStates(ctx context.Context, accountIDs []int64) (map[int64]UpstreamMonitorBindingState, error)
+}

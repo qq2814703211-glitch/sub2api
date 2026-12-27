@@ -163,6 +163,12 @@ export default {
 
   // Navigation
   nav: {
+    core: '核心管理',
+    modules: '功能模块',
+    workspace: '工作区',
+    billingSection: '订阅与账单',
+    searchMenu: '搜索菜单',
+    noMatchingMenus: '未找到匹配的菜单',
     dashboard: '仪表盘',
     announcements: '公告',
     tickets: '工单',
@@ -210,6 +216,7 @@ export default {
     paymentPlans: '订阅套餐',
     channelManagement: '渠道管理',
     channelPricing: '渠道定价',
+    upstreamMonitor: '上游监控',
     channelMonitor: '渠道监控',
     channelStatus: '渠道状态',
     riskControl: '风控中心',

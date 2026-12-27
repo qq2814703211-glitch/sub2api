@@ -149,6 +149,12 @@ type BatchImageJob struct {
 	DownloadedAt    *time.Time
 	UserDeletedAt   *time.Time
 
+	// GroupID is persisted from the submit owner for usage attribution. Group
+	// carries a loaded pricing card when a caller already has it. Older jobs
+	// may have no GroupID.
+	GroupID *int64
+	Group   *Group
+
 	LastErrorCode    *string
 	LastErrorMessage *string
 
@@ -165,6 +171,7 @@ type CreateBatchImageJobParams struct {
 	UserID            int64
 	APIKeyID          *int64
 	AccountID         *int64
+	GroupID           *int64
 	Provider          string
 	Model             string
 	TaskName          string

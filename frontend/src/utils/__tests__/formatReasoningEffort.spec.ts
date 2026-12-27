@@ -1,3 +1,4 @@
+import { i18n, loadLocaleMessages } from '@/i18n'
 import { describe, expect, it } from 'vitest'
 import {
   formatReasoningEffort,
@@ -6,6 +7,25 @@ import {
 } from '@/utils/format'
 
 describe('formatReasoningEffort', () => {
+  it.each([['zh', '持续模式'], ['en', 'Persistent']] as const)(
+    'localizes explicit persistent effort in %s without inferring other modes', async (lang, label) => {
+      const previous = i18n.global.locale.value
+      await loadLocaleMessages(lang)
+      i18n.global.locale.value = lang
+      try {
+        expect(formatReasoningEffort('persistent')).toBe(label)
+        expect(formatReasoningEffortMapping('persistent', 'high')).toBe(`${label} → High`)
+        expect(formatReasoningEffortMapping('persistent', 'persistent')).toBe(label)
+        expect(formatReasoningEffort('disabled')).toBe('Disabled')
+        expect(formatReasoningEffort('none')).toBe('-')
+        expect(formatReasoningEffort('')).toBe('-')
+        expect(formatReasoningEffort('other')).toBe('Other')
+      } finally {
+        i18n.global.locale.value = previous
+      }
+    },
+  )
+
   it('title-cases known effort values', () => {
     expect(formatReasoningEffort('max')).toBe('Max')
     expect(formatReasoningEffort('x-high')).toBe('XHigh')

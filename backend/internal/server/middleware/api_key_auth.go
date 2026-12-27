@@ -229,6 +229,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			)
 			if subErr != nil {
 				if !skipBilling {
+					service.MarkOpsSLAOutcome(c, service.OpsSLAOutcomeClientSubscription)
 					AbortWithError(c, 403, "SUBSCRIPTION_NOT_FOUND", "No active subscription found for this group")
 					return
 				}
@@ -247,12 +248,14 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 				abortWithAPIKeyQuotaError(c)
 				return
 			case service.StatusAPIKeyExpired:
+				service.MarkOpsSLAOutcome(c, service.OpsSLAOutcomeClientAuth)
 				AbortWithError(c, 403, "API_KEY_EXPIRED", "API key 已过期")
 				return
 			}
 
 			// 运行时过期/配额检查（即使状态是 active，也要检查时间和用量）
 			if apiKey.IsExpired() {
+				service.MarkOpsSLAOutcome(c, service.OpsSLAOutcomeClientAuth)
 				AbortWithError(c, 403, "API_KEY_EXPIRED", "API key 已过期")
 				return
 			}
@@ -267,6 +270,8 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 				if needsMaintenance {
 					refreshed, maintenanceErr := subscriptionService.EnsureWindowMaintenance(c.Request.Context(), subscription)
 					if maintenanceErr != nil {
+						// 网关维护订阅窗口失败是本站自身故障，不是用户拒绝。
+						service.MarkOpsSLAOutcome(c, service.OpsSLAOutcomeGatewayError)
 						AbortWithError(c, 500, "SUBSCRIPTION_MAINTENANCE_FAILED", "Failed to maintain subscription usage windows")
 						return
 					}
@@ -282,12 +287,18 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 						code = "USAGE_LIMIT_EXCEEDED"
 						status = 429
 					}
+					if code == "USAGE_LIMIT_EXCEEDED" {
+						service.MarkOpsSLAOutcome(c, service.OpsSLAOutcomeClientQuota)
+					} else {
+						service.MarkOpsSLAOutcome(c, service.OpsSLAOutcomeClientSubscription)
+					}
 					AbortWithError(c, status, code, validateErr.Error())
 					return
 				}
 			} else {
 				// 非订阅模式 或 订阅模式但 subscriptionService 未注入：回退到余额检查
 				if (!apiKey.HasMultipleRoutes() || !service.APIKeyRouteSelectionRequest(c.Request.Method, c.Request.URL.Path)) && apiKeyBalanceBelowAuthThreshold(apiKey.User, cfg) {
+					service.MarkOpsSLAOutcome(c, service.OpsSLAOutcomeClientBalance)
 					AbortWithError(c, 403, "INSUFFICIENT_BALANCE", "Insufficient account balance")
 					return
 				}
@@ -334,6 +345,7 @@ func hasAPIKeyCredentialInput(c *gin.Context) bool {
 
 func abortWithAPIKeyQuotaError(c *gin.Context) {
 	const message = "API key 额度已用完"
+	service.MarkOpsSLAOutcome(c, service.OpsSLAOutcomeClientQuota)
 	if isOpenAICompatibleAPIKeyRequest(c) {
 		abortWithOpenAIQuotaError(c, http.StatusTooManyRequests, message)
 		return

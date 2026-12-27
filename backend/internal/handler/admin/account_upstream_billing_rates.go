@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -18,10 +19,25 @@ import (
 // page boundary/order change and only applies snapshots when the page is
 // otherwise stable.
 type upstreamBillingRatesResponse struct {
-	Items    []service.UpstreamBillingRateSnapshotItem `json:"items"`
-	Total    int64                                     `json:"total"`
-	Page     int                                       `json:"page"`
-	PageSize int                                       `json:"page_size"`
+	Items    []upstreamBillingRateItem `json:"items"`
+	Total    int64                     `json:"total"`
+	Page     int                       `json:"page"`
+	PageSize int                       `json:"page_size"`
+}
+
+// upstreamBillingRateItem is the snapshot plus the binding relation the account
+// list shows. Both come from the same loaded account row (accountsToService ->
+// loadUpstreamMonitorBindingStates), so the quick refresh repaints the binding
+// columns, the effective rate, the anomaly badge and the last-success time with
+// exactly what a full list load would show (P01/P03).
+type upstreamBillingRateItem struct {
+	AccountID int64                                 `json:"account_id"`
+	Snapshot  *service.UpstreamBillingProbeSnapshot `json:"snapshot"`
+	// UpstreamMonitorBinding is null when the account is unbound.
+	UpstreamMonitorBinding *dto.UpstreamMonitorBindingDTO `json:"upstream_monitor_binding"`
+	// RateMultiplier is the account's stored multiplier, the same field the
+	// list reports (BillingRateMultiplier).
+	RateMultiplier float64 `json:"rate_multiplier"`
 }
 
 // GetUpstreamBillingRates returns persisted upstream billing snapshots for the
@@ -71,7 +87,7 @@ func (h *AccountHandler) GetUpstreamBillingRates(c *gin.Context) {
 	}
 
 	payload := upstreamBillingRatesResponse{
-		Items:    service.BuildUpstreamBillingRateSnapshotItems(accounts),
+		Items:    buildUpstreamBillingRateItems(accounts),
 		Total:    total,
 		Page:     page,
 		PageSize: pageSize,
@@ -87,6 +103,27 @@ func (h *AccountHandler) GetUpstreamBillingRates(c *gin.Context) {
 	}
 
 	response.Success(c, payload)
+}
+
+// buildUpstreamBillingRateItems projects the account page into the compact
+// quick-refresh payload. Snapshot decoding stays in service so malformed extra
+// data is handled exactly as on the probe path.
+func buildUpstreamBillingRateItems(accounts []service.Account) []upstreamBillingRateItem {
+	snapshots := service.BuildUpstreamBillingRateSnapshotItems(accounts)
+	items := make([]upstreamBillingRateItem, 0, len(accounts))
+	for i := range accounts {
+		account := &accounts[i]
+		item := upstreamBillingRateItem{
+			AccountID:              account.ID,
+			RateMultiplier:         account.BillingRateMultiplier(),
+			UpstreamMonitorBinding: dto.UpstreamMonitorBindingFromService(account.UpstreamMonitorBinding),
+		}
+		if i < len(snapshots) && snapshots[i].AccountID == account.ID {
+			item.Snapshot = snapshots[i].Snapshot
+		}
+		items = append(items, item)
+	}
+	return items
 }
 
 func buildUpstreamBillingRatesETag(payload upstreamBillingRatesResponse) string {

@@ -135,7 +135,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 	}
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
-	routeState := newKeyRouteBindingState(c, apiKey, h.gatewayService, h.billingCacheService)
+	routeState := newKeyRouteAdmissionState(c, apiKey, h.gatewayService, h.billingCacheService)
 	defer routeState.Close()
 
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
@@ -165,19 +165,6 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		h.chatCompletionsErrorResponse(c, status, code, message)
 		return
 	}
-
-	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
-	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
-	if err != nil {
-		reqLog.Info("gateway.cc.inflight_reservation_rejected", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
-		}
-		h.chatCompletionsErrorResponse(c, status, code, message)
-		return
-	}
-	defer inflightRelease()
 
 	// Parse request for session hash
 	// body 已在本函数开头用 gjson.ValidBytes 校验过，之后只经过 sjson 改写
@@ -373,6 +360,31 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 					return
 				}
 				continue
+			}
+		}
+
+		// GC320 F02: admit on the selected account's own billing identity
+		// (settlement reads the same identity) after protocol/pool checks.
+		if account != nil {
+			attemptAdmitMapping := schedChannelMapping
+			if isPoolAttempt {
+				attemptAdmitMapping = attemptPolicy.Mapping
+			}
+			admitMapping := resolveBillingChannelMappingForAttempt(apiKey, schedAPIKey, channelMapping, attemptAdmitMapping)
+			billingModel := h.gatewayAttemptBillingModel(c.Request.Context(), c, schedAPIKey, account, reqModel, admitMapping)
+			if admitRequestPrice(c, h.gatewayService, schedAPIKey, service.PriceCheckInput{Model: billingModel}, writeChatCompletionsPriceError) {
+				releaseCompositePoolSelection(selection)
+				h.gatewayService.ReleaseAccountSession(context.Background(), account, selectionSessionHash)
+				return
+			}
+			if err := routeState.reserveAdmittedAttempt(c, h.billingCacheService, h.gatewayService, schedAPIKey, subscription, tokenInflightEstimate(billingModel, body)); err != nil {
+				selectionReleaseFunc(selection)()
+				status, code, message, retryAfter := billingErrorDetails(err)
+				if retryAfter > 0 {
+					c.Header("Retry-After", strconv.Itoa(retryAfter))
+				}
+				h.chatCompletionsErrorResponse(c, status, code, message)
+				return
 			}
 		}
 

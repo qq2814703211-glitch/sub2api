@@ -64,6 +64,7 @@ func writeOpenAIModelsResponse(c *gin.Context, manifest *service.OpenAIModelsRes
 // Both discovery endpoints consume the same final catalogue, after group/platform
 // selection and allowlist filtering. Preserve every field on the selected entry.
 func writeModelsListResponse(c *gin.Context, models any) {
+	models = applyImageProtocolDecorator(c, models)
 	response := gin.H{"object": "list", "data": models}
 	if c.Param("model") == "" {
 		c.JSON(http.StatusOK, response)

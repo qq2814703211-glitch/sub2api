@@ -1153,9 +1153,10 @@ func TestOpenAIGatewayServiceRecordUsage_ClampsActualInputTokensToZero(t *testin
 	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
 	userRepo := &openAIRecordUsageUserRepoStub{}
 	subRepo := &openAIRecordUsageSubRepoStub{}
-	svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, subRepo, nil)
+	ledger := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+	svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, ledger, userRepo, subRepo, nil)
 
-	err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+	input := &OpenAIRecordUsageInput{
 		Result: &OpenAIForwardResult{
 			RequestID: "resp_clamp_actual_input",
 			Usage: OpenAIUsage{
@@ -1169,11 +1170,22 @@ func TestOpenAIGatewayServiceRecordUsage_ClampsActualInputTokensToZero(t *testin
 		APIKey:  &APIKey{ID: 1006},
 		User:    &User{ID: 2006},
 		Account: &Account{ID: 3006},
-	})
+	}
 
-	require.NoError(t, err)
+	// Keep the non-negative projection, but never charge an impossible split.
+	require.Zero(t, input.Result.Usage.billingUsageTokens().InputTokens)
+	err := svc.RecordUsage(context.Background(), input)
+	require.ErrorAs(t, err, new(*TariffPriceIssue))
+	require.Zero(t, ledger.calls)
+	require.Nil(t, usageRepo.lastLog)
+
+	// A fully cached prompt is valid and still records zero uncached input.
+	input.Result.Usage.InputTokens = 5
+	require.NoError(t, svc.RecordUsage(context.Background(), input))
+	require.Equal(t, 1, ledger.calls)
 	require.NotNil(t, usageRepo.lastLog)
 	require.Equal(t, 0, usageRepo.lastLog.InputTokens)
+	require.Equal(t, 5, usageRepo.lastLog.CacheReadTokens)
 }
 
 func TestOpenAIGatewayServiceRecordUsage_GPT56SeparatesCacheWriteForBillingAndStats(t *testing.T) {

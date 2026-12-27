@@ -1,0 +1,32 @@
+{
+ "blockID": "000000000550070ae2892a0e1cd8b4e459a4b0ded1691f718ee0ea67c47f4ec7",
+ "block_header": {
+  "raw_data": {
+   "number": 89130762,
+   "timestamp": 1798067268000,
+   "parentHash": "0000000005500709e56e1fef3c5d03958807f5c36dfba4d51eca792322570b61"
+  }
+ },
+ "transactions": [
+  {
+   "txID": "3249783ef77e4c9c244d2f23f21da863fd323e6ad8d7372e416494910677128e",
+   "ret": [
+    {
+     "contractRet": "SUCCESS"
+    }
+   ],
+   "raw_data": {
+    "contract": [
+     {
+      "type": "TriggerSmartContract",
+      "parameter": {
+       "value": {
+        "contract_address": "41a614f803b6fd780986a42c78ec9c7f77e6ded13c"
+       }
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

@@ -174,6 +174,38 @@ func TestPrepareRefundRejectsEpusdtOrders(t *testing.T) {
 	require.Equal(t, "REFUND_UNSUPPORTED", infraerrors.Reason(err))
 }
 
+func TestGC320T07NativeUsdtRefundRequiresOfflineSupport(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	user, err := client.User.Create().SetEmail("native-refund@example.test").SetPasswordHash("hash").SetUsername("native-refund").SetBalance(70).Save(ctx)
+	require.NoError(t, err)
+	order, err := client.PaymentOrder.Create().SetUserID(user.ID).SetUserEmail(user.Email).SetUserName(user.Username).
+		SetAmount(70).SetPayAmount(70).SetFeeRate(0).SetRechargeCode("REFUND-NATIVE-ORDER").SetOutTradeNo("native-refund-test").
+		SetPaymentType(payment.TypeNativeUsdt).SetPaymentTradeNo("").SetProviderKey(payment.TypeNativeUsdt).SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).SetExpiresAt(time.Now().Add(time.Hour)).SetPaidAt(time.Now()).SetClientIP("127.0.0.1").SetSrcHost("site.example.test").Save(ctx)
+	require.NoError(t, err)
+	svc := &PaymentService{entClient: client}
+	t.Run("buyer", func(t *testing.T) {
+		err := svc.RequestRefund(ctx, order.ID, user.ID, "request")
+		require.Equal(t, "REFUND_UNSUPPORTED", infraerrors.Reason(err))
+	})
+	t.Run("admin", func(t *testing.T) {
+		plan, result, err := svc.PrepareRefund(ctx, order.ID, 0, "", true, true)
+		require.Nil(t, plan)
+		require.Nil(t, result)
+		require.Equal(t, "REFUND_UNSUPPORTED", infraerrors.Reason(err))
+	})
+	_, err = svc.ExecuteRefund(ctx, &RefundPlan{OrderID: order.ID, Order: order, BalanceToDeduct: 70})
+	require.Equal(t, "REFUND_UNSUPPORTED", infraerrors.Reason(err))
+	stored, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusCompleted, stored.Status)
+	require.Zero(t, stored.RefundAmount)
+	buyer, err := client.User.Get(ctx, user.ID)
+	require.NoError(t, err)
+	require.Equal(t, 70.0, buyer.Balance)
+}
+
 func TestPrepDeductBalanceRequiresForceWhenBalanceIsInsufficient(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

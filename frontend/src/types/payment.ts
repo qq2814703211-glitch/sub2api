@@ -19,7 +19,112 @@ export type OrderStatus =
   | 'REFUNDED'
   | 'REFUND_FAILED'
 
-export type PaymentType = 'alipay' | 'wxpay' | 'alipay_direct' | 'wxpay_direct' | 'stripe' | 'easypay' | 'airwallex' | 'epusdt'
+export type PaymentType = 'alipay' | 'wxpay' | 'alipay_direct' | 'wxpay_direct' | 'stripe' | 'easypay' | 'airwallex' | 'epusdt' | 'native_usdt'
+
+export interface NativeUsdtNetwork {
+  key: string
+  display_name: string
+  family: string
+  chain_identity: string
+  asset_contract: string
+  asset_decimals: number
+  min_confirmations: number
+  step: string
+}
+
+export interface NativeUsdtOrderView {
+  intent_id: number
+  network: string
+  network_display_name: string
+  chain_identity: string
+  asset: string
+  asset_contract: string
+  asset_decimals: number
+  receive_address: string
+  currency: string
+  base_amount: string
+  payable_usdt: string
+  payable_raw_units: string
+  credit_amount: string
+  required_confirmations: number
+  quote_source: string
+  quote_expires_at: string
+  payment_deadline: string
+  config_version: number
+  idempotency_replayed?: boolean
+}
+
+export interface NativeUsdtVerifyResult {
+  order_id: number
+  out_trade_no: string
+  tx_hash: string
+  network: string
+  status: string
+  intent_status: string
+  matched: boolean
+  credited: boolean
+  already_credited: boolean
+  confirmations: number
+  required_confirmations: number
+  reason: string
+  payable_usdt: string
+  credit_amount: string
+  payment_deadline: string
+  check_note?: string
+}
+
+export interface NativeUsdtAdminNetwork {
+  key: string
+  display_name: string
+  family: string
+  chain_identity: string
+  asset_contract: string
+  asset_decimals: number
+  status: string
+  adapter_support: boolean
+  configured: boolean
+  enabled: boolean
+  address_ok: boolean
+  receive_address?: string
+  min_confirmations: number
+  rpc_url_configured?: boolean
+}
+
+export interface NativeUsdtAdminSettings {
+  enabled: boolean
+  balance_multiplier: number
+  fee_rate: number
+  min_amount: number
+  max_amount: number
+  daily_limit: number
+  grace_minutes: number
+  step: string
+  max_tail_steps: number
+  cooldown_minutes: number
+  quote_url_configured: boolean
+  quote_ttl_seconds: number
+  networks_version: number
+  networks: NativeUsdtAdminNetwork[]
+}
+
+export interface NativeUsdtOrderEvidence {
+  order_id: number
+  out_trade_no: string
+  order_status: string
+  payment_type: string
+  network: string
+  chain_identity: string
+  receive_address: string
+  payable_usdt: string
+  payable_raw_units: string
+  expected_credit: string
+  required_confirmations: number
+  intent_status: string
+  payment_deadline: string
+  events: Array<{ tx_hash: string; event_index: number; finality: string; amount_raw_units: string; confirmations: number; block_number: number; source: string }>
+  claims: Array<{ tx_hash: string; event_index: number; status: string }>
+  review_reason?: string
+}
 
 export type PaymentCurrency = 'CNY' | 'USD'
 
@@ -90,6 +195,11 @@ export interface CheckoutInfoResponse {
   /** Subscription CNY conversion rate (1 USD = X CNY); 0 = disabled, plan price is charged as-is */
   subscription_usd_to_cny_rate: number
   recharge_fee_rate: number
+  native_usdt_enabled?: boolean
+  native_usdt_balance_multiplier?: number
+  native_usdt_networks?: NativeUsdtNetwork[]
+  native_usdt_step?: string
+  native_usdt_max_tail_steps?: number
   epusdt_enabled?: boolean
   epusdt_balance_multiplier?: number
   epusdt_fee_rate?: number
@@ -129,6 +239,14 @@ export interface PaymentManualReview {
   created_at: string
   operator: string
 }
+
+export interface PaymentOrderAuditLog {
+  id: number
+  action: string
+  detail: string | null
+  operator: string | null
+  created_at: string
+}
 export interface PaymentOrder {
   id: number
   user_id: number
@@ -153,6 +271,9 @@ export interface PaymentOrder {
   refund_request_reason?: string
   plan_id?: number
   provider_instance_id?: string
+  native_usdt?: NativeUsdtOrderView
+  native_usdt_confirmations?: number
+  native_usdt_intent_status?: string
 }
 
 // ==================== Plans & Channels ====================
@@ -226,6 +347,8 @@ export interface CreateOrderRequest {
   wechat_resume_token?: string
   requested_network?: string
   is_mobile?: boolean
+  network?: string
+  idempotency_key?: string
 }
 
 export type CreateOrderResultType = 'order_created' | 'oauth_required' | 'jsapi_ready'
@@ -268,6 +391,7 @@ export interface CreateOrderResult {
   payment_mode?: string
   resume_token?: string
   alipay_mobile_precreate_deep_link?: boolean
+  native_usdt?: NativeUsdtOrderView
   oauth?: WechatOAuthInfo
   jsapi?: WechatJSAPIPayload
   jsapi_payload?: WechatJSAPIPayload

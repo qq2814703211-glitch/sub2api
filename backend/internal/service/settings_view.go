@@ -240,6 +240,9 @@ type SystemSettings struct {
 	// Backend 模式：禁用用户注册和自助服务，仅管理员可登录
 	BackendModeEnabled bool
 
+	// 团队协作开关（gc320，缺省开启）
+	TeamsEnabled bool
+
 	// Gateway forwarding behavior
 	OpenAITTFTMode                         string // Responses first_token_ms 统计口径（默认 semantic）
 	EnableFingerprintUnification           bool   // 是否统一 OAuth 账号的指纹头（默认 true）
@@ -324,6 +327,9 @@ type SystemSettings struct {
 
 	// 允许终端用户在用量页查看自己的失败请求
 	AllowUserViewErrorRequests bool
+
+	// 用户个人接口密钥（uak_）总开关。opt-out：缺省/未配置即启用。
+	PersonalAPIKeyEnabled bool
 }
 
 type DefaultSubscriptionSetting struct {
@@ -385,6 +391,7 @@ type PublicSettings struct {
 	WeChatOAuthMPEnabled     bool
 	WeChatOAuthMobileEnabled bool
 	BackendModeEnabled       bool
+	TeamsEnabled             bool
 	MCPEnabled               bool // 由部署配置 MCP_PUBLIC_URL 决定，不可在后台修改
 	PaymentEnabled           bool
 	PaymentBalanceDisabled   bool
@@ -431,6 +438,9 @@ type PublicSettings struct {
 
 	// 允许终端用户在用量页查看自己的失败请求
 	AllowUserViewErrorRequests bool `json:"allow_user_view_error_requests"`
+
+	// 用户个人接口密钥（uak_）总开关。opt-out：缺省/未配置即启用。
+	PersonalAPIKeyEnabled bool `json:"personal_api_key_enabled"`
 }
 
 type LoginAgreementDocument struct {

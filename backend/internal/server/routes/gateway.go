@@ -113,20 +113,7 @@ func RegisterGatewayRoutes(
 		return getGroupPlatform(c) == service.PlatformOpenAI
 	}
 	imagesHandler := func(c *gin.Context) {
-		switch getGroupPlatform(c) {
-		case service.PlatformOpenAI:
-			h.OpenAIGateway.Images(c)
-		case service.PlatformGrok:
-			h.OpenAIGateway.GrokImages(c)
-		default:
-			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
-			c.JSON(http.StatusNotFound, gin.H{
-				"error": gin.H{
-					"type":    "not_found_error",
-					"message": "Images API is not supported for this platform",
-				},
-			})
-		}
+		dispatchImagesHandler(c, h.Gateway, h.OpenAIGateway.Images, h.OpenAIGateway.GrokImages)
 	}
 	videoGenerationHandler := func(c *gin.Context) {
 		// Video status/content lookups below already allow Composite groups; keep
@@ -572,6 +559,84 @@ func RegisterGatewayRoutes(
 		antigravityV1Beta.POST("/models/*modelAction", h.Gateway.GeminiV1BetaModels)
 	}
 
+}
+
+// dispatchImagesHandler 是 /v1/images/* 与根路径别名的唯一分发点。先按
+// X-Image-Protocol 提示做收窄校验（无提示时行为完全不变），再按本次请求最终
+// 生效的平台实达对应处理器。
+func dispatchImagesHandler(c *gin.Context, gateway *handler.GatewayHandler, openAIHandler, grokHandler gin.HandlerFunc) {
+	if !applyImageProtocolHintForImages(c, gateway) {
+		return
+	}
+	switch getGroupPlatform(c) {
+	case service.PlatformOpenAI:
+		openAIHandler(c)
+	case service.PlatformGrok:
+		grokHandler(c)
+	default:
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+		c.JSON(http.StatusNotFound, gin.H{
+			"error": gin.H{
+				"type":    "not_found_error",
+				"message": "Images API is not supported for this platform",
+			},
+		})
+	}
+}
+
+// applyImageProtocolHintForImages 在 /v1/images/* 的单一入口上校验 X-Image-Protocol：
+// 无提示时完全沿用旧行为；提示非法/越权/与显式路由冲突时按 invalid_request_error
+// 明确拒绝（不静默忽略，也不改路由）；提示合法时只收窄到该族，随后由同一个
+// getGroupPlatform 分发实达对应处理器。
+func applyImageProtocolHintForImages(c *gin.Context, gateway *handler.GatewayHandler) bool {
+	if c == nil || c.Request == nil || gateway == nil {
+		return true
+	}
+	protocol := strings.TrimSpace(c.GetHeader(service.ImageProtocolHintHeader))
+	if protocol == "" {
+		return true
+	}
+	// 该头是本网关私有决策输入，无论校验结果如何都不得转发给上游。
+	defer c.Request.Header.Del(service.ImageProtocolHintHeader)
+	apiKey, _ := middleware.GetAPIKeyFromContext(c)
+	if apiKey == nil || apiKey.Group == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
+			"type":    "invalid_request_error",
+			"message": "API key group is required before " + service.ImageProtocolHintHeader + " can be honoured",
+		}})
+		return false
+	}
+	model := imageProtocolHintModel(c)
+	opts := service.ImageProtocolOptionsForGroup(apiKey.Group, apiKey)
+	// 具体分组（openai/grok）没有多族歧义：本族提示只是客户端的同族确认，
+	// 不会改变路由也不会扩大权限；冲突/未知取值仍然明确拒绝。
+	if apiKey.Group.Platform != service.PlatformComposite {
+		if err := service.ValidateConcreteImageProtocolHint(apiKey.Group.Platform, model, protocol, opts); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
+			return false
+		}
+		return true
+	}
+	if err := gateway.ApplyImageProtocolHint(c, apiKey, model); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
+		return false
+	}
+	return true
+}
+
+// imageProtocolHintModel 取本次 Images 请求的公开模型名：优先用已解析的
+// composite 公开模型，否则从请求体解析并原样恢复请求体，不影响后续读取。
+func imageProtocolHintModel(c *gin.Context) string {
+	if model, ok := service.RequestedPublicModelFromContext(c.Request.Context()); ok {
+		return model
+	}
+	body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
+	if err != nil {
+		return ""
+	}
+	model := requestmodel.FromBodyForRoute(c.FullPath(), c.GetHeader("Content-Type"), body)
+	requestmodel.ResetRequestBody(c.Request, body)
+	return model
 }
 
 func dispatchCodexModelsGateway(c *gin.Context, openAIHandler, generatedHandler gin.HandlerFunc) {

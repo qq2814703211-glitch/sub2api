@@ -1,5 +1,21 @@
 export default {
   dashboard: {
+    trendTotal: 'Total',
+    breakdown: 'Breakdown',
+    share: 'Share',
+    cacheCreation: 'Cache write',
+    cacheRead: 'Cache read',
+    cacheHit: 'Cache hit rate',
+    rangeActual: 'Period charge',
+    rangeRequests: 'Period requests',
+    lastFive: 'Last 5 min',
+    lifetime: 'All time',
+    statsFailed: 'Could not load the overview',
+    chartsFailed: 'Could not load trends and models',
+    quotaFailed: 'Could not load quotas',
+    recentFailed: 'Could not load recent usage',
+    profileFailed: 'Could not refresh account details',
+    retry: 'Retry',
     title: 'Dashboard',
     welcomeMessage: "Welcome back! Here's an overview of your account.",
     balance: 'Balance',
@@ -426,6 +442,7 @@ export default {
 	  modelVariant: 'Possible version variant',
 	  modelMismatch: 'Different model',
     reasoningEffort: 'Reasoning Effort',
+    persistentMode: 'Persistent',
     requestedReasoningEffort: 'Requested reasoning effort',
     endpoint: 'Endpoint',
     endpointDistribution: 'Endpoint Distribution',
@@ -703,6 +720,10 @@ export default {
 
   // Model Plaza (public group/model pricing showcase)
   modelPlaza: {
+    noReference: 'No catalog reference price',
+    topUp: 'Top-up rate: 1 RMB = 1 USD in account balance',
+    overseas: 'Overseas models: Billing is based on official USD prices. A 0.07x rate deducts 0.07 times the official price from your balance. With the 1 RMB = 1 USD top-up rate, this works out to about 0.01x the official price (about 1%).',
+    domestic: 'Domestic models: The base price matches the number in the official RMB price, displayed in USD because 1 RMB buys 1 USD in balance. For example, a 0.3x rate for a DeepSeek official API key costs 30% of a direct API top-up, not 4%.',
     title: 'Model Plaza',
     description: 'Browse available models and pricing by group',
     loading: 'Loading...',

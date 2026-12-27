@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"time"
 )
 
@@ -65,4 +66,14 @@ func tryAcquireSingletonLeaderLock(ctx context.Context, cache LeaderLockCache, d
 
 	// No coordination backend available: run without gating.
 	return func() {}, true
+}
+
+// A fast worker may finish before its peer starts the same scheduled tick.
+// Retain the window key until expiry, separate from the per-job work lease.
+func claimScheduledWindow(ctx context.Context, cache LeaderLockCache, key, owner string, tick time.Time, interval time.Duration) (bool, error) {
+	if cache == nil || interval <= 0 {
+		return true, nil
+	}
+	window := tick.UnixNano() / int64(interval)
+	return cache.TryAcquireLeaderLock(ctx, fmt.Sprintf("%s:%d", key, window), owner, 2*interval)
 }

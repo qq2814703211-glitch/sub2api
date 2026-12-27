@@ -173,6 +173,17 @@ type UsageBillingApplyResult struct {
 	NewBalance           *float64           // post-deduction balance (nil = no balance deduction)
 	BalanceOverdrafted   bool               // true when the sufficient-balance guard missed and debt was still recorded
 	QuotaState           *AccountQuotaState // post-increment quota state (nil = no quota increment)
+
+	// 以下为团队计费（gc320）审计字段：付款主体与实际收取金额。
+	// PayerTeamID 非空表示本次由团队钱包付款；FallbackOwnerUserID 非空表示
+	// 团队在途解散后按特殊分支转扣了 owner 个人余额（仅此情形会发生）。
+	PayerTeamID          *int64
+	CollectedAmount      float64
+	FallbackOwnerUserID  *int64
+	MemberQuotaExhausted bool
+	// TeamBudgetExhausted 本次结算后团队日/月预算是否已打满（gc320 B2）。
+	// 用于结算收尾驱逐团队认证缓存，让下一笔请求在准入处被拒。
+	TeamBudgetExhausted bool
 }
 
 // BatchImageBalanceHoldCommand describes an idempotent balance hold operation.

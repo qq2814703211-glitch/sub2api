@@ -7,7 +7,7 @@
           <!-- Left: Search + Active Filters -->
           <div class="flex min-w-0 basis-full flex-wrap items-center gap-3 md:basis-auto md:flex-1">
             <!-- Search Box -->
-            <div class="relative w-full md:w-64">
+            <div class="relative w-full md:w-64 xl:w-80">
               <Icon
                 name="search"
                 size="md"
@@ -263,11 +263,12 @@
               {{ t('admin.users.bulkDelete.action', { count: selectedCount }) }}
             </button>
 
-            <!-- Create User Button (full width on mobile, auto width on desktop) -->
-            <button @click="showCreateModal = true" class="btn btn-primary flex-1 whitespace-nowrap md:flex-initial">
-              <Icon name="plus" size="md" class="mr-2 shrink-0" />
-              {{ t('admin.users.createUser') }}
-            </button>
+            <ConsolePrimaryAction>
+              <button @click="showCreateModal = true" class="btn btn-primary flex-1 whitespace-nowrap md:flex-initial">
+                <Icon name="plus" size="md" class="mr-2 shrink-0" />
+                {{ t('admin.users.createUser') }}
+              </button>
+            </ConsolePrimaryAction>
           </div>
         </div>
       </template>
@@ -813,6 +814,7 @@ import type { PlatformQuotaItem } from '@/api/admin/users'
 import type { Column } from '@/components/common/types'
 import type { SelectOption } from '@/components/common/Select.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
+import ConsolePrimaryAction from '@/components/layout/ConsolePrimaryAction.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import Pagination from '@/components/common/Pagination.vue'

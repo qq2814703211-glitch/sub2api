@@ -242,3 +242,33 @@ describe('subscription route guard (opt-out flag)', () => {
     expect(next).toHaveBeenCalledWith('/admin/dashboard')
   })
 })
+
+describe('team access while restoring the initial profile', () => {
+  it.each([
+    { path: '/teams', name: 'Teams', admin: false },
+    { path: '/teams/1', name: 'TeamWorkspace', admin: false },
+    { path: '/admin/teams', name: 'AdminTeams', admin: true },
+  ])('waits for run_mode before entering $path', async ({ path, name, admin }) => {
+    vi.resetModules()
+    await import('@/router')
+    authStore.isAdmin = admin
+    authStore.isSimpleMode = false
+    appStore.publicSettingsLoaded = true
+    const profile = createDeferred<void>()
+    authStore.checkAuth.mockReturnValueOnce(profile.promise)
+    const next = vi.fn()
+    const navigation = routerHarness.guard!(
+      { path, fullPath: path, name, params: {}, meta: { requiresAuth: true, requiresAdmin: admin, requiresTeams: !admin } },
+      {},
+      next
+    )
+    await Promise.resolve()
+    const enteredEarly = next.mock.calls.length
+    authStore.isSimpleMode = true
+    profile.resolve()
+    await navigation
+    expect(enteredEarly).toBe(0)
+    expect(next).toHaveBeenCalledOnce()
+    expect(next).toHaveBeenCalledWith(admin ? '/admin/dashboard' : '/dashboard')
+  })
+})

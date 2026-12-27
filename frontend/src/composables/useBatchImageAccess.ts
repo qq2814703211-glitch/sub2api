@@ -1,12 +1,9 @@
-import { computed, ref } from 'vue'
+import { computed, getCurrentScope, ref, watch } from 'vue'
+import { defineStore } from 'pinia'
 import { keysAPI } from '@/api/keys'
 import { useAuthStore } from '@/stores/auth'
 import type { ApiKey } from '@/types'
 
-const loaded = ref(false)
-const loading = ref(false)
-const hasAllowedBatchImageKey = ref(false)
-let pendingLoad: Promise<boolean> | null = null
 const pageSize = 100
 
 function keyAllowsBatchImage(key: ApiKey): boolean {
@@ -17,67 +14,83 @@ function keyAllowsBatchImage(key: ApiKey): boolean {
   )
 }
 
-async function loadBatchImageAccess(force = false): Promise<boolean> {
-  const authStore = useAuthStore()
-  if (!authStore.isAuthenticated) {
-    loaded.value = true
-    hasAllowedBatchImageKey.value = false
-    return false
-  }
+const useAccessStore = defineStore('batchImageAccess', () => {
+  const auth = useAuthStore()
+  const owner = computed(() => auth.isAuthenticated ? auth.user?.id : undefined)
+  const session = ref(0)
+  const loaded = ref(false)
+  const loading = ref(false)
+  const allowed = ref(false)
+  let revision = 0
+  let pendingLoad: Promise<boolean> | null = null
 
-  if (loaded.value && !force) {
-    return hasAllowedBatchImageKey.value
-  }
+  // The store outlives each sidebar, including the interval on the login page.
+  watch(owner, () => {
+    revision++
+    allowed.value = false
+    loaded.value = false
+    loading.value = false
+    pendingLoad = null
+    session.value++
+  }, { flush: 'sync' })
 
-  if (pendingLoad && !force) {
+  async function refresh(force = false): Promise<boolean> {
+    if (owner.value == null) return false
+    if (pendingLoad && !force) return pendingLoad
+    if (loaded.value && !force) return allowed.value
+
+    const request = ++revision
+    loading.value = true
+    pendingLoad = lookup(request)
+      .catch(() => {
+        if (request === revision) {
+          allowed.value = false
+          loaded.value = false
+        }
+        return false
+      })
+      .finally(() => {
+        if (request === revision) {
+          loading.value = false
+          pendingLoad = null
+        }
+      })
     return pendingLoad
   }
 
-  loading.value = true
-  pendingLoad = (async () => {
-    let page = 1
-    while (true) {
+  async function lookup(request: number): Promise<boolean> {
+    for (let page = 1; ; page++) {
       const response = await keysAPI.list(page, pageSize, {
         status: 'active',
         sort_by: 'created_at',
         sort_order: 'desc'
       })
-
-      if ((response.items || []).some(keyAllowsBatchImage)) {
-        hasAllowedBatchImageKey.value = true
+      // Check before both publishing the result and fetching another page.
+      if (request !== revision) return false
+      const items = response.items || []
+      const match = items.some(keyAllowsBatchImage)
+      if (match || page >= response.pages || !items.length) {
+        allowed.value = match
         loaded.value = true
-        return true
+        return match
       }
-
-      if (page >= response.pages || (response.items || []).length === 0) {
-        hasAllowedBatchImageKey.value = false
-        loaded.value = true
-        return false
-      }
-
-      page += 1
     }
-  })()
-    .catch(() => {
-      hasAllowedBatchImageKey.value = false
-      loaded.value = false
-      return false
-    })
-    .finally(() => {
-      loading.value = false
-      pendingLoad = null
-    })
+  }
 
-  return pendingLoad
-}
+  return { session, allowed, loaded, loading, refresh }
+})
 
 export function useBatchImageAccess() {
-  const canUseBatchImage = computed(() => hasAllowedBatchImageKey.value)
-
+  const store = useAccessStore()
+  // Existing consumers can survive a switch. Wait for login to finish writing
+  // its state; mounted consumers share the same request, unmounted ones stop.
+  if (getCurrentScope()) {
+    watch(() => store.session, () => { void store.refresh() })
+  }
   return {
-    canUseBatchImage,
-    batchImageAccessLoaded: computed(() => loaded.value),
-    batchImageAccessLoading: computed(() => loading.value),
-    refreshBatchImageAccess: loadBatchImageAccess,
+    canUseBatchImage: computed(() => store.allowed),
+    batchImageAccessLoaded: computed(() => store.loaded),
+    batchImageAccessLoading: computed(() => store.loading),
+    refreshBatchImageAccess: store.refresh,
   }
 }

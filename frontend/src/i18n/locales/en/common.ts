@@ -163,6 +163,12 @@ export default {
 
   // Navigation
   nav: {
+    core: 'Administration',
+    modules: 'Modules',
+    workspace: 'Workspace',
+    billingSection: 'Plans & billing',
+    searchMenu: 'Search menus',
+    noMatchingMenus: 'No matching menus',
     dashboard: 'Dashboard',
     announcements: 'Announcements',
     tickets: 'Tickets',
@@ -210,6 +216,7 @@ export default {
     paymentPlans: 'Plans',
     channelManagement: 'Channels',
     channelPricing: 'Channel Pricing',
+    upstreamMonitor: 'Upstream Monitor',
     channelMonitor: 'Channel Monitor',
     channelStatus: 'Channel Status',
     riskControl: 'Risk Control',

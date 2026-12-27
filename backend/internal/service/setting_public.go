@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -219,6 +220,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		SettingKeyWeChatConnectRedirectURL,
 		SettingKeyWeChatConnectFrontendRedirectURL,
 		SettingKeyBackendModeEnabled,
+		SettingKeyTeamsEnabled,
 		SettingPaymentEnabled,
 		SettingBalancePayDisabled,
 		SettingKeyOIDCConnectEnabled,
@@ -246,6 +248,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		SettingKeyPluginManagementEnabled,
 		SettingKeyAffiliateEnabled,
 		SettingKeyRiskControlEnabled,
+		SettingKeyPersonalAPIKeyEnabled,
 		SettingKeyAllowUserViewErrorRequests,
 	}
 
@@ -356,6 +359,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		WeChatOAuthMPEnabled:                weChatMPEnabled,
 		WeChatOAuthMobileEnabled:            weChatMobileEnabled,
 		BackendModeEnabled:                  settings[SettingKeyBackendModeEnabled] == "true",
+		TeamsEnabled:                        settings[SettingKeyTeamsEnabled] != "false",
 		MCPEnabled:                          s.cfg != nil && s.cfg.MCP.Enabled(),
 		PaymentEnabled:                      settings[SettingPaymentEnabled] == "true",
 		PaymentBalanceDisabled:              settings[SettingBalancePayDisabled] == "true",
@@ -386,6 +390,9 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		AffiliateEnabled: settings[SettingKeyAffiliateEnabled] == "true",
 
 		RiskControlEnabled: settings[SettingKeyRiskControlEnabled] == "true",
+
+		// uak_ 总开关：opt-out，缺省/空值 = 启用（PersonalAPIKeyEnabledDefault）。
+		PersonalAPIKeyEnabled: !isFalseSettingValue(settings[SettingKeyPersonalAPIKeyEnabled]),
 
 		AllowUserViewErrorRequests: settings[SettingKeyAllowUserViewErrorRequests] == "true",
 	}, nil
@@ -561,6 +568,32 @@ func (s *SettingService) GetModelPlazaRuntime(ctx context.Context) ModelPlazaRun
 	}
 }
 
+// IsPersonalAPIKeyEnabled reads the user personal API key (uak_) global switch.
+//
+// 语义与参考实现 gc320-ref-kiss/internal/service/setting_features.go:205-208 的
+// isOptOutFeatureEnabled 一致：**缺省/空值 = 启用**，只有显式写入 false/0/off/disabled
+// 才关闭。理由：功能可用性不应取决于运维是否手工灌入一行配置；隔离升级库（0.3.19 →
+// 0.3.20）里根本没有这行，若按 opt-in 缺配置即关闭，用户走正常入口会拿到「功能已停用」。
+//
+// 与参考实现的唯一差异：存储读取失败时返回错误（调用方按服务不可用处理），
+// 而非静默按默认值放行——读取故障不等于用户显式关闭，也不该当成功。
+func (s *SettingService) IsPersonalAPIKeyEnabled(ctx context.Context) (bool, error) {
+	if s == nil || s.settingRepo == nil {
+		return PersonalAPIKeyEnabledDefault, nil
+	}
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyPersonalAPIKeyEnabled)
+	if err != nil {
+		if errors.Is(err, ErrSettingNotFound) {
+			return PersonalAPIKeyEnabledDefault, nil
+		}
+		return false, ErrServiceUnavailable.WithCause(err)
+	}
+	if strings.TrimSpace(value) == "" {
+		return PersonalAPIKeyEnabledDefault, nil
+	}
+	return !isFalseSettingValue(value), nil
+}
+
 // IsUserErrorViewAllowed reads the user-facing error-requests visibility switch
 // directly from the settings store. Fail-closed: on error returns false (opt-in default).
 func (s *SettingService) IsUserErrorViewAllowed(ctx context.Context) bool {
@@ -640,6 +673,7 @@ type PublicSettingsInjectionPayload struct {
 	GitHubOAuthEnabled                  bool                     `json:"github_oauth_enabled"`
 	GoogleOAuthEnabled                  bool                     `json:"google_oauth_enabled"`
 	BackendModeEnabled                  bool                     `json:"backend_mode_enabled"`
+	TeamsEnabled                        bool                     `json:"teams_enabled"`
 	MCPEnabled                          bool                     `json:"mcp_enabled"`
 	PaymentEnabled                      bool                     `json:"payment_enabled"`
 	PaymentBalanceDisabled              bool                     `json:"payment_balance_disabled"`
@@ -674,7 +708,11 @@ type PublicSettingsInjectionPayload struct {
 	PluginManagementEnabled       bool `json:"plugin_management_enabled"`
 	AffiliateEnabled              bool `json:"affiliate_enabled"`
 	RiskControlEnabled            bool `json:"risk_control_enabled"`
-	AllowUserViewErrorRequests    bool `json:"allow_user_view_error_requests"`
+	// PersonalAPIKeyEnabled 暴露 uak_ 总开关给前端（opt-out：缺省 true）。
+	// MUST match the feature-flag registry so the profile page doesn't flicker
+	// the personal-key panel off on first paint.
+	PersonalAPIKeyEnabled      bool `json:"personal_api_key_enabled"`
+	AllowUserViewErrorRequests bool `json:"allow_user_view_error_requests"`
 }
 
 // GetPublicSettingsForInjection returns public settings in a format suitable for HTML injection.
@@ -740,6 +778,7 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 		GitHubOAuthEnabled:                  settings.GitHubOAuthEnabled,
 		GoogleOAuthEnabled:                  settings.GoogleOAuthEnabled,
 		BackendModeEnabled:                  settings.BackendModeEnabled,
+		TeamsEnabled:                        settings.TeamsEnabled,
 		MCPEnabled:                          settings.MCPEnabled,
 		PaymentEnabled:                      settings.PaymentEnabled,
 		PaymentBalanceDisabled:              settings.PaymentBalanceDisabled,
@@ -764,6 +803,7 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 		PluginManagementEnabled:              settings.PluginManagementEnabled,
 		AffiliateEnabled:                     settings.AffiliateEnabled,
 		RiskControlEnabled:                   settings.RiskControlEnabled,
+		PersonalAPIKeyEnabled:                settings.PersonalAPIKeyEnabled,
 		AllowUserViewErrorRequests:           settings.AllowUserViewErrorRequests,
 	}, nil
 }

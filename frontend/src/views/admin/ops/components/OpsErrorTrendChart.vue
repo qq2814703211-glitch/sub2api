@@ -3,6 +3,8 @@ import { isDarkSurface } from '@/features/universe/theme'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
+  type ActiveElement,
+  type ChartEvent,
   Chart as ChartJS,
   CategoryScale,
   Filler,
@@ -26,14 +28,47 @@ interface Props {
   points: OpsErrorTrendPoint[]
   loading: boolean
   timeRange: string
+  bucket?: string
+  windowStart?: string
+  windowEnd?: string
 }
 
 const props = defineProps<Props>()
 const emit = defineEmits<{
   (e: 'openRequestErrors'): void
   (e: 'openUpstreamErrors'): void
+  (e: 'openBucket', startTime: string, endTime: string, errorType: 'request' | 'upstream' | 'business'): void
 }>()
 const { t } = useI18n()
+
+function bucketDurationMs(bucket: string | undefined): number {
+  const match = /^(\d+)([mh])$/.exec(bucket || '')
+  if (!match) return 60_000
+  const amount = Number.parseInt(match[1], 10)
+  if (!Number.isFinite(amount) || amount <= 0) return 60_000
+  return amount * (match[2] === 'h' ? 3_600_000 : 60_000)
+}
+
+function openBucket(event: ChartEvent, _elements: ActiveElement[], chart: ChartJS) {
+  if (!props.points.length || !props.windowStart || !props.windowEnd || !event.native) return
+  // Tooltip uses index mode; a drill must use the nearest visible point in both axes.
+  const [hit] = chart.getElementsAtEventForMode(event.native, 'nearest', { axis: 'xy', intersect: true }, false)
+  if (!hit) return
+  const errorType = (['request', 'upstream', 'business'] as const)[hit.datasetIndex]
+  if (!errorType) return
+  const windowStart = new Date(props.windowStart).getTime()
+  const windowEnd = new Date(props.windowEnd).getTime()
+  if (!Number.isFinite(windowStart) || !Number.isFinite(windowEnd) || windowEnd <= windowStart) return
+  const point = props.points[hit.index]
+  if (!point) return
+  const bucketStart = new Date(point.bucket_start).getTime()
+  if (!Number.isFinite(bucketStart)) return
+  const duration = bucketDurationMs(props.bucket)
+  const start = Math.max(windowStart, bucketStart)
+  const end = Math.min(windowEnd, bucketStart + duration)
+  if (end <= start) return
+  emit('openBucket', new Date(start).toISOString(), new Date(end).toISOString(), errorType)
+}
 
 const isDarkMode = computed(() => isDarkSurface())
 const colors = computed(() => ({
@@ -54,15 +89,11 @@ const totalUpstreamErrors = computed(() =>
   )
 )
 
-const totalDisplayed = computed(() =>
-  sumNumbers(props.points.map((p) => (p.error_count_sla ?? 0) + (p.upstream_error_count_excl_429_529 ?? 0) + (p.business_limited_count ?? 0)))
-)
-
 const hasRequestErrors = computed(() => totalRequestErrors.value > 0)
 const hasUpstreamErrors = computed(() => totalUpstreamErrors.value > 0)
 
 const chartData = computed(() => {
-  if (!props.points.length || totalDisplayed.value <= 0) return null
+  if (!props.points.length) return null
   return {
     labels: props.points.map((p) => formatHistoryLabel(p.bucket_start, props.timeRange)),
     datasets: [
@@ -112,6 +143,7 @@ const options = computed(() => {
   return {
     responsive: true,
     maintainAspectRatio: false,
+    onClick: openBucket,
     interaction: { intersect: false, mode: 'index' as const },
     plugins: {
       legend: {

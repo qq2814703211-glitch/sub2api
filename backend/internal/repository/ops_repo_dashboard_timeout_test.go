@@ -42,7 +42,8 @@ func TestOpsOutputTPSOverviewFailurePolicy(t *testing.T) {
 			db, mock := newSQLMock(t)
 			repo := &opsRepository{db: db}
 			// The six existing raw overview queries run before the output-rate query.
-			for _, count := range []int{2, 13, 6, 2, 6, 2} {
+			// 934 后 queryErrorCounts 返回 8 列（原 6 列 + sla_unknown + attempt_failures）。
+			for _, count := range []int{2, 13, 8, 2, 8, 2} {
 				columns := make([]string, count)
 				values := make([]driver.Value, count)
 				for i := range columns {

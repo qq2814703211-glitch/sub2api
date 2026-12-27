@@ -149,6 +149,39 @@ func (s *UsageInflightService) SummarizeUserInflight(ctx context.Context, userID
 	return summaries, len(snapshots), nil
 }
 
+// ListUserInflightRequests 返回某个用户此刻仍然新鲜的在途请求明细，按开始时间倒序。
+//
+// 与 SummarizeUserInflight 同源（都走 store.ListByUser + filterFresh），但保留请求级
+// 明细：用户面「我的在途请求」要逐条展示 request_id / 模型 / 开始时间，聚合后的分组
+// 汇总回答不了「这一条请求还在不在」。陈旧条目一律过滤——桶里残留 Release 漏删的
+// 条目不能当成真实在途。
+func (s *UsageInflightService) ListUserInflightRequests(ctx context.Context, userID int64) ([]UsageInflightSnapshot, error) {
+	if s == nil || s.store == nil || userID <= 0 {
+		return []UsageInflightSnapshot{}, nil
+	}
+	snapshots, err := s.store.ListByUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	snapshots = s.filterFresh(snapshots)
+	// 只保留属于该用户的快照：ListByUser 读的是 usage:inflight:{uid} 单个桶，
+	// 但桶里的 payload 自带 user_id，脏数据/串桶时不把别人的请求当成本人的。
+	owned := make([]UsageInflightSnapshot, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		if snapshot.UserID != userID {
+			continue
+		}
+		owned = append(owned, snapshot)
+	}
+	sort.Slice(owned, func(i, j int) bool {
+		if !owned[i].StartedAt.Equal(owned[j].StartedAt) {
+			return owned[i].StartedAt.After(owned[j].StartedAt)
+		}
+		return owned[i].RequestID < owned[j].RequestID
+	})
+	return owned, nil
+}
+
 // CountUserInflightBatch 批量返回一批用户此刻的在途请求数。
 //
 // 列表页原先展示的是 Redis 并发槽位数（concurrency:api_key:<id> 的 ZCARD），

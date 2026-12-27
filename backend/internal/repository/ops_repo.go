@@ -55,9 +55,12 @@ INSERT INTO ops_error_logs (
   response_latency_ms,
   time_to_first_token_ms,
   created_at,
-  api_key_prefix
+  api_key_prefix,
+  sla_outcome,
+  sla_counted,
+  sla_outcome_version
 ) VALUES (
-  $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38
+  $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41
 )`
 
 func NewOpsRepository(db *sql.DB) service.OpsRepository {
@@ -167,7 +170,24 @@ func opsInsertErrorLogArgs(input *service.OpsInsertErrorLogInput) []any {
 		opsNullInt64(input.TimeToFirstTokenMs),
 		input.CreatedAt,
 		opsNullString(input.APIKeyPrefix),
+		opsNullString(string(input.SLAOutcome)),
+		opsNullableBoolPointer(input.SLACounted),
+		opsNullableInt16Pointer(input.SLAOutcomeVersion),
 	}
+}
+
+func opsNullableBoolPointer(v *bool) any {
+	if v == nil {
+		return nil
+	}
+	return *v
+}
+
+func opsNullableInt16Pointer(v *int) any {
+	if v == nil {
+		return nil
+	}
+	return int16(*v)
 }
 
 // opsErrorLogsOrderBy builds the ORDER BY clause from a whitelist, mirroring
@@ -909,12 +929,20 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 	}
 	// Keep list endpoints scoped to client errors unless the caller explicitly opts
 	// into recovered provider-health rows (upstream/account_auth). Request-error
-	// endpoints never set the opt-in and retain this guard.
+	// endpoints retain this guard except for the dedicated SLA trend scope.
 	// cyber_policy is exempt from the status >= 400 guard: streaming cyber hits arrive with
 	// status 200 (the SSE stream opened successfully before upstream returned response.failed),
 	// but they are always client-visible blocked requests that belong in admin + user error
 	// lists.  Without the exemption the entire streaming-path cyber sink would be invisible.
-	if !opsFilterIncludesRecoveredProviderRows(filter, phaseFilter) {
+	if filter.SLATerminalOnly {
+		// Match GetErrorTrend before COUNT/LIMIT. The terminal predicate checks
+		// the full correlation band, independent of list search and pagination.
+		clauses = append(clauses, "e.is_count_tokens = FALSE",
+			service.OpsSLAErrorTerminalPredicateSQL("e"), opsSLAErrorFailurePredicate())
+	} else if filter.UpstreamTrendOnly {
+		// Match GetErrorTrend's upstream_excl, including recovered attempts.
+		clauses = append(clauses, "e.error_owner = 'provider' AND NOT e.is_business_limited AND COALESCE(e.upstream_status_code, e.status_code, 0) NOT IN (429, 529)")
+	} else if !opsFilterIncludesRecoveredProviderRows(filter, phaseFilter) {
 		clauses = append(clauses, "(COALESCE(e.status_code, 0) >= 400 OR e.error_type = 'cyber_policy')")
 	}
 
@@ -928,6 +956,9 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 		clauses = append(clauses, "e.created_at < $"+itoa(len(args)))
 	}
 	if p := strings.TrimSpace(filter.Platform); p != "" {
+		if filter.SLATerminalOnly {
+			p = strings.ToLower(p)
+		}
 		args = append(args, p)
 		clauses = append(clauses, "e.platform = $"+itoa(len(args)))
 	}

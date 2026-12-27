@@ -547,6 +547,8 @@ export default {
       billingTypeBalance: '钱包余额',
       billingTypeSubscription: '订阅套餐',
       billingMode: '计费模式',
+      billingModeIncomplete: '用量不完整',
+      usageEstimated: '用量估算',
       billingModeToken: '按量',
       billingModePerRequest: '按次',
       billingModeImage: '按次(图片)',

@@ -42,6 +42,9 @@ func RegisterAdminRoutes(
 		// 用户管理
 		registerUserManagementRoutes(admin, h)
 
+		// 团队协作管理
+		registerAdminTeamRoutes(admin, h)
+
 		// 分组管理
 		registerGroupRoutes(admin, h)
 
@@ -119,6 +122,7 @@ func RegisterAdminRoutes(
 
 		// 渠道管理
 		registerChannelRoutes(admin, h)
+		RegisterUpstreamMonitorRoutes(admin, h.Admin.UpstreamMonitor)
 
 		// 渠道监控
 		registerChannelMonitorRoutes(admin, h, settingService)
@@ -661,6 +665,9 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		// OpenAI OAuth image-tool unavailable cooldown configuration
 		adminSettings.GET("/openai-images-oauth-unavailable-cooldown", h.Admin.Setting.GetOpenAIImagesOAuthUnavailableCooldownSettings)
 		adminSettings.PUT("/openai-images-oauth-unavailable-cooldown", h.Admin.Setting.UpdateOpenAIImagesOAuthUnavailableCooldownSettings)
+		// 上游监控订阅邮件（N 段）：独立子资源，只读写 upmon_email_rules，
+		// 不参与上面的全局设置 PUT，也不触碰任何 smtp_* 键。
+		registerUpstreamMonitorEmailSettings(adminSettings, h)
 		// 注册邮箱精确黑名单
 		adminSettings.GET("/registration-email-blacklist", h.Admin.Setting.GetRegistrationEmailBlacklist)
 		adminSettings.PUT("/registration-email-blacklist", h.Admin.Setting.UpdateRegistrationEmailBlacklist)
@@ -681,6 +688,10 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		adminSettings.PUT("/web-search-emulation", h.Admin.Setting.UpdateWebSearchEmulationConfig)
 		adminSettings.POST("/web-search-emulation/test", h.Admin.Setting.TestWebSearchEmulation)
 		adminSettings.POST("/web-search-emulation/reset-usage", h.Admin.Setting.ResetWebSearchUsage)
+		// 站内 USDT（native_usdt）支付子配置：只改该通道的字段，带版本乐观锁，
+		// 回读脱敏（不含 RPC 凭据）。
+		adminSettings.GET("/native-usdt", h.Admin.NativeUsdt.GetSettings)
+		adminSettings.PUT("/native-usdt", h.Admin.NativeUsdt.UpdateSettings)
 	}
 }
 

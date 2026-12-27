@@ -1,5 +1,5 @@
 /**
- * Opt-in debug mode for the homepage comet: `?homeParticleDebug=1` or
+ * Opt-in debug mode for the homepage flow: `?homeParticleDebug=1` or
  * `localStorage.homeParticleDebug = '1'`.
  *
  * When on, it
@@ -7,22 +7,37 @@
  *     `style.css`) and paints the canvas opaque black, so what is on screen is only
  *     what the engine draws;
  *   - exposes `window.__homeParticleDebug` to seek the choreography, freeze it and
- *     measure the comet from the rendered pixels;
+ *     inspect the submitted vertex attributes (pixels are checked separately via CDP);
  *   - honours `?homeParticlePhase=gather|travel|scatter` by seeking there and freezing.
  *
  * When off, `installHomeParticleDebug` returns after reading two flags: no class,
  * no DOM, no global, no listener.
  */
 import type { CometPhase } from './types'
-import type { PlumeMeasurement } from './cometPlumeMeasure'
+export interface FlowMeasurement {
+  count: number
+  visible: number
+  span: number
+}
 
+export type DiagnosticLayer = 'page' | 'off' | 'solo' | 'empty'
+export interface DiagnosticFrame {
+  seconds: number
+  ready: boolean
+  camera: number[]
+  projection: number[]
+  subject: number[]
+  programs: number
+  dpr: number
+}
 export interface HomeParticleDebugTarget {
+  debugFrame(delta: number, layer: DiagnosticLayer, light: boolean): DiagnosticFrame
   start(): void
   stop(): void
   debugStep(seconds: number): void
   debugPhase(): { phase: CometPhase; progress: number; seconds: Record<CometPhase, number> }
   debugOpaqueBackground(): void
-  debugMeasure(): PlumeMeasurement
+  debugMeasure(): FlowMeasurement
 }
 
 export interface HomeParticleDebugApi {
@@ -34,7 +49,8 @@ export interface HomeParticleDebugApi {
   step(seconds: number): ReturnType<HomeParticleDebugApi['info']>
   freeze(): void
   resume(): void
-  measure(): PlumeMeasurement
+  frame: HomeParticleDebugTarget['debugFrame']
+  measure(): FlowMeasurement
   info(): { phase: CometPhase; progress: number; frozen: boolean }
 }
 
@@ -118,6 +134,11 @@ export function installHomeParticleDebug(engine: HomeParticleDebugTarget): HomeP
     resume: () => {
       frozen = false
       engine.start()
+    },
+    frame(delta, layer, light) {
+      freeze()
+      document.documentElement.classList.toggle('home-particle-debug', layer === 'solo' || layer === 'empty')
+      return engine.debugFrame(delta, layer, light)
     },
     measure: () => engine.debugMeasure(),
     info,

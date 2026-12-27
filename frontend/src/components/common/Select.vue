@@ -6,7 +6,9 @@
       @click="toggle"
       :disabled="disabled"
       :aria-expanded="isOpen"
-      :aria-haspopup="true"
+      aria-haspopup="listbox"
+      :aria-invalid="error || undefined"
+      :aria-controls="isOpen ? instanceId : undefined"
       :id="id"
       :aria-label="ariaLabel ?? 'Select option'"
       :aria-describedby="ariaDescribedby"
@@ -52,7 +54,7 @@
           v-if="isOpen"
           ref="dropdownRef"
           class="select-dropdown-portal"
-          :class="[instanceId]"
+          :class="[instanceId]" :id="instanceId"
           :style="dropdownStyle"
           role="listbox"
           tabindex="-1"
@@ -224,7 +226,9 @@ const dropdownStyle = computed(() => {
   const availableWidth = Math.max(0, viewportRight - left)
   const preferredMinWidth = Math.max(dropdownMinimumWidth, rect.width)
   const minWidth = Math.min(preferredMinWidth, availableWidth)
+  const space = dropdownPosition.value === 'top' ? rect.top : window.innerHeight - rect.bottom
   const style: Record<string, string> = {
+    maxHeight: `${Math.max(0, space - 12)}px`,
     position: 'fixed',
     left: `${left}px`,
     minWidth: `${minWidth}px`,
@@ -345,29 +349,14 @@ const handleOptionMouseEnter = (option: any, index: number) => {
   focusedIndex.value = index
 }
 
-// Update trigger rect periodically while open to follow scroll/resize
-const updateTriggerRect = () => {
-  if (containerRef.value) {
-    triggerRect.value = containerRef.value.getBoundingClientRect()
-  }
-}
-
-const calculateDropdownPosition = () => {
-  if (!containerRef.value) return
-  updateTriggerRect()
-
-  nextTick(() => {
-    if (!dropdownRef.value || !triggerRect.value) return
-    const dropdownHeight = dropdownRef.value.offsetHeight || 240
-    const spaceBelow = window.innerHeight - triggerRect.value.bottom
-    const spaceAbove = triggerRect.value.top
-
-    if (spaceBelow < dropdownHeight && spaceAbove > dropdownHeight) {
-      dropdownPosition.value = 'top'
-    } else {
-      dropdownPosition.value = 'bottom'
-    }
-  })
+// Choose a side before constraining height. A previously clamped panel can
+// measure just a few pixels even when the options list needs much more room.
+const calculateDropdownPosition = (event?: Event) => {
+  if (!containerRef.value || (event?.target instanceof Node && dropdownRef.value?.contains(event.target))) return
+  const rect = containerRef.value.getBoundingClientRect()
+  triggerRect.value = rect
+  const spaceBelow = window.innerHeight - rect.bottom
+  dropdownPosition.value = spaceBelow < 320 && rect.top > spaceBelow ? 'top' : 'bottom'
 }
 
 const toggle = () => {
@@ -399,7 +388,7 @@ watch(isOpen, (open) => {
       nextTick(() => dropdownRef.value?.focus())
     }
     // Add scroll listener to update position
-    window.addEventListener('scroll', updateTriggerRect, { capture: true, passive: true })
+    window.addEventListener('scroll', calculateDropdownPosition, { capture: true, passive: true })
     window.addEventListener('resize', calculateDropdownPosition)
   } else {
     searchQuery.value = ''
@@ -409,7 +398,7 @@ watch(isOpen, (open) => {
       clearTimeout(remoteSearchTimer)
       remoteSearchTimer = null
     }
-    window.removeEventListener('scroll', updateTriggerRect, { capture: true })
+    window.removeEventListener('scroll', calculateDropdownPosition, { capture: true })
     window.removeEventListener('resize', calculateDropdownPosition)
   }
 })
@@ -440,7 +429,7 @@ const clearSelection = () => {
 
 // Keyboards
 const onTriggerKeyDown = () => {
-  if (!isOpen.value) {
+  if (!props.disabled && !isOpen.value) {
     isOpen.value = true
   }
 }
@@ -466,12 +455,14 @@ const onDropdownKeyDown = (e: KeyboardEvent) => {
       }
       break
     case 'Escape':
+      e.stopPropagation()
       e.preventDefault()
       isOpen.value = false
       triggerRef.value?.focus()
       break
     case 'Tab':
       isOpen.value = false
+      triggerRef.value?.focus({ preventScroll: true })
       break
   }
 }
@@ -508,7 +499,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   document.removeEventListener('click', handleClickOutside)
-  window.removeEventListener('scroll', updateTriggerRect, { capture: true })
+  window.removeEventListener('scroll', calculateDropdownPosition, { capture: true })
   window.removeEventListener('resize', calculateDropdownPosition)
   if (remoteSearchTimer) {
     clearTimeout(remoteSearchTimer)
@@ -559,7 +550,8 @@ onUnmounted(() => {
 
 <style>
 .select-dropdown-portal {
-  @apply w-max min-w-[200px];
+  @apply flex w-max min-w-[200px] flex-col;
+  overscroll-behavior: contain;
   @apply bg-white dark:bg-dark-800;
   @apply rounded-xl;
   @apply border border-gray-200 dark:border-dark-700;
@@ -618,7 +610,8 @@ onUnmounted(() => {
 }
 
 .select-dropdown-portal .select-option-label {
-  @apply flex-1 min-w-0 truncate text-left;
+  @apply flex-1 min-w-0 whitespace-normal text-left;
+  overflow-wrap: anywhere;
 }
 
 .select-dropdown-portal .select-empty {

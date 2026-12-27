@@ -1,9 +1,9 @@
 <template>
-  <div class="table-page-layout" :class="{ 'mobile-mode': isMobile }">
+  <div ref="root" class="table-page-layout" :class="{ 'mobile-mode': isMobile }">
     <!-- 固定区域：操作按钮 -->
-    <div v-if="$slots.actions" class="layout-section-fixed">
-      <slot name="actions" />
-    </div>
+    <ConsolePrimaryAction v-if="$slots.actions">
+      <div class="layout-section-fixed console-primary-actions"><slot name="actions" /></div>
+    </ConsolePrimaryAction>
 
     <!-- 固定区域：搜索和过滤器 -->
     <div v-if="$slots.filters" class="layout-section-fixed">
@@ -25,15 +25,20 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted } from 'vue'
+import ConsolePrimaryAction from './ConsolePrimaryAction.vue'
+import { computed, provide, ref, onMounted, onUnmounted } from 'vue'
 
+const root = ref<HTMLElement>()
+const actionHost = ref<HTMLElement | null>()
 const isMobile = ref(false)
+provide('consoleActionHost', computed(() => isMobile.value ? null : actionHost.value))
 
 const checkMobile = () => {
   isMobile.value = window.innerWidth < 1024
 }
 
 onMounted(() => {
+  actionHost.value = root.value?.closest('.console-shell')?.querySelector<HTMLElement>('#console-actions')
   checkMobile()
   window.addEventListener('resize', checkMobile)
 })
@@ -46,7 +51,7 @@ onUnmounted(() => {
 <style scoped>
 /* 桌面端：Flexbox 布局 */
 .table-page-layout {
-  @apply flex flex-col gap-5;
+  @apply flex min-w-0 flex-col gap-4;
   height: calc(100vh - 64px - 3rem); /* 减去 header + p-6 的上下padding */
 }
 
@@ -55,7 +60,7 @@ onUnmounted(() => {
 }
 
 .layout-section-scrollable {
-  @apply flex-1 min-h-0 flex flex-col;
+  @apply flex-1 min-h-0 min-w-0 flex flex-col;
 }
 
 /* 表格滚动容器 - 增强版表体滚动方案 */
@@ -101,6 +106,14 @@ onUnmounted(() => {
   @apply px-5 py-4 text-sm text-gray-700 dark:text-gray-300 border-b border-gray-100 dark:border-dark-800;
 }
 
+/* Let the document grow when the toolbar wraps or the keyboard opens. */
+.table-page-layout.mobile-mode { height: auto; }
+.table-page-layout:not(.mobile-mode) .layout-section-scrollable { min-height: 12rem; }
+.layout-section-fixed { min-width: 0; }
+.layout-section-fixed :deep(.flex:not(.flex-col)) { max-width: 100%; }
+@media (max-width: 767px) {
+  .layout-section-fixed :deep(.flex:has(> .btn)) { flex-wrap: wrap; gap: 8px; }
+}
 /* 移动端：恢复正常滚动 */
 .table-page-layout.mobile-mode .table-scroll-container {
   @apply h-auto overflow-visible border-none shadow-none bg-transparent;

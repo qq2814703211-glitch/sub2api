@@ -15,6 +15,12 @@ import (
 	entsql "entgo.io/ent/dialect/sql"
 )
 
+func expectUnboundBillingProbe(mock sqlmock.Sqlmock, accountID int64) {
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, prior_rate_multiplier::text, COALESCE(prior_rate_source, '') FROM upmon_bindings WHERE account_id = $1 AND ended_at IS NULL FOR UPDATE")).
+		WithArgs(accountID).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "prior_rate_multiplier", "prior_rate_source"}))
+}
+
 func TestUpdateUpstreamBillingProbeSnapshotRequiresSameIdentityAndSnapshot(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -35,6 +41,7 @@ func TestUpdateUpstreamBillingProbeSnapshotRequiresSameIdentityAndSnapshot(t *te
 			t.Cleanup(func() { _ = client.Close() })
 
 			mock.ExpectBegin()
+			expectUnboundBillingProbe(mock, 17)
 			tx, err := client.Tx(context.Background())
 			require.NoError(t, err)
 			mock.ExpectQuery(`(?s)` + regexp.QuoteMeta("SELECT protocol, host, port") + `.*` + regexp.QuoteMeta("FOR SHARE")).
@@ -98,6 +105,7 @@ func TestUpdateUpstreamBillingProbeSnapshotCommitsSnapshotAndOutboxAtomically(t 
 	t.Cleanup(func() { _ = client.Close() })
 
 	mock.ExpectBegin()
+	expectUnboundBillingProbe(mock, 17)
 	mock.ExpectExec(`(?s)`+regexp.QuoteMeta("UPDATE accounts")+`.*`+regexp.QuoteMeta("rate_multiplier = CASE")+`.*`+regexp.QuoteMeta("THEN $10::numeric")+`.*`+regexp.QuoteMeta("AND credentials = $5::jsonb")+`.*`+regexp.QuoteMeta("AND proxy_id IS NOT DISTINCT FROM $6")+`.*`+regexp.QuoteMeta("COALESCE(extra -> 'upstream_billing_probe', 'null'::jsonb) = $7::jsonb")).
 		WithArgs(sqlmock.AnyArg(), int64(17), service.PlatformOpenAI, service.AccountTypeAPIKey, `{"api_key":"sk-test"}`, nil, "null", "true", "true", 0.065, "", "").
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -139,6 +147,7 @@ func TestUpdateUpstreamBillingProbeSnapshotRejectsChangedProxyIdentity(t *testin
 	t.Cleanup(func() { _ = client.Close() })
 
 	mock.ExpectBegin()
+	expectUnboundBillingProbe(mock, 17)
 	tx, err := client.Tx(context.Background())
 	require.NoError(t, err)
 	mock.ExpectQuery(`(?s)` + regexp.QuoteMeta("SELECT protocol, host, port") + `.*` + regexp.QuoteMeta("FOR SHARE")).
@@ -176,6 +185,7 @@ func TestUpdateUpstreamBillingProbeSnapshotRollsBackWhenOutboxFails(t *testing.T
 	t.Cleanup(func() { _ = client.Close() })
 
 	mock.ExpectBegin()
+	expectUnboundBillingProbe(mock, 18)
 	mock.ExpectExec(`(?s)`+regexp.QuoteMeta("UPDATE accounts")+`.*`+regexp.QuoteMeta("AND proxy_id IS NOT DISTINCT FROM $6")+`.*`+regexp.QuoteMeta("COALESCE(extra -> 'upstream_billing_probe', 'null'::jsonb) = $7::jsonb")).
 		WithArgs(sqlmock.AnyArg(), int64(18), service.PlatformOpenAI, service.AccountTypeAPIKey, `{"api_key":"sk-test"}`, nil, "null", "true", "true", 0.7, "", "").
 		WillReturnResult(sqlmock.NewResult(0, 1))

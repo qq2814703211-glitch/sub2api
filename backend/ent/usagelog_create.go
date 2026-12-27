@@ -665,6 +665,34 @@ func (_c *UsageLogCreate) SetNillableCreatedAt(v *time.Time) *UsageLogCreate {
 	return _c
 }
 
+// SetPricingAt sets the "pricing_at" field.
+func (_c *UsageLogCreate) SetPricingAt(v time.Time) *UsageLogCreate {
+	_c.mutation.SetPricingAt(v)
+	return _c
+}
+
+// SetNillablePricingAt sets the "pricing_at" field if the given value is not nil.
+func (_c *UsageLogCreate) SetNillablePricingAt(v *time.Time) *UsageLogCreate {
+	if v != nil {
+		_c.SetPricingAt(*v)
+	}
+	return _c
+}
+
+// SetUsageEstimated sets the "usage_estimated" field.
+func (_c *UsageLogCreate) SetUsageEstimated(v bool) *UsageLogCreate {
+	_c.mutation.SetUsageEstimated(v)
+	return _c
+}
+
+// SetNillableUsageEstimated sets the "usage_estimated" field if the given value is not nil.
+func (_c *UsageLogCreate) SetNillableUsageEstimated(v *bool) *UsageLogCreate {
+	if v != nil {
+		_c.SetUsageEstimated(*v)
+	}
+	return _c
+}
+
 // SetUser sets the "user" edge to the User entity.
 func (_c *UsageLogCreate) SetUser(v *User) *UsageLogCreate {
 	return _c.SetUserID(v.ID)
@@ -812,6 +840,10 @@ func (_c *UsageLogCreate) defaults() {
 	if _, ok := _c.mutation.CreatedAt(); !ok {
 		v := usagelog.DefaultCreatedAt()
 		_c.mutation.SetCreatedAt(v)
+	}
+	if _, ok := _c.mutation.UsageEstimated(); !ok {
+		v := usagelog.DefaultUsageEstimated
+		_c.mutation.SetUsageEstimated(v)
 	}
 }
 
@@ -972,6 +1004,9 @@ func (_c *UsageLogCreate) check() error {
 	}
 	if _, ok := _c.mutation.CreatedAt(); !ok {
 		return &ValidationError{Name: "created_at", err: errors.New(`ent: missing required field "UsageLog.created_at"`)}
+	}
+	if _, ok := _c.mutation.UsageEstimated(); !ok {
+		return &ValidationError{Name: "usage_estimated", err: errors.New(`ent: missing required field "UsageLog.usage_estimated"`)}
 	}
 	if len(_c.mutation.UserIDs()) == 0 {
 		return &ValidationError{Name: "user", err: errors.New(`ent: missing required edge "UsageLog.user"`)}
@@ -1184,6 +1219,14 @@ func (_c *UsageLogCreate) createSpec() (*UsageLog, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.CreatedAt(); ok {
 		_spec.SetField(usagelog.FieldCreatedAt, field.TypeTime, value)
 		_node.CreatedAt = value
+	}
+	if value, ok := _c.mutation.PricingAt(); ok {
+		_spec.SetField(usagelog.FieldPricingAt, field.TypeTime, value)
+		_node.PricingAt = &value
+	}
+	if value, ok := _c.mutation.UsageEstimated(); ok {
+		_spec.SetField(usagelog.FieldUsageEstimated, field.TypeBool, value)
+		_node.UsageEstimated = value
 	}
 	if nodes := _c.mutation.UserIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
@@ -2165,6 +2208,36 @@ func (u *UsageLogUpsert) SetCacheTTLOverridden(v bool) *UsageLogUpsert {
 // UpdateCacheTTLOverridden sets the "cache_ttl_overridden" field to the value that was provided on create.
 func (u *UsageLogUpsert) UpdateCacheTTLOverridden() *UsageLogUpsert {
 	u.SetExcluded(usagelog.FieldCacheTTLOverridden)
+	return u
+}
+
+// SetPricingAt sets the "pricing_at" field.
+func (u *UsageLogUpsert) SetPricingAt(v time.Time) *UsageLogUpsert {
+	u.Set(usagelog.FieldPricingAt, v)
+	return u
+}
+
+// UpdatePricingAt sets the "pricing_at" field to the value that was provided on create.
+func (u *UsageLogUpsert) UpdatePricingAt() *UsageLogUpsert {
+	u.SetExcluded(usagelog.FieldPricingAt)
+	return u
+}
+
+// ClearPricingAt clears the value of the "pricing_at" field.
+func (u *UsageLogUpsert) ClearPricingAt() *UsageLogUpsert {
+	u.SetNull(usagelog.FieldPricingAt)
+	return u
+}
+
+// SetUsageEstimated sets the "usage_estimated" field.
+func (u *UsageLogUpsert) SetUsageEstimated(v bool) *UsageLogUpsert {
+	u.Set(usagelog.FieldUsageEstimated, v)
+	return u
+}
+
+// UpdateUsageEstimated sets the "usage_estimated" field to the value that was provided on create.
+func (u *UsageLogUpsert) UpdateUsageEstimated() *UsageLogUpsert {
+	u.SetExcluded(usagelog.FieldUsageEstimated)
 	return u
 }
 
@@ -3197,6 +3270,41 @@ func (u *UsageLogUpsertOne) SetCacheTTLOverridden(v bool) *UsageLogUpsertOne {
 func (u *UsageLogUpsertOne) UpdateCacheTTLOverridden() *UsageLogUpsertOne {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.UpdateCacheTTLOverridden()
+	})
+}
+
+// SetPricingAt sets the "pricing_at" field.
+func (u *UsageLogUpsertOne) SetPricingAt(v time.Time) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetPricingAt(v)
+	})
+}
+
+// UpdatePricingAt sets the "pricing_at" field to the value that was provided on create.
+func (u *UsageLogUpsertOne) UpdatePricingAt() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdatePricingAt()
+	})
+}
+
+// ClearPricingAt clears the value of the "pricing_at" field.
+func (u *UsageLogUpsertOne) ClearPricingAt() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.ClearPricingAt()
+	})
+}
+
+// SetUsageEstimated sets the "usage_estimated" field.
+func (u *UsageLogUpsertOne) SetUsageEstimated(v bool) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetUsageEstimated(v)
+	})
+}
+
+// UpdateUsageEstimated sets the "usage_estimated" field to the value that was provided on create.
+func (u *UsageLogUpsertOne) UpdateUsageEstimated() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateUsageEstimated()
 	})
 }
 
@@ -4395,6 +4503,41 @@ func (u *UsageLogUpsertBulk) SetCacheTTLOverridden(v bool) *UsageLogUpsertBulk {
 func (u *UsageLogUpsertBulk) UpdateCacheTTLOverridden() *UsageLogUpsertBulk {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.UpdateCacheTTLOverridden()
+	})
+}
+
+// SetPricingAt sets the "pricing_at" field.
+func (u *UsageLogUpsertBulk) SetPricingAt(v time.Time) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetPricingAt(v)
+	})
+}
+
+// UpdatePricingAt sets the "pricing_at" field to the value that was provided on create.
+func (u *UsageLogUpsertBulk) UpdatePricingAt() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdatePricingAt()
+	})
+}
+
+// ClearPricingAt clears the value of the "pricing_at" field.
+func (u *UsageLogUpsertBulk) ClearPricingAt() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.ClearPricingAt()
+	})
+}
+
+// SetUsageEstimated sets the "usage_estimated" field.
+func (u *UsageLogUpsertBulk) SetUsageEstimated(v bool) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetUsageEstimated(v)
+	})
+}
+
+// UpdateUsageEstimated sets the "usage_estimated" field to the value that was provided on create.
+func (u *UsageLogUpsertBulk) UpdateUsageEstimated() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateUsageEstimated()
 	})
 }
 

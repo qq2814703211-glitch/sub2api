@@ -139,6 +139,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		h.responsesErrorResponse(c, http.StatusBadRequest, "invalid_request_error", service.ImageGenerationPermissionMessage())
 		return
 	}
+
 	if apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite &&
 		service.IsExplicitImageGenerationIntentValidated("/v1/responses", reqModel, body) &&
 		!service.GroupAllowsImageGeneration(apiKey.Group) {
@@ -158,7 +159,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	}
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
-	routeState := newKeyRouteBindingState(c, apiKey, h.gatewayService, h.billingCacheService)
+	routeState := newKeyRouteAdmissionState(c, apiKey, h.gatewayService, h.billingCacheService)
 	defer routeState.Close()
 
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
@@ -189,20 +190,6 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		h.responsesErrorResponse(c, status, code, message)
 		return
 	}
-
-	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
-	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
-	if err != nil {
-		reqLog.Info("gateway.responses.inflight_reservation_rejected", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
-		}
-		h.responsesErrorResponse(c, status, code, message)
-		return
-	}
-	defer inflightRelease()
-	requestCtx = c.Request.Context()
 
 	// Parse request for session hash
 	// body 已在本函数开头用 gjson.ValidBytes 校验过，之后只经过 sjson 改写
@@ -440,6 +427,48 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				}
 				continue
 			}
+		}
+
+		// GC320 F02: admit on the selected account's own billing identity
+		// (settlement reads the same identity) after protocol/pool checks.
+		if account != nil {
+			attemptAdmitMapping := schedChannelMapping
+			if isPoolAttempt {
+				attemptAdmitMapping = attemptPolicy.Mapping
+			}
+			admitMapping := resolveBillingChannelMappingForAttempt(apiKey, schedAPIKey, channelMapping, attemptAdmitMapping)
+			billingModel := h.gatewayAttemptBillingModel(attemptPolicy.AttemptCtx, c, schedAPIKey, account, reqModel, admitMapping)
+			priceInput := service.PriceCheckInput{Model: billingModel}
+			estimate := tokenInflightEstimate(billingModel, body)
+			if compositeOrPoolDispatchActive(isPoolRequest, schedAPIKey) && compositePoolAccountDelegatesResponsesToOpenAI(account) {
+				if service.IsGPTImageGenerationModel(reqModel) {
+					priceInput, _ = service.OpenAIResponsesImagePrice(body, reqModel)
+					estimate = service.InflightEstimateRequest{Kind: service.InflightEstimateImage, Model: priceInput.Model, Units: 1, BodyBytes: len(body)}
+				} else if service.IsExplicitImageGenerationIntentValidated("/v1/responses", reqModel, body) {
+					if err := checkResponsesImagePrice(attemptPolicy.AttemptCtx, h.openAIGatewayService, schedAPIKey, reqModel, body); err != nil {
+						releaseCompositePoolSelection(selection)
+						h.gatewayService.ReleaseAccountSession(context.Background(), account, selectionSessionHash)
+						markPriceUnavailable(c)
+						writeResponsesPriceError(c, err)
+						return
+					}
+				}
+			}
+			if admitRequestPrice(c, h.gatewayService, schedAPIKey, priceInput, writeResponsesPriceError) {
+				releaseCompositePoolSelection(selection)
+				h.gatewayService.ReleaseAccountSession(context.Background(), account, selectionSessionHash)
+				return
+			}
+			if err := routeState.reserveAdmittedAttempt(c, h.billingCacheService, h.gatewayService, schedAPIKey, subscription, estimate); err != nil {
+				selectionReleaseFunc(selection)()
+				status, code, message, retryAfter := billingErrorDetails(err)
+				if retryAfter > 0 {
+					c.Header("Retry-After", strconv.Itoa(retryAfter))
+				}
+				h.responsesErrorResponse(c, status, code, message)
+				return
+			}
+			requestCtx = c.Request.Context()
 		}
 
 		// 4. Acquire account concurrency slot

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"strings"
 	"time"
 
@@ -461,6 +462,15 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 	}
 
 	if result == nil || !result.Applied {
+		// Duplicate replay: the original apply may have committed and then died
+		// before evicting auth caches (gc320 B2 / 参考 gateway_usage_billing.go:765).
+		// Conservatively evict the team's auth caches so an exhausted budget or
+		// member quota cannot linger behind a warm snapshot.
+		// 驱逐用 detached ctx：重放路径的请求 ctx 可能已被取消，
+		// 用请求 ctx 会让驱逐静默失效（明镜 r2 非阻断记录 4）。
+		replayCtx, cancelReplay := detachedBillingContext(ctx)
+		evictTeamUsageAuthCaches(replayCtx, p, nil)
+		cancelReplay()
 		deps.deferredService.ScheduleLastUsedUpdate(p.Account.ID)
 		return false, nil
 	}
@@ -474,9 +484,66 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 			invalidator.InvalidateAuthCacheByKey(billingCtx, p.APIKey.Key)
 		}
 	}
+	// gc320 B2：团队预算/成员配额打满后驱逐认证缓存，让下一笔在准入处被拒。
+	evictTeamUsageAuthCaches(billingCtx, p, result)
 
 	finalizePostUsageBilling(billingCtx, p, deps, result)
 	return true, nil
+}
+
+// evictTeamUsageAuthCaches 在团队预算打满或成员配额打满后驱逐快照（gc320 B2）。
+//
+// 背景：准入（checkTeamBillingEligibility）读的是认证快照里的 Team/TeamMember，
+// 快照不驱逐就会在被预热的 TTL 内继续放行，表现为「配额/预算打满后请求照过」。
+// 参考 8847cdeb gateway_usage_billing.go:748-818 的同名函数口径：
+//   - result == nil（重复重放）→ 保守驱逐整团 + 该成员；
+//   - TeamBudgetExhausted → 整团驱逐（团队每个 Key 的准入结论都变了）；
+//   - MemberQuotaExhausted → 仅驱逐 (team,user) 该成员的 Key。
+func evictTeamUsageAuthCaches(ctx context.Context, p *postUsageBillingParams, result *UsageBillingApplyResult) {
+	if p == nil || p.APIKey == nil || p.APIKey.TeamID == nil || *p.APIKey.TeamID <= 0 {
+		return
+	}
+	teamID := *p.APIKey.TeamID
+
+	teamInv, hasTeamInv := p.APIKeyService.(interface {
+		InvalidateAuthCacheByTeamID(context.Context, int64)
+	})
+	memberInv, hasMemberInv := p.APIKeyService.(interface {
+		InvalidateAuthCacheByTeamAndUserID(context.Context, int64, int64)
+	})
+	fallback := func() {
+		if invalidator, ok := p.APIKeyService.(apiKeyAuthCacheInvalidator); ok && p.APIKey.Key != "" {
+			invalidator.InvalidateAuthCacheByKey(ctx, p.APIKey.Key)
+		}
+	}
+
+	if result == nil {
+		if hasTeamInv {
+			teamInv.InvalidateAuthCacheByTeamID(ctx, teamID)
+		}
+		if hasMemberInv && p.APIKey.UserID > 0 {
+			memberInv.InvalidateAuthCacheByTeamAndUserID(ctx, teamID, p.APIKey.UserID)
+		}
+		if !hasTeamInv && !hasMemberInv {
+			fallback()
+		}
+		return
+	}
+
+	switch {
+	case result.TeamBudgetExhausted:
+		if hasTeamInv {
+			teamInv.InvalidateAuthCacheByTeamID(ctx, teamID)
+		} else {
+			fallback()
+		}
+	case result.MemberQuotaExhausted:
+		if hasMemberInv && p.APIKey.UserID > 0 {
+			memberInv.InvalidateAuthCacheByTeamAndUserID(ctx, teamID, p.APIKey.UserID)
+		} else {
+			fallback()
+		}
+	}
 }
 
 func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, deps *billingDeps, result *UsageBillingApplyResult) {
@@ -893,6 +960,16 @@ func usagePricingContext(ctx context.Context, apiKey *APIKey, quotaPlatform stri
 	return ctx
 }
 
+// The usage ledger stores integral, non-negative token counts in INT columns.
+func invalidProviderCounts(counts ...int) string {
+	for _, count := range counts {
+		if count < 0 || count > math.MaxInt32 {
+			return "provider token count outside the ledger range"
+		}
+	}
+	return ""
+}
+
 func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsageCoreInput) error {
 	result := input.Result
 	apiKey := RequestCatalogFromContext(ctx).groupFor(input.APIKey)
@@ -911,6 +988,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	ApplyForwardImageBillingResolution(result)
 	logServiceTierBillingDowngrade("service.gateway", account, result.RequestID, ApplyForwardServiceTierBillingResolution(result))
 
+	originalUsage := result.Usage
 	// 强制缓存计费：将 input_tokens 转为 cache_read_input_tokens
 	// 用于粘性会话切换时的特殊计费处理
 	if input.ForceCacheBilling && result.Usage.InputTokens > 0 {
@@ -939,14 +1017,23 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	}
 
 	// 计算费用
-	cost, err := s.recordUsageCost(ctx, result, apiKey, billingModel, baseRate, multiplier, imageMultiplier, pricingAt)
+	var cost *CostBreakdown
+	var err error
+	evidenceUsage := result.Usage
+	if reason := invalidProviderCounts(originalUsage.InputTokens, originalUsage.OutputTokens, originalUsage.CacheReadInputTokens,
+		originalUsage.CacheCreationInputTokens, originalUsage.ImageInputTokens, originalUsage.ImageOutputTokens); reason != "" {
+		err = &TariffPriceIssue{Model: billingModel, Reason: reason}
+		evidenceUsage = originalUsage
+	} else {
+		cost, err = s.recordUsageCost(ctx, result, apiKey, billingModel, baseRate, multiplier, imageMultiplier, pricingAt)
+	}
 	if err != nil {
 		if !isTariffPriceIssue(err) || ctx.Value(preparedCachedContentChargeKey{}) != nil {
 			return err
 		}
 		return recordTariffUsageIssue(ctx, s.usageLogRepo, err, user, apiKey, account, tariffUsageEvidence{
 			RequestID: resolveUsageBillingRequestID(ctx, result.RequestID), PricingAt: pricingAt,
-			Tokens: result.Usage.billingUsageTokens(), RateMultiplier: multiplier, SearchCount: result.SearchCount,
+			Tokens: evidenceUsage.billingUsageTokens(), RateMultiplier: multiplier, SearchCount: result.SearchCount,
 			CacheStorageTokenHours: result.CacheStorageTokenHours, UpstreamPriceFactor: result.upstreamPriceFactor(),
 			RequestedModel: requestedModel, UpstreamModel: result.UpstreamModel, SubscriptionID: optionalSubscriptionID(subscription), ChannelID: input.ChannelID,
 			ServiceTier: optionalStringValue(result.ServiceTier), ReasoningEffort: optionalStringValue(result.ReasoningEffort),
@@ -987,6 +1074,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	accountRateMultiplier := account.BillingRateMultiplier()
 	usageLog := s.buildRecordUsageLog(ctx, input, result, apiKey, user, account, subscription,
 		requestedModel, multiplier, imageMultiplier, accountRateMultiplier, billingType, cacheTTLOverridden, cost)
+	usageLog.PricingAt = &pricingAt
 
 	if cost != nil && cost.catalogUnitMode.isCatalogUnit() && recordFailedCatalogAttempt(ctx, s.usageLogRepo, usageLog, cost, result.catalogUsage().success, "service.gateway") {
 		return nil
@@ -1082,20 +1170,32 @@ func (s *GatewayService) recordUsageMultipliers(ctx context.Context, apiKey *API
 // account 用于识别托管模型上游（CN 供应商 / OpenCode Go / Ollama Cloud，见
 // accountServesHostedModels）：其请求名只是入站别名，计费须按实际转发的模型。
 func (s *GatewayService) recordUsageBillingModel(ctx context.Context, apiKey *APIKey, account *Account, result *ForwardResult, fields ChannelUsageFields) string {
+	resultModel, upstreamModel := "", ""
+	if result != nil {
+		resultModel, upstreamModel = result.Model, result.UpstreamModel
+	}
+	return s.billingModelForAttempt(ctx, apiKey, account, resultModel, upstreamModel, fields)
+}
+
+// billingModelForAttempt is the single model-identity decision shared by
+// settlement (recordUsageBillingModel) and pre-forward admission
+// (GatewayBillingIdentityForAccount). It returns the model name whose price is
+// the one this attempt actually bills under.
+func (s *GatewayService) billingModelForAttempt(ctx context.Context, apiKey *APIKey, account *Account, resultModel, upstreamModel string, fields ChannelUsageFields) string {
 	isCompositeGroup := apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite
-	concreteBillingModel := forwardResultBillingModel(result.Model, result.UpstreamModel)
+	concreteBillingModel := forwardResultBillingModel(resultModel, upstreamModel)
 	hostedModels := accountServesHostedModels(account)
 	if hostedModels {
 		// 托管模型上游（composite 跨族池经 generic 链转发的 CN / Ollama Cloud 账号）
 		// 按实际转发的模型计费，与 OpenAI 链 result.BillingModel 同口径。
-		concreteBillingModel = forwardResultBillingModel(result.UpstreamModel, result.Model)
-	} else if isCompositeGroup && strings.TrimSpace(result.UpstreamModel) != "" &&
-		!strings.EqualFold(strings.TrimSpace(result.Model), strings.TrimSpace(result.UpstreamModel)) &&
-		(s.billingService == nil || !s.billingService.HasIdentifiedPositiveTokenPricing(result.Model)) {
+		concreteBillingModel = forwardResultBillingModel(upstreamModel, resultModel)
+	} else if isCompositeGroup && strings.TrimSpace(upstreamModel) != "" &&
+		!strings.EqualFold(strings.TrimSpace(resultModel), strings.TrimSpace(upstreamModel)) &&
+		(s.billingService == nil || !s.billingService.HasIdentifiedPositiveTokenPricing(resultModel)) {
 		// composite 账号池/账号映射不改写请求体 model：result.Model 仍是未识别公开别名
 		//（如 haiku-pro）或 $0 占位条目（如 gemini-flash-experimental）时，实际转发模型
 		// 在 UpstreamModel；真实已识别标准模型（如 claude-sonnet-4-5）保持按请求模型计费。
-		concreteBillingModel = strings.TrimSpace(result.UpstreamModel)
+		concreteBillingModel = strings.TrimSpace(upstreamModel)
 	}
 	billingModel := concreteBillingModel
 	if fields.BillingModelSource == BillingModelSourceChannelMapped && fields.ChannelMappedModel != "" &&
@@ -1114,9 +1214,9 @@ func (s *GatewayService) recordUsageBillingModel(ctx context.Context, apiKey *AP
 	}
 	// 通用兜底（与 OpenAI 路径的 usageBillingModelCandidates 语义对齐）：
 	// 选定模型查不到任何价格时回退到实际转发的具体模型。已定价流量不受影响。
-	billingModel = s.billingService.forRequest(ctx).catalogBillingModel(ctx, s.resolver, apiKey, billingModel, result.UpstreamModel, fields)
+	billingModel = s.billingService.forRequest(ctx).catalogBillingModel(ctx, s.resolver, apiKey, billingModel, upstreamModel, fields)
 	if s.billingService.forRequest(ctx).exactCatalogUnit(billingModel) == nil {
-		billingModel = s.billableModelWithFallback(ctx, apiKey, billingModel, result.UpstreamModel, result.Model)
+		billingModel = s.billableModelWithFallback(ctx, apiKey, billingModel, upstreamModel, resultModel)
 	}
 	if hostedModels {
 		// 与 OpenAI 链 filterCNProviderBillingModelCandidates 一致：claude-* 名不会被
@@ -1130,6 +1230,21 @@ func (s *GatewayService) recordUsageBillingModel(ctx context.Context, apiKey *AP
 		))
 	}
 	return billingModel
+}
+
+// GatewayBillingIdentityForAccount returns the billing model settlement will use
+// once the scheduler selected this account. Admission and settlement both read
+// this single decision, so a request is never admitted on one account's mapping
+// and settled on another's (or on an unpriced alias that settlement resolves to
+// the concrete upstream model).
+func (s *GatewayService) GatewayBillingIdentityForAccount(ctx context.Context, apiKey *APIKey, account *Account, requestedModel string, fields ChannelUsageFields) string {
+	upstream := strings.TrimSpace(requestedModel)
+	if account != nil && upstream != "" {
+		if mapped := strings.TrimSpace(resolveAccountUpstreamModel(account, upstream)); mapped != "" {
+			upstream = mapped
+		}
+	}
+	return s.billingModelForAttempt(ctx, apiKey, account, strings.TrimSpace(requestedModel), upstream, fields)
 }
 
 // cacheStoragePrice 返回计费模型的显式缓存存储单价；计费模型未配置时依次回退到实际转发模型与请求模型。

@@ -98,10 +98,11 @@ func TestHybridProbeFallbackAgainstDatabase(t *testing.T) {
 			healthyProbeBuckets++
 			require.Equal(t, "healthy", bucket.Health.Overall,
 				"a healthy probe bucket must not be greyed out as low-sample")
-			// The rates are derived, not written down: one successful probe is
-			// 1/1 requests and 1/1 prompt tokens served from cache.
-			require.EqualValues(t, 1, bucket.Metrics.CacheRate,
-				"a healthy probe reads as 1/1 = 100%% cache rate")
+			// The idle group has no organic cache samples. A successful probe
+			// reports availability and TTFT without manufacturing a cache hit.
+			require.NotNil(t, bucket.Metrics.CacheRateKnown)
+			require.False(t, *bucket.Metrics.CacheRateKnown)
+			require.Zero(t, bucket.Metrics.CacheRate)
 			require.NotNil(t, bucket.Metrics.TTFT.P50Ms,
 				"a healthy probe bucket must carry the measured first token")
 			require.EqualValues(t, 180, *bucket.Metrics.TTFT.P50Ms)

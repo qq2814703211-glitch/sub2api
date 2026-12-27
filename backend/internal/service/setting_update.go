@@ -472,6 +472,9 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	// Backend Mode
 	updates[SettingKeyBackendModeEnabled] = strconv.FormatBool(settings.BackendModeEnabled)
 
+	// 团队协作开关（gc320）
+	updates[SettingKeyTeamsEnabled] = strconv.FormatBool(settings.TeamsEnabled)
+
 	// Gateway forwarding behavior
 	mode := normalizeOpenAITTFTMode(settings.OpenAITTFTMode)
 	if strings.TrimSpace(settings.OpenAITTFTMode) != "" && strings.ToLower(strings.TrimSpace(settings.OpenAITTFTMode)) != OpenAITTFTModeSemantic && strings.ToLower(strings.TrimSpace(settings.OpenAITTFTMode)) != OpenAITTFTModeVisible {
@@ -563,6 +566,10 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	}
 
 	updates[SettingKeyAllowUserViewErrorRequests] = strconv.FormatBool(settings.AllowUserViewErrorRequests)
+
+	// uak_ 总开关：只在管理员显式提供该字段时才落库 false/true，
+	// 不写默认值——缺行即表示启用（opt-out），避免升级库被悄悄塞成 "false"。
+	updates[SettingKeyPersonalAPIKeyEnabled] = strconv.FormatBool(settings.PersonalAPIKeyEnabled)
 
 	return updates, nil
 }

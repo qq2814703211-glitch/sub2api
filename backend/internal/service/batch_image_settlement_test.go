@@ -19,6 +19,9 @@ func TestBatchImageSettlementService_SettlesAndChargesSuccessfulImagesOnly(t *te
 	job.FailCount = 2
 	job.ItemCount = 5
 	job.SessionID = batchImageStringPtr("batch-settlement-session")
+	groupID := int64(654)
+	job.GroupID = &groupID
+	job.Provider = BatchImageProviderVertex
 	repo.jobs[job.BatchID] = job
 	billing := &fakeBatchImageBillingRepo{}
 	usageLogs := &openAIRecordUsageLogRepoStub{}
@@ -38,6 +41,9 @@ func TestBatchImageSettlementService_SettlesAndChargesSuccessfulImagesOnly(t *te
 	require.NotEmpty(t, batchImageDerefString(repo.jobs[job.BatchID].ManifestHash))
 	require.NotNil(t, repo.jobs[job.BatchID].SettledAt)
 	require.Equal(t, "batch-settlement-session", batchImageDerefString(usageLogs.lastLog.SessionID))
+	require.Equal(t, job.GroupID, usageLogs.lastLog.GroupID)
+	require.Equal(t, BatchImageCaptureRequestID(job.BatchID), usageLogs.lastLog.RequestID)
+	require.Equal(t, "vertex:batchPredictionJobs", batchImageDerefString(usageLogs.lastLog.UpstreamEndpoint))
 	require.Len(t, billing.captures, 1)
 	require.Equal(t, int64(321), billing.captures[0].APIKeyID)
 	require.Equal(t, job.UserID, billing.captures[0].UserID)

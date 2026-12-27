@@ -1,141 +1,17 @@
 <template>
-  <!-- Row 1: Core Stats -->
-  <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
-    <!-- Balance -->
-    <div v-if="!isSimple" class="card p-4">
-      <div class="flex items-center gap-3">
-        <div class="rounded-lg bg-gray-100 p-2 dark:bg-dark-800">
-          <svg class="h-5 w-5 text-emerald-600 dark:text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.25 18.75a60.07 60.07 0 0115.797 2.101c.727.198 1.453-.342 1.453-1.096V18.75M3.75 4.5v.75A.75.75 0 013 6h-.75m0 0v-.375c0-.621.504-1.125 1.125-1.125H20.25M2.25 6v9m18-10.5v.75c0 .414.336.75.75.75h.75m-1.5-1.5h.375c.621 0 1.125.504 1.125 1.125v9.75c0 .621-.504 1.125-1.125 1.125h-.375m1.5-1.5H21a.75.75 0 00-.75.75v.75m0 0H3.75m0 0h-.375a1.125 1.125 0 01-1.125-1.125V15m1.5 1.5v-.75A.75.75 0 003 15h-.75M15 10.5a3 3 0 11-6 0 3 3 0 016 0zm3 0h.008v.008H18V10.5zm-12 0h.008v.008H6V10.5z" />
-          </svg>
-        </div>
-        <div>
-          <p class="text-xs font-medium text-gray-500 dark:text-gray-400">{{ t('dashboard.balance') }}</p>
-          <p class="text-xl font-semibold text-emerald-600 dark:text-emerald-400">${{ formatBalance(balance) }}</p>
-          <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('common.available') }}</p>
-        </div>
-      </div>
+  <dl v-if="section !== 'platforms'" class="card grid min-w-0 grid-cols-2 gap-px overflow-hidden lg:grid-cols-4">
+    <div v-for="item in cards" :key="item.label" class="min-w-0 px-3 py-4 [overflow-wrap:anywhere] sm:px-5">
+      <dt class="text-xs font-medium text-gray-700 dark:text-gray-300">{{ item.label }}</dt>
+      <dd class="my-1 text-lg font-semibold tabular-nums tracking-tight sm:text-xl"
+        :class="item.accent ? 'text-primary-800 dark:text-primary-300' : 'text-gray-900 dark:text-white'">{{ item.value }}</dd>
+      <dd class="text-xs leading-5 tabular-nums text-gray-600 dark:text-gray-300">{{ item.detail }}</dd>
     </div>
+  </dl>
 
-    <!-- API Keys -->
-    <div class="card p-4">
-      <div class="flex items-center gap-3">
-        <div class="rounded-lg bg-gray-100 p-2 dark:bg-dark-800">
-          <Icon name="key" size="md" class="text-gray-600 dark:text-gray-300" :stroke-width="2" />
-        </div>
-        <div>
-          <p class="text-xs font-medium text-gray-500 dark:text-gray-400">{{ t('dashboard.apiKeys') }}</p>
-          <p class="text-xl font-semibold text-gray-900 dark:text-white">{{ stats?.total_api_keys || 0 }}</p>
-          <p class="text-xs text-green-600 dark:text-green-400">{{ stats?.active_api_keys || 0 }} {{ t('common.active') }}</p>
-        </div>
-      </div>
-    </div>
-
-    <!-- Today Requests -->
-    <div class="card p-4">
-      <div class="flex items-center gap-3">
-        <div class="rounded-lg bg-gray-100 p-2 dark:bg-dark-800">
-          <Icon name="chart" size="md" class="text-green-600 dark:text-green-400" :stroke-width="2" />
-        </div>
-        <div>
-          <p class="text-xs font-medium text-gray-500 dark:text-gray-400">{{ t('dashboard.todayRequests') }}</p>
-          <p class="text-xl font-semibold text-gray-900 dark:text-white">{{ stats?.today_requests || 0 }}</p>
-          <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('common.total') }}: {{ formatNumber(stats?.total_requests || 0) }}</p>
-        </div>
-      </div>
-    </div>
-
-    <!-- Today Cost -->
-    <div class="card p-4">
-      <div class="flex items-center gap-3">
-        <div class="rounded-lg bg-gray-100 p-2 dark:bg-dark-800">
-          <Icon name="dollar" size="md" class="text-primary-700 dark:text-primary-400" :stroke-width="2" />
-        </div>
-        <div>
-          <p class="text-xs font-medium text-gray-500 dark:text-gray-400">{{ t('dashboard.todayCost') }}</p>
-          <p class="text-xl font-semibold text-gray-900 dark:text-white">
-            <span class="text-primary-700 dark:text-primary-400" :title="t('dashboard.actual')">${{ formatCost(stats?.today_actual_cost || 0) }}</span>
-            <span class="text-sm font-normal text-gray-500 dark:text-gray-400" :title="t('dashboard.standard')"> / ${{ formatCost(stats?.today_cost || 0) }}</span>
-          </p>
-          <p class="text-xs">
-            <span class="text-gray-500 dark:text-gray-400">{{ t('common.total') }}: </span>
-            <span class="text-primary-700 dark:text-primary-400" :title="t('dashboard.actual')">${{ formatCost(stats?.total_actual_cost || 0) }}</span>
-            <span class="text-gray-500 dark:text-gray-400" :title="t('dashboard.standard')"> / ${{ formatCost(stats?.total_cost || 0) }}</span>
-          </p>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- Row 2: Token Stats -->
-  <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
-    <!-- Today Tokens -->
-    <div class="card p-4">
-      <div class="flex items-center gap-3">
-        <div class="rounded-lg bg-gray-100 p-2 dark:bg-dark-800">
-          <Icon name="cube" size="md" class="text-gray-600 dark:text-gray-300" :stroke-width="2" />
-        </div>
-        <div>
-          <p class="text-xs font-medium text-gray-500 dark:text-gray-400">{{ t('dashboard.todayTokens') }}</p>
-          <p class="text-xl font-semibold text-gray-900 dark:text-white">{{ formatTokens(stats?.today_tokens || 0) }}</p>
-          <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('dashboard.input') }}: {{ formatTokens(stats?.today_input_tokens || 0) }} / {{ t('dashboard.output') }}: {{ formatTokens(stats?.today_output_tokens || 0) }} / {{ t('dashboard.cache') }}: {{ formatTokens((stats?.today_cache_creation_tokens || 0) + (stats?.today_cache_read_tokens || 0)) }}</p>
-        </div>
-      </div>
-    </div>
-
-    <!-- Total Tokens -->
-    <div class="card p-4">
-      <div class="flex items-center gap-3">
-        <div class="rounded-lg bg-gray-100 p-2 dark:bg-dark-800">
-          <Icon name="database" size="md" class="text-gray-600 dark:text-gray-300" :stroke-width="2" />
-        </div>
-        <div>
-          <p class="text-xs font-medium text-gray-500 dark:text-gray-400">{{ t('dashboard.totalTokens') }}</p>
-          <p class="text-xl font-semibold text-gray-900 dark:text-white">{{ formatTokens(stats?.total_tokens || 0) }}</p>
-          <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('dashboard.input') }}: {{ formatTokens(stats?.total_input_tokens || 0) }} / {{ t('dashboard.output') }}: {{ formatTokens(stats?.total_output_tokens || 0) }} / {{ t('dashboard.cache') }}: {{ formatTokens((stats?.total_cache_creation_tokens || 0) + (stats?.total_cache_read_tokens || 0)) }}</p>
-        </div>
-      </div>
-    </div>
-
-    <!-- Performance (RPM/TPM) -->
-    <div class="card p-4">
-      <div class="flex items-center gap-3">
-        <div class="rounded-lg bg-gray-100 p-2 dark:bg-dark-800">
-          <Icon name="bolt" size="md" class="text-gray-600 dark:text-gray-300" :stroke-width="2" />
-        </div>
-        <div class="flex-1">
-          <p class="text-xs font-medium text-gray-500 dark:text-gray-400">{{ t('dashboard.performance') }}</p>
-          <div class="flex items-baseline gap-2">
-            <p class="text-xl font-semibold text-gray-900 dark:text-white">{{ formatTokens(stats?.rpm || 0) }}</p>
-            <span class="text-xs text-gray-500 dark:text-gray-400">RPM</span>
-          </div>
-          <div class="flex items-baseline gap-2">
-            <p class="text-sm font-semibold text-gray-600 dark:text-gray-400">{{ formatTokens(stats?.tpm || 0) }}</p>
-            <span class="text-xs text-gray-500 dark:text-gray-400">TPM</span>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Avg Response Time -->
-    <div class="card p-4">
-      <div class="flex items-center gap-3">
-        <div class="rounded-lg bg-gray-100 p-2 dark:bg-dark-800">
-          <Icon name="clock" size="md" class="text-gray-600 dark:text-gray-300" :stroke-width="2" />
-        </div>
-        <div>
-          <p class="text-xs font-medium text-gray-500 dark:text-gray-400">{{ t('dashboard.avgResponse') }}</p>
-          <p class="text-xl font-semibold text-gray-900 dark:text-white">{{ formatDuration(stats?.average_duration_ms || 0) }}</p>
-          <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('dashboard.averageTime') }}</p>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- Row 3: Per-platform breakdown -->
-  <div v-if="!isSimple && platformCards.length > 0" class="card p-4">
+  <!-- Platform details share the current account snapshot. -->
+  <div v-if="section !== 'summary' && !isSimple && platformCards.length > 0" class="min-w-0 p-4">
     <div class="mb-3 flex items-center justify-between">
-      <h3 class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('dashboard.platformBreakdown') }}</h3>
+      <h3 v-if="!section" class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('dashboard.platformBreakdown') }}</h3>
       <span class="text-xs text-gray-500 dark:text-gray-400">
         {{ t('dashboard.platformCount', { count: platformCount }) }}
       </span>
@@ -222,14 +98,16 @@
       </div>
     </div>
   </div>
+  <p v-else-if="section === 'platforms' && platformQuotas" class="p-4 text-sm text-gray-600 dark:text-gray-300">
+    {{ t('dashboard.platformBreakdownEmpty') }}
+  </p>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import Icon from '@/components/icons/Icon.vue'
 import type { PlatformDashboardStats, UserDashboardStats as UserStatsType } from '@/api/usage'
-import type { PlatformQuotaItem } from '@/types'
+import type { PlatformQuotaItem, TrendDataPoint } from '@/types'
 
 interface FusedPlatformCard {
   platform: string
@@ -243,7 +121,8 @@ interface FusedPlatformCard {
 
 const props = defineProps<{
   stats: UserStatsType
-  balance: number
+  section?: 'summary' | 'platforms'
+  trend?: TrendDataPoint[]
   isSimple: boolean
   platformQuotas?: PlatformQuotaItem[] | null
 }>()
@@ -266,7 +145,7 @@ const platformLabel = (p: string) => PLATFORM_LABELS[p] ?? p
 
 // 处理"各平台之和 < 总值"的差值：后端按平台聚合时过滤了无法归属平台的行
 // （group 与 account 都缺 platform）。这里把差值作为"其他"卡片显式展示，
-// 避免 Row 1 总值与 Row 3 平台拆分加总对不上、用户困惑。
+// 确保累计总值与平台拆分一致。
 const OTHER_THRESHOLD = 0.0001
 const platformCards = computed<FusedPlatformCard[]>(() => {
   // 建立 by_platform Map
@@ -361,8 +240,6 @@ function quotaBarClass(p: number): string {
   return 'bg-green-500'
 }
 
-// 与 formatBalance 一致使用 Intl.NumberFormat 做半偶舍入，避免 toFixed 在不同 JS 引擎
-// 下偶发截断而非四舍五入（与后端展示精度不一致）。
 const usdFormatter = new Intl.NumberFormat('en-US', {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
@@ -385,12 +262,6 @@ function formatResetTime(iso: string | null | undefined): string {
   })
 }
 
-const formatBalance = (b: number) =>
-  new Intl.NumberFormat('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2
-  }).format(b)
-
 const formatNumber = (n: number) => n.toLocaleString()
 const formatCost = (c: number) => c.toFixed(4)
 const formatTokens = (t: number) => {
@@ -399,4 +270,28 @@ const formatTokens = (t: number) => {
   return t.toString()
 }
 const formatDuration = (ms: number) => ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${ms.toFixed(0)}ms`
+
+const cards = computed(() => {
+  const s = props.stats
+  const range = props.trend?.reduce((sum, point) => ({
+    actual: sum.actual + point.actual_cost, requests: sum.requests + point.requests
+  }), { actual: 0, requests: 0 })
+  const tokens = (input: number, output: number, cache: number) =>
+    `${t('dashboard.input')} ${formatTokens(input)} · ${t('dashboard.output')} ${formatTokens(output)} · ${t('dashboard.cache')} ${formatTokens(cache)}`
+  return [
+    { label: t('dashboard.rangeActual'), value: range ? `$${formatCost(range.actual)}` : '—', accent: true,
+      detail: range ? `${t('dashboard.rangeRequests')} ${formatNumber(range.requests)}` : '' },
+    { label: t('dashboard.apiKeys'), value: s.total_api_keys, detail: `${t('common.active')} ${s.active_api_keys}` },
+    { label: t('dashboard.todayRequests'), value: s.today_requests,
+      detail: `${t('dashboard.lifetime')} ${formatNumber(s.total_requests)}` },
+    { label: t('dashboard.todayCost'), value: `$${formatCost(s.today_actual_cost)}`, accent: true,
+      detail: `${t('dashboard.standard')} $${formatCost(s.today_cost)} · ${t('dashboard.lifetime')} $${formatCost(s.total_actual_cost)} / $${formatCost(s.total_cost)}` },
+    { label: t('dashboard.todayTokens'), value: formatTokens(s.today_tokens),
+      detail: tokens(s.today_input_tokens, s.today_output_tokens, s.today_cache_creation_tokens + s.today_cache_read_tokens) },
+    { label: t('dashboard.totalTokens'), value: formatTokens(s.total_tokens),
+      detail: tokens(s.total_input_tokens, s.total_output_tokens, s.total_cache_creation_tokens + s.total_cache_read_tokens) },
+    { label: t('dashboard.performance'), value: `${formatTokens(s.rpm)} RPM`, detail: `${formatTokens(s.tpm)} TPM · ${t('dashboard.lastFive')}` },
+    { label: t('dashboard.avgResponse'), value: formatDuration(s.average_duration_ms), detail: t('dashboard.lifetime') }
+  ]
+})
 </script>

@@ -1,5 +1,5 @@
 import type { Color } from 'three'
-import type { EmissionTable } from './ParticleEngine'
+import type { EmissionTable } from './legacyEmission'
 import { COMET_VOLUME_SCALE } from './cometVisualContract'
 import { writeCometFlowBasis } from './cometFlow'
 

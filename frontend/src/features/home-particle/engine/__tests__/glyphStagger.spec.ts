@@ -25,7 +25,7 @@ import {
   staggeredGlyphMixFromRoll,
   staggerRoll,
 } from '../choreography'
-import { glyphMixFor } from '../ParticleEngine'
+import { glyphMixFor } from '../legacyEmission'
 import type { CometPhase } from '../types'
 
 /** The two phases that actually move particles between the two shapes. */

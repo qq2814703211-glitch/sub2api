@@ -128,6 +128,10 @@ vi.mock("@/stores/adminSettings", () => ({
   }),
 }));
 
+vi.mock("@/components/admin/settings/NativeUsdtSettingsPanel.vue", () => ({
+  default: { template: '<div data-testid="native-usdt-settings-stub" />' },
+}));
+
 vi.mock("@/composables/useClipboard", () => ({
   useClipboard: () => ({
     copyToClipboard: vi.fn(),

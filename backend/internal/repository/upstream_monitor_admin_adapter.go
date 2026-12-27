@@ -1,0 +1,845 @@
+package repository
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/shopspring/decimal"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
+)
+
+// UpMonAdminRepositoryAdapter adapts the upstream-monitor repository (plus the
+// account repository for local cost) to service.UpMonAdminRepository.
+//
+// It is the only place that knows both sides' types: the HTTP layer speaks
+// service types, the storage layer speaks its own rows. Keeping the adapter
+// here lets the service package stay free of storage structs and the handler
+// free of SQL.
+//
+// Two repositories are involved on purpose: the monitor repository owns what the
+// upstream reported, the account repository owns this site's cost. Neither
+// figure is ever derived from the other.
+type UpMonAdminRepositoryAdapter struct {
+	Upmon *UpstreamMonitorRepository
+	// Account is the local-cost contract, not the concrete repository: the
+	// admin composition (and its HTTP tests) injects the real account
+	// repository through NewUpMonAccountCostSource without naming an
+	// unexported type from another package.
+	Account UpMonLocalCostSource
+}
+
+// NewUpMonAdminRepositoryAdapter builds the adapter used by the admin routes.
+func NewUpMonAdminRepositoryAdapter(upmon *UpstreamMonitorRepository, account UpMonLocalCostSource) *UpMonAdminRepositoryAdapter {
+	return &UpMonAdminRepositoryAdapter{Upmon: upmon, Account: account}
+}
+
+func (a *UpMonAdminRepositoryAdapter) ListChannels(ctx context.Context) ([]service.UpMonAdminChannel, error) {
+	channels, err := a.Upmon.ListChannels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]service.UpMonAdminChannel, 0, len(channels))
+	for _, ch := range channels {
+		out = append(out, upMonAdminChannelFromRow(ch))
+	}
+	return out, nil
+}
+
+func (a *UpMonAdminRepositoryAdapter) GetChannel(ctx context.Context, id int64) (*service.UpMonAdminChannel, error) {
+	ch, err := a.Upmon.GetChannel(ctx, id)
+	if err != nil {
+		return nil, upMonAdminError(err, "channel")
+	}
+	if ch == nil {
+		return nil, upMonAdminNotFound("channel")
+	}
+	converted := upMonAdminChannelFromRow(*ch)
+	return &converted, nil
+}
+
+func (a *UpMonAdminRepositoryAdapter) CreateChannel(ctx context.Context, in service.UpMonAdminChannelInput) (*service.UpMonAdminChannel, error) {
+	created, err := a.Upmon.CreateChannel(ctx, UpmonChannelInput{
+		Name:                       in.Name,
+		DisplayName:                in.DisplayName,
+		Type:                       in.Type,
+		SiteURL:                    in.SiteURL,
+		Username:                   in.Username,
+		CredentialMode:             in.CredentialMode,
+		Timezone:                   in.Timezone,
+		Currency:                   in.Currency,
+		SortOrder:                  in.SortOrder,
+		MonitorEnabled:             in.MonitorEnabled,
+		RefreshIntervalSeconds:     in.RefreshIntervalSeconds,
+		Notes:                      in.Notes,
+		Tags:                       in.Tags,
+		BalanceThreshold:           in.BalanceThreshold,
+		RechargeMultiplier:         in.RechargeMultiplier,
+		RechargeMultiplierMode:     in.RechargeMultiplierMode,
+		IgnoreAnnouncements:        in.IgnoreAnnouncements,
+		OnlyCreatedKeyGroupsEnable: in.OnlyCreatedKeyGroupsEnable,
+		SubscriptionEnabled:        in.SubscriptionEnabled,
+	})
+	if err != nil {
+		return nil, upMonAdminError(err, "channel")
+	}
+	converted := upMonAdminChannelFromRow(*created)
+	return &converted, nil
+}
+
+func (a *UpMonAdminRepositoryAdapter) UpdateChannel(ctx context.Context, id int64, expectedRevision int64, patch service.UpMonAdminChannelPatch) (*service.UpMonAdminChannel, error) {
+	updated, err := a.Upmon.UpdateChannel(ctx, id, expectedRevision, UpmonChannelPatch{
+		Name:     patch.Name,
+		SiteURL:  patch.SiteURL,
+		Username: patch.Username,
+		Notes:    patch.Notes,
+		Timezone: patch.Timezone, Currency: patch.Currency,
+		SortOrder:                  patch.SortOrder,
+		MonitorEnabled:             patch.MonitorEnabled,
+		RefreshIntervalSeconds:     patch.RefreshIntervalSeconds,
+		BalanceThreshold:           patch.BalanceThreshold,
+		RechargeMultiplier:         patch.RechargeMultiplier,
+		RechargeMultiplierMode:     patch.RechargeMultiplierMode,
+		Tags:                       patch.Tags,
+		SubscriptionEnabled:        patch.SubscriptionEnabled,
+		OnlyCreatedKeyGroupsEnable: patch.OnlyCreatedKeyGroupsEnable,
+		IgnoreAnnouncements:        patch.IgnoreAnnouncements,
+	})
+	if err != nil {
+		return nil, upMonAdminError(err, "channel")
+	}
+	converted := upMonAdminChannelFromRow(*updated)
+	return &converted, nil
+}
+
+func (a *UpMonAdminRepositoryAdapter) DeleteChannel(ctx context.Context, id int64) error {
+	return upMonAdminError(a.Upmon.DeleteChannel(ctx, id), "channel")
+}
+
+func (a *UpMonAdminRepositoryAdapter) ListGroupsByChannel(ctx context.Context, channelID int64) ([]service.UpMonAdminGroup, error) {
+	groups, err := a.Upmon.listGroups(ctx, channelID, true)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]service.UpMonAdminGroup, 0, len(groups))
+	for _, group := range groups {
+		out = append(out, upMonAdminGroupFromRow(group))
+	}
+	return out, nil
+}
+
+func (a *UpMonAdminRepositoryAdapter) GetGroup(ctx context.Context, id int64) (*service.UpMonAdminGroup, error) {
+	group, err := a.Upmon.GetGroup(ctx, id)
+	if err != nil {
+		return nil, upMonAdminError(err, "group")
+	}
+	if group == nil {
+		return nil, upMonAdminNotFound("group")
+	}
+	converted := upMonAdminGroupFromRow(*group)
+	return &converted, nil
+}
+
+func (a *UpMonAdminRepositoryAdapter) SetGroupPinned(ctx context.Context, groupID int64, pinned bool, expectedRevision *int64) (*service.UpMonAdminGroup, error) {
+	group, err := a.Upmon.SetGroupPinned(ctx, groupID, pinned, expectedRevision)
+	if err != nil {
+		return nil, upMonAdminError(err, "group")
+	}
+	converted := upMonAdminGroupFromRow(*group)
+	return &converted, nil
+}
+
+func (a *UpMonAdminRepositoryAdapter) ChannelDailyStats(ctx context.Context, channelID int64, timezoneName, fromDay, toDay string) (*service.UpMonAdminDailyStats, error) {
+	stats, err := a.Upmon.ChannelDailyStats(ctx, channelID, timezoneName, fromDay, toDay)
+	if err != nil {
+		return nil, err
+	}
+	return &service.UpMonAdminDailyStats{
+		ChannelID:     stats.ChannelID,
+		Currency:      stats.Currency,
+		Timezone:      stats.Timezone,
+		FromDay:       stats.FromDay,
+		ToDay:         stats.ToDay,
+		SpentByDay:    stats.SpentByDay,
+		NullReasonBy:  stats.NullReasonBy,
+		CoverageStart: stats.CoverageStart,
+		CoverageEnd:   stats.CoverageEnd,
+	}, nil
+}
+
+// ChannelBalances returns, for each channel, its latest valid balance
+// observation (upmon_samples kind='balance'), independent of the chart window.
+// The channel row's last_balance is the same figure after a refresh; samples
+// keep the pre-refresh history when the column is empty. A channel without a
+// valid balance is absent from the map (unknown), never 0.
+func (a *UpMonAdminRepositoryAdapter) ChannelBalances(ctx context.Context, channelIDs []int64) (map[int64]service.UpMonChannelBalanceValue, error) {
+	out := map[int64]service.UpMonChannelBalanceValue{}
+	if len(channelIDs) == 0 {
+		return out, nil
+	}
+	rows, err := a.Upmon.db.QueryContext(ctx, `
+		SELECT DISTINCT ON (channel_id) channel_id, balance_normalized, normalized_currency, sampled_at
+		FROM upmon_samples
+		WHERE channel_id = ANY($1::bigint[])
+		  AND kind = 'balance'
+		  AND balance_normalized IS NOT NULL
+		ORDER BY channel_id ASC, sampled_at DESC, id DESC
+	`, pqInt64Array(channelIDs))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			channelID int64
+			value     *decimal.Decimal
+			currency  string
+			sampledAt *time.Time
+		)
+		if scanErr := rows.Scan(&channelID, &value, &currency, &sampledAt); scanErr != nil {
+			return nil, scanErr
+		}
+		out[channelID] = service.UpMonChannelBalanceValue{Value: value, Currency: currency, SampledAt: sampledAt}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Channels whose last_balance was set by a refresh without a sample row
+	// still report that stored balance.
+	missing := make([]int64, 0, len(channelIDs))
+	for _, id := range channelIDs {
+		if _, ok := out[id]; !ok {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) > 0 {
+		chRows, chErr := a.Upmon.db.QueryContext(ctx, `
+			SELECT id, last_balance, currency, last_balance_at
+			FROM upmon_channels
+			WHERE id = ANY($1::bigint[]) AND last_balance IS NOT NULL
+		`, pqInt64Array(missing))
+		if chErr == nil {
+			defer chRows.Close()
+			for chRows.Next() {
+				var (
+					channelID int64
+					value     *decimal.Decimal
+					currency  string
+					sampledAt *time.Time
+				)
+				if scanErr := chRows.Scan(&channelID, &value, &currency, &sampledAt); scanErr == nil {
+					out[channelID] = service.UpMonChannelBalanceValue{Value: value, Currency: currency, SampledAt: sampledAt}
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func (a *UpMonAdminRepositoryAdapter) RemoteKeyDailyStats(ctx context.Context, channelID, remoteKeyID int64, timezoneName, day string) (*decimal.Decimal, string, error) {
+	return a.Upmon.RemoteKeyDailyStats(ctx, channelID, remoteKeyID, timezoneName, day)
+}
+
+// ChannelBindingStats joins the monitor's active bindings with this site's cost.
+// The binding rows come from the monitor repository; the local cost comes from
+// the account repository inside each binding's own interval (or the selected day
+// and today), so a rate change never re-prices an earlier interval. The upstream
+// debit only appears when the remote key has its own same-day observation.
+func (a *UpMonAdminRepositoryAdapter) ChannelBindingStats(ctx context.Context, channelID int64, timezoneName, day string, today time.Time) (*service.UpMonAdminBindingStats, error) {
+	// Every daily read resolves against the CHANNEL's own business timezone:
+	// PersistRefresh writes upmon_daily under upmon_channels.timezone, so a
+	// browser sending its own timezone (Asia/Shanghai for a New York channel)
+	// must never turn an existing observation into no_data. The requested
+	// timezone only shapes the default day pick below when no day was given.
+	businessTZ, tzErr := a.ChannelTimezone(ctx, channelID)
+	if tzErr != nil || strings.TrimSpace(businessTZ) == "" {
+		businessTZ = strings.TrimSpace(timezoneName)
+	}
+	if businessTZ == "" {
+		businessTZ = "UTC"
+	}
+	timezoneName = businessTZ
+
+	stats, err := a.Upmon.ChannelBindingStats(ctx, channelID, timezoneName, day, today)
+	if err != nil {
+		return nil, err
+	}
+	loc, locErr := loadUpmonLocation(timezoneName)
+	if locErr != nil {
+		loc = time.UTC
+	}
+	dayStart, parseErr := time.ParseInLocation(upmonDayLayout, stats.SelectedDay, loc)
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	dayEnd := dayStart.AddDate(0, 0, 1)
+	todayDay := naturalDayIn(today, loc)
+	todayStart, parseErr := time.ParseInLocation(upmonDayLayout, todayDay, loc)
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	todayEnd := todayStart.AddDate(0, 0, 1)
+
+	out := &service.UpMonAdminBindingStats{
+		ChannelID:          stats.ChannelID,
+		ActiveAccountCount: stats.ActiveAccountCount,
+		AccountsByGroup:    stats.AccountsByGroup,
+		Currency:           stats.Currency,
+		Timezone:           stats.Timezone,
+		BusinessTimezone:   businessTZ,
+		SelectedDay:        stats.SelectedDay,
+		CoverageStart:      stats.CoverageStart,
+		CoverageEnd:        stats.CoverageEnd,
+	}
+	var (
+		windowCosts map[int64]UpmonBindingWindowCost
+		closedCosts map[int64]*decimal.Decimal
+	)
+	if a.Account != nil {
+		if costs, costErr := a.Account.BindingWindowCosts(ctx, channelID, todayStart, todayEnd, dayStart, dayEnd, today); costErr == nil {
+			windowCosts = costs
+		}
+	}
+	if a.Account != nil {
+		if closed, closedErr := a.Account.ClosedBindingCosts(ctx, channelID); closedErr == nil {
+			closedCosts = closed
+		}
+	}
+	// Remote-key-scope daily rows of the channel written under its own
+	// timezone: today, the selected day and the covered range (every natural
+	// day that actually has a remote-key row). The range is what the data
+	// covers, never an invented total.
+	keyDaily, keyDailyErr := a.ChannelRemoteKeyDaily(ctx, channelID, timezoneName)
+	if keyDailyErr != nil {
+		keyDaily = nil
+	}
+
+	// Count how many active bindings point at each remote key so a shared key
+	// is flagged on every row and counted once in the summary.
+	keyUsers := map[int64]int{}
+	for _, row := range stats.Rows {
+		if row.RemoteKeyID != nil {
+			keyUsers[*row.RemoteKeyID]++
+		}
+	}
+	for _, row := range stats.Rows {
+		mapped := service.UpMonAdminBindingRow{
+			BindingID:           row.BindingID,
+			AccountID:           row.AccountID,
+			AccountName:         row.AccountName,
+			GroupID:             row.GroupID,
+			GroupName:           row.GroupName,
+			RemoteKeyID:         row.RemoteKeyID,
+			UpstreamRemoteKeyID: row.RemoteKeyID,
+			RemoteKeyMasked:     row.RemoteKeyMasked,
+			StartedAt:           row.StartedAt,
+			Currency:            stats.Currency,
+			UpstreamCurrency:    stats.Currency,
+			Timezone:            businessTZ,
+			LocalCoverageStart:  row.CoverageStart,
+			LocalCoverageEnd:    row.CoverageEnd,
+			UpstreamScope:       "remote_key_daily",
+			UpstreamTotalScope:  "covered_range",
+		}
+		if costs, ok := windowCosts[row.BindingID]; ok {
+			mapped.TodayLocalCost = costs.Today
+			mapped.SelectedLocalCost = costs.Selected
+			mapped.TotalLocalCost = costs.Total
+			mapped.AccountTotalCost = costs.AccountTotal
+			if costs.Unsettled {
+				mapped.LocalNullReason = "account_stats_unsettled"
+			}
+		}
+		if mapped.LocalNullReason == "" && (mapped.TodayLocalCost == nil || mapped.SelectedLocalCost == nil || mapped.TotalLocalCost == nil) {
+			// A window with no requests is unknown, never 0; the shared reason
+			// makes every null local cell explicit on the wire.
+			mapped.LocalNullReason = service.UpMonMoneyNoData
+		}
+		if row.RemoteKeyID != nil {
+			keyID := *row.RemoteKeyID
+			if keyUsers[keyID] > 1 {
+				mapped.UpstreamShared = true
+				mapped.UpstreamSharedAccountCount = keyUsers[keyID]
+			}
+			days := keyDaily[keyID]
+			mapped.UpstreamSelectedDebit, mapped.UpstreamSelectedNullReason = keyDayCell(keyDaily, keyID, stats.SelectedDay)
+			mapped.UpstreamDebit = mapped.UpstreamSelectedDebit
+			mapped.UpstreamNullReason = mapped.UpstreamSelectedNullReason
+			mapped.UpstreamTodayDebit, mapped.UpstreamTodayNullReason = keyDayCell(keyDaily, keyID, todayDay)
+			mapped.UpstreamSelectedCurrency = days[stats.SelectedDay].Currency
+			mapped.UpstreamTodayCurrency = days[todayDay].Currency
+			total, reason, from, to, unit := keyRangeSum(keyDaily, keyID)
+			mapped.UpstreamTotalCurrency = unit
+			for _, currency := range []string{mapped.UpstreamSelectedCurrency, mapped.UpstreamTodayCurrency, unit} {
+				if currency != "" {
+					mapped.UpstreamCurrency = currency
+					break
+				}
+			}
+			mapped.UpstreamTotalDebit = total
+			mapped.UpstreamTotalNullReason = reason
+			mapped.UpstreamCoverageFrom = from
+			mapped.UpstreamCoverageTo = to
+			if from != "" {
+				if parsed, parseRetErr := time.ParseInLocation(upmonDayLayout, from, loc); parseRetErr == nil {
+					mapped.UpstreamCoverageStart = &parsed
+				}
+			}
+			if to != "" {
+				if parsed, parseRetErr := time.ParseInLocation(upmonDayLayout, to, loc); parseRetErr == nil {
+					end := parsed.AddDate(0, 0, 1)
+					mapped.UpstreamCoverageEnd = &end
+				}
+			}
+		} else {
+			mapped.UpstreamNullReason = service.UpMonMoneyNoData
+			mapped.UpstreamSelectedNullReason = service.UpMonMoneyNoData
+			mapped.UpstreamTodayNullReason = service.UpMonMoneyNoData
+			mapped.UpstreamTotalNullReason = service.UpMonMoneyScopeMismatch
+		}
+		out.Rows = append(out.Rows, mapped)
+	}
+	out.UpstreamSummary = buildUpStreamSummary(out.Rows, businessTZ, stats.Currency, keyUsers)
+	if history, histErr := a.bindingHistory(ctx, channelID, closedCosts); histErr == nil {
+		out.History = history
+	}
+	return out, nil
+}
+
+// keyDayCell reads one (key, day) cell of the remote-key daily picture.
+func keyDayCell(keyDaily map[int64]map[string]service.UpMonAdminRemoteKeyDay, keyID int64, day string) (*decimal.Decimal, string) {
+	if keyDaily == nil {
+		return nil, service.UpMonMoneyNoData
+	}
+	days, ok := keyDaily[keyID]
+	if !ok {
+		return nil, service.UpMonMoneyNoData
+	}
+	cell, ok := days[day]
+	if !ok {
+		return nil, service.UpMonMoneyNoData
+	}
+	if cell.Value == nil {
+		reason := cell.Reason
+		if reason == "" {
+			reason = service.UpMonMoneyNoData
+		}
+		return nil, reason
+	}
+	copied := *cell.Value
+	return &copied, ""
+}
+
+// keyRangeSum sums a key's own daily cells over every natural day that has a
+// row, and reports the covered range (first and last day).
+func keyRangeSum(keyDaily map[int64]map[string]service.UpMonAdminRemoteKeyDay, keyID int64) (*decimal.Decimal, string, string, string, string) {
+	var sum upmonMoneySum
+	first, last := "", ""
+	for day, cell := range keyDaily[keyID] {
+		if cell.Value == nil {
+			continue
+		}
+		sum.add(cell.Value, cell.Currency, "")
+		if first == "" || day < first {
+			first = day
+		}
+		if last == "" || day > last {
+			last = day
+		}
+	}
+	value, reason, unit := sum.result()
+	return value, reason, first, last, unit
+}
+
+// A missing conversion factor can change a NewAPI observation from USD to
+// raw quota. Never combine these, even for a single key across several days.
+type upmonMoneySum struct {
+	value    decimal.Decimal
+	currency string
+	mixed    bool
+}
+
+func (s *upmonMoneySum) add(value *decimal.Decimal, currency, reason string) {
+	if reason == "currency_mismatch" {
+		s.mixed = true
+	}
+	if value == nil {
+		return
+	}
+	if currency == "" || (s.currency != "" && currency != s.currency) {
+		s.mixed = true
+		return
+	}
+	s.currency = currency
+	s.value = s.value.Add(*value)
+}
+func (s *upmonMoneySum) result() (*decimal.Decimal, string, string) {
+	if s.mixed {
+		return nil, "currency_mismatch", ""
+	}
+	if s.currency == "" {
+		return nil, service.UpMonMoneyNoData, ""
+	}
+	return &s.value, "", s.currency
+}
+
+// buildUpStreamSummary dedupes the upstream debit by remote key: a key bound to
+// several accounts is counted once in each window, and SharedKeyCount reports
+// how many keys are shared.
+func buildUpStreamSummary(rows []service.UpMonAdminBindingRow, timezoneName, currency string, keyUsers map[int64]int) *service.UpMonAdminBindingUpstreamSummary {
+	summary := &service.UpMonAdminBindingUpstreamSummary{
+		Currency:   currency,
+		Timezone:   timezoneName,
+		Scope:      "remote_key_daily",
+		TotalScope: "covered_range",
+		KeyCount:   len(keyUsers),
+	}
+	if len(keyUsers) == 0 {
+		return summary
+	}
+	seen := map[int64]bool{}
+	var today, selected, total upmonMoneySum
+	for _, row := range rows {
+		if row.RemoteKeyID == nil || seen[*row.RemoteKeyID] {
+			continue
+		}
+		seen[*row.RemoteKeyID] = true
+		if keyUsers[*row.RemoteKeyID] > 1 {
+			summary.SharedKeyCount++
+		}
+		today.add(row.UpstreamTodayDebit, row.UpstreamTodayCurrency, row.UpstreamTodayNullReason)
+		selected.add(row.UpstreamSelectedDebit, row.UpstreamSelectedCurrency, row.UpstreamSelectedNullReason)
+		total.add(row.UpstreamTotalDebit, row.UpstreamTotalCurrency, row.UpstreamTotalNullReason)
+		if row.UpstreamTotalDebit != nil {
+			if row.UpstreamCoverageStart != nil && (summary.CoverageStart == nil || row.UpstreamCoverageStart.Before(*summary.CoverageStart)) {
+				summary.CoverageStart = row.UpstreamCoverageStart
+			}
+			if row.UpstreamCoverageEnd != nil && (summary.CoverageEnd == nil || row.UpstreamCoverageEnd.After(*summary.CoverageEnd)) {
+				summary.CoverageEnd = row.UpstreamCoverageEnd
+			}
+		}
+	}
+	summary.Today, summary.TodayReason, summary.TodayCurrency = today.result()
+	summary.Selected, summary.SelectedReason, summary.SelectedCurrency = selected.result()
+	summary.Total, summary.TotalReason, summary.TotalCurrency = total.result()
+	for _, unit := range []string{summary.SelectedCurrency, summary.TodayCurrency, summary.TotalCurrency} {
+		if unit != "" {
+			summary.Currency = unit
+			break
+		}
+	}
+	return summary
+}
+
+// ChannelTimezone returns the channel's own configured business timezone.
+func (a *UpMonAdminRepositoryAdapter) ChannelTimezone(ctx context.Context, channelID int64) (string, error) {
+	var tz string
+	err := a.Upmon.db.QueryRowContext(ctx, `SELECT COALESCE(timezone, '') FROM upmon_channels WHERE id = $1`, channelID).Scan(&tz)
+	if err != nil {
+		return "", upMonAdminError(err, "channel")
+	}
+	return strings.TrimSpace(tz), nil
+}
+
+// ChannelRemoteKeyDaily returns every remote-key-scope daily row of one channel
+// written under timezoneName, keyed by remote key id then business day.
+func (a *UpMonAdminRepositoryAdapter) ChannelRemoteKeyDaily(ctx context.Context, channelID int64, timezoneName string) (map[int64]map[string]service.UpMonAdminRemoteKeyDay, error) {
+	out := map[int64]map[string]service.UpMonAdminRemoteKeyDay{}
+	rows, err := a.Upmon.db.QueryContext(ctx, `
+		SELECT remote_key_id, to_char(business_day, 'YYYY-MM-DD'), final_value, latest_value,
+		       null_reason, COALESCE(currency, ''), COALESCE(completeness, '')
+		FROM upmon_daily
+		WHERE channel_id = $1 AND scope = 'remote_key' AND timezone = $2
+		ORDER BY remote_key_id ASC, business_day ASC
+	`, channelID, timezoneName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			keyID       int64
+			day         string
+			finalValue  *decimal.Decimal
+			latestValue *decimal.Decimal
+			nullReason  string
+			currency    string
+			compliance  string
+		)
+		if scanErr := rows.Scan(&keyID, &day, &finalValue, &latestValue, &nullReason, &currency, &compliance); scanErr != nil {
+			return nil, scanErr
+		}
+		value := finalValue
+		if value == nil {
+			value = latestValue
+		}
+		cell := service.UpMonAdminRemoteKeyDay{Value: value, Reason: nullReason, Currency: currency, Completeness: compliance}
+		if out[keyID] == nil {
+			out[keyID] = map[string]service.UpMonAdminRemoteKeyDay{}
+		}
+		out[keyID][day] = cell
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// bindingHistory lists the channel's closed bindings with the cost that was
+// priced inside each interval.
+func (a *UpMonAdminRepositoryAdapter) bindingHistory(ctx context.Context, channelID int64, closedCosts map[int64]*decimal.Decimal) ([]service.UpMonAdminBindingHistoryRow, error) {
+	rows, err := a.Upmon.db.QueryContext(ctx, `
+		SELECT b.id, b.account_id, COALESCE(acc.name, ''), b.group_id, COALESCE(g.name, ''),
+		       b.remote_key_id, COALESCE(k.masked_ref, ''), b.started_at, COALESCE(b.ended_at,acc.deleted_at)
+		FROM upmon_bindings b
+		JOIN upmon_groups g ON g.id = b.group_id AND g.channel_id = b.channel_id
+		LEFT JOIN upmon_remote_keys k ON k.id = b.remote_key_id AND k.channel_id = b.channel_id
+		LEFT JOIN accounts acc ON acc.id = b.account_id
+		WHERE b.channel_id = $1 AND COALESCE(b.ended_at,acc.deleted_at) IS NOT NULL
+		ORDER BY b.started_at ASC, b.id ASC
+	`, channelID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []service.UpMonAdminBindingHistoryRow{}
+	for rows.Next() {
+		var (
+			row     service.UpMonAdminBindingHistoryRow
+			endedAt *time.Time
+		)
+		if scanErr := rows.Scan(&row.BindingID, &row.AccountID, &row.AccountName, &row.GroupID, &row.GroupName,
+			&row.RemoteKeyID, &row.RemoteKeyMasked, &row.StartedAt, &endedAt); scanErr != nil {
+			return nil, scanErr
+		}
+		if endedAt != nil {
+			row.EndedAt = *endedAt
+		}
+		if value, ok := closedCosts[row.BindingID]; ok {
+			row.LocalCost = value
+			if value == nil {
+				row.LocalNullReason = "account_stats_unsettled"
+			}
+		} else {
+			row.LocalNullReason = service.UpMonMoneyNoData
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// clipWindowToBinding intersects a half-open window with the binding's active
+// interval [started_at, ended_at or now). ok is false when the intersection is
+// empty, which means "no request in that window can belong to this binding".
+func clipWindowToBinding(windowStart, windowEnd, boundStart time.Time, boundEnd *time.Time, now time.Time) (time.Time, time.Time, bool) {
+	effEnd := now
+	if boundEnd != nil {
+		effEnd = *boundEnd
+	}
+	from := windowStart
+	if boundStart.After(from) {
+		from = boundStart
+	}
+	to := windowEnd
+	if effEnd.Before(to) {
+		to = effEnd
+	}
+	if !from.Before(to) {
+		return time.Time{}, time.Time{}, false
+	}
+	return from, to, true
+}
+
+func upMonAdminChannelFromRow(ch UpmonChannel) service.UpMonAdminChannel {
+	return service.UpMonAdminChannel{
+		ID:                         ch.ID,
+		Name:                       ch.Name,
+		DisplayName:                ch.DisplayName,
+		Type:                       ch.Type,
+		SiteURL:                    ch.SiteURL,
+		Timezone:                   ch.Timezone,
+		Currency:                   ch.Currency,
+		MonitorEnabled:             ch.MonitorEnabled,
+		Revision:                   ch.Revision,
+		RefreshIntervalSeconds:     ch.RefreshIntervalSeconds,
+		LastBalance:                ch.LastBalance,
+		LastTodayCost:              ch.LastTodayCost,
+		LastCheckedAt:              ch.LastCheckedAt,
+		LastSuccessAt:              ch.LastSuccessAt,
+		LastError:                  ch.LastError,
+		OnlyCreatedKeyGroupsEnable: ch.OnlyCreatedKeyGroupsEnable,
+		SubscriptionEnabled:        ch.SubscriptionEnabled,
+		BalanceThreshold:           ch.BalanceThreshold,
+		RechargeMultiplier:         ch.RechargeMultiplier,
+		RechargeMultiplierMode:     ch.RechargeMultiplierMode,
+		Tags:                       ch.Tags,
+		IgnoreAnnouncements:        ch.IgnoreAnnouncements,
+		Notes:                      ch.Notes,
+	}
+}
+
+func upMonAdminGroupFromRow(group UpmonGroup) service.UpMonAdminGroup {
+	return service.UpMonAdminGroup{
+		ID:                 group.ID,
+		ChannelID:          group.ChannelID,
+		StableKey:          group.StableKey,
+		Name:               group.Name,
+		Status:             group.Status,
+		Pinned:             group.Pinned,
+		Revision:           group.Revision,
+		PinnedAt:           group.PinnedUpdatedAt,
+		RateSource:         group.RateSource,
+		RateObservedAt:     group.RateObservedAt,
+		EffectiveBaseRatio: group.EffectiveBaseRatio,
+	}
+}
+
+// ListRemoteKeysByChannel projects the channel's remote keys for the account
+// edit picker. Only the masked reference leaves the repository; the stored
+// key material never does.
+func (a *UpMonAdminRepositoryAdapter) ListRemoteKeysByChannel(ctx context.Context, channelID int64) ([]service.UpMonAdminRemoteKey, error) {
+	keys, err := a.Upmon.ListRemoteKeysByChannel(ctx, channelID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]service.UpMonAdminRemoteKey, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, service.UpMonAdminRemoteKey{
+			ID:        k.ID,
+			ChannelID: k.ChannelID,
+			Name:      k.Name,
+			MaskedRef: k.MaskedRef,
+			Status:    k.Status,
+		})
+	}
+	return out, nil
+}
+
+// upMonAdminError maps repository errors to service errors so the handler uses
+// one error vocabulary regardless of which layer rejected the call.
+func upMonAdminError(err error, kind string) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, ErrUpmonNotFound):
+		return upMonAdminNotFound(kind)
+	case errors.Is(err, ErrUpmonRevisionConflict):
+		return service.UpMonAdminError(service.UpMonAdminErrRevisionConflict,
+			kind+" changed since it was read; reload and retry")
+	case errors.Is(err, ErrUpmonGroupNotBindable):
+		return service.UpMonAdminError(service.UpMonAdminErrNotBindable,
+			"group is not available for binding")
+	case errors.Is(err, ErrUpmonRemoteKeyForeign):
+		return service.UpMonAdminError(service.UpMonAdminErrRemoteKeyForeign,
+			"remote key does not belong to this channel")
+	}
+	return err
+}
+
+func upMonAdminNotFound(kind string) error {
+	return service.UpMonAdminError(service.UpMonAdminErrNotFound, kind+" not found")
+}
+
+// ChannelsDailyStats loads the same natural-day window for many channels in one
+// query, using the (channel_id, timezone, business_day) index. The overview and
+// the list both need every channel's window; issuing one read per channel would
+// make the page slower with every upstream added.
+func (a *UpMonAdminRepositoryAdapter) ChannelsDailyStats(ctx context.Context, channelIDs []int64, timezoneName, fromDay, toDay string) (map[int64]*service.UpMonAdminDailyStats, error) {
+	out := map[int64]*service.UpMonAdminDailyStats{}
+	if len(channelIDs) == 0 {
+		return out, nil
+	}
+	loc, err := loadUpmonLocation(timezoneName)
+	if err != nil {
+		return nil, err
+	}
+	from, err := time.ParseInLocation(upmonDayLayout, fromDay, loc)
+	if err != nil {
+		return nil, err
+	}
+	to, err := time.ParseInLocation(upmonDayLayout, toDay, loc)
+	if err != nil {
+		return nil, err
+	}
+	if to.Before(from) {
+		return nil, errUpmonRangeOrdered
+	}
+	rows, err := a.Upmon.db.QueryContext(ctx, `
+		SELECT channel_id, to_char(business_day, 'YYYY-MM-DD'), currency, final_value, latest_value, null_reason
+		FROM upmon_daily
+		WHERE channel_id = ANY($1::bigint[])
+		  AND timezone = $2
+		  AND business_day >= $3::date AND business_day <= $4::date
+		  AND scope = 'channel'
+		ORDER BY channel_id ASC, business_day ASC
+	`, pqInt64Array(channelIDs), timezoneName, fromDay, toDay)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			channelID   int64
+			businessDay string
+			currency    string
+			finalValue  *decimal.Decimal
+			latestValue *decimal.Decimal
+			nullReason  string
+		)
+		if scanErr := rows.Scan(&channelID, &businessDay, &currency, &finalValue, &latestValue, &nullReason); scanErr != nil {
+			return nil, scanErr
+		}
+		entry := out[channelID]
+		if entry == nil {
+			entry = &service.UpMonAdminDailyStats{
+				ChannelID:     channelID,
+				Currency:      currency,
+				Timezone:      timezoneName,
+				FromDay:       fromDay,
+				ToDay:         toDay,
+				SpentByDay:    map[string]*decimal.Decimal{},
+				NullReasonBy:  map[string]string{},
+				CoverageStart: from,
+				CoverageEnd:   to.AddDate(0, 0, 1),
+			}
+			out[channelID] = entry
+		}
+		value := finalValue
+		if value == nil {
+			value = latestValue
+		}
+		if value == nil {
+			if nullReason == "" {
+				nullReason = service.UpMonMoneyNoData
+			}
+			entry.NullReasonBy[businessDay] = nullReason
+			continue
+		}
+		copied := *value
+		entry.SpentByDay[businessDay] = &copied
+	}
+	return out, rows.Err()
+}
+
+var errUpmonRangeOrdered = errors.New("upmon stats: to day is before from day")
+
+// PqInt64ArrayForTest exposes the bigint[] literal rendering so a test can run
+// the adapter's own window query under EXPLAIN.
+func PqInt64ArrayForTest(values []int64) string { return pqInt64Array(values) }
+
+// pqInt64Array renders a bigint[] literal for ANY($1::bigint[]).
+func pqInt64Array(values []int64) string {
+	parts := make([]string, 0, len(values))
+	for _, v := range values {
+		parts = append(parts, strconvFormatInt(v))
+	}
+	return "{" + strings.Join(parts, ",") + "}"
+}
+
+func strconvFormatInt(v int64) string {
+	return strconv.FormatInt(v, 10)
+}

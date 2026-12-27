@@ -568,3 +568,8 @@ export function createChoreography(options: ChoreographyOptions): Choreography {
     },
   }
 }
+// Direction belongs to the leg, never to the roster. Both ends of a seam
+// request the same stop, including when wrapping to the first brand.
+export function flowBrand(stop: number, count: number) {
+  return wrapIndex(stop, count)
+}

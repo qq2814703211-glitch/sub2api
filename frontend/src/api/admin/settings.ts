@@ -782,6 +782,7 @@ export interface SystemSettings {
   subscription_enabled: boolean;
 
   // Model Plaza feature switches + description
+  teams_enabled?: boolean;
   model_plaza_enabled: boolean;
   model_plaza_require_auth: boolean;
   model_plaza_description: string;
@@ -1107,6 +1108,7 @@ export interface UpdateSettingsRequest {
   subscription_enabled?: boolean;
 
   // Model Plaza feature switches + description
+  teams_enabled?: boolean;
   model_plaza_enabled?: boolean;
   model_plaza_require_auth?: boolean;
   model_plaza_description?: string;

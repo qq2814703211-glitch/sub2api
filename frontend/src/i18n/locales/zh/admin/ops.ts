@@ -185,7 +185,9 @@ export default {
         startTime: '开始时间',
         endTime: '结束时间'
       },
+      slaHistoryNotice: '含历史统计，部分明细已过期',
       fullscreen: {
+        exit: '退出全屏',
         enter: '进入全屏'
       },
       diagnosis: {
@@ -290,6 +292,7 @@ export default {
       },
       // Error Details Modal
       errorDetails: {
+        upstreamErrorsExcl429529: '上游错误（排除429/529）',
         upstreamErrors: '上游错误',
         requestErrors: '请求错误',
         unresolved: '未解决',
@@ -816,7 +819,7 @@ export default {
         outputTps: '每条有效用量记录的输出 Token ÷ 总耗时（含首字等待），再按当前时间、平台和分组计算分位数。输出可含推理 Token，不重复相加。P50 为中位数，P5/P10 反映较慢请求；数值越高越快。排除图片、Live、无有效输出或耗时的记录。样本来自仍保留的使用明细；无样本或统计暂不可用时显示 —。',
         totalRequests: '当前时间窗口内的总请求数和Token消耗量。',
         throughputTrend: '当前窗口内的请求/QPS 与 token/TPS 趋势。',
-        switchRateTrend: '近5小时内账号切换次数 / 请求总数的趋势（平均切换次数）。',
+        switchRateTrend: '所选时段内账号切换次数 / 请求总数的趋势（平均切换次数）。',
         latencyHistogram: '成功请求的请求时长分布（毫秒）。',
         errorTrend: '错误趋势（SLA 口径排除业务限制；上游错误率排除 429/529）。',
         errorDistribution: '按状态码统计的错误分布（SLA 口径，排除业务限制）。',

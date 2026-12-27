@@ -12,7 +12,8 @@
         :key="method.type"
         type="button"
         :title="methodLabel(method)"
-        :disabled="!method.available"
+        :disabled="disabled || !method.available"
+        :aria-pressed="selected === method.type"
         :class="[
           'relative flex h-[60px] min-w-0 flex-col items-center justify-center rounded-lg border px-3 transition-opacity',
           !method.available
@@ -62,6 +63,7 @@ export interface PaymentMethodOption {
 const props = defineProps<{
   methods: PaymentMethodOption[]
   selected: string
+  disabled?: boolean
 }>()
 
 const emit = defineEmits<{

@@ -1,0 +1,287 @@
+//go:build integration
+
+package admin
+
+// Segment M of GloryCode 0.3.20 (lane up-bind): the admin API over the
+// upstream monitor, exercised against a real PostgreSQL database.
+//
+// Run:
+//   go test -tags=integration -count=1 -v -run '^TestGC320M' ./internal/handler/admin
+//
+// The package has no TestMain of its own, so the harness below opens its own
+// pool from SUB2API_TEST_POSTGRES_DSN and applies the real migrations. Nothing
+// is stubbed: routes are registered on a real gin engine, requests go through
+// the handler, and the answers are compared against rows read back from the
+// database.
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"testing"
+	"time"
+
+	_ "github.com/lib/pq"
+	"github.com/stretchr/testify/require"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/Wei-Shaw/sub2api/internal/repository"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+)
+
+type mHarness struct {
+	db     *sql.DB
+	router *gin.Engine
+	svc    *service.UpMonAdminService
+}
+
+var mShared *mHarness
+
+func mTestHarness(t *testing.T) *mHarness {
+	t.Helper()
+	if mShared != nil {
+		return mShared
+	}
+	dsn := os.Getenv("SUB2API_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("SUB2API_TEST_POSTGRES_DSN is not set")
+	}
+	db, err := sql.Open("postgres", dsn)
+	require.NoError(t, err)
+	require.NoError(t, db.Ping())
+	require.NoError(t, repository.ApplyMigrations(context.Background(), db))
+
+	upmonRepo := repository.NewUpstreamMonitorRepository(db)
+	accountRepo := repository.NewAccountRepository(nil, db, nil)
+	adapter := repository.NewUpMonAdminRepositoryAdapter(upmonRepo, nil)
+	_ = accountRepo
+	svc := &service.UpMonAdminService{Repo: adapter}
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	group := router.Group("/api/v1/admin")
+	RegisterUpstreamMonitorRoutes(group, NewUpstreamMonitorHandler(svc))
+
+	mShared = &mHarness{db: db, router: router, svc: svc}
+	// The pool is shared across this package's tests for the whole run; closing
+	// it per test would break every later test with "database is closed".
+	return mShared
+}
+
+// mCreateChannel inserts a channel directly and returns its id, so handler tests
+// do not depend on the create endpoint they are also testing.
+func (h *mHarness) mCreateChannel(t *testing.T, name string) int64 {
+	t.Helper()
+	repo := repository.NewUpstreamMonitorRepository(h.db)
+	ch, err := repo.CreateChannel(context.Background(), repository.UpmonChannelInput{
+		Name:           name,
+		Type:           "newapi",
+		SiteURL:        "https://" + name + ".example.test",
+		Timezone:       "Asia/Shanghai",
+		Currency:       "USD",
+		MonitorEnabled: true,
+		SortOrder:      10,
+	})
+	require.NoError(t, err)
+	return ch.ID
+}
+
+func (h *mHarness) mDo(t *testing.T, method, path string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf *bytes.Buffer
+	if body == nil {
+		buf = bytes.NewBuffer(nil)
+	} else {
+		raw, err := json.Marshal(body)
+		require.NoError(t, err)
+		buf = bytes.NewBuffer(raw)
+	}
+	req := httptest.NewRequest(method, path, buf)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.router.ServeHTTP(rec, req)
+	return rec
+}
+
+func mDecode(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload), "body=%s", rec.Body.String())
+	return payload
+}
+
+// TestGC320M01ChannelCRUD covers create/read/list/update/delete through the real
+// handler: the row is read back from the database, the partial update keeps the
+// omitted fields, and a stale revision is rejected with 409.
+func TestGC320M01ChannelCRUD(t *testing.T) {
+	h := mTestHarness(t)
+	name := fmt.Sprintf("m01-%d", time.Now().UnixNano())
+
+	rec := h.mDo(t, http.MethodPost, "/api/v1/admin/upstream-monitor/channels", map[string]any{
+		"name":            name,
+		"type":            "newapi",
+		"site_url":        "https://m01.example.test",
+		"timezone":        "Asia/Shanghai",
+		"currency":        "USD",
+		"monitor_enabled": true,
+		"notes":           "created by M01",
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var created struct {
+		Data service.UpMonAdminChannel `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	require.NotZero(t, created.Data.ID)
+	require.Equal(t, name, created.Data.Name)
+	require.Equal(t, int64(1), created.Data.Revision)
+
+	// read back from the database, not from the response
+	var storedNotes string
+	var storedEnabled bool
+	require.NoError(t, h.db.QueryRow(`SELECT notes, monitor_enabled FROM upmon_channels WHERE id=$1`, created.Data.ID).Scan(&storedNotes, &storedEnabled))
+	require.Equal(t, "created by M01", storedNotes)
+	require.True(t, storedEnabled)
+
+	// partial update: only the notes change, monitor_enabled stays as stored
+	rec = h.mDo(t, http.MethodPatch, fmt.Sprintf("/api/v1/admin/upstream-monitor/channels/%d", created.Data.ID), map[string]any{
+		"revision": created.Data.Revision,
+		"notes":    "partial update",
+	})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NoError(t, h.db.QueryRow(`SELECT notes, monitor_enabled FROM upmon_channels WHERE id=$1`, created.Data.ID).Scan(&storedNotes, &storedEnabled))
+	require.Equal(t, "partial update", storedNotes)
+	require.True(t, storedEnabled, "an omitted field must keep its stored value")
+
+	// a stale revision is a conflict, not a silent overwrite
+	rec = h.mDo(t, http.MethodPatch, fmt.Sprintf("/api/v1/admin/upstream-monitor/channels/%d", created.Data.ID), map[string]any{
+		"revision": created.Data.Revision,
+		"notes":    "stale write",
+	})
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+
+	// GET echoes the stored row
+	rec = h.mDo(t, http.MethodGet, fmt.Sprintf("/api/v1/admin/upstream-monitor/channels/%d", created.Data.ID), nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var fetched struct {
+		Data service.UpMonAdminChannel `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &fetched))
+	require.Equal(t, "partial update", fetched.Data.Notes)
+
+	// missing id is 404
+	rec = h.mDo(t, http.MethodGet, "/api/v1/admin/upstream-monitor/channels/999999999", nil)
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+
+	// delete removes the row
+	rec = h.mDo(t, http.MethodDelete, fmt.Sprintf("/api/v1/admin/upstream-monitor/channels/%d", created.Data.ID), nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var remaining int
+	require.NoError(t, h.db.QueryRow(`SELECT COUNT(*) FROM upmon_channels WHERE id=$1`, created.Data.ID).Scan(&remaining))
+	require.Zero(t, remaining)
+}
+
+// TestGC320M02DayBoundaryAndTimezone covers the inclusive natural-day window:
+// a midnight crossing belongs to the day it falls in for the requested
+// timezone, a missing day stays absent (never 0), and a malformed window is 400.
+func TestGC320M02DayBoundaryAndTimezone(t *testing.T) {
+	h := mTestHarness(t)
+
+	// same instant, two timezones: 2026-03-20T16:30Z is the 21st in Shanghai
+	// and still the 20th in UTC. The window must follow the requested zone.
+	start, end, _, err := service.SharedUpMonDayRange("Asia/Shanghai", "2026-03-21", "2026-03-21")
+	require.NoError(t, err)
+	require.Equal(t, "2026-03-20T16:00:00Z", start.UTC().Format(time.RFC3339))
+	require.Equal(t, "2026-03-21T16:00:00Z", end.UTC().Format(time.RFC3339))
+
+	utcStart, utcEnd, _, err := service.SharedUpMonDayRange("UTC", "2026-03-20", "2026-03-20")
+	require.NoError(t, err)
+	require.Equal(t, "2026-03-20T00:00:00Z", utcStart.UTC().Format(time.RFC3339))
+	require.Equal(t, "2026-03-21T00:00:00Z", utcEnd.UTC().Format(time.RFC3339))
+
+	// a month boundary is inclusive on both ends: 31 Jan + 1 Feb is two days
+	crossStart, crossEnd, _, err := service.SharedUpMonDayRange("UTC", "2026-01-31", "2026-02-01")
+	require.NoError(t, err)
+	require.Equal(t, 48*time.Hour, crossEnd.Sub(crossStart))
+
+	// a single day that crosses a DST change is 23 or 25 hours, and the window
+	// must follow the calendar rather than assume 24 — Europe/Berlin enters DST
+	// on 2026-03-29
+	dstStart, dstEnd, _, err := service.SharedUpMonDayRange("Europe/Berlin", "2026-03-29", "2026-03-29")
+	require.NoError(t, err)
+	require.Equal(t, 23*time.Hour, dstEnd.Sub(dstStart), "a DST spring-forward day is 23 hours")
+
+	// a half-open window (from without to) is rejected, never guessed
+	rec := h.mDo(t, http.MethodGet, "/api/v1/admin/upstream-monitor/overview?from=2026-03-21&timezone=Asia/Shanghai", nil)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+	// an invalid timezone is 400, not a silent fallback to UTC
+	rec = h.mDo(t, http.MethodGet, "/api/v1/admin/upstream-monitor/overview?day=2026-03-21&timezone=Mars/Olympus", nil)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+	// a valid overview for a day with no observation reports null with a reason
+	// on every series point and never invents a 0
+	rec = h.mDo(t, http.MethodGet, "/api/v1/admin/upstream-monitor/overview?from=2026-01-31&to=2026-02-01&timezone=UTC", nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	payload := mDecode(t, rec)
+	data, _ := payload["data"].(map[string]any)
+	series, _ := data["series"].([]any)
+	require.Len(t, series, 2, "the window must cover both inclusive days even when both are empty")
+	for _, item := range series {
+		point, _ := item.(map[string]any)
+		amount, _ := point["amount"].(map[string]any)
+		require.Nil(t, amount["value"], "an unobserved day must be null, not 0: %v", point)
+		require.NotEmpty(t, amount["reason"])
+		require.Equal(t, "UTC", amount["timezone"])
+	}
+}
+
+// TestGC320M04BindingStatsDedupesAndKeepsHistorySeparate is covered by the
+// repository-level L tests; here the API status codes of the binding endpoint
+// are asserted so the route contract cannot drift.
+func TestGC320M04BindingsEndpointContract(t *testing.T) {
+	h := mTestHarness(t)
+	channelID := h.mCreateChannel(t, fmt.Sprintf("m04-%d", time.Now().UnixNano()))
+
+	rec := h.mDo(t, http.MethodGet, fmt.Sprintf("/api/v1/admin/upstream-monitor/channels/%d/bindings?day=2026-03-21&timezone=Asia/Shanghai", channelID), nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	payload := mDecode(t, rec)
+	data, _ := payload["data"].(map[string]any)
+	require.EqualValues(t, channelID, data["channel_id"])
+	require.Equal(t, "2026-03-21", data["selected_day"])
+	require.Equal(t, "Asia/Shanghai", data["timezone"])
+	// no bindings yet: real empty set, not an error
+	require.EqualValues(t, 0, data["active_account_count"])
+
+	rec = h.mDo(t, http.MethodGet, "/api/v1/admin/upstream-monitor/channels/999999999/bindings?day=2026-03-21&timezone=UTC", nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+}
+func TestGC320M06ChannelPagination(t *testing.T) {
+	h := mTestHarness(t)
+	prefix := fmt.Sprintf("m06-%d-", time.Now().UnixNano())
+	for _, suffix := range []string{"c", "a", "b"} {
+		h.mCreateChannel(t, prefix+suffix)
+	}
+	get := func(page int) []any {
+		path := fmt.Sprintf("/api/v1/admin/upstream-monitor/channels?timezone=UTC&from=2026-12-31&to=2027-01-01&sort=name&search=%s&page_size=2&page=%d", prefix, page)
+		res := h.mDo(t, http.MethodGet, path, nil)
+		require.Equal(t, http.StatusOK, res.Code, res.Body.String())
+		data := mDecode(t, res)["data"].(map[string]any)
+		require.EqualValues(t, 3, data["total"])
+		require.EqualValues(t, 2, data["pages"])
+		require.Equal(t, "2027-01-01", data["day"])
+		return data["items"].([]any)
+	}
+	first, second := get(1), get(2)
+	require.Len(t, first, 2)
+	require.Len(t, second, 1)
+	for i, row := range append(first, second...) {
+		require.Equal(t, prefix+string('a'+rune(i)), row.(map[string]any)["name"])
+	}
+	require.Empty(t, get(3))
+}

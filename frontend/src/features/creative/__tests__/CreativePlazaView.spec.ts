@@ -325,3 +325,27 @@ describe('CreativePlazaView', () => {
     wrapper.unmount()
   })
 })
+
+it('B02 ignores late discovery after switching away and back to the same key', async () => {
+  localStorage.clear()
+  mockKeysList.mockResolvedValue({ items: [1, 2].map(id => ({ id, name: `K${id}`, key: `fixture${id}` })) })
+  let finish!: (response: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  vi.spyOn(globalThis, 'fetch').mockImplementationOnce(() => pending)
+    .mockImplementation(async () => Response.json({ data: [{ id: 'new', image_protocols: ['gemini'] }] }))
+  const { wrapper } = await mountAt('/creative-plaza')
+  try {
+    for (const id of [2, 1]) {
+      window.dispatchEvent(new MessageEvent('message', { origin: location.origin, data: {
+        source: 'toonflow-web', type: 'updateKeyBindings',
+        payload: { textKeyId: id, imageKeyId: id, videoKeyId: id, audioKeyId: id },
+      } }))
+      await flushPromises()
+    }
+    finish(Response.json({ data: [{ id: 'old' }] }))
+    await flushPromises()
+    const ctx = JSON.parse(localStorage.getItem(TOONFLOW_BRIDGE_STORAGE_KEY)!)
+    expect(ctx.discoveredModels[1]).toEqual(['new'])
+    expect(ctx.discoveredModelMeta[1][0].imageProtocols).toEqual(['gemini'])
+  } finally { wrapper.unmount() }
+})

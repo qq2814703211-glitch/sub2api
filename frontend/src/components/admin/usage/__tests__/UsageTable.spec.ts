@@ -12,6 +12,7 @@ const appStoreMocks = vi.hoisted(() => ({
 vi.mock('@/utils/ipGeoLookup', () => ipGeoMocks)
 vi.mock('@/stores/app', () => ({ useAppStore: () => appStoreMocks }))
 
+import { i18n, loadLocaleMessages } from '@/i18n'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
@@ -147,6 +148,27 @@ const baseImageRow = {
   image_size_source: null,
   image_size_breakdown: null,
 }
+
+it('separates incomplete, refused, and locally estimated usage in the shared billing cell', async () => {
+  const base = { ...baseImageRow, model: 'grok-4.7', image_count: 0, total_cost: 0, actual_cost: 0, billing_mode: 'usage_incomplete' }
+  const rows = [
+    { ...base, request_id: 'missing' },
+    { ...base, request_id: 'refused', request_error: { id: 7, status_code: 403, message: 'Request refused' } },
+    { ...base, request_id: 'cut', usage_estimated: true, billing_mode: 'token' },
+  ]
+  const wrapper = mount(UsageTable, {
+    props: { data: rows, columns: [] },
+    global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+  })
+  expect(wrapper.get('[data-request-id="missing"]').text()).toContain('admin.usage.billingModeIncomplete')
+  const refusal = wrapper.get('[data-request-id="refused"] button')
+  expect(refusal.text()).toContain('HTTP 403')
+  expect(refusal.text()).toContain('Request refused')
+  await refusal.trigger('click')
+  expect(wrapper.emitted('openErrorDetail')).toEqual([[7]])
+  expect(wrapper.get('[data-request-id="cut"]').text()).toContain('admin.usage.usageEstimated')
+  wrapper.unmount()
+})
 
 describe('admin UsageTable tooltip', () => {
   it.each([
@@ -537,6 +559,35 @@ describe('admin UsageTable tooltip', () => {
     expect(text).toContain('gpt-5.5')
     expect(text.includes('↳gpt-5.5-2026-01-01') || text.includes('↳ gpt-5.5-2026-01-01')).toBe(visible)
   })
+
+  it.each([['zh', '持续模式'], ['en', 'Persistent']] as const)(
+    'renders persistent once or with a distinct upstream effort in %s', async (lang, label) => {
+      const previous = i18n.global.locale.value
+      await loadLocaleMessages(lang)
+      i18n.global.locale.value = lang
+      const row = { model: 'gpt-6.3-astra', reasoning_effort: 'persistent' }
+      const wrapper = mount(UsageTable, {
+        props: {
+          data: [
+            { ...row, request_id: 'user' },
+            { ...row, request_id: 'same', upstream_reasoning_effort: 'persistent' },
+            { ...row, request_id: 'mapped', upstream_reasoning_effort: 'high' },
+            { ...row, request_id: 'empty', reasoning_effort: null, duration_ms: 86400000 },
+          ],
+          loading: false,
+          columns: [],
+        },
+        global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+      })
+      try {
+        const cells = wrapper.findAll('[data-testid="reasoning-effort-cell"]')
+        expect(cells.map(cell => cell.text())).toEqual([label, label, `${label}↳High`, '-'])
+      } finally {
+        wrapper.unmount()
+        i18n.global.locale.value = previous
+      }
+    },
+  )
 
   it('shows requested and forwarded reasoning effort separately when they differ', () => {
     const wrapper = mount(UsageTable, {

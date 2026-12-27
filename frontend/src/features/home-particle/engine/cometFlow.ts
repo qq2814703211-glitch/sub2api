@@ -1,4 +1,4 @@
-import type { EmissionTable } from './ParticleEngine'
+import type { EmissionTable } from './legacyEmission'
 
 /**
  * World solar wind bends the depth-heavy path tangent into an oblique jet.

@@ -272,6 +272,7 @@ function normalizeReasoningEffortKey(effort: string | null | undefined): string 
 export function formatReasoningEffort(effort: string | null | undefined): string {
   const raw = (effort ?? '').toString().trim()
   if (!raw) return '-'
+  if (raw.toLowerCase() === 'persistent') return i18n.global.t('usage.persistentMode')
 
   const normalized = normalizeReasoningEffortKey(raw)
   switch (normalized) {

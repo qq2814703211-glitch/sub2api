@@ -19,7 +19,23 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-const usageLogSelectColumns = "id, user_id, api_key_id, account_id, request_id, model, requested_model, upstream_model, upstream_response_model, upstream_model_mismatch, group_id, subscription_id, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, image_output_tokens, image_output_cost, image_input_tokens, image_input_cost, input_cost, output_cost, cache_creation_cost, cache_read_cost, total_cost, actual_cost, rate_multiplier, account_rate_multiplier, billing_type, request_type, stream, openai_ws_mode, duration_ms, first_token_ms, user_agent, ip_address, image_count, image_size, image_input_size, image_output_size, image_size_source, image_size_breakdown, video_count, video_resolution, video_duration_seconds, service_tier, reasoning_effort, requested_reasoning_effort, inbound_endpoint, upstream_endpoint, cache_ttl_overridden, long_context_billing_applied, channel_id, model_mapping_chain, billing_tier, billing_mode, account_stats_cost, billing_units, upstream_request_id, session_id, native_compaction_v2, cache_creation_30m_tokens, cache_creation_12h_tokens, created_at"
+const usageLogSelectColumns = "id, user_id, api_key_id, account_id, request_id, model, requested_model, upstream_model, upstream_response_model, upstream_model_mismatch, group_id, subscription_id, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, image_output_tokens, image_output_cost, image_input_tokens, image_input_cost, input_cost, output_cost, cache_creation_cost, cache_read_cost, total_cost, actual_cost, rate_multiplier, account_rate_multiplier, billing_type, request_type, stream, openai_ws_mode, duration_ms, first_token_ms, user_agent, ip_address, image_count, image_size, image_input_size, image_output_size, image_size_source, image_size_breakdown, video_count, video_resolution, video_duration_seconds, service_tier, reasoning_effort, requested_reasoning_effort, inbound_endpoint, upstream_endpoint, cache_ttl_overridden, long_context_billing_applied, channel_id, model_mapping_chain, billing_tier, billing_mode, account_stats_cost, billing_units, usage_estimated, pricing_at, upstream_request_id, session_id, native_compaction_v2, cache_creation_30m_tokens, cache_creation_12h_tokens, created_at, " + usageRequestErrorColumn
+
+// The indexed lookup runs only for incomplete, zero-token client requests.
+// A scalar result keeps pagination stable even if Ops recorded multiple events.
+const usageRequestErrorColumn = `CASE WHEN billing_mode = 'usage_incomplete'
+	AND input_tokens = 0 AND output_tokens = 0 AND request_id LIKE 'client:_%'
+	THEN (
+		SELECT json_build_object('id', e.id, 'status_code', e.status_code,
+			'message', COALESCE(e.error_message, ''))
+		FROM ops_error_logs e
+		WHERE e.client_request_id = substr(usage_logs.request_id, 8)
+			AND e.user_id = usage_logs.user_id
+			AND (e.api_key_id IS NULL OR e.api_key_id = usage_logs.api_key_id)
+			AND e.error_phase = 'upstream' AND e.status_code = 403
+			AND (e.upstream_status_code IS NULL OR e.upstream_status_code = 403)
+		ORDER BY e.created_at DESC, e.id DESC LIMIT 1
+	) END AS request_error`
 
 func (r *usageLogRepository) GetByID(ctx context.Context, id int64) (log *service.UsageLog, err error) {
 	query := "SELECT " + usageLogSelectColumns + " FROM usage_logs WHERE id = $1"
@@ -95,8 +111,7 @@ func (r *usageLogRepository) Delete(ctx context.Context, id int64) error {
 // UsageLogFilters represents filters for usage log queries
 type UsageLogFilters = usagestats.UsageLogFilters
 
-// ListWithFilters lists usage logs with optional filters (for admin)
-func (r *usageLogRepository) ListWithFilters(ctx context.Context, params pagination.PaginationParams, filters UsageLogFilters) ([]service.UsageLog, *pagination.PaginationResult, error) {
+func usageLogListConditions(filters UsageLogFilters) ([]string, []any) {
 	conditions := make([]string, 0, 9)
 	args := make([]any, 0, 9)
 
@@ -139,7 +154,12 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 		conditions = append(conditions, fmt.Sprintf("created_at < $%d", len(args)+1))
 		args = append(args, *filters.EndTime)
 	}
+	return conditions, args
+}
 
+// ListWithFilters lists usage logs with optional filters (for admin)
+func (r *usageLogRepository) ListWithFilters(ctx context.Context, params pagination.PaginationParams, filters UsageLogFilters) ([]service.UsageLog, *pagination.PaginationResult, error) {
+	conditions, args := usageLogListConditions(filters)
 	whereClause := buildWhere(conditions)
 	var (
 		logs []service.UsageLog
@@ -502,6 +522,9 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		upstreamRequestID         sql.NullString
 		sessionID                 sql.NullString
 		billingUnits              sql.NullFloat64
+		usageEstimated            bool
+		pricingAt                 *time.Time
+		requestError              sql.NullString
 		nativeCompactionV2        bool
 		cacheCreation30m          int
 		cacheCreation12h          int
@@ -569,12 +592,15 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		&billingMode,
 		&accountStatsCost,
 		&billingUnits,
+		&usageEstimated,
+		&pricingAt,
 		&upstreamRequestID,
 		&sessionID,
 		&nativeCompactionV2,
 		&cacheCreation30m,
 		&cacheCreation12h,
 		&createdAt,
+		&requestError,
 	); err != nil {
 		return nil, err
 	}
@@ -607,6 +633,8 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		BillingType:               int8(billingType),
 		RequestType:               service.RequestTypeFromInt16(requestTypeRaw),
 		NativeCompactionV2:        nativeCompactionV2,
+		UsageEstimated:            usageEstimated,
+		PricingAt:                 pricingAt,
 		CacheCreation30mTokens:    cacheCreation30m,
 		CacheCreation12hTokens:    cacheCreation12h,
 		ImageCount:                imageCount,
@@ -661,6 +689,11 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 	log.ImageSizeBreakdown = stringIntMapFromNullJSON(imageSizeBreakdown)
 	if videoResolution.Valid {
 		log.VideoResolution = &videoResolution.String
+	}
+	if requestError.Valid {
+		if err := json.Unmarshal([]byte(requestError.String), &log.RequestError); err != nil {
+			return nil, fmt.Errorf("decode usage request error: %w", err)
+		}
 	}
 	if billingUnits.Valid {
 		log.BillingUnits = &billingUnits.Float64

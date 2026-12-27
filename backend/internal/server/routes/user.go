@@ -38,6 +38,15 @@ func RegisterUserRoutes(
 			}
 			user.PUT("/password", h.User.ChangePassword)
 			user.PUT("", h.User.UpdateProfile)
+			// 用户个人接口密钥（uak_）管理：GLORYCODE 0.3.20 PA02、#1909。
+			// 只接受交互式 JWT；uak_ 请求在认证中间件层按 matchPersonalAPIKeyForbiddenPath
+			// 直接 403 PERSONAL_API_KEY_FORBIDDEN（密钥不能管理自己）。
+			if h.PersonalAPIKey != nil {
+				user.GET("/personal-api-key", h.PersonalAPIKey.GetPersonalAPIKey)
+				user.POST("/personal-api-key", h.PersonalAPIKey.CreateOrRegeneratePersonalAPIKey)
+				user.PUT("/personal-api-key", h.PersonalAPIKey.UpdatePersonalAPIKeyPermissions)
+				user.DELETE("/personal-api-key", h.PersonalAPIKey.DeletePersonalAPIKey)
+			}
 			user.GET("/aff", h.User.GetAffiliate)
 			user.POST("/aff/transfer", h.User.TransferAffiliateQuota)
 			user.POST("/account-bindings/email/send-code", h.User.SendEmailBindingCode)
@@ -111,6 +120,12 @@ func RegisterUserRoutes(
 			usage.GET("", h.Usage.List)
 			usage.GET("/errors", h.Usage.ListErrors)
 			usage.GET("/errors/:id", h.Usage.GetErrorDetail)
+			// 个人在途/结算视图（GLORYCODE 0.3.20 DB01–DB03）。静态段必须登记在
+			// 动态参数路由 "/:id" 之前，否则 /usage/traffic 会被当成 usage id。
+			if h.UserTraffic != nil {
+				usage.GET("/traffic", h.UserTraffic.Traffic)
+				usage.GET("/traffic/keys", h.UserTraffic.TrafficKeys)
+			}
 			usage.GET("/:id", h.Usage.GetByID)
 			usage.GET("/stats", h.Usage.Stats)
 			// User dashboard endpoints

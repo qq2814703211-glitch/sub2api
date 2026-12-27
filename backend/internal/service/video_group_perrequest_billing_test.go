@@ -50,9 +50,9 @@ func TestVideoCost_GroupPerRequestCardIgnoresDuration(t *testing.T) {
 			VideoResolution:      VideoBillingResolution720P,
 			VideoDurationSeconds: duration,
 		}
-		cost := svc.calculateOpenAIVideoCost(context.Background(), "grok-imagine-video-1.5", apiKey, result, 1.0)
-		if cost == nil {
-			t.Fatalf("%ds: cost 为 nil", duration)
+		cost, err := svc.calculateOpenAIVideoCost(context.Background(), "grok-imagine-video-1.5", apiKey, result, 1.0)
+		if err != nil || cost == nil {
+			t.Fatalf("%ds: cost=%v err=%v", duration, cost, err)
 		}
 		if diff := cost.ActualCost - perRequest; diff > 1e-9 || diff < -1e-9 {
 			t.Errorf("%ds: 期望按次 %.4f，实际 %.4f", duration, perRequest, cost.ActualCost)
@@ -76,9 +76,9 @@ func TestVideoCost_WithoutGroupCardStaysPerSecond(t *testing.T) {
 			VideoResolution:      VideoBillingResolution720P,
 			VideoDurationSeconds: duration,
 		}
-		cost := svc.calculateOpenAIVideoCost(context.Background(), "grok-imagine-video-1.5", apiKey, result, 1.0)
-		if cost == nil {
-			t.Fatalf("%ds: cost 为 nil", duration)
+		cost, err := svc.calculateOpenAIVideoCost(context.Background(), "grok-imagine-video-1.5", apiKey, result, 1.0)
+		if err != nil || cost == nil {
+			t.Fatalf("%ds: cost=%v err=%v", duration, cost, err)
 		}
 		got[duration] = cost.ActualCost
 	}

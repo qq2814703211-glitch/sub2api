@@ -68,6 +68,87 @@ type APIKey struct {
 	Window5hStart *time.Time // Start of current 5h window
 	Window1dStart *time.Time // Start of current 1d window
 	Window7dStart *time.Time // Start of current 7d window
+
+	// TeamID 团队归属（gc320：938 加列；nil = 个人 Key，行为不变）
+	TeamID *int64
+	// Team / TeamMember 团队 Key 的准入上下文（gc320 B1）。
+	// 仅团队 Key（TeamID 非空）在认证与准入链上填充；个人 Key 恒为 nil，行为不变。
+	// 认证缓存快照必须携带这两块，否则命中缓存时会退化成"看不到团队"，
+	// 让团队余额/成员配额/团队预算的闸门静默失效。
+	Team       *APIKeyTeamContext
+	TeamMember *APIKeyTeamMemberContext
+}
+
+// APIKeyTeamContext 团队 Key 准入所需的团队主体快照（独立钱包 + 日/月预算窗口）。
+type APIKeyTeamContext struct {
+	ID                 int64
+	Name               string
+	Status             string
+	OwnerUserID        int64
+	Balance            float64
+	DailyLimitUSD      *float64
+	DailyUsageUSD      float64
+	DailyWindowStart   *time.Time
+	MonthlyLimitUSD    *float64
+	MonthlyUsageUSD    float64
+	MonthlyWindowStart *time.Time
+}
+
+// IsActive 团队存在且状态为 active。
+func (t *APIKeyTeamContext) IsActive() bool {
+	return t != nil && t.ID > 0 && t.Status == TeamStatusActive
+}
+
+// EffectiveDailyUsage 返回当前 24h 团队用量；窗口过期按 0 计。
+func (t *APIKeyTeamContext) EffectiveDailyUsage() float64 {
+	if t == nil || IsWindowExpired(t.DailyWindowStart, RateLimitWindow1d) {
+		return 0
+	}
+	return t.DailyUsageUSD
+}
+
+// EffectiveMonthlyUsage 返回当前 30d 团队用量；窗口过期按 0 计。
+func (t *APIKeyTeamContext) EffectiveMonthlyUsage() float64 {
+	if t == nil || IsWindowExpired(t.MonthlyWindowStart, 30*24*time.Hour) {
+		return 0
+	}
+	return t.MonthlyUsageUSD
+}
+
+// IsBudgetExhausted 团队日/月预算是否已打满（limit 为 nil 或 <=0 视为不限）。
+func (t *APIKeyTeamContext) IsBudgetExhausted() bool {
+	if t == nil {
+		return false
+	}
+	if t.DailyLimitUSD != nil && *t.DailyLimitUSD > 0 && t.EffectiveDailyUsage() >= *t.DailyLimitUSD {
+		return true
+	}
+	if t.MonthlyLimitUSD != nil && *t.MonthlyLimitUSD > 0 && t.EffectiveMonthlyUsage() >= *t.MonthlyLimitUSD {
+		return true
+	}
+	return false
+}
+
+// APIKeyTeamMemberContext 团队 Key 创建者的成员快照。
+type APIKeyTeamMemberContext struct {
+	ID         int64
+	Role       string
+	Status     string
+	QuotaLimit float64
+	QuotaUsed  float64
+}
+
+// IsActive 成员存在且状态为 active（suspended/removed 均不放行）。
+func (m *APIKeyTeamMemberContext) IsActive() bool {
+	return m != nil && m.ID > 0 && m.Status == TeamMemberStatusActive
+}
+
+// IsQuotaExhausted 成员个人配额是否打满（quota_limit <= 0 视为不限）。
+func (m *APIKeyTeamMemberContext) IsQuotaExhausted() bool {
+	if m == nil || m.QuotaLimit <= 0 {
+		return false
+	}
+	return m.QuotaUsed >= m.QuotaLimit
 }
 
 func (k *APIKey) IsActive() bool {

@@ -133,7 +133,8 @@ func TestGrokContentPolicy403ReturnsUsageResult(t *testing.T) {
 // 写进 usage_logs 的行必须以 usage_incomplete 落库，token 列保持真实值。
 func TestRecordUsage_MarksIncompleteWhenInputMissing(t *testing.T) {
 	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
-	svc := newOpenAIRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	ledger := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+	svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, ledger, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
 	apiKey := openAIRecordUsageAPIKeyWithGroup(svc, 1, false)
 	apiKey.GroupID = i64p(1)
 
@@ -159,4 +160,7 @@ func TestRecordUsage_MarksIncompleteWhenInputMissing(t *testing.T) {
 	require.Equal(t, 0, log.InputTokens)
 	require.Equal(t, 378, log.OutputTokens, "已读到的 output 必须原样保留，不重算")
 	require.Equal(t, 166, log.CacheReadTokens)
+	require.Zero(t, log.TotalCost)
+	require.Zero(t, log.ActualCost)
+	require.Zero(t, ledger.calls, "待回填的计量不能占用扣款去重键")
 }

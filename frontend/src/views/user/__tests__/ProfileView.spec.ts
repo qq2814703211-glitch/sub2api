@@ -82,6 +82,7 @@ describe('ProfileView', () => {
           ProfileInfoCard: { template: '<div data-testid="profile-info-card" />' },
           ProfileBalanceNotifyCard: { template: '<div data-testid="profile-balance-notify-card" />' },
           ProfilePasswordForm: { template: '<div data-testid="profile-password-form" />' },
+          ProfilePersonalApiKeyCard: true,
           ProfileTotpCard: { template: '<div data-testid="profile-totp-card" />' },
           Icon: true
         }

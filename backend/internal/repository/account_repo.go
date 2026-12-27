@@ -531,6 +531,42 @@ func (r *accountRepository) updateLockedAccount(
 	}
 	account.Extra = extra
 
+	// Resolve the upstream-monitor binding intent inside the same transaction.
+	// While a binding is in force it owns accounts.rate_multiplier, so the rate
+	// written below is the verified base rate (set/rebind) or the pre-binding
+	// value restored by an explicit unbind, never a value from another writer.
+	bindingRate, bindingState, err := r.applyUpstreamMonitorBinding(ctx, client, account, settings)
+	if err != nil {
+		return nil, err
+	}
+	if bindingState != nil {
+		account.UpstreamMonitorBinding = bindingState
+	}
+	// Keep the declaration snapshot in the account extra in step with the
+	// binding, so the declaration column, the quick-refresh payload, sorting
+	// and the ETag all read the same source of truth. A bound rate that could
+	// not be applied leaves the last recorded declaration untouched, and an
+	// unbind removes the binding's declaration instead of leaving it behind.
+	if settings.Binding != nil {
+		if settings.Binding.Unbind {
+			delete(extra, service.UpstreamBillingProbeExtraKey)
+		} else if bindingRate != nil && bindingState != nil {
+			extra[service.UpstreamBillingProbeExtraKey] = bindingDeclarationSnapshot(*bindingRate, bindingState.GroupName, time.Now().UTC())
+		}
+	}
+	// Single-writer guard for the manual paths: an edit that sets the rate
+	// without asking to unbind must be refused while a binding is in force, so
+	// the manual value can never silently outlive the relation that owns it.
+	if settings.RateMultiplier != nil && settings.Binding == nil {
+		locked, err := lockUpmonActiveBinding(ctx, client, account.ID)
+		if err != nil {
+			return nil, err
+		}
+		if locked != nil {
+			return nil, service.ErrUpstreamMonitorBindingRateConflict
+		}
+	}
+
 	schedulable := account.Schedulable
 	if account.Status == service.StatusError {
 		schedulable = false
@@ -560,6 +596,9 @@ func (r *accountRepository) updateLockedAccount(
 	}
 	if settings.RateMultiplier != nil {
 		builder.SetRateMultiplier(*settings.RateMultiplier)
+	}
+	if bindingRate != nil {
+		builder.SetRateMultiplier(*bindingRate)
 	}
 	if account.LoadFactor != nil {
 		builder.SetLoadFactor(*account.LoadFactor)
@@ -1032,6 +1071,14 @@ func (r *accountRepository) Delete(ctx context.Context, id int64) error {
 		return err
 	}
 	if _, err := txClient.Account.Delete().Where(dbaccount.IDEQ(id)).Exec(ctx); err != nil {
+		return err
+	}
+	// Soft deletion keeps the account FK alive. Close its cost interval at
+	// the same instant so delayed usage is attributed by its pricing time.
+	if _, err := txClient.ExecContext(ctx, `UPDATE upmon_bindings b
+		SET ended_at=GREATEST(b.started_at, a.deleted_at), revision=b.revision+1, updated_at=NOW()
+		FROM accounts a WHERE a.id=$1 AND a.deleted_at IS NOT NULL
+		  AND b.account_id=a.id AND b.ended_at IS NULL`, id); err != nil {
 		return err
 	}
 
@@ -3106,6 +3153,33 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 	rateMultiplier *float64,
 	group service.BillingGroupInfo,
 ) error {
+	// A binding is the single writer of both the account rate and its
+	// declaration snapshot. A stale probe (one that resolved before the bind
+	// or rebind) is a no-op rather than a write or a failure: its observation
+	// is superseded by the binding baseline, and refusing loudly would just
+	// retry a write that must never land.
+	client := clientFromContext(ctx, r.client)
+	active, err := lockUpmonActiveBinding(ctx, client, account.ID)
+	if err != nil {
+		return err
+	}
+	if active != nil {
+		return nil
+	}
+	// A bind -> unbind cycle that completed while this probe was in flight
+	// leaves no active binding and no changed extra bytes, so neither the
+	// active check nor the snapshot CAS below can see it. A binding interval
+	// that closed after this attempt started supersedes the result the same
+	// way an active one does: the observation is stale, not a new manual rate.
+	if !snapshot.LastAttemptAt.IsZero() {
+		superseded, supErr := upmonBindingClosedSince(ctx, client, account.ID, snapshot.LastAttemptAt)
+		if supErr != nil {
+			return supErr
+		}
+		if superseded {
+			return nil
+		}
+	}
 	payload, err := json.Marshal(map[string]any{service.UpstreamBillingProbeExtraKey: snapshot})
 	if err != nil {
 		return err
@@ -3138,7 +3212,6 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 	if err != nil {
 		return err
 	}
-	client := clientFromContext(ctx, r.client)
 	proxyMatches, err := lockAndMatchProbeProxyIdentity(ctx, client, account)
 	if err != nil {
 		return err
@@ -3158,6 +3231,10 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 				WHEN $10::numeric IS NOT NULL
 					AND extra @> '{"upstream_billing_probe_enabled": true}'::jsonb
 					AND extra @> '{"upstream_billing_rate_sync_enabled": true}'::jsonb
+					AND NOT EXISTS (
+						SELECT 1 FROM upmon_bindings ub
+						WHERE ub.account_id = accounts.id AND ub.ended_at IS NULL
+					)
 				THEN $10::numeric
 				ELSE rate_multiplier
 			END,
@@ -3682,6 +3759,10 @@ func (r *accountRepository) accountsToService(ctx context.Context, accounts []*d
 	if err != nil {
 		return nil, err
 	}
+	bindingStates, err := r.loadUpstreamMonitorBindingStates(ctx, accountIDs)
+	if err != nil {
+		return nil, err
+	}
 
 	outAccounts := make([]service.Account, 0, len(accounts))
 	for _, acc := range accounts {
@@ -3709,6 +3790,10 @@ func (r *accountRepository) accountsToService(ctx context.Context, accounts []*d
 		}
 		if ags, ok := accountGroupsByAccount[acc.ID]; ok {
 			out.AccountGroups = ags
+		}
+		if st, ok := bindingStates[acc.ID]; ok {
+			v := st
+			out.UpstreamMonitorBinding = &v
 		}
 		outAccounts = append(outAccounts, *out)
 	}

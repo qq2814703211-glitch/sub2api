@@ -550,6 +550,8 @@ export default {
       billingTypeBalance: 'Balance',
       billingTypeSubscription: 'Subscription',
       billingMode: 'Billing Mode',
+      billingModeIncomplete: 'Incomplete usage',
+      usageEstimated: 'Estimated usage',
       billingModeToken: 'Token',
       billingModePerRequest: 'Per Request',
       billingModeImage: 'Image',

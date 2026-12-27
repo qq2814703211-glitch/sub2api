@@ -99,6 +99,7 @@ type CreateOrderRequest struct {
 	QuoteUSDTPerUnit         float64
 	QuoteFetchedAt           time.Time
 	QuoteExpiresAt           time.Time
+	IdempotencyKey           string
 }
 
 type CreateOrderResponse struct {
@@ -125,6 +126,32 @@ type CreateOrderResponse struct {
 	PaymentMode                   string                          `json:"payment_mode,omitempty"`
 	ResumeToken                   string                          `json:"resume_token,omitempty"`
 	AlipayMobilePrecreateDeepLink bool                            `json:"alipay_mobile_precreate_deep_link,omitempty"`
+	NativeUsdt                    *NativeUsdtOrderView            `json:"native_usdt,omitempty"`
+}
+
+// NativeUsdtOrderView is the order instruction the site frontend shows for a
+// native_usdt order. All amounts are exact decimal strings; the frontend must
+// not parse them through floating point.
+type NativeUsdtOrderView struct {
+	IntentID              int64  `json:"intent_id"`
+	Network               string `json:"network"`
+	NetworkDisplayName    string `json:"network_display_name"`
+	ChainIdentity         string `json:"chain_identity"`
+	Asset                 string `json:"asset"`
+	AssetContract         string `json:"asset_contract"`
+	AssetDecimals         int    `json:"asset_decimals"`
+	ReceiveAddress        string `json:"receive_address"`
+	Currency              string `json:"currency"`
+	BaseAmount            string `json:"base_amount"`
+	PayableUSDT           string `json:"payable_usdt"`
+	PayableRawUnits       string `json:"payable_raw_units"`
+	CreditAmount          string `json:"credit_amount"`
+	RequiredConfirmations int    `json:"required_confirmations"`
+	QuoteSource           string `json:"quote_source"`
+	QuoteExpiresAt        string `json:"quote_expires_at"`
+	PaymentDeadline       string `json:"payment_deadline"`
+	ConfigVersion         int64  `json:"config_version"`
+	IdempotencyReplayed   bool   `json:"idempotency_replayed,omitempty"`
 }
 
 type OrderListParams struct {
@@ -504,6 +531,12 @@ func (s *PaymentService) ApprovePaymentManualReview(ctx context.Context, orderID
 		}
 		return fmt.Errorf("load manual payment review order: %w", err)
 	}
+	if payment.GetBasePaymentType(o.PaymentType) == payment.TypeNativeUsdt {
+		if err := tx.Rollback(); err != nil {
+			return fmt.Errorf("rollback native usdt manual review tx: %w", err)
+		}
+		return s.approveNativeUsdtManualReview(ctx, orderID, operator, note)
+	}
 	if payment.GetBasePaymentType(o.PaymentType) != payment.TypeEpusdt {
 		return infraerrors.BadRequest("INVALID_PROVIDER", "manual review is only available for USDT orders")
 	}
@@ -595,6 +628,12 @@ func (s *PaymentService) RejectPaymentManualReview(ctx context.Context, orderID 
 			return infraerrors.NotFound("NOT_FOUND", "order not found")
 		}
 		return fmt.Errorf("load manual payment review order: %w", err)
+	}
+	if payment.GetBasePaymentType(o.PaymentType) == payment.TypeNativeUsdt {
+		if err := tx.Rollback(); err != nil {
+			return fmt.Errorf("rollback native usdt manual review reject tx: %w", err)
+		}
+		return s.rejectNativeUsdtManualReviewInOwnTx(ctx, orderID, operator, note)
 	}
 	if payment.GetBasePaymentType(o.PaymentType) != payment.TypeEpusdt {
 		return infraerrors.BadRequest("INVALID_PROVIDER", "manual review is only available for USDT orders")

@@ -18,6 +18,16 @@ export interface BasePaginationResponse<T> {
   pages: number
 }
 
+export interface PersonalKeyStatus {
+  exists: boolean
+  key_prefix?: string
+  created_at?: string
+  last_used_at?: string
+  allow_api_key_write: boolean
+  rate_limit_rpm: number
+  write_rate_limit_rpm: number
+}
+
 export interface FetchOptions {
   signal?: AbortSignal
 }
@@ -300,6 +310,7 @@ export interface PublicSettings {
   model_plaza_require_auth: boolean
   plugin_management_enabled: boolean
   service_quota_enabled: boolean
+  teams_enabled?: boolean
   affiliate_enabled: boolean
   allow_user_view_error_requests?: boolean
   /** True when the deployment configures MCP_PUBLIC_URL; MCP is disabled otherwise. */
@@ -1193,6 +1204,8 @@ export interface UpstreamBillingProbeResult {
 }
 
 export interface UpstreamBillingRateSnapshotItem {
+  upstream_monitor_binding?: MonitorBinding | null
+  rate_multiplier?: number
   account_id: number
   snapshot?: UpstreamBillingProbeSnapshot | null
 }
@@ -1331,7 +1344,29 @@ export interface GrokModelDiagnostics {
   mappings: GrokModelDiagnosticItem[]
 }
 
+export interface MonitorBinding {
+  restore_rate_multiplier?: number | null
+  last_success_at?: string | null
+  base_rate_source?: string
+  binding_id: number
+  group_id: number
+  channel_id: number
+  remote_key_id?: number | null
+  remote_key_masked?: string
+  group_name: string
+  group_status: string
+  rate_applied?: number | null
+  anomaly?: string
+}
+
+export interface MonitorBindingChange {
+  group_id: number
+  revision: number
+  remote_key_ref?: string
+}
+
 export interface Account {
+  upstream_monitor_binding?: MonitorBinding | null
   id: number
   name: string
   notes?: string | null
@@ -1695,6 +1730,7 @@ export interface CreateAccountRequest {
 }
 
 export interface UpdateAccountRequest {
+  upstream_monitor_binding?: MonitorBindingChange | null
   name?: string
   notes?: string | null
   type?: AccountType
@@ -1895,6 +1931,8 @@ export type ImageSizeSource = 'output' | 'input' | 'default' | 'legacy'
 export type ImageSizeBreakdown = Record<string, number>
 
 export interface UsageLog {
+  usage_estimated?: boolean
+  request_error?: { id: number; status_code: number; message: string }
   id: number
   user_id: number
   api_key_id: number

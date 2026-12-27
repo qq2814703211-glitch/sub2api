@@ -131,6 +131,10 @@ type OpsErrorLogFilter struct {
 	Model string
 	// ModelFuzzy 为 true 时 Model 走 ILIKE 模糊匹配（仅用户端启用）；false（默认）保持精确 =，管理端语义不变。
 	ModelFuzzy bool
+	// ModelExactMatch 让调用方在用户端显式要求精确匹配（覆盖 ModelFuzzy 的模糊口径）。
+	// 个人流量视图（/usage/traffic）用它与 settled/inflight 保持同一 model 口径；
+	// /usage/errors 不设它，维持既有的前缀模糊搜索行为不变。
+	ModelExactMatch bool
 
 	// ExcludeCountTokens drops count_tokens probe errors (is_count_tokens=true).
 	ExcludeCountTokens bool
@@ -151,10 +155,16 @@ type OpsErrorLogFilter struct {
 	ErrorTypesAny  []string
 
 	// View controls error categorization for list endpoints.
-	// - errors: show actionable errors (exclude business-limited / 429 / 529)
+	// - errors: exclude business-limited rows; provider 429/529 remain by default
 	// - excluded: only show excluded errors
 	// - all: show everything
 	View string
+
+	// SLATerminalOnly selects the logical failures counted by the request trend.
+	SLATerminalOnly bool
+
+	// UpstreamTrendOnly matches the provider series across phases, excluding 429/529.
+	UpstreamTrendOnly bool
 
 	Page     int
 	PageSize int

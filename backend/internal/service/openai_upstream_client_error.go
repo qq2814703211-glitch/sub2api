@@ -1,7 +1,9 @@
 package service
 
 import (
+	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -67,7 +69,16 @@ func WriteOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte,
 	if param := strings.TrimSpace(gjson.GetBytes(body, "error.param").String()); param != "" {
 		errorPayload["param"] = param
 	}
-	message := strings.TrimSpace(upstreamMsg)
+	view := normalizeOpenAIUpstreamErrorClientMessage(upstreamMsg)
+	applyOpenAIUpstreamRequestIDHeader(c, view.RequestID)
+	if view.Rewritten {
+		// Go encoding/json 原文改写为规范 invalid_request_error：结构体名、字段路径与
+		// 类型名不再回给客户端，只保留字段名与 invalid_type。
+		errorPayload["type"] = openAIUpstreamClientErrorFallbackType
+		errorPayload["param"] = view.Param
+		errorPayload["code"] = view.Code
+	}
+	message := view.Message
 	if message == "" {
 		message = openAIUpstreamClientErrorFallbackMessage
 	}
@@ -76,10 +87,111 @@ func WriteOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte,
 	c.JSON(statusCode, gin.H{"error": errorPayload})
 }
 
+// openAIUpstreamRequestIDHeader 是上游 request id 的回传响应头；网关自身的
+// X-Request-Id 由中间件写入，两者互不覆盖。
+const openAIUpstreamRequestIDHeader = "X-Upstream-Request-Id"
+
+// openAIUpstreamErrorParamContextKey 用于把归一后的 error.param 传给只接收
+// (status, errType, message, code) 的兼容格式错误 writer。
+const openAIUpstreamErrorParamContextKey = "openai_upstream_error_param"
+
+var (
+	openAIUpstreamRequestIDSuffixRE = regexp.MustCompile(`(?is)\s*\(request id:\s*([^()]+?)\)\s*$`)
+	openAIGoUnmarshalStructFieldRE  = regexp.MustCompile(`^json: cannot unmarshal (\S+) into Go struct field (\S+) of type (\S+)$`)
+)
+
+// openAIUpstreamClientErrorView 是上游错误 message 归一后的客户端视图。
+type openAIUpstreamClientErrorView struct {
+	Message   string
+	Param     string
+	Code      string
+	RequestID string
+	Rewritten bool
+}
+
+// normalizeOpenAIUpstreamErrorClientMessage 去掉 message 尾部的
+// `(request id: <id>)`，并把 Go JSON 反序列化原文改写为规范错误文案。
+// 其余正文原样保留。
+func normalizeOpenAIUpstreamErrorClientMessage(upstreamMsg string) openAIUpstreamClientErrorView {
+	view := openAIUpstreamClientErrorView{Message: strings.TrimSpace(upstreamMsg)}
+	for {
+		m := openAIUpstreamRequestIDSuffixRE.FindStringSubmatch(view.Message)
+		if m == nil {
+			break
+		}
+		if view.RequestID == "" {
+			view.RequestID = strings.TrimSpace(m[1])
+		}
+		view.Message = strings.TrimSpace(view.Message[:len(view.Message)-len(m[0])])
+	}
+	if m := openAIGoUnmarshalStructFieldRE.FindStringSubmatch(view.Message); m != nil {
+		field := m[2]
+		if idx := strings.LastIndex(field, "."); idx >= 0 {
+			field = field[idx+1:]
+		}
+		view.Message = fmt.Sprintf("Invalid type for '%s': expected %s.", field, openAIExpectedJSONTypeName(m[3]))
+		view.Param = field
+		view.Code = "invalid_type"
+		view.Rewritten = true
+	}
+	return view
+}
+
+func openAIExpectedJSONTypeName(goType string) string {
+	switch {
+	case strings.HasPrefix(goType, "[]"):
+		return "array"
+	case strings.HasPrefix(goType, "map["):
+		return "object"
+	}
+	switch strings.TrimPrefix(goType, "*") {
+	case "uint", "uint8", "uint16", "uint32", "uint64",
+		"int", "int8", "int16", "int32", "int64":
+		return "integer"
+	case "float32", "float64":
+		return "number"
+	case "string":
+		return "string"
+	case "bool":
+		return "boolean"
+	default:
+		return goType
+	}
+}
+
+// applyOpenAIUpstreamRequestIDHeader 把上游 request id 写入 X-Upstream-Request-Id，
+// 不触碰网关自己的 X-Request-Id。
+func applyOpenAIUpstreamRequestIDHeader(c *gin.Context, requestID string) {
+	if c == nil {
+		return
+	}
+	if id := strings.TrimSpace(requestID); id != "" {
+		c.Header(openAIUpstreamRequestIDHeader, id)
+	}
+}
+
+// applyOpenAIUpstreamRequestIDHeaderFromResponse 优先用 message 尾部剥离出的 id；
+// 没有时透传上游响应头 x-request-id。仍然不触碰网关自己的 X-Request-Id。
+func applyOpenAIUpstreamRequestIDHeaderFromResponse(c *gin.Context, respHeader http.Header, requestID string) {
+	if strings.TrimSpace(requestID) == "" && respHeader != nil {
+		requestID = strings.TrimSpace(respHeader.Get("x-request-id"))
+	}
+	applyOpenAIUpstreamRequestIDHeader(c, requestID)
+}
+
 func writeOpenAIErrorWithCode(c *gin.Context, statusCode int, errType, message, code string) {
 	errorPayload := gin.H{"type": errType, "message": message}
 	if code != "" {
 		errorPayload["code"] = code
+	}
+	if c != nil {
+		if v, ok := c.Get(openAIUpstreamErrorParamContextKey); ok {
+			// 归一后的 error.param 是一次性的：消费后清掉，避免同请求后续错误写入带上旧字段。
+			c.Set(openAIUpstreamErrorParamContextKey, "")
+			if param, _ := v.(string); strings.TrimSpace(param) != "" {
+				errorPayload["param"] = strings.TrimSpace(param)
+			}
+		}
 	}
 	c.JSON(statusCode, gin.H{"error": errorPayload})
 }

@@ -16,8 +16,16 @@ import tickets from './tickets'
 import mediaPricing from './mediaPricing'
 
 import deepseekTools from './deepseekTools'
+import docs from './docs'
+
+import usagePanel from './usagePanel'
+
+import teams from './teams'
 
 export default {
+  docs,
+  usagePanel,
+  teams,
   deepseekTools,
   mediaPricing,
   adminAccessKeys,

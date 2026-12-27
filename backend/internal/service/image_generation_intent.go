@@ -499,6 +499,16 @@ func resolveOpenAIResponsesImageBillingConfigDetailed(reqBody map[string]any, fa
 	}, nil
 }
 
+// OpenAIResponsesImagePrice uses the same tool SKU and size as the forwarder.
+// The outer language model is priced separately on the selected account.
+func OpenAIResponsesImagePrice(body []byte, model string) (PriceCheckInput, error) {
+	cfg, err := resolveOpenAIResponsesImageBillingConfigDetailedFromBody(body, model)
+	if err != nil {
+		return PriceCheckInput{}, err
+	}
+	return PriceCheckInput{Model: cfg.Model, SizeTier: cfg.SizeTier, MediaMeter: MediaMeterImage}, nil
+}
+
 func resolveOpenAIResponsesImageBillingConfigFromBody(body []byte, fallbackModel string) (string, string, error) {
 	cfg, err := resolveOpenAIResponsesImageBillingConfigDetailedFromBody(body, fallbackModel)
 	if err != nil {

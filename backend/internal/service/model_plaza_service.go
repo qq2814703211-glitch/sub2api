@@ -765,6 +765,16 @@ func plazaImageDisplayPricing(p *ChannelModelPricing, g *Group) *ChannelModelPri
 	return &clone
 }
 
+// officialRatePtr 把目录/内建 token 价投影成展示指针：非零值直接展示；
+// 值为 0 时只有源行确实写过该字段（explicit）才展示成 0，否则视为缺项返回 nil。
+// 旧实现一律用 nonZeroPtr，把「显式免费」吞成 null（GC320D06）。
+func officialRatePtr(explicit bool, v float64) *float64 {
+	if v == 0 && !explicit {
+		return nil
+	}
+	return &v
+}
+
 // lookupOfficialPricing 查询模型的官方参考价（与计费同源：LiteLLM → 内置兜底 → 模型策略），
 // 带 memo 避免同名模型重复解析。官方阶梯按无分组、无渠道的口径查阶梯表。
 // billingService 为 nil（测试场景）或查不到时返回 nil。
@@ -783,10 +793,10 @@ func (s *ModelPlazaService) lookupOfficialPricing(ctx context.Context, modelName
 	var result *PlazaOfficialPricing
 	if mp, err := s.billingService.GetModelPricing(modelName); err == nil && mp != nil {
 		result = &PlazaOfficialPricing{
-			InputPrice:      nonZeroPtr(mp.InputPricePerToken),
-			OutputPrice:     nonZeroPtr(mp.OutputPricePerToken),
-			CacheWritePrice: nonZeroPtr(mp.CacheCreationPricePerToken),
-			CacheReadPrice:  nonZeroPtr(mp.CacheReadPricePerToken),
+			InputPrice:      officialRatePtr(mp.ratePresence.has(presenceInputToken), mp.InputPricePerToken),
+			OutputPrice:     officialRatePtr(mp.ratePresence.has(presenceOutputToken), mp.OutputPricePerToken),
+			CacheWritePrice: officialRatePtr(mp.ratePresence.has(presenceCacheWrite), mp.CacheCreationPricePerToken),
+			CacheReadPrice:  officialRatePtr(mp.ratePresence.has(presenceCacheRead), mp.CacheReadPricePerToken),
 		}
 		// 计费只在支持 5m/1h 分档时使用 1h 价，其余情况 1h 价对用户无意义。
 		if mp.SupportsCacheBreakdown {

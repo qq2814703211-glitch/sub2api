@@ -104,6 +104,7 @@ type PaymentConfig struct {
 	EpusdtDailyLimit        float64 `json:"epusdt_daily_limit"`
 	EpusdtGraceMinutes      int     `json:"epusdt_grace_minutes"`
 	EpusdtHelpText          string  `json:"epusdt_help_text"`
+	NativeUsdtEnabled       bool    `json:"native_usdt_enabled"`
 }
 
 // UpdatePaymentConfigRequest contains fields to update payment configuration.
@@ -233,10 +234,14 @@ type UpdatePlanRequest struct {
 // PaymentConfigService manages payment configuration and CRUD for
 // provider instances, channels, and subscription plans.
 type PaymentConfigService struct {
-	entClient      *dbent.Client
-	settingRepo    SettingRepository
-	encryptionKey  []byte
-	rateHTTPClient *http.Client
+	entClient           *dbent.Client
+	settingRepo         SettingRepository
+	encryptionKey       []byte
+	nativeUsdtEncryptor SecretEncryptor
+	rateHTTPClient      *http.Client
+	// nativeUsdtQuoteFunc lets tests inject a quote without network access; nil
+	// uses the real endpoint fetch.
+	nativeUsdtQuoteFunc func(ctx context.Context, cfg *NativeUsdtConfig) (*NativeUsdtQuote, error)
 }
 
 // NewPaymentConfigService creates a new PaymentConfigService.
@@ -257,8 +262,18 @@ func (s *PaymentConfigService) FilterVisibleCheckoutMethods(resp *MethodLimitsRe
 	if resp == nil {
 		return resp
 	}
-	if cfg == nil || !cfg.EpusdtEnabled {
+	// Once the in-site channel is enabled it is the single USDT entry: the
+	// legacy EPUSDT method must disappear from checkout-info / limits at the
+	// same moment CreateOrder starts refusing new EPUSDT orders with
+	// NATIVE_USDT_TAKEOVER, otherwise the UI offers a method the order path
+	// rejects. Old EPUSDT orders keep their own snapshots and claim path; only
+	// the visible method set changes.
+	nativeTakeover := cfg != nil && cfg.NativeUsdtEnabled
+	if cfg == nil || !cfg.EpusdtEnabled || nativeTakeover {
 		delete(resp.Methods, payment.TypeEpusdt)
+	}
+	if cfg == nil || !cfg.NativeUsdtEnabled {
+		delete(resp.Methods, payment.TypeNativeUsdt)
 	}
 	resp.GlobalMin, resp.GlobalMax = pcComputeGlobalRange(resp.Methods)
 	return resp
@@ -281,6 +296,7 @@ func (s *PaymentConfigService) GetPaymentConfig(ctx context.Context) (*PaymentCo
 		SettingEpusdtGraceMinutes, SettingEpusdtHelpText,
 		SettingPaymentVisibleMethodAlipayEnabled, SettingPaymentVisibleMethodAlipaySource,
 		SettingPaymentVisibleMethodWxpayEnabled, SettingPaymentVisibleMethodWxpaySource,
+		SettingNativeUsdtEnabled,
 	}
 	vals, err := s.settingRepo.GetMultiple(ctx, keys)
 	if err != nil {
@@ -328,6 +344,7 @@ func (s *PaymentConfigService) parsePaymentConfig(vals map[string]string) *Payme
 		EpusdtDailyLimit:              pcParseFloat(vals[SettingEpusdtDailyLimit], 0),
 		EpusdtGraceMinutes:            pcParseInt(vals[SettingEpusdtGraceMinutes], 30),
 		EpusdtHelpText:                vals[SettingEpusdtHelpText],
+		NativeUsdtEnabled:             vals[SettingNativeUsdtEnabled] == "true",
 	}
 	cfg.RechargeBonusMode, _ = NormalizeRechargeBonusMode(vals[SettingRechargeBonusMode])
 	cfg.AlipayMobilePrecreateDeepLink = pcEnvBoolOverride(

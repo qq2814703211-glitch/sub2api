@@ -259,13 +259,17 @@ type Account struct {
 	LoadFactor              *int                           `json:"load_factor,omitempty"`
 	Priority                int                            `json:"priority"`
 	RateMultiplier          float64                        `json:"rate_multiplier"`
-	Status                  string                         `json:"status"`
-	ErrorMessage            string                         `json:"error_message"`
-	LastUsedAt              *time.Time                     `json:"last_used_at"`
-	ExpiresAt               *int64                         `json:"expires_at"`
-	AutoPauseOnExpired      bool                           `json:"auto_pause_on_expired"`
-	CreatedAt               time.Time                      `json:"created_at"`
-	UpdatedAt               time.Time                      `json:"updated_at"`
+	// UpstreamMonitorBinding is the pinned-group relation in force (nil when
+	// the account is unbound). Read paths and the save response share it, so the
+	// UI always shows the actual origin of the multiplier.
+	UpstreamMonitorBinding *UpstreamMonitorBindingDTO `json:"upstream_monitor_binding"`
+	Status                 string                     `json:"status"`
+	ErrorMessage           string                     `json:"error_message"`
+	LastUsedAt             *time.Time                 `json:"last_used_at"`
+	ExpiresAt              *int64                     `json:"expires_at"`
+	AutoPauseOnExpired     bool                       `json:"auto_pause_on_expired"`
+	CreatedAt              time.Time                  `json:"created_at"`
+	UpdatedAt              time.Time                  `json:"updated_at"`
 
 	Schedulable bool `json:"schedulable"`
 
@@ -381,20 +385,21 @@ type AccountListItem struct {
 	OllamaCloudUsage  *service.OllamaCloudUsageState `json:"ollama_cloud_usage,omitempty"`
 	OpenCodeGoUsage   *service.OpenCodeGoUsageState  `json:"opencode_go_usage,omitempty"`
 
-	ProxyID                 *int64     `json:"proxy_id"`
-	ProxyFallbackOriginID   *int64     `json:"proxy_fallback_origin_id"`
-	ProxyFallbackOriginName *string    `json:"proxy_fallback_origin_name,omitempty"`
-	Concurrency             int        `json:"concurrency"`
-	LoadFactor              *int       `json:"load_factor,omitempty"`
-	Priority                int        `json:"priority"`
-	RateMultiplier          float64    `json:"rate_multiplier"`
-	Status                  string     `json:"status"`
-	ErrorMessage            string     `json:"error_message"`
-	LastUsedAt              *time.Time `json:"last_used_at"`
-	ExpiresAt               *int64     `json:"expires_at"`
-	AutoPauseOnExpired      bool       `json:"auto_pause_on_expired"`
-	CreatedAt               time.Time  `json:"created_at"`
-	UpdatedAt               time.Time  `json:"updated_at"`
+	ProxyID                 *int64                     `json:"proxy_id"`
+	ProxyFallbackOriginID   *int64                     `json:"proxy_fallback_origin_id"`
+	ProxyFallbackOriginName *string                    `json:"proxy_fallback_origin_name,omitempty"`
+	Concurrency             int                        `json:"concurrency"`
+	LoadFactor              *int                       `json:"load_factor,omitempty"`
+	Priority                int                        `json:"priority"`
+	RateMultiplier          float64                    `json:"rate_multiplier"`
+	UpstreamMonitorBinding  *UpstreamMonitorBindingDTO `json:"upstream_monitor_binding,omitempty"`
+	Status                  string                     `json:"status"`
+	ErrorMessage            string                     `json:"error_message"`
+	LastUsedAt              *time.Time                 `json:"last_used_at"`
+	ExpiresAt               *int64                     `json:"expires_at"`
+	AutoPauseOnExpired      bool                       `json:"auto_pause_on_expired"`
+	CreatedAt               time.Time                  `json:"created_at"`
+	UpdatedAt               time.Time                  `json:"updated_at"`
 
 	Schedulable bool `json:"schedulable"`
 
@@ -705,6 +710,9 @@ type UsageLog struct {
 	// Cache TTL Override 标记
 	CacheTTLOverridden bool `json:"cache_ttl_overridden"`
 
+	UsageEstimated bool                       `json:"usage_estimated"`
+	RequestError   *service.UsageRequestError `json:"request_error,omitempty"`
+
 	// BillingMode 计费模式：token/image
 	BillingMode  *string  `json:"billing_mode,omitempty"`
 	BillingUnits *float64 `json:"billing_units,omitempty"`
@@ -865,4 +873,59 @@ type PromoCodeUsage struct {
 	UsedAt      time.Time `json:"used_at"`
 
 	User *User `json:"user,omitempty"`
+}
+
+// UpstreamMonitorBindingDTO is the wire projection of the binding in force.
+// A non-empty Anomaly means the relation could not price the account and the
+// last trusted rate was kept; the field is never zeroed.
+type UpstreamMonitorBindingDTO struct {
+	BindingID       int64    `json:"binding_id"`
+	GroupID         int64    `json:"group_id"`
+	ChannelID       int64    `json:"channel_id"`
+	RemoteKeyID     *int64   `json:"remote_key_id"`
+	RemoteKeyMasked string   `json:"remote_key_masked"`
+	GroupName       string   `json:"group_name"`
+	GroupStatus     string   `json:"group_status"`
+	RateApplied     *float64 `json:"rate_applied"`
+	Anomaly         string   `json:"anomaly"`
+	// RestoreRateMultiplier is the rate an explicit unbind would restore
+	// (the value captured before the binding was written). Null when the
+	// binding was created without a prior value.
+	RestoreRateMultiplier *float64 `json:"restore_rate_multiplier"`
+	// LastSuccessAt is the last successful observation of this binding's
+	// group baseline; null when it was never observed.
+	LastSuccessAt *time.Time `json:"last_success_at"`
+	// BaseRateSource records where the applied baseline came from.
+	BaseRateSource string `json:"base_rate_source"`
+}
+
+// UpstreamMonitorBindingFromService maps the service relation to the wire DTO.
+func UpstreamMonitorBindingFromService(state *service.UpstreamMonitorBindingState) *UpstreamMonitorBindingDTO {
+	if state == nil {
+		return nil
+	}
+	out := &UpstreamMonitorBindingDTO{
+		BindingID:       state.BindingID,
+		GroupID:         state.GroupID,
+		ChannelID:       state.ChannelID,
+		RemoteKeyID:     state.RemoteKeyID,
+		RemoteKeyMasked: state.RemoteKeyMasked,
+		GroupName:       state.GroupName,
+		GroupStatus:     state.GroupStatus,
+		Anomaly:         state.Anomaly,
+	}
+	if state.RateApplied != nil {
+		v := *state.RateApplied
+		out.RateApplied = &v
+	}
+	if state.PriorRate != nil {
+		v := *state.PriorRate
+		out.RestoreRateMultiplier = &v
+	}
+	if state.LastSuccessAt != nil {
+		t := *state.LastSuccessAt
+		out.LastSuccessAt = &t
+	}
+	out.BaseRateSource = state.BaseRateSource
+	return out
 }

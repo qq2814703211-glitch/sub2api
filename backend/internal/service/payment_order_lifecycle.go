@@ -131,6 +131,9 @@ func (s *PaymentService) AdminCancelOrder(ctx context.Context, orderID int64) (s
 }
 
 func (s *PaymentService) cancelCore(ctx context.Context, o *dbent.PaymentOrder, fs, op, ad string) (string, error) {
+	if isNativeUsdtOrder(o) {
+		return s.cancelNativeUsdtOrder(ctx, o, fs, op, ad)
+	}
 	if o.PaymentTradeNo != "" || o.PaymentType != "" {
 		switch s.checkPaid(ctx, o) {
 		case checkPaidResultAlreadyPaid:
@@ -401,10 +404,21 @@ func (s *PaymentService) ExpireTimedOutOrders(ctx context.Context) (int, error) 
 		return 0, fmt.Errorf("query expired: %w", err)
 	}
 	n := 0
+	var firstErr error
 	for _, o := range orders {
 		// Check upstream payment status before expiring — the user may have
 		// paid just before timeout and the webhook hasn't arrived yet.
-		outcome, _ := s.cancelCore(ctx, o, OrderStatusExpired, "system", "order expired")
+		outcome, cancelErr := s.cancelCore(ctx, o, OrderStatusExpired, "system", "order expired")
+		if cancelErr != nil {
+			// The order was NOT expired (the transaction rolled back); keep it
+			// pending for the next run and surface the failure instead of
+			// counting it as expired.
+			slog.Error("expire order failed", "orderID", o.ID, "error", cancelErr)
+			if firstErr == nil {
+				firstErr = cancelErr
+			}
+			continue
+		}
 		if outcome == checkPaidResultAlreadyPaid {
 			slog.Info("order was paid during expiry", "orderID", o.ID)
 			continue
@@ -417,7 +431,7 @@ func (s *PaymentService) ExpireTimedOutOrders(ctx context.Context) (int, error) 
 			n++
 		}
 	}
-	return n, nil
+	return n, firstErr
 }
 
 // getOrderProvider creates a provider using the order's original instance config.

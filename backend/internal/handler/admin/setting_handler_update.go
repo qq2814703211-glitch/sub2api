@@ -247,6 +247,9 @@ type UpdateSettingsRequest struct {
 	// Backend Mode
 	BackendModeEnabled bool `json:"backend_mode_enabled"`
 
+	// 团队协作开关（gc320）
+	TeamsEnabled *bool `json:"teams_enabled"`
+
 	// Gateway forwarding behavior
 	OpenAITTFTMode                         *string `json:"openai_ttft_mode"`
 	EnableFingerprintUnification           *bool   `json:"enable_fingerprint_unification"`
@@ -379,6 +382,9 @@ type UpdateSettingsRequest struct {
 
 	// 风控中心功能开关
 	RiskControlEnabled *bool `json:"risk_control_enabled"`
+
+	// 用户个人接口密钥（uak_）总开关。opt-out：缺省/未配置即启用。
+	PersonalAPIKeyEnabled *bool `json:"personal_api_key_enabled"`
 
 	// cyber 会话屏蔽开关 + TTL
 	CyberSessionBlockEnabled    *bool   `json:"cyber_session_block_enabled"`
@@ -1753,6 +1759,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		MaxClaudeCodeVersion:                   req.MaxClaudeCodeVersion,
 		AllowUngroupedKeyScheduling:            req.AllowUngroupedKeyScheduling,
 		BackendModeEnabled:                     req.BackendModeEnabled,
+		TeamsEnabled: func() bool {
+			if req.TeamsEnabled != nil {
+				return *req.TeamsEnabled
+			}
+			return previousSettings.TeamsEnabled
+		}(),
 		AllowUserViewErrorRequests: func() bool {
 			if req.AllowUserViewErrorRequests != nil {
 				return *req.AllowUserViewErrorRequests
@@ -2098,6 +2110,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.RiskControlEnabled
 		}(),
+		PersonalAPIKeyEnabled: func() bool {
+			if req.PersonalAPIKeyEnabled != nil {
+				return *req.PersonalAPIKeyEnabled
+			}
+			return previousSettings.PersonalAPIKeyEnabled
+		}(),
 		CyberPolicyUserAllowlist: func() string {
 			if req.CyberPolicyUserAllowlist != nil {
 				return *req.CyberPolicyUserAllowlist
@@ -2434,6 +2452,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		MaxClaudeCodeVersion:                                   updatedSettings.MaxClaudeCodeVersion,
 		AllowUngroupedKeyScheduling:                            updatedSettings.AllowUngroupedKeyScheduling,
 		BackendModeEnabled:                                     updatedSettings.BackendModeEnabled,
+		TeamsEnabled:                                           updatedSettings.TeamsEnabled,
 		EnableFingerprintUnification:                           updatedSettings.EnableFingerprintUnification,
 		EnableMetadataPassthrough:                              updatedSettings.EnableMetadataPassthrough,
 		EnableCCHSigning:                                       updatedSettings.EnableCCHSigning,
@@ -2551,6 +2570,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		AffiliateEnabled: updatedSettings.AffiliateEnabled,
 
 		RiskControlEnabled:          updatedSettings.RiskControlEnabled,
+		PersonalAPIKeyEnabled:       updatedSettings.PersonalAPIKeyEnabled,
 		CyberSessionBlockEnabled:    updatedSettings.CyberSessionBlockEnabled,
 		CyberPolicyUserAllowlist:    updatedSettings.CyberPolicyUserAllowlist,
 		CyberSessionBlockTTLSeconds: updatedSettings.CyberSessionBlockTTLSeconds,

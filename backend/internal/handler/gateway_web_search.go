@@ -79,7 +79,7 @@ func (h *GatewayHandler) WebSearch(c *gin.Context) {
 
 	// Billing eligibility (same as other requests)
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
-	routeState := newKeyRouteBindingState(c, apiKey, h.gatewayService, h.billingCacheService)
+	routeState := newKeyRouteAdmissionState(c, apiKey, h.gatewayService, h.billingCacheService)
 	defer routeState.Close()
 	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
 		status, code, message, retryAfter := billingErrorDetails(err)
@@ -90,17 +90,11 @@ func (h *GatewayHandler) WebSearch(c *gin.Context) {
 		return
 	}
 
-	// 余额模式在途预留（与计费同口径估算；计费任务扣减余额缓存后才释放）。
-	inflightDone, inflightErr := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, service.InflightEstimateRequest{Model: "grok-" + strings.ReplaceAll(searchLabel, "_", "-"), Kind: service.InflightEstimatePerRequest, SearchCalls: 1})
-	if inflightErr != nil {
-		status, code, message, retryAfter := billingErrorDetails(inflightErr)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
-		}
-		c.JSON(status, gin.H{"error": gin.H{"type": code, "message": message}})
-		return
-	}
-	defer inflightDone()
+	// GC320 F01: pre-send pricing gate on the search meter. Settlement bills
+	// CalculateSearchCost on "grok-<label>" using Group.GetSearchPricePer1k()
+	// (explicit 0 = free, nil = default 5.0/1k); a withheld model is rejected.
+	// Runs before the in-flight reservation so a rejected request leaves none.
+	searchBillingModel := "grok-" + strings.ReplaceAll(searchLabel, "_", "-")
 
 	subject, _ := middleware2.GetAuthSubjectFromContext(c)
 	reqLog := requestLogger(c, "handler.gateway.web_search")
@@ -183,6 +177,16 @@ func (h *GatewayHandler) WebSearch(c *gin.Context) {
 		}
 
 		if rejectSelectedAccountIfModerated(c, selected.Account.ID, selectionReleaseFunc(selected), webSearchSecurityAuditError) {
+			return
+		}
+
+		if admitRequestPrice(c, h.gatewayService, apiKey, service.PriceCheckInput{Model: searchBillingModel, MediaMeter: service.MediaMeterSearch, SizeTier: searchLabel}, writeOpenAIPriceError) {
+			selectionReleaseFunc(selected)()
+			return
+		}
+		if !reserveSelectedPrice(c, routeState, h.billingCacheService, h.gatewayService, apiKey, subscription, service.InflightEstimateRequest{Model: searchBillingModel, Kind: service.InflightEstimatePerRequest, SearchCalls: 1}, selectionReleaseFunc(selected), func(status int, code, message string) {
+			c.JSON(status, gin.H{"error": gin.H{"type": code, "message": message}})
+		}) {
 			return
 		}
 

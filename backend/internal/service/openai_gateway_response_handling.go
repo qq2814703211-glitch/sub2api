@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"runtime/debug"
 	"sort"
@@ -1384,6 +1385,9 @@ func mergeOpenAIUsageNonZero(dst *OpenAIUsage, src OpenAIUsage) {
 	if dst == nil || mergeOpenAIHostedUsage(dst, src, false) {
 		return
 	}
+	if src.meterIssue != "" {
+		dst.meterIssue = src.meterIssue
+	}
 	if src.InputTokens > 0 {
 		dst.InputTokens = src.InputTokens
 	}
@@ -1801,18 +1805,43 @@ func (s *OpenAIGatewayService) bindHTTPResponseAccount(ctx context.Context, c *g
 	}
 }
 
+// Keep canonical zero/null precedence. Record the reason before any compatibility
+// conversion can clamp a malformed meter or subtract cache hits from a total.
+func (usage *OpenAIUsage) readTokenCount(value gjson.Result, fields ...string) int {
+	for _, field := range fields {
+		counter := value.Get(field)
+		if !counter.Exists() {
+			continue
+		}
+		if counter.Type == gjson.Null {
+			return 0
+		}
+		if counter.Type == gjson.String {
+			// Some compatible providers encode integer counts as decimal strings.
+			if n, err := strconv.ParseUint(counter.Str, 10, 31); err == nil {
+				return int(n)
+			}
+		} else if n, ok := boundedJSONNonNegativeInt(counter); ok && n <= math.MaxInt32 {
+			return n
+		}
+		if usage.meterIssue == "" {
+			usage.meterIssue = "invalid provider token count: " + field
+			if counter.Type == gjson.Number && len(counter.Raw) <= 64 {
+				usage.meterIssue += "=" + counter.Raw
+			}
+		}
+		return int(counter.Int())
+	}
+	return 0
+}
+
 func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 	if !value.Exists() || !value.IsObject() {
 		return OpenAIUsage{}, false
 	}
-	inputTokens := value.Get("input_tokens").Int()
-	if !value.Get("input_tokens").Exists() {
-		inputTokens = value.Get("prompt_tokens").Int()
-	}
-	outputTokens := value.Get("output_tokens").Int()
-	if !value.Get("output_tokens").Exists() {
-		outputTokens = value.Get("completion_tokens").Int()
-	}
+	var usage OpenAIUsage
+	inputTokens := int64(usage.readTokenCount(value, "input_tokens", "prompt_tokens"))
+	outputTokens := int64(usage.readTokenCount(value, "output_tokens", "completion_tokens"))
 	// xAI reports visible output separately from reasoning_tokens; OpenAI
 	// folds reasoning into completion/output. Use total_tokens to tell them apart.
 	reasoningTokens := max(int(firstPositiveGJSONInt(
@@ -1824,20 +1853,17 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 			inputTokens, outputTokens, value.Get("total_tokens").Int(), int64(reasoningTokens),
 		)
 	}
-	cacheReadTokens := openAICacheReadTokensFromUsage(value)
-	cacheCreationTokens := openAICacheCreationTokensFromUsage(value)
+	cacheReadTokens := usage.openAICacheReadTokensFromUsage(value)
+	cacheCreationTokens := usage.openAICacheCreationTokensFromUsage(value)
+	// Zero plus positive cache usage is contradictory. An omitted input total
+	// can instead be a partial response awaiting reconciliation.
+	if usage.meterIssue == "" && inputTokens == 0 && (cacheReadTokens > 0 || cacheCreationTokens > 0) &&
+		(value.Get("input_tokens").Exists() || value.Get("prompt_tokens").Exists()) {
+		usage.meterIssue = cacheExceedsInputReason
+	}
 	cache30m, cache12h := openAICacheCreationTTLTokensFromUsage(value, cacheCreationTokens)
-	imageOutputTokens := value.Get("output_tokens_details.image_tokens").Int()
-	if !value.Get("output_tokens_details.image_tokens").Exists() {
-		imageOutputTokens = value.Get("completion_tokens_details.image_tokens").Int()
-	}
-	// 图片输入 token（如 gpt-image-2 的 /v1/images/edits 带图请求），
-	// 上游在 input_tokens_details.image_tokens 单独回传，用于图/文输入分价计费。
-	// 普通文本请求该字段为 0，走原路径行为不变。
-	imageInputTokens := int(value.Get("input_tokens_details.image_tokens").Int())
-	if !value.Get("input_tokens_details.image_tokens").Exists() {
-		imageInputTokens = int(value.Get("prompt_tokens_details.image_tokens").Int())
-	}
+	imageOutputTokens := usage.readTokenCount(value, "output_tokens_details.image_tokens", "completion_tokens_details.image_tokens")
+	imageInputTokens := usage.readTokenCount(value, "input_tokens_details.image_tokens", "prompt_tokens_details.image_tokens")
 	cachedDetails := value.Get("input_tokens_details.cached_tokens_details")
 	if !cachedDetails.Exists() {
 		cachedDetails = value.Get("prompt_tokens_details.cached_tokens_details")
@@ -1845,6 +1871,7 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 	imageCached, _ := boundedJSONNonNegativeInt(cachedDetails.Get("image_tokens"))
 	imageCached = min(imageCached, max(imageInputTokens, 0), max(cacheReadTokens, 0))
 	return OpenAIUsage{
+		meterIssue:                  usage.meterIssue,
 		InputTokens:                 int(inputTokens),
 		ImageInputTokens:            imageInputTokens,
 		ImageCacheReadTokens:        imageCached,
@@ -1853,46 +1880,41 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 		CacheCreation30mInputTokens: cache30m,
 		CacheCreation12hInputTokens: cache12h,
 		CacheReadInputTokens:        cacheReadTokens,
-		ImageOutputTokens:           int(imageOutputTokens),
+		ImageOutputTokens:           imageOutputTokens,
 	}, true
 }
 
-func openAICacheReadTokensFromUsage(value gjson.Result) int {
-	for _, nested := range []gjson.Result{
-		value.Get("input_tokens_details.cached_tokens"),
-		value.Get("prompt_tokens_details.cached_tokens"),
-	} {
-		if nested.Exists() {
-			return max(int(nested.Int()), 0)
+// Nested details override aliases even at zero. Legacy top-level aliases
+// retain their original first-positive precedence.
+func (usage *OpenAIUsage) readCacheCount(value gjson.Result, details, aliases []string) int {
+	for _, field := range details {
+		if value.Get(field).Exists() {
+			return max(usage.readTokenCount(value, field), 0)
 		}
 	}
-
-	return firstPositiveGJSONInt(
-		value.Get("cache_read_input_tokens"),
-		value.Get("cache_read_tokens"),
-		value.Get("cached_tokens"),
-		value.Get("prompt_cache_hit_tokens"), // DeepSeek：prompt_tokens = hit + miss
-	)
+	return usage.firstPositiveTokenCount(value, aliases...)
 }
 
-func openAICacheCreationTokensFromUsage(value gjson.Result) int {
-	for _, nested := range []gjson.Result{
-		value.Get("input_tokens_details.cache_write_tokens"),
-		value.Get("prompt_tokens_details.cache_write_tokens"),
-		value.Get("input_tokens_details.cache_creation_tokens"),
-		value.Get("prompt_tokens_details.cache_creation_tokens"),
-	} {
-		if nested.Exists() {
-			return max(int(nested.Int()), 0)
+func (usage *OpenAIUsage) firstPositiveTokenCount(value gjson.Result, aliases ...string) int {
+	for _, field := range aliases {
+		if count := usage.readTokenCount(value, field); count > 0 {
+			return count
 		}
 	}
+	return 0
+}
 
-	return firstPositiveGJSONInt(
-		value.Get("cache_write_tokens"),
-		value.Get("cache_creation_input_tokens"),
-		value.Get("cache_write_input_tokens"),
-		value.Get("cache_creation_tokens"),
-	)
+func (usage *OpenAIUsage) openAICacheReadTokensFromUsage(value gjson.Result) int {
+	return usage.readCacheCount(value,
+		[]string{"input_tokens_details.cached_tokens", "prompt_tokens_details.cached_tokens"},
+		[]string{"cache_read_input_tokens", "cache_read_tokens", "cached_tokens", "prompt_cache_hit_tokens"})
+}
+
+func (usage *OpenAIUsage) openAICacheCreationTokensFromUsage(value gjson.Result) int {
+	return usage.readCacheCount(value,
+		[]string{"input_tokens_details.cache_write_tokens", "prompt_tokens_details.cache_write_tokens",
+			"input_tokens_details.cache_creation_tokens", "prompt_tokens_details.cache_creation_tokens"},
+		[]string{"cache_write_tokens", "cache_creation_input_tokens", "cache_write_input_tokens", "cache_creation_tokens"})
 }
 
 // Only reported usage determines the lifetime. Missing, partial or inconsistent

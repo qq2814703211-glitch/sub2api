@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { formatSla, slaPercentage } from '../utils/opsSla'
 import Select from '@/components/common/Select.vue'
 import { CONCRETE_PLATFORM_OPTIONS } from '@/constants/platforms'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
@@ -82,8 +83,6 @@ watch(
   () => {
     // The realtime window must be inside the toolbar window; reset to keep UX predictable.
     realtimeWindow.value = '1min'
-    // Keep realtime traffic consistent with toolbar changes even when the window is already 1min.
-    loadRealtimeTrafficSummary()
   }
 )
 
@@ -277,7 +276,6 @@ const totalRequestsLabel = computed(() => formatNumber(overview.value?.request_c
 const totalTokensLabel = computed(() => formatNumber(overview.value?.token_consumed ?? 0))
 
 const realtimeTrafficSummary = ref<OpsRealtimeTrafficSummary | null>(null)
-const realtimeTrafficLoading = ref(false)
 
 function makeZeroRealtimeTrafficSummary(): OpsRealtimeTrafficSummary {
   const now = new Date().toISOString()
@@ -292,62 +290,38 @@ function makeZeroRealtimeTrafficSummary(): OpsRealtimeTrafficSummary {
   }
 }
 
-async function loadRealtimeTrafficSummary() {
-  if (realtimeTrafficLoading.value) return
-  if (!adminSettingsStore.opsRealtimeMonitoringEnabled) {
-    realtimeTrafficSummary.value = makeZeroRealtimeTrafficSummary()
-    return
-  }
-  realtimeTrafficLoading.value = true
-  try {
-    const res = await opsAPI.getRealtimeTrafficSummary(realtimeWindow.value, props.platform, props.groupId)
-    if (res && res.enabled === false) {
-      adminSettingsStore.setOpsRealtimeMonitoringEnabledLocal(false)
-    }
-    realtimeTrafficSummary.value = res?.summary ?? null
-  } catch (err) {
-    console.error('[OpsDashboardHeader] Failed to load realtime traffic summary', err)
-    realtimeTrafficSummary.value = null
-  } finally {
-    realtimeTrafficLoading.value = false
-  }
-}
-
+// Both manual and timed refreshes update lastUpdated after the active snapshot succeeds.
+// A change of filter can invalidate the previous request before it returns.
 watch(
-  () => [realtimeWindow.value, props.platform, props.groupId] as const,
-  () => {
-    loadRealtimeTrafficSummary()
-  },
-  { immediate: true }
-)
-
-watch(
-  () => adminSettingsStore.opsRealtimeMonitoringEnabled,
-  (enabled) => {
+  () => [props.lastUpdated, realtimeWindow.value, props.platform, props.groupId,
+    props.loading, adminSettingsStore.opsRealtimeMonitoringEnabled] as const,
+  async ([, window, platform, groupId, loading, enabled], previous, onCleanup) => {
     if (!enabled) {
-      // Keep UI stable when realtime monitoring is turned off.
       realtimeTrafficSummary.value = makeZeroRealtimeTrafficSummary()
-    } else {
-      loadRealtimeTrafficSummary()
+      return
+    }
+    if (previous && (window !== previous[1] || platform !== previous[2] || groupId !== previous[3])) {
+      realtimeTrafficSummary.value = null
+    }
+    if (loading) return
+
+    let active = true
+    onCleanup(() => { active = false })
+    try {
+      const result = await opsAPI.getRealtimeTrafficSummary(window, platform, groupId)
+      if (!active) return
+      if (result.enabled === false) {
+        adminSettingsStore.setOpsRealtimeMonitoringEnabledLocal(false)
+      }
+      realtimeTrafficSummary.value = result.summary
+    } catch (err) {
+      if (!active) return
+      console.error('[OpsDashboardHeader] Failed to load realtime traffic summary', err)
+      realtimeTrafficSummary.value = null
     }
   },
   { immediate: true }
 )
-
-// Realtime traffic refresh follows the parent (OpsDashboard) refresh cadence.
-watch(
-  () => [props.autoRefreshEnabled, props.autoRefreshCountdown, props.loading] as const,
-  ([enabled, countdown, loading]) => {
-    if (!enabled) return
-    if (loading) return
-    // Treat countdown reset (or reaching 0) as a refresh boundary.
-    if (countdown === 0) {
-      loadRealtimeTrafficSummary()
-    }
-  }
-)
-
-// no-op: parent controls refresh cadence
 
 const displayRealTimeQps = computed(() => {
   const v = realtimeTrafficSummary.value?.qps?.current
@@ -388,12 +362,7 @@ const tpsAvgLabel = computed(() => {
   return v.toFixed(1)
 })
 
-const slaPercent = computed(() => {
-  const v = overview.value?.sla
-  if (typeof v !== 'number') return null
-  if ((overview.value?.request_count_sla ?? 0) <= 0) return null
-  return v * 100
-})
+const slaPercent = computed(() => slaPercentage(overview.value))
 
 const errorRatePercent = computed(() => {
   const v = overview.value?.error_rate
@@ -588,15 +557,15 @@ const diagnosisReport = computed<DiagnosisItem[]>(() => {
   }
 
   // SLA diagnostics
-  const slaPct = (ov.sla ?? 0) * 100
-  if (slaPct < 90) {
+  const slaPct = slaPercent.value
+  if (slaPct != null && slaPct < 90) {
     report.push({
       type: 'critical',
       message: t('admin.ops.diagnosis.slaCritical', { sla: slaPct.toFixed(2) }),
       impact: t('admin.ops.diagnosis.slaCriticalImpact'),
       action: t('admin.ops.diagnosis.slaCriticalAction')
     })
-  } else if (slaPct < 98) {
+  } else if (slaPct != null && slaPct < 98) {
     report.push({
       type: 'warning',
       message: t('admin.ops.diagnosis.slaLow', { sla: slaPct.toFixed(2) }),
@@ -851,17 +820,12 @@ const showJobsDetails = ref(false)
 function openJobsDetails() {
   showJobsDetails.value = true
 }
-
-function handleToolbarRefresh() {
-  loadRealtimeTrafficSummary()
-  emit('refresh')
-}
 </script>
 
 <template>
   <div :class="['flex flex-col gap-4 rounded-xl bg-white ring-1 ring-gray-900/5 dark:bg-dark-800 dark:ring-dark-700', props.fullscreen ? 'p-6' : 'p-5']">
     <!-- Top Toolbar -->
-    <div class="flex flex-wrap items-center justify-between gap-4 border-b border-gray-200 pb-4 dark:border-dark-700">
+    <div data-testid="ops-toolbar" class="flex flex-wrap items-center justify-between gap-4 border-b border-gray-200 pb-4 dark:border-dark-700">
       <div>
         <h1 class="flex items-center gap-2 text-2xl font-semibold text-gray-900 dark:text-white">
           <svg class="h-6 w-6 text-gray-500 dark:text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -875,7 +839,7 @@ function handleToolbarRefresh() {
           {{ t('admin.ops.title') }}
         </h1>
 
-        <div v-if="!props.fullscreen" class="mt-1 flex items-center gap-3 text-xs text-gray-500 dark:text-gray-400">
+        <div v-if="!props.fullscreen" class="mt-1 flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300">
           <span class="flex items-center gap-1.5" :title="props.loading ? t('admin.ops.loadingText') : t('admin.ops.ready')">
             <span class="relative flex h-2 w-2">
               <span class="relative inline-flex h-2 w-2 rounded-full" :class="props.loading ? 'bg-gray-400' : 'bg-green-500'"></span>
@@ -893,30 +857,27 @@ function handleToolbarRefresh() {
         </div>
       </div>
 
-      <div class="flex flex-wrap items-center gap-3">
+      <div class="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2 max-sm:basis-full">
         <template v-if="!props.fullscreen">
-          <Select
-            :model-value="platform"
-            :options="platformOptions"
-            class="w-full sm:w-[140px]"
-            @update:model-value="handlePlatformChange"
-          />
-
-          <Select
-            :model-value="groupId"
-            :options="groupOptions"
-            class="w-full sm:w-[160px]"
-            @update:model-value="handleGroupChange"
-          />
-
-          <div class="mx-1 hidden h-4 w-[1px] bg-gray-200 dark:bg-dark-700 sm:block"></div>
-
           <Select
             :model-value="timeRange"
             :options="timeRangeOptions"
-            class="relative w-full sm:w-[150px]"
+            class="relative min-w-0 basis-full sm:basis-[150px]"
             @update:model-value="handleTimeRangeChange"
           />
+          <Select
+            :model-value="platform"
+            :options="platformOptions"
+            class="min-w-0 flex-1 sm:flex-none sm:basis-[140px]"
+            @update:model-value="handlePlatformChange"
+          />
+          <Select
+            :model-value="groupId"
+            :options="groupOptions"
+            class="min-w-0 flex-1 sm:flex-none sm:basis-[160px]"
+            @update:model-value="handleGroupChange"
+          />
+          <div class="basis-full sm:hidden"></div>
         </template>
 
         <Select
@@ -933,7 +894,7 @@ function handleToolbarRefresh() {
           class="flex h-8 w-8 items-center justify-center rounded-lg bg-gray-100 text-gray-500 transition-colors hover:bg-gray-200 dark:bg-dark-700 dark:text-gray-400 dark:hover:bg-dark-600"
           :disabled="loading"
           :title="t('common.refresh')"
-          @click="handleToolbarRefresh"
+          @click="emit('refresh')"
         >
           <svg class="h-4 w-4" :class="{ 'animate-spin': loading }" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path
@@ -976,7 +937,9 @@ function handleToolbarRefresh() {
           <span class="hidden sm:inline">{{ t('common.settings') }}</span>
         </button>
 
-        <!-- Enter Fullscreen Button (hidden in fullscreen mode) -->
+        <button v-if="props.fullscreen" type="button" class="btn btn-secondary btn-sm" @click="emit('exitFullscreen')">
+          {{ t('admin.ops.fullscreen.exit') }}
+        </button>
         <button
           v-if="!props.fullscreen"
           type="button"
@@ -994,7 +957,7 @@ function handleToolbarRefresh() {
     <div v-if="overview" class="grid grid-cols-1 gap-4 lg:grid-cols-12">
       <!-- Left: Health + Realtime -->
       <div :class="['rounded-xl bg-gray-50 dark:bg-dark-900 lg:col-span-5', props.fullscreen ? 'p-6' : 'p-4']">
-        <div class="grid h-full grid-cols-1 gap-4 md:grid-cols-[200px_1fr] md:items-center">
+        <div class="grid h-full grid-cols-1 gap-4 md:grid-cols-[200px_minmax(0,1fr)] md:items-center lg:grid-cols-1 2xl:grid-cols-[200px_minmax(0,1fr)]">
           <!-- 1) Health Score -->
           <div
             class="group relative flex cursor-pointer flex-col items-center justify-center rounded-xl py-2 transition-colors hover:bg-white/60 dark:hover:bg-dark-800/60 md:border-r md:border-gray-200 md:pr-6 dark:md:border-dark-700"
@@ -1207,7 +1170,7 @@ function handleToolbarRefresh() {
       </div>
 
       <!-- Right: 6 cards (3 cols x 2 rows) -->
-      <div class="grid h-full grid-cols-1 content-center gap-4 sm:grid-cols-2 lg:col-span-7 lg:grid-cols-3">
+      <div class="grid h-full min-w-0 grid-cols-1 content-start gap-3 sm:grid-cols-2 lg:col-span-7 2xl:grid-cols-3">
         <!-- Card 1: Requests -->
         <div class="rounded-xl bg-gray-50 p-4 dark:bg-dark-900" style="order: 1;">
           <div class="flex items-center justify-between">
@@ -1245,12 +1208,12 @@ function handleToolbarRefresh() {
         </div>
 
         <!-- Card 2: SLA -->
-        <div class="rounded-xl bg-gray-50 p-4 dark:bg-dark-900" style="order: 2;">
+        <div data-testid="ops-sla" class="min-w-0 rounded-xl bg-gray-50 p-4 dark:bg-dark-900" style="order: 2;">
           <div class="flex items-center justify-between">
             <div class="flex items-center gap-2">
               <span class="text-[10px] font-semibold uppercase text-gray-500">{{ t('admin.ops.sla') }}</span>
               <HelpTooltip v-if="!props.fullscreen" :content="t('admin.ops.tooltips.sla')" />
-              <span class="h-1.5 w-1.5 rounded-full" :class="getSLAThresholdLevel(slaPercent) === 'critical' ? 'bg-red-500' : getSLAThresholdLevel(slaPercent) === 'warning' ? 'bg-yellow-500' : 'bg-green-500'"></span>
+              <span v-if="slaPercent != null" class="h-1.5 w-1.5 rounded-full" :class="getSLAThresholdLevel(slaPercent) === 'critical' ? 'bg-red-500' : getSLAThresholdLevel(slaPercent) === 'warning' ? 'bg-yellow-500' : 'bg-green-500'"></span>
             </div>
             <button
               v-if="!props.fullscreen"
@@ -1262,15 +1225,18 @@ function handleToolbarRefresh() {
             </button>
           </div>
           <div class="mt-2 text-3xl font-semibold" :class="getThresholdColorClass(getSLAThresholdLevel(slaPercent))">
-            {{ slaPercent == null ? '-' : `${slaPercent.toFixed(3)}%` }}
+            {{ formatSla(overview) }}
           </div>
+          <p v-if="overview.sla_legacy_bucket_count" class="mt-1 text-xs text-amber-800 dark:text-amber-300">
+            {{ t('admin.ops.slaHistoryNotice') }}
+          </p>
           <div class="mt-3 h-2 w-full overflow-hidden rounded-full bg-gray-200 dark:bg-dark-700">
             <div class="h-full transition-[width,height]" :class="getSLAThresholdLevel(slaPercent) === 'critical' ? 'bg-red-500' : getSLAThresholdLevel(slaPercent) === 'warning' ? 'bg-yellow-500' : 'bg-green-500'" :style="{ width: `${Math.max((slaPercent ?? 0) - 90, 0) * 10}%` }"></div>
           </div>
           <div class="mt-3 text-xs">
             <div class="flex justify-between">
               <span class="text-gray-500">{{ t('admin.ops.exceptions') }}:</span>
-              <span class="font-semibold text-gray-900 dark:text-white">{{ formatNumber((overview.request_count_sla ?? 0) - (overview.success_count ?? 0)) }}</span>
+              <span class="font-semibold text-gray-900 dark:text-white">{{ formatNumber(overview.error_count_sla) }}</span>
             </div>
           </div>
         </div>

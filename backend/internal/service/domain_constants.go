@@ -700,6 +700,9 @@ const (
 	// SettingKeyBackendModeEnabled Backend 模式：禁用用户注册和自助服务，仅管理员可登录
 	SettingKeyBackendModeEnabled = "backend_mode_enabled"
 
+	// SettingKeyTeamsEnabled 团队协作功能开关（缺省视为开启，与参考 teams_enabled 一致）
+	SettingKeyTeamsEnabled = "teams_enabled"
+
 	// Gateway Forwarding Behavior
 	// SettingKeyOpenAITTFTMode 控制 first_token_ms 的统计口径。
 	SettingKeyOpenAITTFTMode = "openai_ttft_mode"
@@ -797,6 +800,16 @@ const (
 
 // AdminAPIKeyPrefix is the prefix for admin API keys (distinct from user "sk-" keys).
 const AdminAPIKeyPrefix = "admin-"
+
+// SettingKeyPersonalAPIKeyEnabled 是用户个人接口密钥（uak_）的全局功能开关。
+// 语义与参考实现 gc320-ref-kiss/internal/service/domain_constants.go:861-862 一致：
+// opt-out，缺省/空值即启用（PersonalAPIKeyEnabledDefault = true）。
+// 管理员只能显式写 false 关闭它，否则新能力不会因「未配置」而静默不可用。
+const SettingKeyPersonalAPIKeyEnabled = "personal_api_key_enabled"
+
+// PersonalAPIKeyEnabledDefault 是总开关的缺省值。取 true 与参考实现一致：
+// 功能可用性不应取决于运维是否手工灌入一行配置。
+const PersonalAPIKeyEnabledDefault = true
 
 // SettingKeyAllowUserViewErrorRequests controls whether end users can view
 // their own failed requests on the usage page. Default false (opt-in).

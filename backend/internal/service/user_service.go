@@ -294,12 +294,21 @@ type ChangePasswordRequest struct {
 
 // UserService 用户服务
 type UserService struct {
-	userRepo             UserRepository
-	settingRepo          SettingRepository
-	authCacheInvalidator APIKeyAuthCacheInvalidator
-	billingCache         BillingCache
-	lastActiveTouchL1    sync.Map
-	lastActiveTouchSF    singleflight.Group
+	userRepo              UserRepository
+	settingRepo           SettingRepository
+	authCacheInvalidator  APIKeyAuthCacheInvalidator
+	billingCache          BillingCache
+	personalAPIKeyRevoker UserPersonalAPIKeyRevoker
+	lastActiveTouchL1     sync.Map
+	lastActiveTouchSF     singleflight.Group
+}
+
+// SetPersonalAPIKeyRevoker 注入个人接口密钥撤销器（改密等安全事件后无条件吊销 uak_）。
+func (s *UserService) SetPersonalAPIKeyRevoker(revoker UserPersonalAPIKeyRevoker) {
+	if s == nil {
+		return
+	}
+	s.personalAPIKeyRevoker = revoker
 }
 
 // NewUserService 创建用户服务实例
@@ -1045,6 +1054,14 @@ func (s *UserService) ChangePassword(ctx context.Context, userID int64, req Chan
 	// 指纹推导），改密写回 password_hash 即可让旧 token 失效。
 	if err := s.userRepo.Update(ctx, user, UserUpdateFields{PasswordHash: true}); err != nil {
 		return fmt.Errorf("update user: %w", err)
+	}
+
+	// 改密属安全事件：同步吊销个人接口密钥（uak_），防止遗留密钥继续生效。
+	// 失败仅记日志、不回滚已完成的改密（best-effort，与 RevokeAllUserSessions 一致）。
+	if s.personalAPIKeyRevoker != nil {
+		if _, err := s.personalAPIKeyRevoker.Revoke(ctx, userID); err != nil {
+			slog.Warn("failed to revoke personal api key after password change", "user_id", userID, "error", err)
+		}
 	}
 
 	return nil

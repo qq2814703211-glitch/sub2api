@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/model"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/gin-gonic/gin"
@@ -710,7 +712,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		)
 	}
 
-	if status, errType, errMsg, matched := applyErrorPassthroughRule(
+	if status, errType, errMsg, rule, matched := applyErrorPassthroughRuleDetailed(
 		c,
 		PlatformOpenAI,
 		resp.StatusCode,
@@ -718,14 +720,30 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		http.StatusBadGateway,
 		"upstream_error",
 		"Upstream request failed",
+		ExtractUpstreamErrorMessage,
 	); matched {
+		// 4A egress 归一：命中规则后的文案若来自上游提取器（passthrough_body=true 或
+		// 未配置 CustomMessage），剥去尾部 request id 写 X-Upstream-Request-Id，并把
+		// Go unmarshal 原文改写为标准 invalid_request_error；CustomMessage 是管理员
+		// 自定义文案，原字节输出。status/errType 命中规则与 ops 上游原文均不变。
+		errorPayload := gin.H{
+			"type":    errType,
+			"message": errMsg,
+		}
+		if openAIErrorPassthroughRuleMessageFromUpstream(rule) {
+			view := normalizeOpenAIUpstreamErrorClientMessage(errMsg)
+			applyOpenAIUpstreamRequestIDHeaderFromResponse(c, resp.Header, view.RequestID)
+			errorPayload["message"] = view.Message
+			if view.Rewritten {
+				errorPayload["type"] = openAIUpstreamClientErrorFallbackType
+				errorPayload["code"] = view.Code
+				errorPayload["param"] = view.Param
+			}
+		} else {
+			applyOpenAIUpstreamRequestIDHeaderFromResponse(c, resp.Header, "")
+		}
 		MarkResponseCommitted(c)
-		c.JSON(status, gin.H{
-			"error": gin.H{
-				"type":    errType,
-				"message": errMsg,
-			},
-		})
+		c.JSON(status, gin.H{"error": errorPayload})
 		if upstreamMsg == "" {
 			upstreamMsg = errMsg
 		}
@@ -831,6 +849,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		if account != nil && account.Platform == PlatformQwen {
 			qwenCodeOverride = &qwenCode
 		}
+		applyOpenAIUpstreamRequestIDHeaderFromResponse(c, resp.Header, normalizeOpenAIUpstreamErrorClientMessage(upstreamMsg).RequestID)
 		WriteOpenAIUpstreamClientError(c, resp.StatusCode, body, upstreamMsg, qwenCodeOverride)
 		if upstreamMsg == "" {
 			return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
@@ -843,6 +862,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		if resp.StatusCode == http.StatusForbidden {
 			clientStatus = http.StatusForbidden
 		}
+		applyOpenAIUpstreamRequestIDHeaderFromResponse(c, resp.Header, normalizeOpenAIUpstreamErrorClientMessage(upstreamMsg).RequestID)
 		WriteOpenAIUpstreamClientError(c, clientStatus, body, upstreamMsg, nil)
 		if upstreamMsg == "" {
 			return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
@@ -877,7 +897,9 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		errMsg = "Upstream request failed"
 	}
 	if isOpenAIContextWindowError(upstreamMsg, body) && upstreamMsg != "" {
-		errMsg = upstreamMsg
+		view := normalizeOpenAIUpstreamErrorClientMessage(upstreamMsg)
+		applyOpenAIUpstreamRequestIDHeaderFromResponse(c, resp.Header, view.RequestID)
+		errMsg = view.Message
 	}
 
 	// Upstream 0.2.27: explicit upstream rate limits are the only status where
@@ -974,12 +996,46 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, upstreamDetail)
 
 	// Apply error passthrough rules
-	if status, errType, errMsg, matched := applyErrorPassthroughRule(
+	if status, errType, errMsg, rule, matched := applyErrorPassthroughRuleDetailed(
 		c, account.Platform, resp.StatusCode, body,
 		http.StatusBadGateway, "api_error", "Upstream request failed",
+		ExtractUpstreamErrorMessage,
 	); matched {
+		// 与 handleErrorResponse 的 passthrough 分支同一口径：仅上游提取/透传的文案
+		// 做 4A egress 归一，CustomMessage 保持原字节输出。
+		clientMsg := errMsg
+		clientCode := ""
+		if openAIErrorPassthroughRuleMessageFromUpstream(rule) {
+			view := normalizeOpenAIUpstreamErrorClientMessage(errMsg)
+			applyOpenAIUpstreamRequestIDHeaderFromResponse(c, resp.Header, view.RequestID)
+			clientMsg = view.Message
+			if view.Rewritten {
+				errType = openAIUpstreamClientErrorFallbackType
+				clientCode = view.Code
+				if isAnthropicCompatErrorWriter(writeError) && !anthropicCompatErrorWriterUsesSSE(c) {
+					// Anthropic writer 只接收 (type, message, code)，不读 param；
+					// 归一后的 invalid_type 需要带 error.param，按其既有 JSON 形状直接回写。
+					MarkResponseCommitted(c)
+					c.JSON(status, gin.H{
+						"type": "error",
+						"error": gin.H{
+							"type":    errType,
+							"message": clientMsg,
+							"code":    clientCode,
+							"param":   view.Param,
+						},
+					})
+					return nil, fmt.Errorf("upstream error: %d (passthrough rule matched) message=%s", resp.StatusCode, upstreamMsg)
+				}
+				if !isAnthropicCompatErrorWriter(writeError) {
+					c.Set(openAIUpstreamErrorParamContextKey, view.Param)
+				}
+			}
+		} else {
+			applyOpenAIUpstreamRequestIDHeaderFromResponse(c, resp.Header, "")
+		}
 		MarkResponseCommitted(c)
-		writeError(c, status, errType, errMsg, "")
+		writeError(c, status, errType, clientMsg, clientCode)
 		if upstreamMsg == "" {
 			upstreamMsg = errMsg
 		}
@@ -1076,6 +1132,61 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	}
 
 	SetUpstreamRateLimitRetryAfter(c, resp.StatusCode, resp.Header, body, s.cfg)
-	writeError(c, clientStatus, errType, upstreamMsg, qwenCode)
+
+	// 4A 上游错误透传清洗：Go JSON unmarshal 原文改写为规范 invalid_request_error，
+	// 尾部 (request id: …) 从 message 剥离并写入 X-Upstream-Request-Id；ops 侧
+	// 已在上面记录了未清洗的 upstreamMsg，这里只影响返回给客户端的文案。
+	clientMsg := upstreamMsg
+	clientCode := qwenCode
+	clientView := normalizeOpenAIUpstreamErrorClientMessage(upstreamMsg)
+	applyOpenAIUpstreamRequestIDHeaderFromResponse(c, resp.Header, clientView.RequestID)
+	clientMsg = clientView.Message
+	if clientView.Rewritten {
+		errType = openAIUpstreamClientErrorFallbackType
+		clientCode = clientView.Code
+		c.Set(openAIUpstreamErrorParamContextKey, clientView.Param)
+		if isAnthropicCompatErrorWriter(writeError) && !anthropicCompatErrorWriterUsesSSE(c) {
+			// Anthropic writer 只接收 (type, message, code)，不读 param；
+			// 归一后的 invalid_type 需要带 error.param，按其既有 JSON 形状直接回写。
+			MarkResponseCommitted(c)
+			c.JSON(clientStatus, gin.H{
+				"type": "error",
+				"error": gin.H{
+					"type":    errType,
+					"message": clientMsg,
+					"code":    clientCode,
+					"param":   clientView.Param,
+				},
+			})
+			return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
+		}
+	}
+	writeError(c, clientStatus, errType, clientMsg, clientCode)
 	return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
+}
+
+// openAIErrorPassthroughRuleMessageFromUpstream 判断命中规则后的 errMsg 来源：
+// passthrough_body=true 或未配置 CustomMessage 时 errMsg 来自上游提取器，需要做
+// 4A egress 归一；CustomMessage 是管理员自定义文案，必须原字节输出。
+func openAIErrorPassthroughRuleMessageFromUpstream(rule *model.ErrorPassthroughRule) bool {
+	if rule == nil {
+		return true
+	}
+	return rule.PassthroughBody || rule.CustomMessage == nil
+}
+
+// isAnthropicCompatErrorWriter 判断写入器是否为 Anthropic Messages 错误格式。
+func isAnthropicCompatErrorWriter(writeError func(c *gin.Context, statusCode int, errType, message, code string)) bool {
+	if writeError == nil {
+		return false
+	}
+	return reflect.ValueOf(writeError).Pointer() == reflect.ValueOf(writeAnthropicErrorWithCode).Pointer()
+}
+
+// anthropicCompatErrorWriterUsesSSE 与 writeAnthropicErrorWithCode 的 SSE 分支同条件。
+func anthropicCompatErrorWriterUsesSSE(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	return c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")
 }

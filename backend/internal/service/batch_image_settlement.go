@@ -28,24 +28,58 @@ type BatchImagePricingResolver interface {
 
 type BatchImageModelPricingResolver struct {
 	Resolver *ModelPricingResolver
+	// APIKeyRepo/GroupRepo resolve the submit owner's group card for the real
+	// settlement entry (BatchImageUnitPrice(ctx, job)) so it reads the same
+	// Group/GroupID source the submit-time snapshot and single-request
+	// admission use. Without them a group-card-only model (no catalog unit
+	// row) reports BATCH_IMAGE_SETTLEMENT_PRICING_MISSING at settlement.
+	APIKeyRepo APIKeyRepository
+	GroupRepo  GroupRepository
 }
 
 func (r *BatchImageModelPricingResolver) BatchImageUnitPrice(ctx context.Context, job *BatchImageJob) (float64, error) {
 	if r == nil || r.Resolver == nil || job == nil || strings.TrimSpace(job.Model) == "" {
 		return 0, ErrBatchImageSettlementPricingMissing
 	}
-	price, _, err := r.batchUnitPrice(ctx, PricingInput{Model: job.Model})
+	groupID, group := r.ownerGroup(ctx, job)
+	price, _, err := r.batchUnitPrice(ctx, PricingInput{Model: job.Model, GroupID: groupID, Group: group})
 	return price, err
+}
+
+// ownerGroup returns the submit owner's pricing group: callers that already
+// hold it (ListModels, snapshot paths) pass it on the job; otherwise it is
+// resolved from the job's API key exactly like the submit-time snapshot.
+func (r *BatchImageModelPricingResolver) ownerGroup(ctx context.Context, job *BatchImageJob) (*int64, *Group) {
+	if job == nil {
+		return nil, nil
+	}
+	if job.GroupID != nil && *job.GroupID > 0 {
+		return job.GroupID, job.Group
+	}
+	if job.APIKeyID == nil || *job.APIKeyID <= 0 || r.APIKeyRepo == nil || r.GroupRepo == nil {
+		return nil, nil
+	}
+	apiKey, err := r.APIKeyRepo.GetByID(ctx, *job.APIKeyID)
+	if err != nil || apiKey == nil || apiKey.GroupID == nil || *apiKey.GroupID <= 0 {
+		return nil, nil
+	}
+	groupID := *apiKey.GroupID
+	group, err := r.GroupRepo.GetByIDLite(ctx, groupID)
+	if err != nil {
+		return &groupID, nil
+	}
+	return &groupID, group
 }
 
 func (r *BatchImageModelPricingResolver) batchUnitPrice(ctx context.Context, in PricingInput) (float64, BillingMode, error) {
 	if r == nil || r.Resolver == nil {
 		return 0, "", ErrBatchImageSettlementPricingMissing
 	}
-	if r.Resolver.billingService.exactCatalogUnit(in.Model) == nil {
-		in.Group = nil
-		in.GroupID = nil
-	}
+	// GC320 F05: resolvePricingSnapshot passes the submit owner's group so an
+	// independent complete group card (Group.GetImagePrice) can price a model
+	// that has no catalog unit row — the same source the single-request
+	// CalculateImageCost path reads. Clearing Group/GroupID here discarded that
+	// group card and reported pricing missing for a priced batch.
 	resolved := r.Resolver.Resolve(ctx, in)
 	if resolved.isCatalogUnit() {
 		if resolved.Mode == BillingModePerSecond {
@@ -62,12 +96,17 @@ func (r *BatchImageModelPricingResolver) batchUnitPrice(ctx context.Context, in 
 	}
 	switch resolved.Mode {
 	case BillingModeImage, BillingModePerRequest:
-		if resolved.DefaultPerRequestPrice > 0 || (resolved.channelPricing != nil && resolved.channelPricing.PerRequestPrice != nil && resolved.DefaultPerRequestPrice == 0) {
-			return resolved.DefaultPerRequestPrice, "", nil
+		// GC320 F05: batch jobs are always 1K (defaultBatchImageImageSize), so
+		// read the same tier ladder single-request admission/settlement use
+		// (ResolvedPricing.resolveRequestUnitPrice): an absent tier on a named
+		// tier card is a missing price instead of a silent default, an explicit
+		// 0 on the requested tier stays free, and a default per-request price
+		// only applies when the card does not price by named tiers.
+		unit, ok := resolved.resolveRequestUnitPrice(defaultBatchImageImageSize, 0)
+		if !ok {
+			return 0, "", ErrBatchImageSettlementPricingMissing
 		}
-		if len(resolved.RequestTiers) == 1 && resolved.RequestTiers[0].PerRequestPrice != nil && *resolved.RequestTiers[0].PerRequestPrice >= 0 {
-			return *resolved.RequestTiers[0].PerRequestPrice, "", nil
-		}
+		return unit, "", nil
 	case BillingModeToken:
 		if resolved.BasePricing != nil && (resolved.BasePricing.ImageOutputPriceExplicit || resolved.BasePricing.ImageOutputPricePerToken > 0) {
 			return resolved.BasePricing.ImageOutputPricePerToken, "", nil
@@ -315,10 +354,14 @@ func (s *BatchImageSettlementService) recordUsageLog(ctx context.Context, job *B
 	accountRateMultiplier := job.AccountRateMultiplier
 	inboundEndpoint := "/v1/images/batches"
 	upstreamEndpoint := "vertex:batchPredictionJobs"
+	if job.Provider == BatchImageProviderGeminiAPI {
+		upstreamEndpoint = "gemini:batchGenerateContent"
+	}
 	imageSize := "1K"
 	usageLog := &UsageLog{
 		UserID:                job.UserID,
 		APIKeyID:              *job.APIKeyID,
+		GroupID:               job.GroupID,
 		AccountID:             *job.AccountID,
 		RequestID:             strings.TrimSpace(requestID),
 		Model:                 job.Model,

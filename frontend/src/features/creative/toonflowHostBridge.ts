@@ -1,3 +1,4 @@
+import { decodeModelMeta, discoveryPath, type DiscoveredModelMeta } from './modelDiscovery'
 import { keysAPI } from '@/api'
 import { cleanApiKey, gatewayUrl } from '@/features/imagegen/api'
 import {
@@ -26,12 +27,7 @@ export interface CreativeKeyBindings {
   rewriteEffort?: string
 }
 
-export interface DiscoveredModelMeta {
-  id: string
-  supportsReasoningEffort?: boolean
-  reasoningEffort?: string
-  reasoningEfforts?: { value: string; label?: string; default?: boolean }[]
-}
+export type { DiscoveredModelMeta } from './modelDiscovery'
 
 export interface QuickImageBridgePayload {
   prompt?: string
@@ -170,28 +166,6 @@ export async function listActiveUserApiKeys(): Promise<ApiKey[]> {
   }
 }
 
-function normalizeEffortEntries(
-  raw: unknown,
-): { value: string; label?: string; default?: boolean }[] | undefined {
-  if (!Array.isArray(raw)) return undefined
-  const list: { value: string; label?: string; default?: boolean }[] = []
-  for (const item of raw) {
-    if (typeof item === 'string' && item.trim()) {
-      list.push({ value: item.trim() })
-    } else if (item && typeof item === 'object') {
-      const rec = item as { value?: unknown; label?: unknown; default?: unknown }
-      const value = String(rec.value ?? '').trim()
-      if (!value) continue
-      list.push({
-        value,
-        ...(typeof rec.label === 'string' ? { label: rec.label } : {}),
-        ...(rec.default === true ? { default: true } : {}),
-      })
-    }
-  }
-  return list.length ? list : undefined
-}
-
 export async function discoverModelDetailsForKey(
   rawKey: string,
   signal?: AbortSignal,
@@ -199,7 +173,7 @@ export async function discoverModelDetailsForKey(
   const key = cleanApiKey(rawKey)
   if (!key) return { models: [], meta: [] }
   try {
-    const response = await fetch(gatewayUrl('/v1/models'), {
+    const response = await fetch(gatewayUrl(discoveryPath), {
       method: 'GET',
       headers: { Authorization: `Bearer ${key}` },
       signal,
@@ -208,24 +182,7 @@ export async function discoverModelDetailsForKey(
     const payload = (await response.json().catch(() => null)) as {
       data?: Array<Record<string, unknown>>
     } | null
-    const seen = new Set<string>()
-    const meta: DiscoveredModelMeta[] = []
-    for (const entry of payload?.data ?? []) {
-      const id = String(entry?.id ?? entry?.model ?? '').trim()
-      if (!id || seen.has(id)) continue
-      seen.add(id)
-      const supportsRaw = entry?.supports_reasoning_effort ?? entry?.supportsReasoningEffort
-      const effortRaw = entry?.reasoning_effort ?? entry?.reasoningEffort
-      const effortsRaw = entry?.reasoning_efforts ?? entry?.reasoningEfforts
-      const reasoningEfforts = normalizeEffortEntries(effortsRaw)
-      meta.push({
-        id,
-        ...(typeof supportsRaw === 'boolean' ? { supportsReasoningEffort: supportsRaw } : {}),
-        ...(typeof effortRaw === 'string' && effortRaw.trim() ? { reasoningEffort: effortRaw.trim() } : {}),
-        ...(reasoningEfforts ? { reasoningEfforts } : {}),
-      })
-    }
-    meta.sort((a, b) => a.id.localeCompare(b.id))
+    const meta = decodeModelMeta(payload)
     return {
       models: meta.map((item) => item.id),
       meta,

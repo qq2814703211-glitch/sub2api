@@ -1,5 +1,11 @@
 <template>
-  <div v-if="eligible" class="flex h-6 min-w-[7rem] items-center gap-1">
+  <div v-if="binding" class="flex max-w-52 flex-col gap-1 break-all text-sm" data-binding-rate>
+    <strong>{{ binding.group_name }} · {{ boundRate == null ? t('admin.upstreamMonitor.noData') : formatMultiplier(boundRate) + '×' }}</strong>
+    <span>{{ t('admin.upstreamMonitor.source') }} · #{{ binding.channel_id }}</span>
+    <span>{{ t('admin.upstreamMonitor.last') }} · {{ binding.last_success_at ? new Date(binding.last_success_at).toLocaleString() : t('admin.upstreamMonitor.noData') }}</span>
+    <span v-if="binding.anomaly" role="alert">{{ t('admin.upstreamMonitor.anomaly') }} · {{ t(`admin.upstreamMonitor.${binding.anomaly}`) }}</span>
+  </div>
+  <div v-else-if="eligible" class="flex h-6 min-w-[7rem] items-center gap-1">
     <HelpTooltip class="-ml-1" width-class="w-max max-w-[calc(100vw-2rem)]" data-testid="upstream-billing-details">
       <template #trigger>
         <span
@@ -105,6 +111,8 @@ defineEmits<{
 }>()
 
 const { t } = useI18n()
+const binding = computed(() => props.account.upstream_monitor_binding)
+const boundRate = computed(() => binding.value?.rate_applied ?? props.account.rate_multiplier)
 const CLOCK_SKEW_TOLERANCE_MS = 5 * 60 * 1000
 // 探测资格已放宽到全部 API-key 平台（上游是 sub2api 即可应答）。
 const eligible = computed(() => props.account.type === 'apikey')

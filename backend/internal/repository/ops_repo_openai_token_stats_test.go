@@ -57,6 +57,7 @@ func TestOpsRepositoryGetOpenAITokenStats_PlatformScope(t *testing.T) {
 				where += " AND COALESCE(NULLIF(g.platform,''), a.platform) = " + placeholder
 				args = append(args, tt.platform)
 			}
+			where += " AND " + service.OpsUsageSuccessSQL
 			queryPrefix := regexp.QuoteMeta(where) + `\s+GROUP BY ul.model\s+\)`
 			mock.ExpectQuery(queryPrefix + `\s+SELECT COUNT\(\*\) FROM stats`).
 				WithArgs(args...).

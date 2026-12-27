@@ -65,6 +65,39 @@ func TestDurableVideoFrozenPricingUnits(t *testing.T) {
 	}
 }
 
+func TestGC320SeedanceTokenQuoteAndPendingSnapshot(t *testing.T) {
+	svc, key := newVideoBillingTestService()
+	key.ID, key.UserID, key.User = 2, 1, &User{ID: 1}
+	key.Group.RateMultiplier = 1
+	const model = "gc320-seedance-video"
+	key.Group.ModelPricing = []ChannelModelPricing{{
+		Platform: PlatformComposite, Models: []string{model}, BillingMode: BillingModeToken,
+		InputPrice: ptrFloat(0.000001), OutputPrice: ptrFloat(0.000002),
+	}}
+	svc.SetVideoBillingJobs(&videoJobCaptureRepo{})
+	in := &OpenAIRecordUsageInput{Result: &OpenAIForwardResult{Model: model}, APIKey: key, User: key.User, Account: &Account{ID: 3, Type: AccountTypeAPIKey}}
+	job, err := svc.BeginVideoBillingJob(context.Background(), in, GrokVideoPendingBilling{Model: model}, "seedance")
+	require.NoError(t, err)
+	require.Equal(t, string(BillingModeToken), *job.Snapshot.Unit.Usage.BillingMode)
+	require.True(t, job.Snapshot.TokenBilled)
+	job.TaskID, job.CreatedAt = "seedance:pending", time.Now()
+	key.Group.ModelPricing = nil
+	result := &OpenAIForwardResult{VideoStatus: "succeeded", VideoUsageKnown: true, Usage: OpenAIUsage{OutputTokens: 1500}}
+	for _, legacy := range []bool{false, true} {
+		if legacy {
+			mode := string(BillingModeUsageIncomplete)
+			job.Snapshot.Unit.Usage.BillingMode = &mode
+			job.Snapshot.TokenBilled = false
+		}
+		intent, err := videoIntentForCompletion(job, result)
+		require.NoError(t, err)
+		require.Equal(t, string(BillingModeToken), *intent.Usage.BillingMode)
+		require.Equal(t, 1500, intent.Usage.OutputTokens)
+		require.InDelta(t, 0.003, intent.Command.BalanceCost, 1e-10)
+		require.InDelta(t, 0.003, intent.Usage.ActualCost, 1e-10)
+	}
+}
+
 func TestDurableVideoNoGuessedUsage(t *testing.T) {
 	job := &VideoBillingJob{Provider: "seedance", Snapshot: VideoBillingSnapshot{TokenBilled: true}}
 	_, err := videoIntentForCompletion(job, &OpenAIForwardResult{VideoStatus: "succeeded"})

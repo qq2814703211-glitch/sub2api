@@ -207,6 +207,15 @@ func videoIntentForCompletion(j *VideoBillingJob, result *OpenAIForwardResult) (
 		if result.VideoStatus != "succeeded" || !result.VideoUsageKnown || result.Usage.OutputTokens < 0 {
 			return nil, errors.New("completion_usage_missing")
 		}
+		// Older pending jobs marked the output-only token quote as incomplete.
+		// Reuse the frozen price, even if the catalog has changed in the meantime.
+		quote := &snapshot.Unit.Usage
+		if quote.BillingMode != nil && *quote.BillingMode == string(BillingModeUsageIncomplete) &&
+			quote.InputTokens == 0 && quote.OutputTokens == 1 {
+			mode := string(BillingModeToken)
+			quote.BillingMode = &mode
+			snapshot.TokenBilled = true
+		}
 		if snapshot.TokenBilled {
 			factor = float64(result.Usage.OutputTokens)
 		}

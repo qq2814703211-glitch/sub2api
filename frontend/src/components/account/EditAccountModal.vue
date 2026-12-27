@@ -1997,9 +1997,9 @@
             step="0.001"
             class="input disabled:cursor-not-allowed disabled:opacity-60"
             data-testid="account-rate-multiplier"
-            :disabled="upstreamBillingRateSyncEnabled"
+            :disabled="bindingOwnsRate || upstreamBillingRateSyncEnabled"
           />
-          <p class="input-hint">
+          <p v-if="!bindingOwnsRate" class="input-hint">
             {{
               t(
                 upstreamBillingRateSyncEnabled
@@ -2009,7 +2009,7 @@
             }}
           </p>
           <div
-            v-if="account?.type === 'apikey'"
+            v-if="account?.type === 'apikey' && !bindingOwnsRate"
             class="mt-3 flex items-center justify-between gap-3"
           >
             <div class="min-w-0">
@@ -2029,6 +2029,13 @@
           </div>
         </div>
       </div>
+      <UpstreamMonitorBinding
+        v-if="show && account"
+        :key="account.id"
+        ref="bindingEditor"
+        :current="account.upstream_monitor_binding"
+        :rate="account.rate_multiplier"
+      />
       <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <label class="input-label">{{ t('admin.accounts.expiresAt') }}</label>
         <input v-model="expiresAtInput" type="datetime-local" class="input" />
@@ -3643,6 +3650,7 @@ import {
   normalizeExplicitCacheUpstreamMaxTTL
 } from '@/utils/geminiExplicitCache'
 import OpenCodeGoProtocolRulesEditor from '@/components/account/OpenCodeGoProtocolRulesEditor.vue'
+import UpstreamMonitorBinding from './UpstreamMonitorBinding.vue'
 import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'
 import OllamaCloudUsageSettings from '@/components/account/OllamaCloudUsageSettings.vue'
 import {
@@ -3726,6 +3734,8 @@ interface Props {
 }
 
 const props = defineProps<Props>()
+const bindingEditor = ref<InstanceType<typeof UpstreamMonitorBinding>>()
+const bindingOwnsRate = computed(() => !!props.account?.upstream_monitor_binding || bindingEditor.value?.linking)
 const emit = defineEmits<{
   close: []
   updated: [account: Account]
@@ -6040,6 +6050,10 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
       })
       return
     }
+    if (error.status === 409 && error.reason === 'UPSTREAM_MONITOR_REVISION_CONFLICT') {
+      appStore.showError(t('admin.upstreamMonitor.staleGroup'))
+      return
+    }
     appStore.showError(error.message || t('admin.accounts.failedToUpdate'))
   } finally {
     submitting.value = false
@@ -6105,6 +6119,17 @@ const handleSubmit = async () => {
       if (upstreamBillingRateSyncEnabled.value) {
         delete updatePayload.rate_multiplier
       }
+    }
+
+    const binding = bindingEditor.value?.change
+    if (bindingEditor.value?.linking && !binding) {
+      appStore.showError(t('admin.upstreamMonitor.choose') + ' · ' + t('admin.upstreamMonitor.pinned'))
+      return
+    }
+    if (binding !== undefined) updatePayload.upstream_monitor_binding = binding
+    if (bindingOwnsRate.value || binding !== undefined) {
+      delete updatePayload.rate_multiplier
+      delete updatePayload.upstream_billing_rate_sync_enabled
     }
 
     // For apikey type, handle credentials update

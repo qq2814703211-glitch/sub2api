@@ -33,6 +33,12 @@ func keyDailyTestDB(t *testing.T) (*sql.DB, context.Context) {
 	// 汇总表的日界来自服务端配置时区。生产启动时会 Init，测试进程必须自己
 	// 做一次，否则 timezone.Name() 返回 "Local"，日桶会按容器时区（UTC）切，
 	// 与断言里的 Asia/Shanghai 自然日不一致。
+	previousZone := timezone.Name()
+	t.Cleanup(func() {
+		if err := timezone.Init(previousZone); err != nil {
+			t.Errorf("restore timezone: %v", err)
+		}
+	})
 	require.NoError(t, timezone.Init("Asia/Shanghai"))
 	require.Equal(t, "Asia/Shanghai", timezone.Name())
 

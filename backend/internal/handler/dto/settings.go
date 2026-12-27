@@ -206,6 +206,9 @@ type SystemSettings struct {
 	// Backend Mode
 	BackendModeEnabled bool `json:"backend_mode_enabled"`
 
+	// 团队协作开关（gc320：938/团队域；缺省开启）
+	TeamsEnabled bool `json:"teams_enabled"`
+
 	// Gateway forwarding behavior
 	OpenAITTFTMode                         string `json:"openai_ttft_mode"`
 	EnableFingerprintUnification           bool   `json:"enable_fingerprint_unification"`
@@ -370,6 +373,10 @@ type SystemSettings struct {
 
 	// 允许终端用户在用量页查看自己的失败请求
 	AllowUserViewErrorRequests bool `json:"allow_user_view_error_requests"`
+
+	// 用户个人接口密钥（uak_）总开关。opt-out：缺省/未配置即启用，
+	// 只有显式 false 才关闭（与参考实现 personal_api_key_enabled 一致）。
+	PersonalAPIKeyEnabled bool `json:"personal_api_key_enabled"`
 }
 
 type DefaultSubscriptionSetting struct {
@@ -433,6 +440,7 @@ type PublicSettings struct {
 	GitHubOAuthEnabled                  bool                     `json:"github_oauth_enabled"`
 	GoogleOAuthEnabled                  bool                     `json:"google_oauth_enabled"`
 	BackendModeEnabled                  bool                     `json:"backend_mode_enabled"`
+	TeamsEnabled                        bool                     `json:"teams_enabled"`
 	MCPEnabled                          bool                     `json:"mcp_enabled"`
 	PaymentEnabled                      bool                     `json:"payment_enabled"`
 	// PaymentBalanceDisabled mirrors the payment-config BALANCE_PAYMENT_DISABLED switch so the
@@ -469,6 +477,9 @@ type PublicSettings struct {
 	RiskControlEnabled bool `json:"risk_control_enabled"`
 
 	AllowUserViewErrorRequests bool `json:"allow_user_view_error_requests"`
+
+	// 用户个人接口密钥（uak_）总开关。opt-out：缺省/未配置即启用。
+	PersonalAPIKeyEnabled bool `json:"personal_api_key_enabled"`
 }
 
 type LoginAgreementDocument struct {

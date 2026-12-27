@@ -9,7 +9,10 @@ import modelPricingSync from './modelPricingSync'
 import promptAudit from './promptAudit'
 import plugins from './plugins'
 
+import upstreamMonitor from './upstreamMonitor'
+
 export default {
+  ...upstreamMonitor,
   ...overview,
   ...channels,
   ...accounts,

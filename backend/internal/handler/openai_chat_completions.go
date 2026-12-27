@@ -95,6 +95,11 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	// 4B：/v1/chat/completions 校验三个数值参数，非法类型 400（param/code），不出网。
+	if err := service.ValidateOpenAIRequestIntegerFields(body, "max_tokens", "max_completion_tokens", "max_output_tokens"); err != nil {
+		h.invalidOpenAIRequestIntegerFieldResponse(c, err)
+		return
+	}
 	if service.IsGPTImageGenerationModel(reqModel) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "This model is not supported on the Chat Completions endpoint")
 		return
@@ -128,7 +133,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	}
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
-	routeState := newKeyRouteBindingState(c, apiKey, h.gatewayService, h.billingCacheService)
+	routeState := newKeyRouteAdmissionState(c, apiKey, h.gatewayService, h.billingCacheService)
 	defer routeState.Close()
 	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
 
@@ -152,19 +157,6 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		h.handleStreamingAwareError(c, status, code, message, streamStarted)
 		return
 	}
-
-	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
-	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
-	if err != nil {
-		reqLog.Info("openai_chat_completions.inflight_reservation_rejected", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
-		}
-		h.handleStreamingAwareError(c, status, code, message, streamStarted)
-		return
-	}
-	defer inflightRelease()
 
 	sessionHash := h.gatewayService.GenerateSessionHash(c, body)
 	promptCacheKey := h.gatewayService.ExtractSessionID(c, body)
@@ -303,6 +295,10 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				selectionCtx = retryCtx
 				continue
 			}
+		}
+
+		if !h.admitAndReserveOpenAIAttempt(c, attemptPolicy.AttemptCtx, routeState, apiKey, subscription, selection, reqModel, "", attemptPolicy.Mapping, service.PriceCheckInput{}, tokenInflightEstimate(reqModel, body), streamStarted) {
+			return
 		}
 
 		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)

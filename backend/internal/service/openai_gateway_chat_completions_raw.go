@@ -290,7 +290,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	var result *OpenAIForwardResult
 	var forwardErr error
 	if clientStream {
-		result, forwardErr = s.streamRawChatCompletions(c, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime, len(body))
+		result, forwardErr = s.streamRawChatCompletions(c, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime, body)
 	} else {
 		result, forwardErr = s.bufferRawChatCompletions(c, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
 	}
@@ -329,7 +329,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	reasoningEffort *string,
 	serviceTier *string,
 	startTime time.Time,
-	requestBodyLen int,
+	requestBody []byte,
 ) (*OpenAIForwardResult, error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -359,7 +359,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	}
 	scanner := s.newUpstreamSSEScanner(upstreamBody)
 	pendingLines := make([]string, 0, 8)
-	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
+	refusalDetector := newOpenAIChatSilentRefusalDetector(len(requestBody))
 	var terminal openAIRawStreamTerminalState
 
 	writeLine := func(line string) {
@@ -495,6 +495,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	// 客户端取消/断开后上游读失败与上游截断不可区分（取消会连带取消上游请求），
 	// 沿用既有语义：按已收到的用量正常收尾计费，不判为上游故障。
 	clientAborted := clientDisconnected ||
+		(c.Request != nil && c.Request.Context().Err() != nil) ||
 		errors.Is(scanErr, context.Canceled) ||
 		errors.Is(scanErr, context.DeadlineExceeded)
 
@@ -529,7 +530,18 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		// 已写出语义字节：无法再 failover，改为带类型的上游错误。handler 会据此
 		// 补发 SSE error 帧并把本次请求计入 SLA 失败。
 		recordOpenAIRawStreamTruncation(c, account, requestID, cause, "http_error")
-		return resultWithUsage(), newOpenAIUpstreamStreamReadError(cause)
+		result := resultWithUsage()
+		if terminal.deltaText.Len() > 0 {
+			estimated, err := estimateRawChatUsage(upstreamModel, requestBody, terminal.deltaText.String())
+			if err != nil {
+				logger.L().Warn("openai chat_completions raw: failed to estimate truncated usage",
+					zap.String("request_id", requestID), zap.Error(err))
+			} else {
+				result.Usage = estimated
+				result.UsageEstimated = true
+			}
+		}
+		return result, newOpenAIUpstreamStreamReadError(cause)
 	}
 
 	if scanErr == nil && !clientDisconnected && !clientOutputStarted {

@@ -131,7 +131,7 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 	}
 
 	subscription, _ := middleware.GetSubscriptionFromContext(c)
-	routeState := newKeyRouteBindingState(c, apiKey, h.gatewayService, h.billingCacheService)
+	routeState := newKeyRouteAdmissionState(c, apiKey, h.gatewayService, h.billingCacheService)
 	defer routeState.Close()
 	geminiConcurrency := NewConcurrencyHelper(h.concurrencyHelper.concurrencyService, SSEPingFormatNone, 0)
 	streamStarted := false
@@ -149,17 +149,6 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 	if !h.checkGeminiCachedContentBilling(c, reqLog, apiKey, subscription) {
 		return
 	}
-	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(modelName, body))
-	if err != nil {
-		reqLog.Info("gemini.cached_content.inflight_reservation_rejected", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
-		}
-		googleErrorWithType(c, status, code, "", message)
-		return
-	}
-	defer inflightRelease()
 
 	excluded, err := h.gatewayService.GeminiExplicitCacheExclusions(c.Request.Context(), apiKey.GroupID, 0)
 	if err != nil {
@@ -214,6 +203,17 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), googleSecurityAuditError) {
 			return
 		}
+		billingModel := h.gatewayAttemptBillingModel(c.Request.Context(), c, apiKey, account, reqModel, channelMapping)
+		if admitRequestPrice(c, h.gatewayService, apiKey, service.PriceCheckInput{Model: billingModel}, writeGeminiPriceError) {
+			selectionReleaseFunc(selection)()
+			return
+		}
+		if !reserveSelectedPrice(c, routeState, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(billingModel, body), selectionReleaseFunc(selection), func(status int, code, message string) {
+			googleErrorWithType(c, status, code, "", message)
+		}) {
+			return
+		}
+
 		accountReleaseFunc, ok := h.acquireGeminiCachedContentAccountSlot(c, reqLog, geminiConcurrency, selection)
 		if !ok {
 			return
@@ -299,7 +299,7 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 			},
 			APIKey: apiKey, User: apiKey.User, Subscription: subscription, PricingAt: pricingAt, ChannelUsageFields: usageFields,
 		})
-		inflightRelease()
+		routeState.Close()
 		chargeDone, err := h.reserveGeminiCachedContentCharge(c, apiKey, subscription, amount)
 		if err != nil {
 			reqLog.Info("gemini.cached_content.storage_charge_rejected", zap.Float64("amount", amount), zap.Error(err))

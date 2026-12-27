@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -238,7 +240,19 @@ func newCompatibleVideoRoutingHandler(t *testing.T, accounts []service.Account, 
 	cfg.Gateway.Scheduling.StickySessionMaxWaiting = 3
 	repo := openAIImagesFailoverAccountRepo{accounts: accounts}
 	provider := service.NewGrokTokenProvider(repo, nil)
-	billingService := service.NewBillingService(cfg, nil)
+	// Pricing dependency: the harness previously left the catalog nil; the
+	// public relay alias sora-2 has no built-in fallback price, so a strict
+	// pricing admission rejects it before reaching the relay. Give the fixture
+	// a catalog row for sora-2 only (assertions unchanged).
+	cfg.Default.RateMultiplier = 1
+	cfg.Pricing.DataDir = t.TempDir()
+	cfg.Pricing.UpdateIntervalHours = 24
+	require.NoError(t, os.WriteFile(filepath.Join(cfg.Pricing.DataDir, "model_pricing.json"),
+		[]byte(`{"sora-2":{"input_cost_per_token":0.000002,"output_cost_per_token":0.000008}}`), 0600))
+	catalog := service.NewPricingService(cfg, nil)
+	require.NoError(t, catalog.Initialize())
+	t.Cleanup(catalog.Stop)
+	billingService := service.NewBillingService(cfg, catalog)
 	gateway := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, cache, cfg, nil, concurrency, billingService, nil, nil, upstream, nil, nil, provider, service.NewModelPricingResolver(nil, billingService), nil, nil, nil, nil)
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)

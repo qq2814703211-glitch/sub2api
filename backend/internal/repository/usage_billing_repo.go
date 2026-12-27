@@ -110,21 +110,22 @@ func (r *usageBillingRepository) claimUsageBillingRequest(ctx context.Context, t
 }
 
 func (r *usageBillingRepository) ReserveBatchImageBalance(ctx context.Context, cmd *service.BatchImageBalanceHoldCommand) (*service.BatchImageBalanceHoldResult, error) {
-	return r.applyBatchImageBalanceHold(ctx, cmd, reserveUsageBillingBatchImageBalance)
+	return r.applyBatchImageBalanceHold(ctx, cmd, reserveUsageBillingBatchImageBalance, reserveTeamBatchImageBalanceTx)
 }
 
 func (r *usageBillingRepository) CaptureBatchImageBalance(ctx context.Context, cmd *service.BatchImageBalanceHoldCommand) (*service.BatchImageBalanceHoldResult, error) {
-	return r.applyBatchImageBalanceHold(ctx, cmd, captureUsageBillingBatchImageBalance)
+	return r.applyBatchImageBalanceHold(ctx, cmd, captureUsageBillingBatchImageBalance, captureTeamBatchImageBalanceTx)
 }
 
 func (r *usageBillingRepository) ReleaseBatchImageBalance(ctx context.Context, cmd *service.BatchImageBalanceHoldCommand) (*service.BatchImageBalanceHoldResult, error) {
-	return r.applyBatchImageBalanceHold(ctx, cmd, releaseUsageBillingBatchImageBalance)
+	return r.applyBatchImageBalanceHold(ctx, cmd, releaseUsageBillingBatchImageBalance, releaseTeamBatchImageBalanceTx)
 }
 
 func (r *usageBillingRepository) applyBatchImageBalanceHold(
 	ctx context.Context,
 	cmd *service.BatchImageBalanceHoldCommand,
 	apply func(context.Context, *sql.Tx, *service.BatchImageBalanceHoldCommand) (*service.BatchImageBalanceHoldResult, error),
+	applyTeam func(context.Context, *sql.Tx, int64, float64, float64) (*service.BatchImageBalanceHoldResult, error),
 ) (_ *service.BatchImageBalanceHoldResult, err error) {
 	if cmd == nil {
 		return &service.BatchImageBalanceHoldResult{}, nil
@@ -155,7 +156,17 @@ func (r *usageBillingRepository) applyBatchImageBalanceHold(
 		return &service.BatchImageBalanceHoldResult{Applied: false}, nil
 	}
 
-	result, err := apply(ctx, tx, cmd)
+	// 团队 Key 的批图冻结走团队钱包；个人 Key 保持原有个人冻结路径（gc320）。
+	teamID, err := resolveTeamIDForBillingTx(ctx, tx, cmd.APIKeyID)
+	if err != nil {
+		return nil, err
+	}
+	var result *service.BatchImageBalanceHoldResult
+	if teamID != nil && applyTeam != nil {
+		result, err = applyTeam(ctx, tx, *teamID, cmd.HoldAmount, cmd.ActualAmount)
+	} else {
+		result, err = apply(ctx, tx, cmd)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +189,34 @@ func (r *usageBillingRepository) applyUsageBillingEffects(ctx context.Context, t
 		}
 	}
 
-	if cmd.BalanceCost > 0 {
+	// 团队 Key 只扣团队钱包；个人 Key 走原有个人余额路径。
+	// 同一请求永不双扣：这里按 Key 归属二选一（gc320）。
+	teamID, err := resolveTeamIDForBillingTx(ctx, tx, cmd.APIKeyID)
+	if err != nil {
+		return err
+	}
+	if teamID != nil {
+		result.PayerTeamID = teamID
+		if cmd.BalanceCost > 0 {
+			teamRes, err := deductTeamUsageBillingTx(ctx, tx, *teamID, cmd.UserID, cmd.BalanceCost)
+			if err != nil {
+				return err
+			}
+			newBalance := teamRes.NewBalance
+			result.NewBalance = &newBalance
+			result.BalanceOverdrafted = !teamRes.Sufficient
+			result.CollectedAmount = teamRes.CollectedAmount
+			if teamRes.FallbackOwnerUserID > 0 {
+				ownerID := teamRes.FallbackOwnerUserID
+				result.FallbackOwnerUserID = &ownerID
+			}
+			result.MemberQuotaExhausted = teamRes.MemberQuotaExceeded
+			result.TeamBudgetExhausted = teamRes.BudgetExhausted
+		}
+		if err := upsertTeamUsageDailyTx(ctx, tx, *teamID, cmd.UserID, cmd); err != nil {
+			return err
+		}
+	} else if cmd.BalanceCost > 0 {
 		newBalance, sufficient, err := deductUsageBillingBalance(ctx, tx, cmd.UserID, cmd.BalanceCost)
 		if err != nil {
 			return err

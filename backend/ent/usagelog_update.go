@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/sqlgraph"
@@ -989,6 +990,40 @@ func (_u *UsageLogUpdate) SetNillableCacheTTLOverridden(v *bool) *UsageLogUpdate
 	return _u
 }
 
+// SetPricingAt sets the "pricing_at" field.
+func (_u *UsageLogUpdate) SetPricingAt(v time.Time) *UsageLogUpdate {
+	_u.mutation.SetPricingAt(v)
+	return _u
+}
+
+// SetNillablePricingAt sets the "pricing_at" field if the given value is not nil.
+func (_u *UsageLogUpdate) SetNillablePricingAt(v *time.Time) *UsageLogUpdate {
+	if v != nil {
+		_u.SetPricingAt(*v)
+	}
+	return _u
+}
+
+// ClearPricingAt clears the value of the "pricing_at" field.
+func (_u *UsageLogUpdate) ClearPricingAt() *UsageLogUpdate {
+	_u.mutation.ClearPricingAt()
+	return _u
+}
+
+// SetUsageEstimated sets the "usage_estimated" field.
+func (_u *UsageLogUpdate) SetUsageEstimated(v bool) *UsageLogUpdate {
+	_u.mutation.SetUsageEstimated(v)
+	return _u
+}
+
+// SetNillableUsageEstimated sets the "usage_estimated" field if the given value is not nil.
+func (_u *UsageLogUpdate) SetNillableUsageEstimated(v *bool) *UsageLogUpdate {
+	if v != nil {
+		_u.SetUsageEstimated(*v)
+	}
+	return _u
+}
+
 // SetUser sets the "user" edge to the User entity.
 func (_u *UsageLogUpdate) SetUser(v *User) *UsageLogUpdate {
 	return _u.SetUserID(v.ID)
@@ -1434,6 +1469,15 @@ func (_u *UsageLogUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.CacheTTLOverridden(); ok {
 		_spec.SetField(usagelog.FieldCacheTTLOverridden, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.PricingAt(); ok {
+		_spec.SetField(usagelog.FieldPricingAt, field.TypeTime, value)
+	}
+	if _u.mutation.PricingAtCleared() {
+		_spec.ClearField(usagelog.FieldPricingAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.UsageEstimated(); ok {
+		_spec.SetField(usagelog.FieldUsageEstimated, field.TypeBool, value)
 	}
 	if _u.mutation.UserCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -2557,6 +2601,40 @@ func (_u *UsageLogUpdateOne) SetNillableCacheTTLOverridden(v *bool) *UsageLogUpd
 	return _u
 }
 
+// SetPricingAt sets the "pricing_at" field.
+func (_u *UsageLogUpdateOne) SetPricingAt(v time.Time) *UsageLogUpdateOne {
+	_u.mutation.SetPricingAt(v)
+	return _u
+}
+
+// SetNillablePricingAt sets the "pricing_at" field if the given value is not nil.
+func (_u *UsageLogUpdateOne) SetNillablePricingAt(v *time.Time) *UsageLogUpdateOne {
+	if v != nil {
+		_u.SetPricingAt(*v)
+	}
+	return _u
+}
+
+// ClearPricingAt clears the value of the "pricing_at" field.
+func (_u *UsageLogUpdateOne) ClearPricingAt() *UsageLogUpdateOne {
+	_u.mutation.ClearPricingAt()
+	return _u
+}
+
+// SetUsageEstimated sets the "usage_estimated" field.
+func (_u *UsageLogUpdateOne) SetUsageEstimated(v bool) *UsageLogUpdateOne {
+	_u.mutation.SetUsageEstimated(v)
+	return _u
+}
+
+// SetNillableUsageEstimated sets the "usage_estimated" field if the given value is not nil.
+func (_u *UsageLogUpdateOne) SetNillableUsageEstimated(v *bool) *UsageLogUpdateOne {
+	if v != nil {
+		_u.SetUsageEstimated(*v)
+	}
+	return _u
+}
+
 // SetUser sets the "user" edge to the User entity.
 func (_u *UsageLogUpdateOne) SetUser(v *User) *UsageLogUpdateOne {
 	return _u.SetUserID(v.ID)
@@ -3032,6 +3110,15 @@ func (_u *UsageLogUpdateOne) sqlSave(ctx context.Context) (_node *UsageLog, err 
 	}
 	if value, ok := _u.mutation.CacheTTLOverridden(); ok {
 		_spec.SetField(usagelog.FieldCacheTTLOverridden, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.PricingAt(); ok {
+		_spec.SetField(usagelog.FieldPricingAt, field.TypeTime, value)
+	}
+	if _u.mutation.PricingAtCleared() {
+		_spec.ClearField(usagelog.FieldPricingAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.UsageEstimated(); ok {
+		_spec.SetField(usagelog.FieldUsageEstimated, field.TypeBool, value)
 	}
 	if _u.mutation.UserCleared() {
 		edge := &sqlgraph.EdgeSpec{

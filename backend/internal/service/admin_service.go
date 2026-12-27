@@ -481,6 +481,10 @@ type UpdateAccountInput struct {
 	GroupSyncEnabled      *bool
 	RateSyncEnabled       *bool
 	SkipMixedChannelCheck bool // 跳过混合渠道检查（用户已确认风险）
+	// Binding is the tri-state upstream-monitor binding intent of this edit
+	// (nil keep, Unbind explicit null, Target set/replace). While a binding is
+	// active it is the only writer of RateMultiplier.
+	Binding *UpstreamMonitorBindingUpdate
 }
 
 // BulkUpdateAccountsInput describes the payload for bulk updating accounts.

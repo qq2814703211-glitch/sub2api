@@ -29,6 +29,10 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	if normalized := NormalizeVisibleMethod(req.PaymentType); normalized != "" {
 		req.PaymentType = normalized
 	}
+	basePaymentType := payment.GetBasePaymentType(req.PaymentType)
+	if basePaymentType == payment.TypeNativeUsdt {
+		return s.createNativeUsdtOrderViaOrderAPI(ctx, req)
+	}
 	cfg, err := s.configService.GetPaymentConfig(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("get payment config: %w", err)
@@ -36,7 +40,15 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	if !cfg.Enabled {
 		return nil, infraerrors.Forbidden("PAYMENT_DISABLED", "payment system is disabled")
 	}
-	if payment.GetBasePaymentType(req.PaymentType) == payment.TypeEpusdt {
+	// Once the in-site channel is enabled it is the single USDT entry: new USDT
+	// orders no longer leave for the legacy EPUSDT gateway. Old EPUSDT orders
+	// keep reading their own snapshots and keep their original claim path.
+	if basePaymentType == payment.TypeEpusdt && cfg.NativeUsdtEnabled {
+		return nil, infraerrors.Forbidden("NATIVE_USDT_TAKEOVER",
+			"USDT recharge is served by the in-site channel; legacy gateway orders can no longer be created").
+			WithMetadata(map[string]string{"payment_type": payment.TypeNativeUsdt})
+	}
+	if basePaymentType == payment.TypeEpusdt {
 		if !cfg.EpusdtEnabled {
 			return nil, infraerrors.Forbidden("EPUSDT_DISABLED", "USDT recharge is disabled")
 		}
@@ -301,6 +313,25 @@ func (s *PaymentService) checkPendingLimit(ctx context.Context, tx *dbent.Tx, us
 	if max <= 0 {
 		max = defaultMaxPendingOrders
 	}
+	// The pending-order cap is a per-user invariant across all payment paths
+	// (in-site and gateway) and across every server process, so the COUNT must
+	// run under a per-user serialization that lives in the database, not in
+	// process memory. The transaction-scoped advisory lock is taken on the same
+	// key for both CreateOrder paths, so a concurrent request waits for the
+	// winner to commit and then counts its row. On SQLite (unit tests) the
+	// single writer already serializes.
+	if err := lockPaymentOrderUser(ctx, tx.Client(), userID); err != nil {
+		return err
+	}
+	return s.checkPendingLimitLocked(ctx, tx, userID, max)
+}
+
+// checkPendingLimitLocked performs the pending-order count for a caller that
+// already holds lockPaymentOrderUser inside the same transaction.
+func (s *PaymentService) checkPendingLimitLocked(ctx context.Context, tx *dbent.Tx, userID int64, max int) error {
+	if max <= 0 {
+		max = defaultMaxPendingOrders
+	}
 	c, err := tx.PaymentOrder.Query().Where(paymentorder.UserIDEQ(userID), paymentorder.StatusEQ(OrderStatusPending)).Count(ctx)
 	if err != nil {
 		return fmt.Errorf("count pending orders: %w", err)
@@ -308,6 +339,22 @@ func (s *PaymentService) checkPendingLimit(ctx context.Context, tx *dbent.Tx, us
 	if c >= max {
 		return infraerrors.TooManyRequests("TOO_MANY_PENDING", "too_many_pending").
 			WithMetadata(map[string]string{"max": strconv.Itoa(max)})
+	}
+	return nil
+}
+
+// lockPaymentOrderUser serializes order creation for one user inside the
+// current transaction. Every path that creates a payment order for the user
+// (in-site native_usdt and the generic gateway path) takes this same lock
+// before counting pending orders, so the cap holds under concurrent requests
+// from independent processes and connection pools.
+func lockPaymentOrderUser(ctx context.Context, client *dbent.Client, userID int64) error {
+	if client == nil || !nativeUsdtPG(client) {
+		return nil
+	}
+	_, err := client.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('payment_order_user:' || $1::text, 0))`, userID)
+	if err != nil {
+		return fmt.Errorf("lock pending order user: %w", err)
 	}
 	return nil
 }

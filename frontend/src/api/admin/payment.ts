@@ -12,7 +12,26 @@ import type {
   ProviderInstance
 } from '@/types/payment'
 import type { BasePaginationResponse } from '@/types'
-import type { PaymentManualReview } from '@/types/payment'
+import type { PaymentManualReview, PaymentOrderAuditLog } from '@/types/payment'
+import type { NativeUsdtAdminSettings, NativeUsdtOrderEvidence } from '@/types/payment'
+
+export interface UpdateNativeUsdtSettingsRequest {
+  expected_version: number
+  enabled?: boolean
+  balance_multiplier?: number
+  fee_rate?: number
+  min_amount?: number
+  max_amount?: number
+  daily_limit?: number
+  grace_minutes?: number
+  step?: string
+  max_tail_steps?: number
+  cooldown_minutes?: number
+  quote_url?: string
+  clear_quote_url?: boolean
+  quote_ttl_seconds?: number
+  networks: Record<string, { enabled?: boolean; receive_address?: string; min_confirmations?: number; rpc_url?: string; clear_rpc_url?: boolean }>
+}
 
 /** Admin-facing payment config returned by GET /admin/payment/config */
 export interface AdminPaymentConfig {
@@ -79,6 +98,18 @@ export interface RefundResult {
 }
 
 export const adminPaymentAPI = {
+  getNativeUsdtSettings() {
+    return apiClient.get<NativeUsdtAdminSettings>('/admin/settings/native-usdt')
+  },
+  updateNativeUsdtSettings(data: UpdateNativeUsdtSettingsRequest) {
+    return apiClient.put<NativeUsdtAdminSettings>('/admin/settings/native-usdt', data)
+  },
+  getNativeUsdtEvidence(id: number) {
+    return apiClient.get<NativeUsdtOrderEvidence>(`/admin/payment/native-usdt/orders/${id}/evidence`)
+  },
+  retryNativeUsdtFulfillment(id: number) {
+    return apiClient.post(`/admin/payment/native-usdt/orders/${id}/retry`)
+  },
   // ==================== Config ====================
 
   /** Get payment configuration (admin view) */
@@ -119,7 +150,7 @@ export const adminPaymentAPI = {
 
   /** Get a specific order by ID */
   getOrder(id: number) {
-    return apiClient.get<PaymentOrder>(`/admin/payment/orders/${id}`)
+    return apiClient.get<{ order: PaymentOrder; auditLogs?: PaymentOrderAuditLog[]; audit_logs?: PaymentOrderAuditLog[] }>(`/admin/payment/orders/${id}`)
   },
 
 

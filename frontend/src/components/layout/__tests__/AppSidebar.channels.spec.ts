@@ -13,6 +13,7 @@ const app = reactive({
   }
 })
 
+vi.mock('@/stores/ticketNotifications', () => ({ useTicketNotificationsStore: () => ({ start: vi.fn(), stop: vi.fn() }) }))
 vi.mock('@/stores/app', () => ({ useAppStore: () => app }))
 vi.mock('@/stores', () => ({
   useAppStore: () => app,

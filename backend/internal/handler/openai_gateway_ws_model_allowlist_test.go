@@ -1,8 +1,13 @@
 package handler
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -91,6 +96,7 @@ func TestOpenAIResponsesWebSocket_DisabledAllowlistDoesNotInterfere(t *testing.T
 		firstPayload:  `{"type":"response.create","model":"gpt-4.1","stream":false}`,
 		secondPayload: `{"type":"response.create","model":"gpt-5.4","stream":false}`,
 		group:         wsAllowlistGroup(false, "gpt-5.4"),
+		catalog:       wsTestCatalogWithGPT41(t),
 	})
 	if len(got.clientEvents) != 2 {
 		t.Fatalf("expected two completed events, got %d", len(got.clientEvents))
@@ -178,4 +184,23 @@ func TestOpenAIResponsesWebSocket_SessionUpdateToAllowedModelStillWorks(t *testi
 	if len(got.clientEvents) < 2 {
 		t.Fatalf("expected at least two completed events, got %d", len(got.clientEvents))
 	}
+}
+
+// wsTestCatalogWithGPT41 supplies the pricing dependency the WS harness leaves
+// nil (NewBillingService(cfg, tc.catalog) with tc.catalog unset): gpt-4.1 is in
+// the production catalog but not in the built-in fallback table, so a strict
+// pricing admission would reject this allowlist-behaviour test for the wrong
+// reason. The allowlist assertions are unchanged.
+func wsTestCatalogWithGPT41(t *testing.T) *service.PricingService {
+	t.Helper()
+	cfg := &config.Config{}
+	cfg.Default.RateMultiplier = 1
+	cfg.Pricing.DataDir = t.TempDir()
+	cfg.Pricing.UpdateIntervalHours = 24
+	path := filepath.Join(cfg.Pricing.DataDir, "model_pricing.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"gpt-4.1":{"input_cost_per_token":0.000002,"output_cost_per_token":0.000008}}`), 0600))
+	catalog := service.NewPricingService(cfg, nil)
+	require.NoError(t, catalog.Initialize())
+	t.Cleanup(catalog.Stop)
+	return catalog
 }

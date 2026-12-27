@@ -190,6 +190,22 @@ function formatDurationLabel(event: AlertEvent): string {
   return `${t('admin.ops.alertEvents.status.firing')} ${formatDurationMs(ms)}`
 }
 
+function alertLogsLink(event: AlertEvent): string {
+  const query = new URLSearchParams({ error_type: 'request', open_error_details: '1' })
+  const platform = getDimensionString(event, 'platform')
+  const group = Number(event.dimensions?.group_id)
+  if (platform) query.set('platform', platform)
+  if (Number.isSafeInteger(group) && group > 0) query.set('group_id', String(group))
+  const start = Date.parse(event.fired_at || event.created_at)
+  const end = event.resolved_at ? Date.parse(event.resolved_at) : Date.now()
+  if (start < end) {
+    query.set('tr', 'custom')
+    query.set('start_time', new Date(start).toISOString())
+    query.set('end_time', new Date(end).toISOString())
+  }
+  return `/admin/ops?${query}`
+}
+
 function formatDimensionsSummary(event: AlertEvent): string {
   const parts: string[] = []
   const platform = getDimensionString(event, 'platform')
@@ -636,7 +652,7 @@ const empty = computed(() => events.value.length === 0 && !loading.value)
                 </a>
                 <a
                   class="inline-flex items-center gap-1 rounded-md bg-white px-2 py-1 text-[11px] font-semibold text-gray-700 ring-1 ring-gray-200 hover:bg-gray-50 dark:bg-dark-800 dark:text-gray-200 dark:ring-dark-700 dark:hover:bg-dark-700"
-                  :href="`/admin/ops?platform=${encodeURIComponent(getDimensionString(selected,'platform')||'')}&group_id=${selected.dimensions?.group_id || ''}&error_type=request&open_error_details=1`"
+                  :href="alertLogsLink(selected)"
                 >
                   <Icon name="externalLink" size="xs" />
                   {{ t('admin.ops.alertEvents.detail.viewLogs') }}

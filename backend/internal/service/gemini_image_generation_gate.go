@@ -154,3 +154,18 @@ func geminiModalitiesContainImage(modalities gjson.Result) bool {
 	})
 	return found
 }
+
+// GeminiRequestIsImageOutput reports whether a Gemini-family request asks for
+// image output (image model name or explicit image modality/size fields). The
+// interactions handler uses it, with ExtractGeminiImageSizeTier, so pricing
+// admission evaluates the same media meter and size tier settlement bills.
+func GeminiRequestIsImageOutput(body []byte, models ...string) bool {
+	return isGeminiImageGenerationIntent(body, models...)
+}
+
+// ExtractGeminiImageSizeTier returns the normalized image billing tier
+// (1K/2K/4K/8K, unknown -> 2K) for a Gemini-family request body, matching
+// settlement's NormalizeImageBillingTierOrDefault(extractGeminiImageInputSize).
+func ExtractGeminiImageSizeTier(body []byte) string {
+	return NormalizeImageBillingTierOrDefault(extractGeminiImageInputSize(body))
+}

@@ -80,6 +80,17 @@ func (s *GatewayService) PrepareCachedContentCharge(ctx context.Context, input *
 	return capture.intent, nil
 }
 
+// SetAuthCacheInvalidator 注入认证缓存失效器（gc320 B3）。
+//
+// 装配点与真实启动同一处：handler.ProvideGatewayHandler。生产下传入的就是
+// APIKeyService（同时持有 L1/L2 与驱逐能力），因此驱逐作用于正在校验同一 Key 的缓存。
+func (s *GatewayService) SetAuthCacheInvalidator(inv APIKeyAuthCacheInvalidator) {
+	if s == nil {
+		return
+	}
+	s.authCacheInvalidator = inv
+}
+
 // ApplyCachedContentCharge replays only frozen, credential-free ledger data.
 // A ledger commit followed by a process crash is safe: Apply's durable dedup key
 // and UsageLogRepository's unique request key make recovery idempotent.
@@ -94,6 +105,13 @@ func (s *GatewayService) ApplyCachedContentCharge(ctx context.Context, intent *G
 	result, err := s.usageBillingRepo.Apply(ctx, cmd)
 	if err != nil {
 		return err
+	}
+	// gc320 B3（#2327 同根缺口）：这条直调 Apply 的 cached content 收费路径同样
+	// 可能把团队预算/成员配额打满，必须按结果驱逐认证快照。
+	// 团队归属由 repository 的 resolveTeamIDForBillingTx 解析后回填 PayerTeamID，
+	// 命令本身不带 team_id，故按结算结果取。
+	if teamID := teamIDFromApplyResult(result); teamID > 0 {
+		evictTeamAuthCachesForBillingResult(ctx, s.authCacheInvalidator, teamID, cmd.UserID, result)
 	}
 	if s.billingCacheService != nil {
 		_ = s.billingCacheService.InvalidateUserBalance(ctx, cmd.UserID)

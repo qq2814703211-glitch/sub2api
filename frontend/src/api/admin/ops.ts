@@ -42,6 +42,9 @@ export interface OpsDashboardOverview {
   error_count_total: number
   business_limited_count: number
   error_count_sla: number
+  sla_outcome_version?: number
+  sla_legacy_bucket_count?: number
+  sla_rebuilt_bucket_count?: number
   request_count_total: number
   request_count_sla: number
 
@@ -221,7 +224,7 @@ export interface OpsDashboardSnapshotV2Response {
   error_trend: OpsErrorTrendResponse
 }
 
-export type OpsOpenAITokenStatsTimeRange = '30m' | '1h' | '1d' | '15d' | '30d'
+export type OpsOpenAITokenStatsTimeRange = '5m' | '30m' | '1h' | '6h' | '24h' | '1d' | '15d' | '30d' | 'custom'
 
 export interface OpsOpenAITokenStatsItem {
   model: string
@@ -248,6 +251,8 @@ export interface OpsOpenAITokenStatsResponse {
 
 export interface OpsOpenAITokenStatsParams {
   time_range?: OpsOpenAITokenStatsTimeRange
+  start_time?: string
+  end_time?: string
   platform?: string
   group_id?: number | null
   page?: number
@@ -1093,6 +1098,8 @@ export async function getOpenAITokenStats(
 }
 
 export type OpsErrorListView = 'errors' | 'excluded' | 'all'
+export type OpsRequestScope = 'sla_terminal'
+export type OpsUpstreamScope = 'excl_rate_limit'
 
 export type OpsErrorListQueryParams = {
   page?: number
@@ -1141,12 +1148,16 @@ export async function updateErrorResolved(errorId: number, resolved: boolean): P
 }
 
 // New split endpoints
-export async function listRequestErrors(params: OpsErrorListQueryParams): Promise<OpsErrorLogsResponse> {
+export async function listRequestErrors(
+  params: OpsErrorListQueryParams & { request_scope?: OpsRequestScope }
+): Promise<OpsErrorLogsResponse> {
   const { data } = await apiClient.get<OpsErrorLogsResponse>('/admin/ops/request-errors', { params })
   return data
 }
 
-export async function listUpstreamErrors(params: OpsErrorListQueryParams): Promise<OpsErrorLogsResponse> {
+export async function listUpstreamErrors(
+  params: OpsErrorListQueryParams & { upstream_scope?: OpsUpstreamScope }
+): Promise<OpsErrorLogsResponse> {
   const { data } = await apiClient.get<OpsErrorLogsResponse>('/admin/ops/upstream-errors', { params })
   return data
 }

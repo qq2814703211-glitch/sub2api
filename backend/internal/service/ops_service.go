@@ -549,6 +549,21 @@ func (s *OpsService) prepareErrorLogInput(ctx context.Context, entry *OpsInsertE
 		return nil, false, err
 	}
 
+	// SLA 终因在最终上游字段合并、account_auth 改写与脱敏之后统一复核，
+	// 保证同一套规则对所有落库入口（普通响应、流错误、局部直写、重试记录）
+	// 生效，并把“是否计入失败分子”的快照一并写入本行。
+	finalOutcome := FinalizeOpsSLAOutcome(entry)
+	entry.SLAOutcome = finalOutcome
+	// A provider account failure can be exposed as a 403. Once the final
+	// upstream evidence is available, keep the display and SLA in sync.
+	if entry.StatusCode == 403 && finalOutcome.Counted() {
+		entry.IsBusinessLimited = false
+	}
+	counted := finalOutcome.Counted()
+	entry.SLACounted = &counted
+	version := OpsSLAOutcomeVersion
+	entry.SLAOutcomeVersion = &version
+
 	return entry, true, nil
 }
 
@@ -713,7 +728,9 @@ func (s *OpsService) ListUserErrorRequests(ctx context.Context, userID int64, fi
 	// "user_id = 自己 AND api_key_id = X" 双重约束保证——传入他人 key 只会得到空集，无泄露。
 	filter.View = "all"
 	filter.ExcludeCountTokens = true
-	filter.ModelFuzzy = true // 用户端模型过滤走 ILIKE 模糊；管理端不设此字段，保持精确
+	// 用户端模型过滤默认走 ILIKE 模糊（/usage/errors 的历史口径）；调用方显式要求精确时
+	// （ModelExactMatch，如个人流量视图与 settled/inflight 对齐）改为精确 =。
+	filter.ModelFuzzy = !filter.ModelExactMatch
 	// 防御：用户端不接受这些 admin-only / 特殊维度
 	filter.UserQuery = ""
 	filter.Owner = ""

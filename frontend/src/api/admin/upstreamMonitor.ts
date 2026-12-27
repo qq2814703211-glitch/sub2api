@@ -1,0 +1,305 @@
+import { apiClient } from '../client'
+export interface Money {
+  value: string | null
+  currency: string
+  reason?: string
+  timezone: string
+  coverage_start?: string
+  coverage_end?: string
+}
+export interface Summary {
+  id: number
+  name: string
+  business_timezone: string
+  display_name: string
+  type: string
+  site_url?: string
+  monitor_enabled: boolean
+  revision: number
+  balance: Money
+  today_spent: Money
+}
+// The CRUD handler returns Go field names; summary and analytics use JSON tags.
+export interface Detail {
+  ID: number
+  Name: string
+  DisplayName: string
+  Type: string
+  SiteURL: string
+  Timezone: string
+  Currency: string
+  MonitorEnabled: boolean
+  Revision: number
+  RefreshIntervalSeconds: number | null
+  LastSuccessAt: string | null
+  LastCheckedAt: string | null
+  LastError: string
+  Notes: string
+  SubscriptionEnabled: boolean
+  OnlyCreatedKeyGroupsEnable: boolean
+  IgnoreAnnouncements: boolean
+  Tags: string[]
+  BalanceThreshold: string | null
+  RechargeMultiplier: string | null
+  RechargeMultiplierMode: 'multiply' | 'divide'
+}
+export interface Credential {
+  has_credential: boolean
+  state: 'wrapped' | 'missing' | 'needs_reauth'
+  credential_mode: 'password' | 'token'
+}
+export interface RemoteKey {
+  id: number
+  channel_id: number
+  name: string
+  masked_ref: string
+  status: string
+}
+interface HistoryPage<T> {
+  items: T[]
+  page: number
+  pages: number
+  upstream_state?: string
+}
+export interface Announcement {
+  id: number
+  title?: string
+  content: string
+  published_at?: string
+  first_seen_at?: string
+}
+export interface RateChange {
+  id: number
+  model_name: string
+  old_ratio: number | null
+  new_ratio: number | null
+  old_completion_ratio?: number
+  new_completion_ratio?: number
+  changed_at: string
+}
+interface QuotaWindow {
+  limit_usd: number
+  used_usd: number
+  remaining_usd: number
+  resets_at?: string
+}
+export interface Subscription {
+  id: number
+  group_name: string
+  status: string
+  expires_at?: string
+  daily?: QuotaWindow
+  weekly?: QuotaWindow
+  monthly?: QuotaWindow
+}
+export interface ChannelEdit {
+  name?: string
+  site_url?: string
+  username?: string
+  monitor_enabled?: boolean
+  notes?: string
+  refresh_interval_seconds?: number | null
+  credential_mode?: Credential['credential_mode']
+  credential?: string
+  tags?: string[]
+  balance_threshold?: string | null
+  recharge_multiplier?: string | null
+  recharge_multiplier_mode?: Detail['RechargeMultiplierMode']
+  subscription_enabled?: boolean
+  ignore_announcements?: boolean
+  only_created_key_groups_enabled?: boolean
+}
+export interface Pinned {
+  group_id: number
+  channel_id: number
+  channel_name: string
+  name: string
+  status: string
+  revision: number
+  effective_base_ratio?: string
+  pinned_at?: string
+}
+export interface ChannelGroup extends Omit<Pinned, 'channel_name'> {
+  stable_key: string
+  pinned: boolean
+  rate_source?: string
+  rate_observed_at?: string
+}
+export interface Overview {
+  series: { day: string; currency: string; amount: Money }[]
+  selected_day: string
+  selected_spend: { channel_id: number; channel_name: string; spent: Money }[]
+  current_balances: { channel_id: number; channel_name: string; balance: Money }[]
+  as_of: string
+  timezone: string
+}
+interface Association {
+  binding_id: number
+  account_id: number
+  account_name: string
+  group_name: string
+  group_id: number
+  remote_key_id: number | null
+  remote_key_masked: string
+  started_at: string
+  local_null_reason?: string
+}
+export interface Bindings {
+  active_account_count: number
+  accounts_by_group: Record<number, number>
+  selected_day: string
+  currency: string
+  timezone: string
+  business_timezone: string
+  upstream_summary?: {
+    today: string | null
+    selected: string | null
+    total: string | null
+    today_currency?: string
+    selected_currency?: string
+    total_currency?: string
+    today_reason?: string
+    selected_reason?: string
+    total_reason?: string
+    shared_key_count: number
+    key_count: number
+    currency: string
+    coverage_start?: string
+    coverage_end?: string
+  }
+  rows: (Association & {
+    account_total_cost?: string | null
+    local_null_reason?: string
+    upstream_currency?: string
+    upstream_today_currency?: string
+    upstream_selected_currency?: string
+    upstream_total_currency?: string
+    today_local_cost: string | null
+    selected_local_cost: string | null
+    total_local_cost: string | null
+    upstream_today_debit: string | null
+    upstream_selected_debit: string | null
+    upstream_total_debit: string | null
+    upstream_today_null_reason?: string
+    upstream_selected_null_reason?: string
+    upstream_total_null_reason?: string
+    upstream_shared: boolean
+    upstream_shared_account_count: number
+    upstream_coverage_from?: string
+    upstream_coverage_to?: string
+    local_coverage_start: string
+    local_coverage_end: string
+  })[]
+  history?: (Association & {
+    local_cost: string | null
+    local_null_reason?: string
+    ended_at: string
+  })[]
+}
+export interface Outcome {
+  channel_id: number
+  applied: boolean
+  merged: boolean
+  canceled: boolean
+  last_error?: string
+  persist_error?: string
+  last_success_at?: string
+}
+export interface Rule {
+  id?: number
+  revision?: number
+  name: string
+  mode: 'all' | 'groups'
+  groups: string[]
+  events: string[]
+  thresholds: Record<string, unknown>
+  enabled: boolean
+  channel_ids: number[]
+}
+export interface Mail {
+  collection_version?: string
+  supported_events: string[]
+  mail_type: 'upstream_monitor'
+  shared_recipients_masked: string[]
+  rules: (Rule & { recipients_masked: string[]; recipient_count: number })[]
+  delivery_status: {
+    undelivered: number
+    pending: number
+    dead: number
+    sent: number
+    last_error: string
+  }
+}
+export interface MailUpdate {
+  collection_version?: string
+  shared_recipients?: string[]
+  rules?: (Rule & { recipients?: string[] })[]
+}
+const root = '/admin/upstream-monitor',
+  channels = root + '/channels',
+  email = '/admin/settings/upstream-monitor-email'
+export const timezone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+export function dayAt(offset = 0) {
+  const d = new Date()
+  d.setDate(d.getDate() + offset)
+  return [
+    d.getFullYear(),
+    String(d.getMonth() + 1).padStart(2, '0'),
+    String(d.getDate()).padStart(2, '0')
+  ].join('-')
+}
+async function get<T>(path: string, params: Record<string, string> = {}) {
+  return (await apiClient.get<T>(path, { params: { ...params, timezone: timezone() } })).data
+}
+export const monitor = {
+  overview: (from: string, to: string, day: string) =>
+    get<Overview>(root + '/overview', { from, to, day }),
+  channels: async () => (await get<{ items: Summary[] }>(channels)).items ?? [],
+  channelPage: (page: number, pageSize: number, search: string, status: string, sort: string) =>
+    get<{ items: Summary[]; total: number; pages: number }>(channels, {
+      page: String(page), page_size: String(pageSize), search, status, sort
+    }),
+  detail: (id: number) => get<Detail>(`${channels}/${id}`),
+  bindings: (id: number, day: string) =>
+    get<Bindings>(`${channels}/${id}/bindings`, day ? { day } : {}),
+  groups: async (id: number) =>
+    (await get<{ items: ChannelGroup[] }>(`${channels}/${id}/groups`)).items ?? [],
+  keys: async (id: number) =>
+    (await get<{ items: RemoteKey[] }>(`${channels}/${id}/remote-keys`)).items ?? [],
+  credential: (id: number) => get<Credential>(`${channels}/${id}/credential`),
+  login: async (id: number) =>
+    (await apiClient.post<{ ok: boolean; kind?: string }>(`${channels}/${id}/test-login`)).data,
+  clearLogin: async (id: number) =>
+    (
+      await apiClient.post<{ cleared: boolean; credential_state: string }>(
+        `${channels}/${id}/clear-login-info`
+      )
+    ).data,
+  changes: (id: number, page: number) =>
+    get<HistoryPage<RateChange>>(`${channels}/${id}/rate-changes`, { page: String(page) }),
+  announcements: (id: number, page: number) =>
+    get<HistoryPage<Announcement>>(`${channels}/${id}/announcements`, {
+      page: String(page),
+      live: page === 1 ? '1' : '0'
+    }),
+  subscriptions: (id: number) =>
+    get<{ items: Subscription[] }>(`${channels}/${id}/subscription-usage`),
+  pins: async () => (await get<{ items: Pinned[] }>(root + '/pinned-groups')).items ?? [],
+  pin: (id: number, pinned: boolean, revision: number) =>
+    apiClient.patch(`${root}/groups/${id}`, { pinned, revision }),
+  create: (body: ChannelEdit & { type: string; currency: string; timezone: string }) =>
+    apiClient.post(channels, body),
+  patch: (id: number, revision: number, body: ChannelEdit) =>
+    apiClient.patch(`${channels}/${id}`, { ...body, revision }),
+  remove: (id: number) => apiClient.delete(`${channels}/${id}`),
+  refresh: async (id?: number) =>
+    id
+      ? [
+          (await apiClient.post<Outcome>(`${channels}/${id}/refresh`, null, { timeout: 120000 }))
+            .data
+        ]
+      : ((await apiClient.post<{ items: Outcome[] }>(root + '/refresh', null, { timeout: 180000 }))
+          .data.items ?? []),
+  mail: () => get<Mail>(email),
+  saveMail: async (body: MailUpdate) => (await apiClient.put<Mail>(email, body)).data
+}

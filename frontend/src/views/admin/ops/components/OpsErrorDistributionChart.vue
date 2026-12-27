@@ -2,7 +2,7 @@
 import { isDarkSurface } from '@/features/universe/theme'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Chart as ChartJS, ArcElement, Legend, Tooltip } from 'chart.js'
+import { Chart as ChartJS, ArcElement, Legend, Tooltip, type ActiveElement, type ChartEvent } from 'chart.js'
 import { Doughnut } from 'vue-chartjs'
 import type { OpsErrorDistributionResponse } from '@/api/admin/ops'
 import type { ChartState } from '../types'
@@ -18,7 +18,7 @@ interface Props {
 
 const props = defineProps<Props>()
 const emit = defineEmits<{
-  (e: 'openDetails'): void
+  (e: 'openDetails', codes?: number[]): void
 }>()
 const { t } = useI18n()
 
@@ -31,11 +31,7 @@ const colors = computed(() => ({
   text: isDarkMode.value ? '#9ca3af' : '#6b7280'
 }))
 
-const totalSlaErrors = computed(() =>
-  (props.data?.items ?? []).reduce((total, item) => total + Number(item.sla || 0), 0)
-)
-
-const hasData = computed(() => totalSlaErrors.value > 0)
+const hasData = computed(() => categories.value.length > 0)
 
 const state = computed<ChartState>(() => {
   if (hasData.value) return 'ready'
@@ -43,37 +39,20 @@ const state = computed<ChartState>(() => {
   return 'empty'
 })
 
-interface ErrorCategory {
-  label: string
-  count: number
-  color: string
-}
-
-const categories = computed<ErrorCategory[]>(() => {
-  if (!props.data) return []
-
-  let upstream = 0 // 502, 503, 504
-  let client = 0 // 4xx
-  let system = 0 // 500
-  let other = 0
-
-  for (const item of props.data.items || []) {
-    const code = Number(item.status_code || 0)
-    const count = Number(item.sla || 0)
-    if (!Number.isFinite(code) || !Number.isFinite(count)) continue
-
-    if ([502, 503, 504].includes(code)) upstream += count
-    else if (code >= 400 && code < 500) client += count
-    else if (code === 500) system += count
-    else other += count
+const categories = computed(() => {
+  const groups = [
+    { label: t('admin.ops.upstream'), color: colors.value.orange, matches: (code: number) => [502, 503, 504].includes(code) },
+    { label: t('admin.ops.client'), color: colors.value.blue, matches: (code: number) => code >= 400 && code < 500 },
+    { label: t('admin.ops.system'), color: colors.value.red, matches: (code: number) => code === 500 },
+    { label: t('admin.ops.other'), color: colors.value.gray, matches: () => true }
+  ].map(group => ({ ...group, count: 0, codes: [] as number[] }))
+  for (const item of props.data?.items ?? []) {
+    const group = groups.find(entry => entry.matches(item.status_code))
+    if (!group || !(item.sla > 0)) continue
+    group.count += item.sla
+    group.codes.push(item.status_code)
   }
-
-  const out: ErrorCategory[] = []
-  if (upstream > 0) out.push({ label: t('admin.ops.upstream'), count: upstream, color: colors.value.orange })
-  if (client > 0) out.push({ label: t('admin.ops.client'), count: client, color: colors.value.blue })
-  if (system > 0) out.push({ label: t('admin.ops.system'), count: system, color: colors.value.red })
-  if (other > 0) out.push({ label: t('admin.ops.other'), count: other, color: colors.value.gray })
-  return out
+  return groups.filter(group => group.count > 0)
 })
 
 const topReason = computed(() => {
@@ -97,6 +76,10 @@ const chartData = computed(() => {
 
 const options = computed(() => ({
   responsive: true,
+  onClick: (_event: ChartEvent, hits: ActiveElement[]) => {
+    const category = categories.value[hits[0]?.index]
+    if (category) emit('openDetails', category.codes)
+  },
   maintainAspectRatio: false,
   plugins: {
     legend: { display: false },
@@ -127,22 +110,22 @@ const options = computed(() => ({
       <button
         type="button"
         class="inline-flex items-center rounded-lg border border-gray-200 bg-white px-2 py-1 text-[11px] font-semibold text-gray-600 hover:bg-gray-50 disabled:opacity-50 dark:border-dark-700 dark:bg-dark-900 dark:text-gray-300 dark:hover:bg-dark-800"
-        :disabled="state !== 'ready'"
-        :title="t('admin.ops.errorTrend')"
-        @click="emit('openDetails')"
+        :disabled="!data?.total"
+        :title="t('admin.ops.errorDistribution')"
+        @click="emit('openDetails', undefined)"
       >
         {{ t('admin.ops.requestDetails.details') }}
       </button>
     </div>
 
-    <div class="relative min-h-0 flex-1">
+    <div class="relative min-h-[300px] flex-1">
       <div v-if="state === 'ready' && chartData" class="flex h-full flex-col">
-        <div class="flex-1">
+        <div class="relative h-[240px] shrink-0">
           <Doughnut :data="chartData" :options="{ ...options, cutout: '65%' }" />
         </div>
         <div class="mt-4 flex flex-col items-center gap-2">
           <div v-if="topReason" class="text-xs font-semibold text-gray-900 dark:text-white">
-            {{ t('admin.ops.top') }}: <span :style="{ color: topReason.color }">{{ topReason.label }}</span>
+            {{ t('admin.ops.top') }} <span :style="{ color: topReason.color }">{{ topReason.label }}</span>
           </div>
           <div class="flex flex-wrap justify-center gap-3">
             <div v-for="item in categories" :key="item.label" class="flex items-center gap-1.5 text-xs">

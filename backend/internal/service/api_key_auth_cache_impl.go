@@ -14,8 +14,10 @@ import (
 	"github.com/dgraph-io/ristretto"
 )
 
-// v32: v29 group image_price_8k (upstream) + user credit_enabled/credit_limit (GloryCode self-built).
-const apiKeyAuthSnapshotVersion = 32
+// v33: v32 + team key admission context (TeamID/Team/TeamMember, gc320 B1).
+// 版本号必须随团队字段一起提升：v32 及更早的快照没有团队上下文，
+// 命中后会让团队 Key 退化成"看不到团队"，闸门静默失效。
+const apiKeyAuthSnapshotVersion = 33
 
 type apiKeyAuthCacheConfig struct {
 	l1Size        int
@@ -357,6 +359,10 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 		RateLimit1d:      apiKey.RateLimit1d,
 		RateLimit7d:      apiKey.RateLimit7d,
 		ConcurrencyLimit: apiKey.ConcurrencyLimit,
+		// 团队上下文随快照落缓存（gc320 B1）；个人 Key 为零值。
+		TeamID:     apiKey.TeamID,
+		Team:       apiKey.Team,
+		TeamMember: apiKey.TeamMember,
 		User: APIKeyAuthUserSnapshot{
 			ID:                         apiKey.User.ID,
 			Status:                     apiKey.User.Status,
@@ -481,6 +487,10 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 		RateLimit1d:      snapshot.RateLimit1d,
 		RateLimit7d:      snapshot.RateLimit7d,
 		ConcurrencyLimit: snapshot.ConcurrencyLimit,
+		// 团队上下文（gc320 B1）：快照命中时同样要看到团队，否则闸门失效。
+		TeamID:     snapshot.TeamID,
+		Team:       snapshot.Team,
+		TeamMember: snapshot.TeamMember,
 		User: &User{
 			ID:                          snapshot.User.ID,
 			Status:                      snapshot.User.Status,

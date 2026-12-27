@@ -148,12 +148,12 @@ func BuildUpstreamBillingRateSnapshotItems(accounts []Account) []UpstreamBilling
 	items := make([]UpstreamBillingRateSnapshotItem, 0, len(accounts))
 	for _, account := range accounts {
 		var snapshot *UpstreamBillingProbeSnapshot
-		// The billing endpoint is supported by every API-key platform; limiting
-		// this projection to OpenAI would make the background refresh erase the
-		// other platforms' persisted snapshots from the table.
-		if account.Type == AccountTypeAPIKey {
-			snapshot = decodeUpstreamBillingProbeSnapshot(account.Extra)
-		}
+		// Every bindable account type carries a persisted snapshot, not only
+		// API keys: an account bound to a pinned upstream-monitor group is
+		// priced from the group baseline even when its own type never opted
+		// into the API-key probe, so limiting this projection would erase those
+		// snapshots from the table.
+		snapshot = decodeUpstreamBillingProbeSnapshot(account.Extra)
 		items = append(items, UpstreamBillingRateSnapshotItem{
 			AccountID: account.ID,
 			Snapshot:  snapshot,

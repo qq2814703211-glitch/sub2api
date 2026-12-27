@@ -190,6 +190,12 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		}
 	}
 
+	// GC320 F03/F04: pricing admission for billable Grok media generation happens after
+	// the scheduler picks the account (see inside the selection loop below) because the
+	// billed identity is the selected account's own mapped model, exactly like
+	// settlement (account.GetMappedModel + catalogBillingModel). Checking the
+	// channel/routing model before selection rejected priced mappings and could admit
+	// requests by borrowing a sibling account's price. Status/content lookups are unbilled.
 	if endpoint.IsGenerationRequest() {
 		if !service.GroupAllowsImageGeneration(apiKey.Group) {
 			h.errorResponse(c, http.StatusForbidden, "permission_error", service.ImageGenerationPermissionMessage())
@@ -216,7 +222,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 	}
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
-	routeState := newKeyRouteBindingState(c, apiKey, h.gatewayService, h.billingCacheService)
+	routeState := newKeyRouteAdmissionState(c, apiKey, h.gatewayService, h.billingCacheService)
 	defer routeState.Close()
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 
@@ -241,18 +247,6 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		h.errorResponse(c, status, code, message)
 		return
 	}
-
-	// 余额模式在途预留（与计费同口径估算；计费任务扣减余额缓存后才释放）。
-	inflightDone, inflightErr := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, grokMediaInflightEstimate(endpoint, routingModel, requestInfo, body))
-	if inflightErr != nil {
-		status, code, message, retryAfter := billingErrorDetails(inflightErr)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
-		}
-		h.errorResponse(c, status, code, message)
-		return
-	}
-	defer inflightDone()
 
 	sessionSeed := body
 	if len(sessionSeed) == 0 && strings.TrimSpace(requestID) != "" {
@@ -370,6 +364,12 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		requiredCapability = service.OpenAIEndpointCapabilityGrokMediaGeneration
 	}
 	var accountReleaseFunc func()
+	var inflightDone func()
+	defer func() {
+		if inflightDone != nil {
+			inflightDone()
+		}
+	}()
 	releaseAccount := func() {
 		if accountReleaseFunc != nil {
 			accountReleaseFunc()
@@ -538,6 +538,43 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		if failoverClientGone(c) {
 			return
 		}
+		// GC320 F03/F04: admit the request under the selected account's own billing
+		// identity (account mapping → catalog unit override, the same rule
+		// settlement applies in RecordUsage) before any in-flight reservation,
+		// durable task or upstream call. Status/content lookups are unbilled.
+		if endpoint.IsGenerationRequest() {
+			billingModel, _ := h.gatewayService.OpenAIBillingIdentityForAccount(requestCtx, apiKey, account, routingModel)
+			input := service.PriceCheckInput{Model: billingModel, MediaMeter: service.MediaMeterVideo}
+			if endpoint == service.GrokMediaEndpointImagesGenerations || endpoint == service.GrokMediaEndpointImagesEdits {
+				input.MediaMeter = service.MediaMeterImage
+				input.SizeTier = requestInfo.SizeTier
+				input.RequestCount = requestInfo.N
+			} else {
+				input.SizeTier = requestInfo.Resolution
+			}
+			if h.admitOpenAIPrice(c, apiKey, input, writeOpenAIPriceError) {
+				releaseAccount()
+				return
+			}
+			// 余额模式在途预留（与计费同口径估算；计费任务扣减余额缓存后才释放）。
+			if inflightDone != nil {
+				inflightDone()
+				inflightDone = nil
+			}
+			estimate := grokMediaInflightEstimate(endpoint, billingModel, requestInfo, body)
+			estimate.SelectedBillingModel = true
+			done, inflightErr := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, estimate)
+			if inflightErr != nil {
+				status, code, message, retryAfter := billingErrorDetails(inflightErr)
+				if retryAfter > 0 {
+					c.Header("Retry-After", strconv.Itoa(retryAfter))
+				}
+				h.errorResponse(c, status, code, message)
+				return
+			}
+			inflightDone = done
+			requestCtx = c.Request.Context()
+		}
 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.openAISecurityAuditError) {
 			return
 		}
@@ -561,6 +598,9 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			continue
 		}
 		if slotResult != openAISlotAcquireOK {
+			return
+		}
+		if !acceptAsyncImage(c) {
 			return
 		}
 

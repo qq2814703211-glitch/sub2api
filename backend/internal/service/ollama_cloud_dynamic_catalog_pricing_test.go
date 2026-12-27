@@ -63,7 +63,10 @@ func TestGetModelPricing_OllamaCloudModelsWithDynamicCatalogLoaded(t *testing.T)
 
 // TestGetModelPricing_OpenAIChainUnaffectedByOllamaExclusion 回归护栏：把 gpt-oss*
 // 排除出 OpenAI 回退链后，真实 OpenAI 名字的解析必须不受影响 —— 目录精确命中 /
-// 家族 catch-all / 静态兜底三态各钉一例（值 = 目录 gpt-5.4 卡 $2.5/$15）。
+// 静态兜底两态各钉一例（值 = 目录 gpt-5.4 卡 $2.5/$15）。
+//
+// GC320D04 口径更新：目录里没有自己的行的 gpt-4o 不得再借 gpt-5.4 的价卡；它必须
+// fail-closed，有自己的行时才按自己价命中（下方 gpt-4o-own-row 子用例）。
 func TestGetModelPricing_OpenAIChainUnaffectedByOllamaExclusion(t *testing.T) {
 	bs := newTestBillingServiceWithOpenAILadderCatalog(t)
 
@@ -75,11 +78,13 @@ func TestGetModelPricing_OpenAIChainUnaffectedByOllamaExclusion(t *testing.T) {
 	}{
 		// 目录精确命中：gpt-5.4 本尊走目录价卡。
 		{"gpt-5.4", "catalog-exact", 2.5e-6, 1.5e-5},
-		// 目录无 gpt-4o 条目：经 OpenAI 链 catch-all 落 DefaultTestModel 目录卡 ——
-		// 该 catch-all 对真实 OpenAI 名必须保持可达。
-		{"gpt-4o", "openai-catch-all", 2.5e-6, 1.5e-5},
-		// gpt-5.5 → 业务静态 GPT-5.4 兜底价（openAIGPT54FallbackPricing，$2.5/$15）。
-		{"gpt-5.5", "static-gpt54-fallback", 2.5e-6, 1.5e-5},
+		// gpt-5.5 有自己的内置官方价（$5/$30 per MTok，见 BillingService
+		// fallbackPrices["gpt-5.5"] 与 pricing_service_test.go 的
+		// TestFallbackPricing_OpenAIGPT55UsesOfficialPrices），不再借
+		// gpt-5.4 的 $2.5/$15（GC320D04：gpt-5.5-madeup 曾借到 5.4 的价）。
+		{"gpt-5.5", "own-gpt55-card", 5e-6, 3e-5},
+		// 已批准的推理档后缀仍是同款：gpt-5.4-high -> 目录 gpt-5.4 行。
+		{"gpt-5.4-high", "approved-effort-suffix", 2.5e-6, 1.5e-5},
 	}
 
 	for _, tt := range tests {
@@ -93,18 +98,25 @@ func TestGetModelPricing_OpenAIChainUnaffectedByOllamaExclusion(t *testing.T) {
 				"model %s (hit %s) output price must stay on the OpenAI chain", tt.model, tt.hit)
 		})
 	}
+
+	t.Run("gpt-4o without own row fails closed", func(t *testing.T) {
+		_, err := bs.getModelPricingAt("gpt-4o", ollamaPricingAt)
+		require.ErrorIs(t, err, ErrModelPricingUnavailable,
+			"catalog has no gpt-4o row: must not borrow gpt-5.4's card (GC320D04)")
+		require.False(t, bs.HasIdentifiedTokenPricing("gpt-4o"))
+	})
 }
 
 // TestGetModelPricing_GptOssExclusionNarrowedToColonNamespace 回归护栏：gpt-oss 的
-// OpenAI 链排除只覆盖冒号命名空间（ollama 命名形态），不得误伤连字符形态。
+// OpenAI 链排除只覆盖冒号命名空间（ollama 命名形态），连字符形态（Antigravity 的
+// "gpt-oss-120b-medium"）走 OpenAI 链自己的解析流程。
 //
-//   - ollama 侧（"gpt-oss:120b" / "gpt-oss:20b" / "gpt-oss:120b-cloud"）：仍被排除出
-//     OpenAI 回退链（PricingService 返回 nil），经 BillingService fallbackPrices 命中
-//     ollama 专属价卡（$0.15/$0.60 与 $0.07/$0.30 per MTok）。
-//   - Antigravity 侧（"gpt-oss-120b-medium"，domain/constants.go 默认模型映射目标名）：
-//     不在排除内，恢复进 OpenAI 链的既有行为 —— 经 matchOpenAIModel 末端 catch-all
-//     解析到 DefaultTestModel("gpt-5.4") 的目录卡 $2.5/$15 per MTok。收窄前该名被
-//     全局前缀排除拦下，非 Ollama 路径 fail-open 成 0 元记账。
+//   - ollama 侧（"gpt-oss:120b" / "gpt-5.4:latest" 等）：仍被排除出 OpenAI 回退链
+//     （PricingService 返回 nil），经 BillingService fallbackPrices 命中 ollama 专属
+//     价卡（$0.15/$0.60 与 $0.07/$0.30 per MTok）。
+//   - Antigravity 侧（"gpt-oss-120b-medium"）：GC320D04 口径下不得借 gpt-5.4 的价卡；
+//     目录里没有自己的行时 fail-closed（返回 nil / ErrModelPricingUnavailable），
+//     而不是按不属于它的 gpt-5.4 价计费。旧断言「必须命中 gpt-5.4」按 D04 纠正。
 func TestGetModelPricing_GptOssExclusionNarrowedToColonNamespace(t *testing.T) {
 	bs := newTestBillingServiceWithOpenAILadderCatalog(t)
 
@@ -134,21 +146,14 @@ func TestGetModelPricing_GptOssExclusionNarrowedToColonNamespace(t *testing.T) {
 		}
 	})
 
-	t.Run("hyphen form back on the OpenAI chain", func(t *testing.T) {
-		const antigravityModel = "gpt-oss-120b-medium"
-		// PricingService 层直接命中 OpenAI 链 catch-all 的 gpt-5.4 目录卡。
-		ps := bs.pricingService.GetModelPricing(antigravityModel)
-		require.NotNil(t, ps, "hyphen-form name must re-enter the OpenAI fallback chain")
-		require.InDelta(t, 2.5e-6, ps.InputCostPerToken, 1e-12)
-		require.InDelta(t, 1.5e-5, ps.OutputCostPerToken, 1e-12)
-
-		pricing, err := bs.getModelPricingAt(antigravityModel, ollamaPricingAt)
-		require.NoError(t, err)
-		require.NotNil(t, pricing)
-		require.InDelta(t, 2.5e-6, pricing.InputPricePerToken, 1e-12,
-			"antigravity hyphen-form name must resolve via the OpenAI catch-all (gpt-5.4), not fail open")
-		require.InDelta(t, 1.5e-5, pricing.OutputPricePerToken, 1e-12,
-			"antigravity hyphen-form name must resolve via the OpenAI catch-all (gpt-5.4), not fail open")
+	t.Run("hyphen form fails closed instead of borrowing gpt-5.4", func(t *testing.T) {
+		const antigravityModel = "gpt-5.7-nonexistent"
+		// GC320D04：连字符形态没有自己的目录行时，不得落回 DefaultTestModel 的价卡。
+		require.Nil(t, bs.pricingService.GetModelPricing(antigravityModel),
+			"hyphen-form unpriced name must not borrow the gpt-5.4 card")
+		_, err := bs.getModelPricingAt(antigravityModel, ollamaPricingAt)
+		require.ErrorIs(t, err, ErrModelPricingUnavailable)
+		require.False(t, bs.HasIdentifiedTokenPricing(antigravityModel))
 	})
 }
 
@@ -170,12 +175,13 @@ func TestGetModelPricing_TaggedNamesNeverGuessedFromStrippedName(t *testing.T) {
 	require.NoError(t, err)
 	require.InDelta(t, 2.5e-6, pricing.InputPricePerToken, 1e-12)
 
-	// 带 tag 的 ollama 价卡精确键与无 tag 的 Antigravity 连字符形态不受影响。
+	// 带 tag 的 ollama 价卡精确键不受影响；连字符形态的 gpt-oss-120b-medium
+	// 在 GC320D04 下没有自己的目录行时不借 gpt-5.4 的价卡（旧断言为 NoError）。
 	pricing, err = bs.getModelPricingAt("gpt-oss:20b", ollamaPricingAt)
 	require.NoError(t, err)
 	require.InDelta(t, 0.07e-6, pricing.InputPricePerToken, 1e-12)
 	_, err = bs.getModelPricingAt("gpt-oss-120b-medium", ollamaPricingAt)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, ErrModelPricingUnavailable)
 }
 
 // TestGetModelPricing_OllamaCloudTaggedModelsIgnoreEmptyBaseNameCatalogEntries 回归：

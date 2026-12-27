@@ -268,7 +268,11 @@
           </template>
 
           <!-- Catalog rates retain their own unit, even when a group sells in another mode. -->
-          <td v-if="m.official_pricing?.unit_price != null" colspan="3" class="border-l border-gray-100 px-3 py-2.5 font-mono text-xs dark:border-dark-700/60">
+          <template v-if="!m.official_pricing">
+            <td v-for="column in 3" :key="column" :title="t('modelPlaza.noReference')" :aria-label="t('modelPlaza.noReference')"
+                class="px-3 py-2.5 font-mono text-xs text-gray-600 dark:text-gray-300" :class="{ 'border-l border-gray-100 dark:border-dark-700/60': column === 1 }">-</td>
+          </template>
+          <td v-else-if="m.official_pricing.unit_price != null" colspan="3" class="border-l border-gray-100 px-3 py-2.5 font-mono text-xs dark:border-dark-700/60">
             {{ formatSitePrice(m.official_pricing.unit_price, 1) }} {{ perUnitSuffix(m, m.official_pricing.billing_mode) }}
           </td>
           <template v-else>

@@ -295,6 +295,16 @@ func CreatedAt(v time.Time) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldCreatedAt, v))
 }
 
+// PricingAt applies equality check predicate on the "pricing_at" field. It's identical to PricingAtEQ.
+func PricingAt(v time.Time) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldPricingAt, v))
+}
+
+// UsageEstimated applies equality check predicate on the "usage_estimated" field. It's identical to UsageEstimatedEQ.
+func UsageEstimated(v bool) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldUsageEstimated, v))
+}
+
 // UserIDEQ applies the EQ predicate on the "user_id" field.
 func UserIDEQ(v int64) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldUserID, v))
@@ -2588,6 +2598,66 @@ func CreatedAtLT(v time.Time) predicate.UsageLog {
 // CreatedAtLTE applies the LTE predicate on the "created_at" field.
 func CreatedAtLTE(v time.Time) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldLTE(FieldCreatedAt, v))
+}
+
+// PricingAtEQ applies the EQ predicate on the "pricing_at" field.
+func PricingAtEQ(v time.Time) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldPricingAt, v))
+}
+
+// PricingAtNEQ applies the NEQ predicate on the "pricing_at" field.
+func PricingAtNEQ(v time.Time) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNEQ(FieldPricingAt, v))
+}
+
+// PricingAtIn applies the In predicate on the "pricing_at" field.
+func PricingAtIn(vs ...time.Time) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIn(FieldPricingAt, vs...))
+}
+
+// PricingAtNotIn applies the NotIn predicate on the "pricing_at" field.
+func PricingAtNotIn(vs ...time.Time) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotIn(FieldPricingAt, vs...))
+}
+
+// PricingAtGT applies the GT predicate on the "pricing_at" field.
+func PricingAtGT(v time.Time) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGT(FieldPricingAt, v))
+}
+
+// PricingAtGTE applies the GTE predicate on the "pricing_at" field.
+func PricingAtGTE(v time.Time) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGTE(FieldPricingAt, v))
+}
+
+// PricingAtLT applies the LT predicate on the "pricing_at" field.
+func PricingAtLT(v time.Time) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLT(FieldPricingAt, v))
+}
+
+// PricingAtLTE applies the LTE predicate on the "pricing_at" field.
+func PricingAtLTE(v time.Time) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLTE(FieldPricingAt, v))
+}
+
+// PricingAtIsNil applies the IsNil predicate on the "pricing_at" field.
+func PricingAtIsNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIsNull(FieldPricingAt))
+}
+
+// PricingAtNotNil applies the NotNil predicate on the "pricing_at" field.
+func PricingAtNotNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotNull(FieldPricingAt))
+}
+
+// UsageEstimatedEQ applies the EQ predicate on the "usage_estimated" field.
+func UsageEstimatedEQ(v bool) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldUsageEstimated, v))
+}
+
+// UsageEstimatedNEQ applies the NEQ predicate on the "usage_estimated" field.
+func UsageEstimatedNEQ(v bool) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNEQ(FieldUsageEstimated, v))
 }
 
 // HasUser applies the HasEdge predicate on the "user" edge.

@@ -100,7 +100,7 @@ func (h *GatewayHandler) SystemOne(c *gin.Context) {
 	c.Request = c.Request.WithContext(pricingCtx)
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, model)
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
-	routeState := newKeyRouteBindingState(c, apiKey, h.gatewayService, h.billingCacheService)
+	routeState := newKeyRouteAdmissionState(c, apiKey, h.gatewayService, h.billingCacheService)
 	defer routeState.Close()
 
 	streamStarted := false
@@ -125,17 +125,6 @@ func (h *GatewayHandler) SystemOne(c *gin.Context) {
 		return
 	}
 	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
-	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(model, body))
-	if err != nil {
-		reqLog.Info("systemone.inflight_reservation_rejected", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
-		}
-		h.errorResponse(c, status, code, message)
-		return
-	}
-	defer inflightRelease()
 
 	fs := NewFailoverState(h.maxAccountSwitches, false)
 	for {
@@ -188,6 +177,17 @@ func (h *GatewayHandler) SystemOne(c *gin.Context) {
 		}
 		account := selection.Account
 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.anthropicSecurityAuditError) {
+			return
+		}
+
+		billingModel := h.gatewayAttemptBillingModel(c.Request.Context(), c, apiKey, account, model, channelMapping)
+		if admitRequestPrice(c, h.gatewayService, apiKey, service.PriceCheckInput{Model: billingModel}, writeAnthropicPriceError) {
+			selectionReleaseFunc(selection)()
+			return
+		}
+		if !reserveSelectedPrice(c, routeState, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(billingModel, body), selectionReleaseFunc(selection), func(status int, code, message string) {
+			h.errorResponse(c, status, code, message)
+		}) {
 			return
 		}
 

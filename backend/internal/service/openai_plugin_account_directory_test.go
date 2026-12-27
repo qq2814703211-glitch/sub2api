@@ -105,6 +105,10 @@ func TestAccountReadableSnapshot_DenylistTripwire(t *testing.T) {
 		"TempUnschedulableUntil": {}, "TempUnschedulableReason": {},
 		"SessionWindowStart": {}, "SessionWindowEnd": {}, "SessionWindowStatus": {},
 		"ParentAccountID": {}, "QuotaDimension": {}, "GroupIDs": {},
+		// Upstream-monitor binding state (GloryCode 0.3.20, lane up-bind): group
+		// name, masked remote-key ref, applied rate and anomaly code — readable
+		// metadata, no credential (the remote key value is never loaded here).
+		"UpstreamMonitorBinding": {},
 	}
 	tp := reflect.TypeOf(Account{})
 	for i := 0; i < tp.NumField(); i++ {

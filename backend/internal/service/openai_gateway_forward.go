@@ -694,7 +694,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		hasEffectiveMaxOutputTokens := maxOutputTokens.Exists() && maxOutputTokens.Type != gjson.Null
 		if maxOutputTokens.Exists() {
 			switch account.Platform {
-			case PlatformOpenAI, PlatformDeepseek, PlatformOllamaCloud:
+			case PlatformOpenAI, PlatformDeepseek, PlatformOllamaCloud, PlatformMiniMax:
 				// Preserve Responses-native output limits unless the selected upstream
 				// explicitly rejects the field in the bounded HTTP retry loop below.
 				// Ollama Cloud over-cap values are clamped after this switch.
@@ -761,7 +761,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 	if wsDecision.Transport != OpenAIUpstreamTransportResponsesWebsocketV2 &&
-		!account.IsOpenAIApiKey() && requestView.HasPreviousResponseID {
+		requestView.HasPreviousResponseID &&
+		(!account.IsOpenAIApiKey() || account.Platform == PlatformMiniMax) {
+		// MiniMax 官方不支持 previous_response_id：出站显式删除，不依赖上游行为。
 		markPatchDelete("previous_response_id")
 	}
 	if openAIRequestBodyMayContainEmptyBase64InputImage(body) {

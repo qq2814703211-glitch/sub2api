@@ -80,6 +80,10 @@ func TestAsyncImageEnablesWithoutRestart(t *testing.T) {
 
 	h := &AsyncImageHandler{tasks: tasks}
 	h.execute = func(_ string, c *gin.Context) {
+		if !acceptAsyncImage(c) {
+			t.Error("failed to accept the admitted image task")
+			return
+		}
 		c.JSON(http.StatusOK, gin.H{"created": 1, "data": []gin.H{{"url": "https://upstream.test/i.png"}}})
 	}
 

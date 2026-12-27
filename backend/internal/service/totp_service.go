@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/pquerna/otp/totp"
@@ -98,12 +99,21 @@ const (
 
 // TotpService handles TOTP operations
 type TotpService struct {
-	userRepo          UserRepository
-	encryptor         SecretEncryptor
-	cache             TotpCache
-	settingService    *SettingService
-	emailService      *EmailService
-	emailQueueService *EmailQueueService
+	userRepo              UserRepository
+	encryptor             SecretEncryptor
+	cache                 TotpCache
+	settingService        *SettingService
+	emailService          *EmailService
+	emailQueueService     *EmailQueueService
+	personalAPIKeyRevoker UserPersonalAPIKeyRevoker
+}
+
+// SetPersonalAPIKeyRevoker 注入个人接口密钥撤销器（关闭 2FA 等安全事件后吊销 uak_）。
+func (s *TotpService) SetPersonalAPIKeyRevoker(revoker UserPersonalAPIKeyRevoker) {
+	if s == nil {
+		return
+	}
+	s.personalAPIKeyRevoker = revoker
 }
 
 // NewTotpService creates a new TOTP service
@@ -325,6 +335,14 @@ func (s *TotpService) Disable(ctx context.Context, userID int64, emailCode, pass
 		return fmt.Errorf("disable totp: %w", err)
 	}
 
+	// 关闭二次验证属安全降级事件：同步吊销个人接口密钥（uak_），
+	// 防止账户在 2FA 被关闭的窗口期仍留有长期机器凭证。best-effort，失败不回滚。
+	if s.personalAPIKeyRevoker != nil {
+		if _, err := s.personalAPIKeyRevoker.Revoke(ctx, userID); err != nil {
+			slog.Warn("failed to revoke personal api key after totp disable", "user_id", userID, "error", err)
+		}
+	}
+
 	return nil
 }
 
@@ -402,6 +420,67 @@ func (s *TotpService) VerifyCode(ctx context.Context, userID int64, code string)
 
 // StepUpGrantTTL 敏感操作 step-up 验证的有效窗口（sudo 模式）。
 const StepUpGrantTTL = 15 * time.Minute
+
+// HasOwnerVerificationFactor 报告该账号是否存在可用的交互式复核因子。
+// 用于个人接口密钥的写权限提权/创建：有因子（TOTP / 登录密码 / 邮箱验证）时必须复检，
+// 完全没有因子（如纯第三方注册、无密码）时不阻断——与参考 VerifyStrict 的
+// factors.Available() 语义一致。
+func (s *TotpService) HasOwnerVerificationFactor(ctx context.Context, userID int64) bool {
+	if s == nil || s.userRepo == nil || userID <= 0 {
+		return false
+	}
+	user, err := s.userRepo.GetByID(ctx, userID)
+	if err != nil || user == nil {
+		return false
+	}
+	if user.TotpEnabled {
+		return true
+	}
+	if strings.TrimSpace(user.PasswordHash) != "" {
+		return true
+	}
+	if s.settingService != nil && s.settingService.IsEmailVerifyEnabled(ctx) && strings.TrimSpace(user.Email) != "" {
+		return true
+	}
+	return false
+}
+
+// VerifyOwnerPassword 校验本人的登录密码（与 verifyIdentity 同一判定）。
+// 仅用于个人接口密钥的本人复核；不修改任何状态。
+func (s *TotpService) VerifyOwnerPassword(ctx context.Context, userID int64, password string) error {
+	if s == nil || s.userRepo == nil || userID <= 0 {
+		return ErrPasswordRequired
+	}
+	if strings.TrimSpace(password) == "" {
+		return ErrPasswordRequired
+	}
+	user, err := s.userRepo.GetByID(ctx, userID)
+	if err != nil {
+		return fmt.Errorf("get user: %w", err)
+	}
+	if !user.CheckPassword(password) {
+		return ErrPasswordIncorrect
+	}
+	return nil
+}
+
+// VerifyOwnerEmailCode 校验本人邮箱验证码（与 verifyIdentity 同一判定，仅邮箱验证开启时可用）。
+func (s *TotpService) VerifyOwnerEmailCode(ctx context.Context, userID int64, emailCode string) error {
+	if s == nil || s.userRepo == nil || s.emailService == nil || userID <= 0 {
+		return ErrVerifyCodeRequired
+	}
+	if strings.TrimSpace(emailCode) == "" {
+		return ErrVerifyCodeRequired
+	}
+	user, err := s.userRepo.GetByID(ctx, userID)
+	if err != nil {
+		return fmt.Errorf("get user: %w", err)
+	}
+	if !s.usesEmailVerification(ctx, user) {
+		return ErrVerifyCodeRequired
+	}
+	return s.emailService.VerifyCode(ctx, user.Email, emailCode)
+}
 
 // VerifyStepUp 校验 TOTP 码并授予当前会话一段时间的 step-up 权限。
 // 返回授权有效期，供前端展示/设置提醒。

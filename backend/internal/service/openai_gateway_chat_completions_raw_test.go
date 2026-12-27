@@ -722,6 +722,56 @@ func TestForwardAsRawChatCompletions_StripsEmptyToolCallIdentity(t *testing.T) {
 	require.True(t, followUpSeen)
 }
 
+func TestForwardAsRawChatCompletions_GrokTruncatedDeltaUsage(t *testing.T) {
+	body := []byte(`{"model":"grok-4.7","messages":[{"role":"user","content":"hello 世界"}],"stream":true}`)
+	codec, err := openAIInputTokensCodecForModel("grok-4.7")
+	require.NoError(t, err)
+	input, err := codec.Count(string(body))
+	require.NoError(t, err)
+	output, err := codec.Count(`hello 世界 reason thinking {"x":2} legacy refusal!`)
+	require.NoError(t, err)
+	frames := strings.Join([]string{
+		`data: {"choices":[{"index":0,"delta":{"content":"hel"},"finish_reason":null}]}`,
+		`data: {"choices":[{"index":0,"delta":{"content":"lo 世界","reasoning_content":" reason","reasoning":" thinking"}},{"index":1,"delta":{"tool_calls":[{"function":{"arguments":" {\"x\":"}},{"function":{"arguments":"2}"}}],"function_call":{"arguments":" legacy"},"refusal":" refusal!"}}]}`,
+		"",
+	}, "\n\n")
+	for _, tc := range []struct {
+		name      string
+		stream    string
+		want      OpenAIUsage
+		estimated bool
+		truncated bool
+	}{
+		{"cut", frames, OpenAIUsage{InputTokens: input, OutputTokens: output}, true, true},
+		{"usage", frames + `data: {"choices":[],"usage":{"prompt_tokens":523,"completion_tokens":211}}` + "\n\n", OpenAIUsage{InputTokens: 523, OutputTokens: 211}, false, false},
+		{"done", frames + "data: [DONE]\n\n", OpenAIUsage{}, false, false},
+		{"finish", frames + `data: {"choices":[{"finish_reason":"stop"}]}` + "\n\n", OpenAIUsage{}, false, false},
+		{"metadata_only", `data: {"choices":[{"delta":{"role":"assistant","content":null}}]}` + "\n\n", OpenAIUsage{}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body: io.NopCloser(strings.NewReader(tc.stream)),
+			}}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+			result, err := svc.forwardAsRawChatCompletions(context.Background(), c, rawGrokChatCompletionsTestAccount(), body, "")
+			if tc.truncated {
+				require.ErrorIs(t, err, ErrOpenAIUpstreamStreamTruncated)
+			} else {
+				require.NoError(t, err)
+			}
+			require.NotNil(t, result)
+			require.Equal(t, tc.stream, rec.Body.String())
+			require.Equal(t, tc.want.InputTokens, result.Usage.InputTokens)
+			require.Equal(t, tc.want.OutputTokens, result.Usage.OutputTokens)
+			require.Equal(t, tc.estimated, result.UsageEstimated)
+		})
+	}
+}
+
 // 上游在生成中途干净 EOF（无 [DONE]/usage/finish_reason）且已向客户端写出内容：
 // 不能再记成 HTTP 200 成功，必须回带类型化的上游截断错误，由 handler 补 SSE error
 // 帧并计入 SLA 失败。
@@ -988,6 +1038,9 @@ func TestForwardAsRawChatCompletions_ClientDisconnectTruncationStillBills(t *tes
 	result, err := svc.forwardAsRawChatCompletions(context.Background(), c, rawChatCompletionsTestAccount(), body, "")
 	require.NoError(t, err)
 	require.NotNil(t, result)
+	require.False(t, result.UsageEstimated)
+	require.Zero(t, result.Usage.InputTokens)
+	require.Zero(t, result.Usage.OutputTokens)
 }
 
 // 客户端取消会连带取消上游请求，上游读因此报 context.Canceled：同样不判为上游截断。
@@ -1017,6 +1070,9 @@ func TestForwardAsRawChatCompletions_ClientCancelTruncationStillBills(t *testing
 	result, err := svc.forwardAsRawChatCompletions(context.Background(), c, rawChatCompletionsTestAccount(), body, "")
 	require.NoError(t, err)
 	require.NotNil(t, result)
+	require.False(t, result.UsageEstimated)
+	require.Zero(t, result.Usage.InputTokens)
+	require.Zero(t, result.Usage.OutputTokens)
 }
 
 func TestOpenAIRawStreamTerminalState(t *testing.T) {

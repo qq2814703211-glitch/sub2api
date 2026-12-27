@@ -213,7 +213,7 @@ func TestOpsMixedPolicyCapacityPostgres(t *testing.T) {
 	check := func(limited, sla, other int64) {
 		t.Helper()
 		filter := &service.OpsDashboardFilter{StartTime: start, EndTime: end}
-		total, b, s, ex, n429, n529, err := r.queryErrorCounts(ctx, filter, start, end)
+		total, b, s, _, ex, n429, n529, _, err := r.queryErrorCounts(ctx, filter, start, end)
 		require.NoError(t, err)
 		want := [6]int64{6, limited, sla, other, 2, 2}
 		require.Equal(t, want, [6]int64{total, b, s, ex, n429, n529})

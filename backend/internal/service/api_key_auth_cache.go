@@ -28,6 +28,14 @@ type APIKeyAuthSnapshot struct {
 	RateLimit5h float64 `json:"rate_limit_5h"`
 	RateLimit1d float64 `json:"rate_limit_1d"`
 	RateLimit7d float64 `json:"rate_limit_7d"`
+
+	// 团队 Key 上下文（gc320 B1）。团队 Key 的 team_id 与 teams/team_members
+	// 准入字段必须随快照缓存：命中缓存时若丢掉这些字段，认证结果会退化成
+	// "看不到团队"，团队余额/成员配额/团队预算三道闸门静默失效。
+	// 个人 Key 恒为零值（TeamID nil），行为不变。
+	TeamID     *int64                   `json:"team_id,omitempty"`
+	Team       *APIKeyTeamContext       `json:"team,omitempty"`
+	TeamMember *APIKeyTeamMemberContext `json:"team_member,omitempty"`
 }
 
 // APIKeyAuthUserSnapshot 用户快照

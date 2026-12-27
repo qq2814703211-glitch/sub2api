@@ -1,6 +1,6 @@
 <template>
   <div class="w-full">
-    <label v-if="label" :for="id" class="input-label mb-1.5 block">
+    <label v-if="label" :for="fieldId" class="input-label mb-1.5 block">
       {{ label }}
       <span v-if="required" class="text-red-500">*</span>
     </label>
@@ -14,7 +14,9 @@
       </div>
 
       <input
-        :id="id"
+        :id="fieldId"
+        :aria-invalid="error ? 'true' : undefined"
+        :aria-describedby="error || hint ? `${fieldId}-message` : undefined"
         ref="inputRef"
         :type="type"
         :value="modelValue"
@@ -46,17 +48,17 @@
       </div>
     </div>
     <!-- Hint / Error Text -->
-    <p v-if="error" class="input-error-text mt-1.5">
+    <p v-if="error" :id="`${fieldId}-message`" role="alert" class="input-error-text mt-1.5">
       {{ error }}
     </p>
-    <p v-else-if="hint" class="input-hint mt-1.5">
+    <p v-else-if="hint" :id="`${fieldId}-message`" class="input-hint mt-1.5">
       {{ hint }}
     </p>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, useId } from 'vue'
 
 interface Props {
   modelValue: string | number | null | undefined
@@ -87,6 +89,8 @@ const emit = defineEmits<{
   (e: 'enter', event: KeyboardEvent): void
 }>()
 
+const generatedId = useId()
+const fieldId = computed(() => props.id ?? generatedId)
 const inputRef = ref<HTMLInputElement | null>(null)
 const placeholderText = computed(() => props.placeholder || '')
 

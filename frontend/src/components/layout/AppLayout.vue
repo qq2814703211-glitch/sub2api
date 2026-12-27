@@ -1,21 +1,21 @@
 <template>
-  <div :class="fullBleed ? 'h-screen overflow-hidden' : 'min-h-screen'">
+  <div class="console-shell" :style="{ '--console-rail': sidebarCollapsed ? '4rem' : '16rem' }" :class="fullBleed ? 'h-screen overflow-hidden' : 'min-h-screen'">
     <!-- Sidebar -->
     <AppSidebar />
 
     <!-- Main Content Area -->
     <div
-      class="relative transition-[margin] duration-200 ease-out motion-reduce:transition-none"
+      class="console-panel relative min-w-0"
+      :inert="appStore.mobileOpen"
       :class="[
-        fullBleed ? 'flex h-screen flex-col overflow-hidden' : 'min-h-screen',
-        sidebarCollapsed ? 'lg:ml-[72px]' : 'lg:ml-64'
+        fullBleed ? 'flex h-screen flex-col overflow-hidden' : 'min-h-screen'
       ]"
     >
       <!-- Header -->
-      <AppHeader />
+      <AppHeader docked />
 
       <!-- Main Content -->
-      <main :class="fullBleed ? 'flex-1 min-h-0 overflow-hidden p-0' : 'p-4 md:p-6'">
+      <main class="console-content" :class="fullBleed ? 'flex-1 min-h-0 overflow-hidden p-0' : 'p-4 md:p-6'">
         <slot />
       </main>
     </div>
@@ -24,7 +24,7 @@
 
 <script setup lang="ts">
 import '@/styles/onboarding.css'
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, watch } from 'vue'
 import { useAppStore } from '@/stores'
 import { useAuthStore } from '@/stores/auth'
 import { useOnboardingTour } from '@/composables/useOnboardingTour'
@@ -44,6 +44,13 @@ withDefaults(
 const appStore = useAppStore()
 const authStore = useAuthStore()
 const sidebarCollapsed = computed(() => appStore.sidebarCollapsed)
+const railPreference = 'console.sidebarCollapsed'
+try {
+  if (localStorage.getItem(railPreference) === 'true') appStore.setSidebarCollapsed(true)
+} catch { /* Storage may be disabled. Keep the session state. */ }
+watch(sidebarCollapsed, value => {
+  try { localStorage.setItem(railPreference, String(value)) } catch { /* session only */ }
+}, { flush: 'sync' })
 const isAdmin = computed(() => authStore.user?.role === 'admin')
 
 const { replayTour } = useOnboardingTour({

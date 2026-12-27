@@ -20,6 +20,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/stretchr/testify/require"
 )
 
 func TestChannelMonitorV3ExplicitProtocolReview(t *testing.T) {
@@ -122,6 +123,7 @@ func TestChannelMonitorV3ExplicitProtocolReview(t *testing.T) {
 		}
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, base+tc.path, bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", service.ProbeUserAgent)
 		req.Header.Set("Authorization", "Bearer "+credential.Key)
 		resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
 		if err != nil {
@@ -156,12 +158,21 @@ func TestChannelMonitorV3ExplicitProtocolReview(t *testing.T) {
 			t.Errorf("valid Composite route must probe successfully group=%s status=%s model=%s calls=%d", tc.name, status, model, tc.calls.Load())
 		}
 	}
-	var systemUsage int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_logs l JOIN users u ON u.id=l.user_id WHERE u.signup_source='channel_monitor_v3'`).Scan(&systemUsage); err != nil {
-		t.Fatal(err)
-	}
-	if systemUsage != 0 {
-		t.Errorf("system probe usage_logs=%d, want 0", systemUsage)
-	}
+	// V3 requests use normal credit billing (migration 933). Both manual
+	// requests and both scheduled samples must stay on the system identity.
+	var systemUsage, ordinaryUsage, distinctGroups int
+	var creditCost, balance float64
+	require.Eventually(t, func() bool {
+		return db.QueryRowContext(ctx, `SELECT
+			COUNT(*) FILTER (WHERE u.signup_source = 'channel_monitor_v3'),
+			COUNT(*) FILTER (WHERE u.signup_source IS DISTINCT FROM 'channel_monitor_v3'),
+			COUNT(DISTINCT l.group_id), COALESCE(SUM(l.actual_cost), 0), COALESCE(MIN(u.balance), 0)
+			FROM usage_logs l JOIN users u ON u.id = l.user_id WHERE l.group_id IN ($1,$2)`,
+			cases[0].groupID, cases[1].groupID).Scan(&systemUsage, &ordinaryUsage, &distinctGroups, &creditCost, &balance) == nil && systemUsage == 4
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Zero(t, ordinaryUsage)
+	require.Equal(t, 2, distinctGroups)
+	require.Positive(t, creditCost)
+	require.InDelta(t, -creditCost, balance, 1e-8)
 	t.Logf("fixture_state=%s system_usage_logs=%d", os.Getenv("SUB2API_MONITOR_GATEWAY_TEST_STATE"), systemUsage)
 }

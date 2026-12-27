@@ -142,6 +142,7 @@ type openAIWSPassthroughUsageMeta struct {
 	requestedReasoningEffort atomic.Pointer[string]
 	requestModel             atomic.Pointer[string]
 	upstreamModel            atomic.Pointer[string]
+	imageConfig              atomic.Pointer[OpenAIResponsesImageBillingConfig]
 
 	// 仅在 client->upstream filter goroutine 中读写；Load 侧通过上方原子指针同步。
 	sessionRequestModel string
@@ -207,6 +208,12 @@ func (m *openAIWSPassthroughUsageMeta) storeTurnModels(requestModel string, upst
 		return
 	}
 	requestModel = strings.TrimSpace(requestModel)
+	if IsExplicitImageGenerationIntentValidated(openAIResponsesEndpoint, requestModel, upstreamPayload) {
+		cfg, _ := resolveOpenAIResponsesImageBillingConfigDetailedFromBody(upstreamPayload, requestModel)
+		m.imageConfig.Store(&cfg)
+	} else {
+		m.imageConfig.Store(nil)
+	}
 	upstreamModel := strings.TrimSpace(gjson.GetBytes(upstreamPayload, "model").String())
 	if upstreamModel == "" {
 		upstreamModel = requestModel
@@ -1202,6 +1209,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if hooks != nil {
 		firstTurnStartedAt = hooks.InitialTurnStartedAt
 	}
+	// The upstream reader calls both callbacks in frame order. Keep the
+	// counter local to one logical response and reset before accepting a new turn.
+	imageCounter := newOpenAIImageOutputCounter()
 	failureAccountSideEffectsApplied := false
 	relayResult, relayExit := openaiwsv2.RunEntry(openaiwsv2.EntryInput{
 		Ctx:                ctx,
@@ -1266,6 +1276,17 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					Duration:                      turn.Duration,
 					FirstTokenMs:                  turn.FirstTokenMs,
 				}
+				if imageCounter.Count() > 0 {
+					turnResult.ImageCount = imageCounter.Count()
+					turnResult.ImageOutputSizes = imageCounter.Sizes()
+					turnResult.MediaUsage = imageCounter.MediaUsage(nil)
+					if cfg := usageMeta.imageConfig.Load(); cfg != nil {
+						turnResult.BillingModel = cfg.Model
+						turnResult.ImageSize = cfg.SizeTier
+						turnResult.ImageInputSize = cfg.InputSize
+					}
+				}
+				imageCounter = newOpenAIImageOutputCounter()
 				logOpenAIWSV2Passthrough(
 					"relay_turn_completed account_id=%d turn=%d request_id=%s terminal_event=%s turn_requested_model=%s turn_upstream_model=%s duration_ms=%d first_token_ms=%d input_tokens=%d output_tokens=%d cache_read_tokens=%d",
 					account.ID,
@@ -1318,6 +1339,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					return nil
 				}
 				eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
+				if eventType == "response.output_item.done" || openAIWSPassthroughIsTerminalOutput(payload) || eventType == "image_generation.partial_succeeded" {
+					imageCounter.AddSSEData(payload)
+				}
 				if eventType == "response.created" {
 					failureAccountSideEffectsApplied = false
 				}

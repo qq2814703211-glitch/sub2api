@@ -1,0 +1,1174 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/shopspring/decimal"
+)
+
+// Upstream-monitor admin facade (GloryCode 0.3.20, lane up-bind, segment M).
+//
+// Type ownership: this package owns every type crossing the admin API boundary
+// (channels, groups, day stats, binding stats, money). The repository package
+// implements UpMonAdminRepository as an adapter over its own rows — it must not
+// leak its storage structs upward, and this package must not import it.
+//
+// Money keeps three states and never collapses them: a real zero is a number,
+// "no observation" is nil with a reason, and the coverage window plus currency
+// travel with every amount so a caller can tell a short window from a full one.
+
+const (
+	// UpMonMoneyNoData means the upstream produced no observation for the scope.
+	UpMonMoneyNoData = "no_data"
+	// UpMonMoneyWindowTruncated means the requested window is longer than the
+	// data actually covers; the amount is for the covered part only.
+	UpMonMoneyWindowTruncated = "window_truncated"
+	// UpMonMoneyScopeMismatch means the amount exists but for another scope or
+	// unit and therefore cannot be compared with the requested one.
+	UpMonMoneyScopeMismatch = "scope_mismatch"
+	// UpMonMoneyUnsupported means the upstream does not expose this figure.
+	UpMonMoneyUnsupported = "unsupported"
+)
+
+// UpMonAdminChannel is one upstream channel as the admin API exposes it.
+type UpMonAdminChannel struct {
+	ID                         int64
+	Name                       string
+	DisplayName                string
+	Type                       string
+	SiteURL                    string
+	Timezone                   string
+	Currency                   string
+	MonitorEnabled             bool
+	Revision                   int64
+	RefreshIntervalSeconds     *int
+	LastBalance                *decimal.Decimal
+	LastTodayCost              *decimal.Decimal
+	LastCheckedAt              *time.Time
+	LastSuccessAt              *time.Time
+	LastError                  string
+	OnlyCreatedKeyGroupsEnable bool
+	SubscriptionEnabled        bool
+	BalanceThreshold           *decimal.Decimal
+	RechargeMultiplier         *decimal.Decimal
+	RechargeMultiplierMode     string
+	Tags                       []string
+	IgnoreAnnouncements        bool
+	Notes                      string
+}
+
+// UpMonAdminChannelInput is the create payload for a channel.
+type UpMonAdminChannelInput struct {
+	Name                       string
+	DisplayName                string
+	Type                       string
+	SiteURL                    string
+	Username                   string
+	Timezone                   string
+	Currency                   string
+	MonitorEnabled             bool
+	RefreshIntervalSeconds     *int
+	SortOrder                  int
+	Notes                      string
+	CredentialMode             string
+	Tags                       []string
+	BalanceThreshold           *decimal.Decimal
+	RechargeMultiplier         *decimal.Decimal
+	RechargeMultiplierMode     string
+	IgnoreAnnouncements        bool
+	OnlyCreatedKeyGroupsEnable bool
+	SubscriptionEnabled        bool
+}
+
+// UpMonAdminChannelPatch is a partial channel update: a nil field keeps the
+// stored value. The double pointers allow clearing a nullable setting.
+type UpMonAdminChannelPatch struct {
+	Name                       *string
+	SiteURL                    *string
+	Username                   *string
+	Notes                      *string
+	SortOrder                  *int
+	MonitorEnabled             *bool
+	RefreshIntervalSeconds     **int
+	Timezone                   *string
+	Currency                   *string
+	BalanceThreshold           **decimal.Decimal
+	RechargeMultiplier         **decimal.Decimal
+	RechargeMultiplierMode     *string
+	Tags                       *[]string
+	SubscriptionEnabled        *bool
+	OnlyCreatedKeyGroupsEnable *bool
+	IgnoreAnnouncements        *bool
+}
+
+// UpMonAdminGroup is one remote group as the admin API exposes it.
+type UpMonAdminGroup struct {
+	ID                 int64            `json:"group_id"`
+	ChannelID          int64            `json:"channel_id"`
+	StableKey          string           `json:"stable_key"`
+	Name               string           `json:"name"`
+	Status             string           `json:"status"`
+	Pinned             bool             `json:"pinned"`
+	Revision           int64            `json:"revision"`
+	PinnedAt           *time.Time       `json:"pinned_at,omitempty"`
+	RateSource         string           `json:"rate_source,omitempty"`
+	RateObservedAt     *time.Time       `json:"rate_observed_at,omitempty"`
+	EffectiveBaseRatio *decimal.Decimal `json:"effective_base_ratio,omitempty"`
+}
+
+// UpMonAdminRemoteKey is one remote key reference of a channel. Only the
+// masked reference is ever exposed: the stored ciphertext is never returned.
+type UpMonAdminRemoteKey struct {
+	ID        int64  `json:"id"`
+	ChannelID int64  `json:"channel_id"`
+	Name      string `json:"name"`
+	MaskedRef string `json:"masked_ref"`
+	Status    string `json:"status"`
+}
+
+// UpMonAdminDailyStats is the channel-scope money picture of a day window.
+// SpentByDay holds exactly one value per natural day: the day's final valid
+// cumulative amount (never the sum of every sample). A day the upstream never
+// observed is absent from SpentByDay and present in NullReasonBy instead.
+type UpMonAdminDailyStats struct {
+	ChannelID     int64
+	Currency      string
+	Timezone      string
+	FromDay       string
+	ToDay         string
+	SpentByDay    map[string]*decimal.Decimal
+	NullReasonBy  map[string]string
+	CoverageStart time.Time
+	CoverageEnd   time.Time
+}
+
+// UpMonAdminBindingRow is one account's contribution while bound to a group.
+// Local and upstream amounts are separate: the upstream figure only exists when
+// the remote key has its own same-day observation, and is never derived from
+// the local cost.
+type UpMonAdminBindingRow struct {
+	BindingID       int64     `json:"binding_id"`
+	AccountID       int64     `json:"account_id"`
+	AccountName     string    `json:"account_name"`
+	GroupID         int64     `json:"group_id"`
+	GroupName       string    `json:"group_name"`
+	RemoteKeyID     *int64    `json:"remote_key_id"`
+	RemoteKeyMasked string    `json:"remote_key_masked"`
+	StartedAt       time.Time `json:"started_at"`
+	// TodayLocalCost / SelectedLocalCost / TotalLocalCost are THIS SITE's cost
+	// for the account in the three windows (today, selected natural day, the
+	// binding's own covered interval).
+	TodayLocalCost    *decimal.Decimal `json:"today_local_cost"`
+	SelectedLocalCost *decimal.Decimal `json:"selected_local_cost"`
+	TotalLocalCost    *decimal.Decimal `json:"total_local_cost"`
+	AccountTotalCost  *decimal.Decimal `json:"account_total_cost"`
+	// UpstreamDebit is the selected-day upstream debit (the original field,
+	// kept so existing consumers keep working). The three explicit windows
+	// below carry the same upstream figure per window; they are only filled
+	// from real remote-key daily rows, never copied from the channel total.
+	UpstreamDebit *decimal.Decimal `json:"upstream_debit"`
+	// UpstreamTodayDebit / UpstreamSelectedDebit / UpstreamTotalDebit are the
+	// real upstream debits of this row's remote key for today, the selected
+	// natural day and the covered range. nil means unknown (never 0).
+	UpstreamTodayDebit    *decimal.Decimal `json:"upstream_today_debit"`
+	UpstreamSelectedDebit *decimal.Decimal `json:"upstream_selected_debit"`
+	UpstreamTotalDebit    *decimal.Decimal `json:"upstream_total_debit"`
+	// UpstreamScope names the data basis of the upstream figures
+	// (remote_key_daily) and UpstreamTotalScope the basis of the total
+	// (covered_range: the natural days that actually have a remote-key row).
+	UpstreamScope            string `json:"upstream_scope"`
+	UpstreamTotalScope       string `json:"upstream_total_scope"`
+	UpstreamRemoteKeyID      *int64 `json:"upstream_remote_key_id"`
+	UpstreamTodayCurrency    string `json:"upstream_today_currency,omitempty"`
+	UpstreamSelectedCurrency string `json:"upstream_selected_currency,omitempty"`
+	UpstreamTotalCurrency    string `json:"upstream_total_currency,omitempty"`
+	UpstreamCurrency         string `json:"upstream_currency"`
+	Currency                 string `json:"currency"`
+	Timezone                 string `json:"timezone"`
+	UpstreamCoverageFrom     string `json:"upstream_coverage_from,omitempty"`
+	UpstreamCoverageTo       string `json:"upstream_coverage_to,omitempty"`
+	// UpstreamShared is true when several active bindings of this channel point
+	// at the same remote key: the debit is the key's own figure and must be
+	// read once, never multiplied by the number of accounts.
+	UpstreamShared             bool   `json:"upstream_shared"`
+	UpstreamSharedAccountCount int    `json:"upstream_shared_account_count"`
+	LocalNullReason            string `json:"local_null_reason,omitempty"`
+	UpstreamNullReason         string `json:"upstream_null_reason,omitempty"`
+	UpstreamTodayNullReason    string `json:"upstream_today_null_reason,omitempty"`
+	UpstreamSelectedNullReason string `json:"upstream_selected_null_reason,omitempty"`
+	UpstreamTotalNullReason    string `json:"upstream_total_null_reason,omitempty"`
+	// LocalCoverageStart/LocalCoverageEnd bound the interval actually summed for
+	// the total column (the binding's own interval so far).
+	LocalCoverageStart time.Time `json:"local_coverage_start"`
+	LocalCoverageEnd   time.Time `json:"local_coverage_end"`
+	// UpstreamCoverageStart/UpstreamCoverageEnd bound the covered range of the
+	// upstream total (first and last natural day with a remote-key row).
+	UpstreamCoverageStart *time.Time `json:"upstream_coverage_start,omitempty"`
+	UpstreamCoverageEnd   *time.Time `json:"upstream_coverage_end,omitempty"`
+}
+
+// UpMonAdminBindingUpstreamSummary is the per-channel upstream debit summary of
+// one bindings response. It is keyed by remote key: a remote key bound to two
+// accounts is counted ONCE, and SharedKeyCount tells the caller how many keys
+// are shared so the UI can flag them instead of adding them up per account.
+type UpMonAdminBindingUpstreamSummary struct {
+	TodayCurrency    string           `json:"today_currency,omitempty"`
+	SelectedCurrency string           `json:"selected_currency,omitempty"`
+	TotalCurrency    string           `json:"total_currency,omitempty"`
+	Today            *decimal.Decimal `json:"today"`
+	Selected         *decimal.Decimal `json:"selected"`
+	Total            *decimal.Decimal `json:"total"`
+	Currency         string           `json:"currency"`
+	Timezone         string           `json:"timezone"`
+	Scope            string           `json:"scope"`
+	TotalScope       string           `json:"total_scope"`
+	CoverageStart    *time.Time       `json:"coverage_start,omitempty"`
+	CoverageEnd      *time.Time       `json:"coverage_end,omitempty"`
+	KeyCount         int              `json:"key_count"`
+	SharedKeyCount   int              `json:"shared_key_count"`
+	TodayReason      string           `json:"today_reason,omitempty"`
+	SelectedReason   string           `json:"selected_reason,omitempty"`
+	TotalReason      string           `json:"total_reason,omitempty"`
+}
+
+// UpMonAdminBindingHistoryRow is one closed binding interval with its own
+// attributed local cost, reported separately from the active bindings.
+type UpMonAdminBindingHistoryRow struct {
+	BindingID       int64            `json:"binding_id"`
+	AccountID       int64            `json:"account_id"`
+	AccountName     string           `json:"account_name"`
+	GroupID         int64            `json:"group_id"`
+	GroupName       string           `json:"group_name"`
+	RemoteKeyID     *int64           `json:"remote_key_id"`
+	RemoteKeyMasked string           `json:"remote_key_masked"`
+	StartedAt       time.Time        `json:"started_at"`
+	EndedAt         time.Time        `json:"ended_at"`
+	LocalCost       *decimal.Decimal `json:"local_cost"`
+	LocalNullReason string           `json:"local_null_reason,omitempty"`
+}
+
+// UpMonAdminBindingStats is the per-channel binding picture.
+type UpMonAdminBindingStats struct {
+	ChannelID          int64                  `json:"channel_id"`
+	ActiveAccountCount int                    `json:"active_account_count"`
+	AccountsByGroup    map[int64]int          `json:"accounts_by_group"`
+	Rows               []UpMonAdminBindingRow `json:"rows"`
+	// History holds closed bindings of the same channel, kept apart from the
+	// active rows so a rebind never hides where earlier requests were priced.
+	History  []UpMonAdminBindingHistoryRow `json:"history,omitempty"`
+	Currency string                        `json:"currency"`
+	Timezone string                        `json:"timezone"`
+	// BusinessTimezone is the channel's own configured timezone: the day
+	// boundary every upmon_daily row of this channel is written under. It is
+	// reported separately from Timezone so a browser sending its own timezone
+	// can still show which business day the numbers belong to.
+	BusinessTimezone string    `json:"business_timezone"`
+	SelectedDay      string    `json:"selected_day"`
+	CoverageStart    time.Time `json:"coverage_start"`
+	CoverageEnd      time.Time `json:"coverage_end"`
+	// UpstreamSummary dedupes the upstream debit by remote key for the three
+	// windows: a key shared by several accounts is counted once.
+	UpstreamSummary *UpMonAdminBindingUpstreamSummary `json:"upstream_summary,omitempty"`
+}
+
+// UpMonAdminRepository is the persistence surface this facade needs. The
+// repository package implements it by adapting its own storage types.
+type UpMonAdminRepository interface {
+	ListChannels(ctx context.Context) ([]UpMonAdminChannel, error)
+	GetChannel(ctx context.Context, id int64) (*UpMonAdminChannel, error)
+	CreateChannel(ctx context.Context, in UpMonAdminChannelInput) (*UpMonAdminChannel, error)
+	UpdateChannel(ctx context.Context, id int64, expectedRevision int64, patch UpMonAdminChannelPatch) (*UpMonAdminChannel, error)
+	DeleteChannel(ctx context.Context, id int64) error
+
+	ListGroupsByChannel(ctx context.Context, channelID int64) ([]UpMonAdminGroup, error)
+	ListRemoteKeysByChannel(ctx context.Context, channelID int64) ([]UpMonAdminRemoteKey, error)
+	GetGroup(ctx context.Context, id int64) (*UpMonAdminGroup, error)
+	SetGroupPinned(ctx context.Context, groupID int64, pinned bool, expectedRevision *int64) (*UpMonAdminGroup, error)
+
+	ChannelDailyStats(ctx context.Context, channelID int64, timezoneName, fromDay, toDay string) (*UpMonAdminDailyStats, error)
+	// ChannelsDailyStats loads the window for many channels in one query so the
+	// overview does not issue one read per channel as the channel count grows.
+	ChannelsDailyStats(ctx context.Context, channelIDs []int64, timezoneName, fromDay, toDay string) (map[int64]*UpMonAdminDailyStats, error)
+	RemoteKeyDailyStats(ctx context.Context, channelID, remoteKeyID int64, timezoneName, day string) (*decimal.Decimal, string, error)
+	// ChannelBalances returns each channel's latest valid balance observation,
+	// read independently of the chart window. A channel with no observation is
+	// absent (unknown), a real zero is present with value 0.
+	ChannelBalances(ctx context.Context, channelIDs []int64) (map[int64]UpMonChannelBalanceValue, error)
+	ChannelBindingStats(ctx context.Context, channelID int64, timezoneName, day string, today time.Time) (*UpMonAdminBindingStats, error)
+	// ChannelTimezone returns the channel's own configured business timezone
+	// (upmon_channels.timezone). It is the timezone every upmon_daily row of
+	// this channel is written under and the boundary every read must resolve.
+	ChannelTimezone(ctx context.Context, channelID int64) (string, error)
+	// ChannelRemoteKeyDaily returns every remote-key-scope daily row of one
+	// channel written under the given timezone, keyed by remote key id then
+	// business day. A missing cell means unknown (never 0).
+	ChannelRemoteKeyDaily(ctx context.Context, channelID int64, timezoneName string) (map[int64]map[string]UpMonAdminRemoteKeyDay, error)
+}
+
+// UpMonAdminRemoteKeyDay is one remote-key-scope daily cell: the key's real
+// upstream debit on one natural day. A missing cell means unknown (never 0).
+type UpMonAdminRemoteKeyDay struct {
+	Value        *decimal.Decimal
+	Reason       string
+	Currency     string
+	Completeness string
+}
+
+// UpMonAdminService is the admin-facing facade.
+type UpMonAdminService struct {
+	Repo UpMonAdminRepository
+	Now  func() time.Time
+	// Refresh is the manual refresh entry point for the admin API. It is the
+	// same refresh service the scheduler drives, so a manual refresh goes
+	// through the same lease, persist and post-commit notification hook as a
+	// periodic one — there is no second code path for manual refreshes.
+	Refresh *UpMonRefreshService
+	// Ops is the credential / event / login-test storage surface used by the
+	// O/P management endpoints (credential write, announcements, rate-change
+	// history, test-login, clear-login-info). It is nil in builds that do not
+	// wire it; the ops endpoints then answer 503 unavailable instead of
+	// inventing data.
+	Ops UpMonAdminOpsRepository
+	// ConnectorFor lets tests (and alternative compositions) substitute the
+	// connector the ops endpoints use for live login / announcements /
+	// subscription usage. Nil means UpMonConnectorFor.
+	ConnectorFor func(UpMonChannelType) (UpMonConnector, error)
+}
+
+func (s *UpMonAdminService) now() time.Time {
+	if s != nil && s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+// SharedUpMonDayRange resolves an inclusive natural-day window in a timezone to
+// the half-open instant range [start, nextDay). It never silently shortens a
+// window: an unparsable bound or an unknown timezone is an error, because
+// answering with a narrower range while presenting the requested one would make
+// the caller's totals quietly wrong.
+func SharedUpMonDayRange(timezoneName, fromDay, toDay string) (start, end time.Time, location *time.Location, err error) {
+	trimmedTZ := strings.TrimSpace(timezoneName)
+	if trimmedTZ == "" {
+		return time.Time{}, time.Time{}, nil, errors.New("upstream monitor: timezone is required")
+	}
+	location, err = time.LoadLocation(trimmedTZ)
+	if err != nil {
+		return time.Time{}, time.Time{}, nil, fmt.Errorf("upstream monitor: invalid timezone %q: %w", trimmedTZ, err)
+	}
+	fromDay = strings.TrimSpace(fromDay)
+	toDay = strings.TrimSpace(toDay)
+	if fromDay == "" || toDay == "" {
+		return time.Time{}, time.Time{}, nil, errors.New("upstream monitor: from and to natural days are required")
+	}
+	from, parseErr := time.ParseInLocation("2006-01-02", fromDay, location)
+	if parseErr != nil {
+		return time.Time{}, time.Time{}, nil, fmt.Errorf("upstream monitor: invalid from day %q: %w", fromDay, parseErr)
+	}
+	to, parseErr := time.ParseInLocation("2006-01-02", toDay, location)
+	if parseErr != nil {
+		return time.Time{}, time.Time{}, nil, fmt.Errorf("upstream monitor: invalid to day %q: %w", toDay, parseErr)
+	}
+	if to.Before(from) {
+		return time.Time{}, time.Time{}, nil, fmt.Errorf("upstream monitor: to day %s is before from day %s", toDay, fromDay)
+	}
+	return from, to.AddDate(0, 0, 1), location, nil
+}
+
+// naturalDayInService formats an instant as a natural day in a timezone.
+func naturalDayInService(t time.Time, timezoneName string) string {
+	loc, err := time.LoadLocation(timezoneName)
+	if err != nil {
+		loc = time.UTC
+	}
+	return t.In(loc).Format("2006-01-02")
+}
+
+func upMonTimePtr(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	v := t
+	return &v
+}
+
+// UpMonMoney is one amount on the wire: value, currency, coverage and reason.
+// Value == nil means unknown and Reason is then non-empty; a real zero is Value
+// pointing at 0 with an empty Reason.
+type UpMonMoney struct {
+	Value         *decimal.Decimal `json:"value"`
+	Currency      string           `json:"currency"`
+	CoverageStart *time.Time       `json:"coverage_start,omitempty"`
+	CoverageEnd   *time.Time       `json:"coverage_end,omitempty"`
+	Timezone      string           `json:"timezone"`
+	Reason        string           `json:"reason,omitempty"`
+}
+
+func upMonMoneyFromDay(stats *UpMonAdminDailyStats, day string) UpMonMoney {
+	money := UpMonMoney{
+		Currency:      stats.Currency,
+		Timezone:      stats.Timezone,
+		CoverageStart: upMonTimePtr(stats.CoverageStart),
+		CoverageEnd:   upMonTimePtr(stats.CoverageEnd),
+	}
+	if value, ok := stats.SpentByDay[day]; ok && value != nil {
+		copied := *value
+		money.Value = &copied
+		return money
+	}
+	money.Reason = stats.NullReasonBy[day]
+	if money.Reason == "" {
+		money.Reason = UpMonMoneyNoData
+	}
+	return money
+}
+
+// UpMonChannelBalanceValue is a channel's latest valid balance observation.
+type UpMonChannelBalanceValue struct {
+	Value     *decimal.Decimal
+	Currency  string
+	SampledAt *time.Time
+}
+
+// UpMonChannelSummary is one row of the channels listing.
+type UpMonChannelSummary struct {
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	DisplayName string `json:"display_name"`
+	Type        string `json:"type"`
+	SiteURL     string `json:"site_url,omitempty"`
+	Timezone    string `json:"timezone"`
+	// BusinessTimezone is the channel's configured business timezone: the day
+	// boundary its upmon_daily rows are written and read under.
+	BusinessTimezone string     `json:"business_timezone"`
+	Currency         string     `json:"currency"`
+	MonitorEnabled   bool       `json:"monitor_enabled"`
+	Revision         int64      `json:"revision"`
+	TodaySpent       UpMonMoney `json:"today_spent"`
+	Balance          UpMonMoney `json:"balance"`
+}
+
+// UpMonChannelQuery keeps the channel cards independent of the chart. A zero
+// page size is the existing unpaged API used by settings and binding pickers.
+type UpMonChannelQuery struct {
+	Timezone, Day, From, To string
+	Search, Status, Sort    string
+	Page, PageSize          int
+}
+
+type UpMonChannelPage struct {
+	Items    []UpMonChannelSummary `json:"items"`
+	Total    int                   `json:"total"`
+	Page     int                   `json:"page"`
+	PageSize int                   `json:"page_size"`
+	Pages    int                   `json:"pages"`
+	From     string                `json:"from,omitempty"`
+	To       string                `json:"to,omitempty"`
+	Day      string                `json:"day,omitempty"`
+}
+
+func (s *UpMonAdminService) ListChannels(ctx context.Context, timezoneName, day string) ([]UpMonChannelSummary, error) {
+	result, err := s.ChannelPage(ctx, UpMonChannelQuery{Timezone: timezoneName, Day: day})
+	if err != nil {
+		return nil, err
+	}
+	return result.Items, nil
+}
+
+func (s *UpMonAdminService) ChannelPage(ctx context.Context, q UpMonChannelQuery) (*UpMonChannelPage, error) {
+	if s == nil || s.Repo == nil {
+		return nil, newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
+	}
+	all, err := s.Repo.ListChannels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	search := strings.ToLower(strings.TrimSpace(q.Search))
+	channels := make([]UpMonAdminChannel, 0, len(all))
+	for _, ch := range all {
+		if (q.Status == "enabled" && !ch.MonitorEnabled) || (q.Status == "paused" && ch.MonitorEnabled) {
+			continue
+		}
+		if search != "" && !strings.Contains(strings.ToLower(strings.Join([]string{ch.Name, ch.DisplayName, ch.SiteURL, ch.Type}, "\n")), search) {
+			continue
+		}
+		channels = append(channels, ch)
+	}
+	if q.Sort == "name" {
+		sort.SliceStable(channels, func(i, j int) bool { return strings.ToLower(channels[i].Name) < strings.ToLower(channels[j].Name) })
+	}
+	if q.Day == "" {
+		q.Day = q.To
+	}
+	total := len(channels)
+	if q.PageSize > 0 {
+		q.Page, q.PageSize, _ = upMonPageNorm(q.Page, q.PageSize)
+	} else {
+		q.Page, q.PageSize = 1, total
+	}
+	result := &UpMonChannelPage{Total: total, Page: q.Page, PageSize: q.PageSize, Pages: upMonPages(total, q.PageSize), From: q.From, To: q.To, Day: q.Day, Items: []UpMonChannelSummary{}}
+	if q.Page > result.Pages || total == 0 {
+		return result, nil
+	}
+	start := (q.Page - 1) * q.PageSize
+	end := min(total, start+q.PageSize)
+	// Monetary ordering needs every matching value. For all other orders,
+	// resolve balances and daily totals only for the requested page.
+	byAmount := q.Sort == "balanceSort" || q.Sort == "spendSort"
+	if !byAmount {
+		channels = channels[start:end]
+	}
+	items, err := s.channelSummaries(ctx, channels, q.Timezone, q.Day)
+	if err != nil {
+		return nil, err
+	}
+	if byAmount {
+		amount := func(item UpMonChannelSummary) UpMonMoney {
+			if q.Sort == "balanceSort" {
+				return item.Balance
+			}
+			return item.TodaySpent
+		}
+		sort.SliceStable(items, func(i, j int) bool {
+			a, b := amount(items[i]), amount(items[j])
+			if a.Currency != b.Currency {
+				return a.Currency < b.Currency
+			}
+			return a.Value != nil && (b.Value == nil || a.Value.GreaterThan(*b.Value))
+		})
+		items = items[start:end]
+	}
+	result.Items = items
+	return result, nil
+}
+
+func (s *UpMonAdminService) channelSummaries(ctx context.Context, channels []UpMonAdminChannel, timezoneName, day string) ([]UpMonChannelSummary, error) {
+	// Request timezone is only the fallback for channels without a valid timezone.
+	effectiveTZ := strings.TrimSpace(timezoneName)
+	if effectiveTZ == "" {
+		effectiveTZ = strings.TrimSpace(GroupUsageTimezoneName())
+	}
+	if effectiveTZ == "" {
+		effectiveTZ = "UTC"
+	}
+	effectiveDay := strings.TrimSpace(day)
+	now := s.now()
+	out := make([]UpMonChannelSummary, 0, len(channels))
+	// Every channel row is read under the CHANNEL's own configured business
+	// timezone (upmon_channels.timezone): PersistRefresh writes upmon_daily
+	// under that timezone, so a browser sending its own timezone (Asia/Shanghai
+	// for a New York channel) must never turn an existing observation into
+	// no_data. The requested day keeps its calendar meaning; a request without
+	// a day resolves "today" per channel timezone. Reads are grouped by
+	// timezone so adding channels still batches instead of one query per row.
+	fallbackTZ := effectiveTZ
+	channelTZ := make(map[int64]string, len(channels))
+	groups := map[string][]int64{}
+	for _, ch := range channels {
+		ctz := upMonChannelTimezone(ch, fallbackTZ)
+		channelTZ[ch.ID] = ctz
+		groups[ctz] = append(groups[ctz], ch.ID)
+	}
+	dayForTZ := func(ctz string) string {
+		if effectiveDay != "" {
+			return effectiveDay
+		}
+		return naturalDayInService(now, ctz)
+	}
+	statsByChannel := map[int64]*UpMonAdminDailyStats{}
+	balancesByChannel := map[int64]UpMonChannelBalanceValue{}
+	if len(channels) > 0 {
+		for ctz, gids := range groups {
+			readDay := dayForTZ(ctz)
+			batched, err := s.Repo.ChannelsDailyStats(ctx, gids, ctz, readDay, readDay)
+			if err != nil {
+				return nil, err
+			}
+			for id, stats := range batched {
+				statsByChannel[id] = stats
+			}
+		}
+		ids := make([]int64, 0, len(channels))
+		for _, ch := range channels {
+			ids = append(ids, ch.ID)
+		}
+		if balances, balanceErr := s.Repo.ChannelBalances(ctx, ids); balanceErr == nil && balances != nil {
+			balancesByChannel = balances
+		}
+	}
+	for _, ch := range channels {
+		ctz := channelTZ[ch.ID]
+		readDay := dayForTZ(ctz)
+		summary := UpMonChannelSummary{
+			ID:               ch.ID,
+			Name:             ch.Name,
+			DisplayName:      ch.DisplayName,
+			Type:             ch.Type,
+			SiteURL:          ch.SiteURL,
+			Timezone:         ctz,
+			BusinessTimezone: ctz,
+			Currency:         ch.Currency,
+			MonitorEnabled:   ch.MonitorEnabled,
+			Revision:         ch.Revision,
+			TodaySpent:       UpMonMoney{Currency: ch.Currency, Timezone: ctz, Reason: UpMonMoneyNoData},
+			Balance:          UpMonMoney{Currency: ch.Currency, Timezone: ctz, Reason: UpMonMoneyNoData},
+		}
+		if stats := statsByChannel[ch.ID]; stats != nil {
+			summary.TodaySpent = upMonMoneyFromDay(stats, readDay)
+		}
+		// Balance is the latest valid observation, independent of the selected
+		// day; a real zero stays 0 and no observation stays null with a reason.
+		if observed, ok := balancesByChannel[ch.ID]; ok && observed.Value != nil {
+			copied := *observed.Value
+			summary.Balance = UpMonMoney{Value: &copied, Currency: ch.Currency, Timezone: ctz}
+			if observed.Currency != "" {
+				summary.Balance.Currency = observed.Currency
+			}
+		}
+		out = append(out, summary)
+	}
+	return out, nil
+}
+
+// upMonChannelTimezone is the timezone a channel's business days are kept in:
+// upmon_channels.timezone, else the fallback (request/site/UTC). An invalid
+// stored value falls back instead of failing the whole listing.
+func upMonChannelTimezone(ch UpMonAdminChannel, fallback string) string {
+	tz := strings.TrimSpace(ch.Timezone)
+	if tz == "" {
+		return fallback
+	}
+	if _, err := time.LoadLocation(tz); err != nil {
+		return fallback
+	}
+	return tz
+}
+
+// UpMonOverviewSeriesPoint is one day of the overview chart.
+type UpMonOverviewSeriesPoint struct {
+	Day      string     `json:"day"`
+	Currency string     `json:"currency"`
+	Amount   UpMonMoney `json:"amount"`
+}
+
+// UpMonChannelSpend is one channel's spend on the selected day.
+type UpMonChannelSpend struct {
+	ChannelID   int64      `json:"channel_id"`
+	ChannelName string     `json:"channel_name"`
+	Spent       UpMonMoney `json:"spent"`
+}
+
+// UpMonChannelBalance is a channel's balance, read independently of the chart
+// window so selecting a past day never changes it.
+type UpMonChannelBalance struct {
+	ChannelID   int64      `json:"channel_id"`
+	ChannelName string     `json:"channel_name"`
+	Balance     UpMonMoney `json:"balance"`
+}
+
+// UpMonOverview is the overview payload.
+type UpMonOverview struct {
+	Series []UpMonOverviewSeriesPoint `json:"series"`
+	// Currencies lists every currency present in the series. Amounts of
+	// different currencies are never summed into one number.
+	Currencies      []string              `json:"currencies"`
+	SelectedDay     string                `json:"selected_day"`
+	SelectedSpend   []UpMonChannelSpend   `json:"selected_spend"`
+	CurrentBalances []UpMonChannelBalance `json:"current_balances"`
+	AsOf            time.Time             `json:"as_of"`
+	Timezone        string                `json:"timezone"`
+	CoverageStart   *time.Time            `json:"coverage_start,omitempty"`
+	CoverageEnd     *time.Time            `json:"coverage_end,omitempty"`
+}
+
+// Overview resolves an inclusive natural-day window. Days are never summed from
+// multiple samples: each day contributes the day's final cumulative amount.
+func (s *UpMonAdminService) Overview(ctx context.Context, timezoneName, fromDay, toDay, day string) (*UpMonOverview, error) {
+	if s == nil || s.Repo == nil {
+		return nil, newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
+	}
+	channels, err := s.Repo.ListChannels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// No request timezone: use the site's configured timezone. Falling back to
+	// the first channel's timezone would make the answer depend on channel
+	// ordering and mix channels that keep different business days.
+	tz := strings.TrimSpace(timezoneName)
+	if tz == "" {
+		tz = strings.TrimSpace(GroupUsageTimezoneName())
+	}
+	if tz == "" {
+		tz = "UTC"
+	}
+	selected := strings.TrimSpace(day)
+	if selected == "" {
+		selected = naturalDayInService(s.now(), tz)
+	}
+	if strings.TrimSpace(fromDay) == "" {
+		fromDay = selected
+	}
+	if strings.TrimSpace(toDay) == "" {
+		toDay = selected
+	}
+	start, end, _, err := SharedUpMonDayRange(tz, fromDay, toDay)
+	if err != nil {
+		return nil, err
+	}
+	overview := &UpMonOverview{
+		Series:          []UpMonOverviewSeriesPoint{},
+		SelectedDay:     selected,
+		SelectedSpend:   []UpMonChannelSpend{},
+		CurrentBalances: []UpMonChannelBalance{},
+		AsOf:            s.now().UTC(),
+		Timezone:        tz,
+		CoverageStart:   upMonTimePtr(start),
+		CoverageEnd:     upMonTimePtr(end),
+	}
+	// Per-currency daily spend: different currencies are never added together.
+	// A channel reports in its own currency; a channel with no currency is kept
+	// under "" so it is visible instead of vanished.
+	//
+	// Each channel's daily rows are read under that channel's own configured
+	// business timezone (upmon_channels.timezone) — the timezone PersistRefresh
+	// writes them under — while the day labels keep the requested calendar. A
+	// browser timezone therefore never hides an existing observation.
+	channelTZ := make(map[int64]string, len(channels))
+	tzGroups := map[string][]int64{}
+	for _, ch := range channels {
+		ctz := upMonChannelTimezone(ch, tz)
+		channelTZ[ch.ID] = ctz
+		tzGroups[ctz] = append(tzGroups[ctz], ch.ID)
+	}
+	readWindow := func(first, last string) (map[int64]*UpMonAdminDailyStats, error) {
+		result := make(map[int64]*UpMonAdminDailyStats, len(channels))
+		for ctz, gids := range tzGroups {
+			batched, err := s.Repo.ChannelsDailyStats(ctx, gids, ctz, first, last)
+			if err != nil {
+				return nil, err
+			}
+			for id, stats := range batched {
+				result[id] = stats
+			}
+		}
+		return result, nil
+	}
+	statsByChannel, err := readWindow(fromDay, toDay)
+	if err != nil {
+		return nil, err
+	}
+	// An empty day inside a successful batch is a real observation gap.
+	// A selection outside the chart needs one more batch per business zone.
+	selectedStats := statsByChannel
+	if selected < fromDay || selected > toDay {
+		selectedStats, err = readWindow(selected, selected)
+		if err != nil {
+			return nil, err
+		}
+	}
+	spendByCurrency := map[string]map[string]*decimal.Decimal{}
+	ids := make([]int64, 0, len(channels))
+	for _, ch := range channels {
+		ids = append(ids, ch.ID)
+	}
+	for _, ch := range channels {
+		stats := statsByChannel[ch.ID]
+		if stats == nil {
+			continue
+		}
+		cur := stats.Currency
+		if cur == "" {
+			cur = ch.Currency
+		}
+		byDay := spendByCurrency[cur]
+		if byDay == nil {
+			byDay = map[string]*decimal.Decimal{}
+			spendByCurrency[cur] = byDay
+		}
+		for dayKey, value := range stats.SpentByDay {
+			if value == nil {
+				continue
+			}
+			if existing, ok := byDay[dayKey]; ok {
+				sum := existing.Add(*value)
+				byDay[dayKey] = &sum
+				continue
+			}
+			copied := *value
+			byDay[dayKey] = &copied
+		}
+	}
+	currencies := make([]string, 0, len(spendByCurrency))
+	for cur := range spendByCurrency {
+		currencies = append(currencies, cur)
+	}
+	sort.Strings(currencies)
+	overview.Currencies = currencies
+	loc, locErr := time.LoadLocation(tz)
+	if locErr != nil {
+		loc = time.UTC
+	}
+	for _, cur := range currencies {
+		byDay := spendByCurrency[cur]
+		for cursor := start; cursor.Before(end); cursor = cursor.AddDate(0, 0, 1) {
+			key := cursor.In(loc).Format("2006-01-02")
+			point := UpMonOverviewSeriesPoint{
+				Day:      key,
+				Currency: cur,
+				Amount: UpMonMoney{
+					Currency:      cur,
+					Timezone:      tz,
+					CoverageStart: upMonTimePtr(start),
+					CoverageEnd:   upMonTimePtr(end),
+				},
+			}
+			if value, ok := byDay[key]; ok && value != nil {
+				copied := *value
+				point.Amount.Value = &copied
+			} else {
+				point.Amount.Reason = UpMonMoneyNoData
+			}
+			overview.Series = append(overview.Series, point)
+		}
+	}
+	if len(currencies) == 0 {
+		// No channel reported at all: keep the requested days visible, one null
+		// point per day with no currency, so the chart is never empty-but-ok.
+		for cursor := start; cursor.Before(end); cursor = cursor.AddDate(0, 0, 1) {
+			key := cursor.In(loc).Format("2006-01-02")
+			overview.Series = append(overview.Series, UpMonOverviewSeriesPoint{
+				Day: key,
+				Amount: UpMonMoney{
+					Timezone:      tz,
+					CoverageStart: upMonTimePtr(start),
+					CoverageEnd:   upMonTimePtr(end),
+					Reason:        UpMonMoneyNoData,
+				},
+			})
+		}
+	}
+
+	balancesByChannel := map[int64]UpMonChannelBalanceValue{}
+	if len(ids) > 0 {
+		if balances, balanceErr := s.Repo.ChannelBalances(ctx, ids); balanceErr == nil && balances != nil {
+			balancesByChannel = balances
+		}
+	}
+	for _, ch := range channels {
+		ctz := channelTZ[ch.ID]
+		spend := UpMonChannelSpend{
+			ChannelID:   ch.ID,
+			ChannelName: ch.Name,
+			Spent:       UpMonMoney{Currency: ch.Currency, Timezone: ctz, Reason: UpMonMoneyNoData},
+		}
+		if stats := selectedStats[ch.ID]; stats != nil {
+			spend.Spent = upMonMoneyFromDay(stats, selected)
+			if spend.Spent.Currency == "" {
+				spend.Spent.Currency = ch.Currency
+			}
+		}
+		overview.SelectedSpend = append(overview.SelectedSpend, spend)
+		// Current balance: latest valid observation, independent of the chart
+		// window. A channel without any valid balance observation stays null
+		// with a reason; a real zero is 0.
+		balance := UpMonMoney{Currency: ch.Currency, Timezone: ctz, Reason: UpMonMoneyNoData}
+		if observed, ok := balancesByChannel[ch.ID]; ok && observed.Value != nil {
+			copied := *observed.Value
+			balance.Value = &copied
+			balance.Reason = ""
+			if observed.Currency != "" {
+				balance.Currency = observed.Currency
+			}
+		}
+		overview.CurrentBalances = append(overview.CurrentBalances, UpMonChannelBalance{
+			ChannelID:   ch.ID,
+			ChannelName: ch.Name,
+			Balance:     balance,
+		})
+	}
+	return overview, nil
+}
+
+// UpMonPinnedGroupView is one pinned group offered for binding.
+type UpMonPinnedGroupView struct {
+	GroupID            int64            `json:"group_id"`
+	ChannelID          int64            `json:"channel_id"`
+	ChannelName        string           `json:"channel_name"`
+	StableKey          string           `json:"stable_key"`
+	Name               string           `json:"name"`
+	Status             string           `json:"status"`
+	Revision           int64            `json:"revision"`
+	PinnedAt           *time.Time       `json:"pinned_at,omitempty"`
+	EffectiveBaseRatio *decimal.Decimal `json:"effective_base_ratio,omitempty"`
+}
+
+// ListPinnedGroups returns the pinned groups of every channel. Unpinned groups
+// are never offered, so a retired group cannot be chosen for a new binding.
+func (s *UpMonAdminService) ListPinnedGroups(ctx context.Context) ([]UpMonPinnedGroupView, error) {
+	if s == nil || s.Repo == nil {
+		return nil, newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
+	}
+	channels, err := s.Repo.ListChannels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := []UpMonPinnedGroupView{}
+	for _, ch := range channels {
+		groups, groupErr := s.Repo.ListGroupsByChannel(ctx, ch.ID)
+		if groupErr != nil {
+			return nil, groupErr
+		}
+		for _, group := range groups {
+			if !group.Pinned {
+				continue
+			}
+			view := UpMonPinnedGroupView{
+				GroupID:     group.ID,
+				ChannelID:   ch.ID,
+				ChannelName: ch.Name,
+				StableKey:   group.StableKey,
+				Name:        group.Name,
+				Status:      group.Status,
+				Revision:    group.Revision,
+				PinnedAt:    group.PinnedAt,
+			}
+			if group.EffectiveBaseRatio != nil {
+				copied := *group.EffectiveBaseRatio
+				view.EffectiveBaseRatio = &copied
+			}
+			out = append(out, view)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].ChannelID != out[j].ChannelID {
+			return out[i].ChannelID < out[j].ChannelID
+		}
+		return out[i].GroupID < out[j].GroupID
+	})
+	return out, nil
+}
+
+// SetGroupPinned toggles a group's pin. Unpinning is always allowed (it is how
+// an operator retires a group); pinning requires an active group, enforced by
+// the repository so the rule cannot be bypassed by another caller.
+func (s *UpMonAdminService) SetGroupPinned(ctx context.Context, groupID int64, pinned bool, revision int64) (*UpMonAdminGroup, error) {
+	if s == nil || s.Repo == nil {
+		return nil, newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
+	}
+	var expected *int64
+	if revision > 0 {
+		expected = &revision
+	}
+	return s.Repo.SetGroupPinned(ctx, groupID, pinned, expected)
+}
+
+// ChannelGroups returns every group of one channel, pinned or not, so the
+// detail panel can offer a group for the first pin (only pinned groups are
+// listed by ListPinnedGroups) and email rules can name a group by its stable
+// key. A missing channel is reported as not found rather than as an empty list.
+func (s *UpMonAdminService) ChannelGroups(ctx context.Context, channelID int64) ([]UpMonAdminGroup, error) {
+	if s == nil || s.Repo == nil {
+		return nil, newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
+	}
+	if _, err := s.Repo.GetChannel(ctx, channelID); err != nil {
+		return nil, err
+	}
+	groups, err := s.Repo.ListGroupsByChannel(ctx, channelID)
+	if err != nil {
+		return nil, err
+	}
+	if groups == nil {
+		groups = []UpMonAdminGroup{}
+	}
+	return groups, nil
+}
+
+// ChannelRemoteKeys returns the masked remote key references of one channel so
+// an account edit can optionally pick one. The masked reference is the same
+// value the binding accepts as remote_key_ref.
+func (s *UpMonAdminService) ChannelRemoteKeys(ctx context.Context, channelID int64) ([]UpMonAdminRemoteKey, error) {
+	if s == nil || s.Repo == nil {
+		return nil, newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
+	}
+	if _, err := s.Repo.GetChannel(ctx, channelID); err != nil {
+		return nil, err
+	}
+	keys, err := s.Repo.ListRemoteKeysByChannel(ctx, channelID)
+	if err != nil {
+		return nil, err
+	}
+	if keys == nil {
+		keys = []UpMonAdminRemoteKey{}
+	}
+	return keys, nil
+}
+
+// ChannelBindings returns the per-account binding picture for one channel.
+func (s *UpMonAdminService) ChannelBindings(ctx context.Context, channelID int64, timezoneName, day string) (*UpMonAdminBindingStats, error) {
+	if s == nil || s.Repo == nil {
+		return nil, newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
+	}
+	tz := strings.TrimSpace(timezoneName)
+	if tz == "" {
+		tz = strings.TrimSpace(GroupUsageTimezoneName())
+	}
+	if tz == "" {
+		tz = "UTC"
+	}
+	return s.Repo.ChannelBindingStats(ctx, channelID, tz, strings.TrimSpace(day), s.now())
+}
+
+// ListChannelsRaw returns the channels without statistics, for the CRUD paths
+// that must not pay for day aggregation.
+func (s *UpMonAdminService) ListChannelsRaw(ctx context.Context) ([]UpMonAdminChannel, error) {
+	if s == nil || s.Repo == nil {
+		return nil, newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
+	}
+	return s.Repo.ListChannels(ctx)
+}
+
+// GetChannel returns one channel.
+func (s *UpMonAdminService) GetChannel(ctx context.Context, id int64) (*UpMonAdminChannel, error) {
+	if s == nil || s.Repo == nil {
+		return nil, newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
+	}
+	return s.Repo.GetChannel(ctx, id)
+}
+
+// CreateChannel creates a channel.
+func (s *UpMonAdminService) CreateChannel(ctx context.Context, in UpMonAdminChannelInput) (*UpMonAdminChannel, error) {
+	if s == nil || s.Repo == nil {
+		return nil, newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
+	}
+	if strings.TrimSpace(in.Name) == "" {
+		return nil, UpMonAdminError(UpMonAdminErrInvalid, "channel name is required")
+	}
+	if in.RefreshIntervalSeconds != nil && (*in.RefreshIntervalSeconds < 1 || *in.RefreshIntervalSeconds > 2147483647) {
+		return nil, UpMonAdminError(UpMonAdminErrInvalid, "invalid refresh interval")
+	}
+	if in.RechargeMultiplierMode != "" && in.RechargeMultiplierMode != "multiply" && in.RechargeMultiplierMode != "divide" {
+		return nil, UpMonAdminError(UpMonAdminErrInvalid, "invalid recharge multiplier mode")
+	}
+	return s.Repo.CreateChannel(ctx, in)
+}
+
+// UpdateChannel applies a partial update. A zero expectedRevision skips the
+// optimistic check; a supplied one must match.
+func (s *UpMonAdminService) UpdateChannel(ctx context.Context, id int64, expectedRevision int64, patch UpMonAdminChannelPatch) (*UpMonAdminChannel, error) {
+	if s == nil || s.Repo == nil {
+		return nil, newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
+	}
+	return s.Repo.UpdateChannel(ctx, id, expectedRevision, patch)
+}
+
+// DeleteChannel removes a channel.
+func (s *UpMonAdminService) DeleteChannel(ctx context.Context, id int64) error {
+	if s == nil || s.Repo == nil {
+		return newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
+	}
+	return s.Repo.DeleteChannel(ctx, id)
+}
+
+// UpMonRefreshOutcome is the admin-visible result of a manual refresh.
+type UpMonRefreshOutcome struct {
+	ChannelID        int64  `json:"channel_id"`
+	Accepted         bool   `json:"accepted"`
+	Applied          bool   `json:"applied"`
+	Merged           bool   `json:"merged"`
+	Canceled         bool   `json:"canceled"`
+	StoredGeneration int64  `json:"stored_generation"`
+	PersistError     string `json:"persist_error,omitempty"`
+	// LastSuccessAt is read back from the stored channel row after the
+	// refresh was persisted. A failed refresh writes last_error but keeps the
+	// previous last_success_at, so this value never moves forward on failure.
+	LastSuccessAt *time.Time `json:"last_success_at,omitempty"`
+	LastCheckedAt *time.Time `json:"last_checked_at,omitempty"`
+	// LastError is the stored channel error text (empty when the refresh had
+	// no failing component).
+	LastError string `json:"last_error,omitempty"`
+}
+
+// refreshOutcomeTimes reads the stored last success/checked timestamps back for
+// an outcome, so the caller sees the persisted state rather than the in-memory
+// attempt time.
+func (s *UpMonAdminService) refreshOutcomeTimes(ctx context.Context, channelID int64) (lastSuccess, lastChecked *time.Time, lastError string) {
+	ch, err := s.Repo.GetChannel(ctx, channelID)
+	if err != nil || ch == nil {
+		return nil, nil, ""
+	}
+	return ch.LastSuccessAt, ch.LastCheckedAt, ch.LastError
+}
+
+// RefreshChannel triggers a manual refresh for one channel. A refresh already
+// in flight is merged (Merged=true) rather than duplicated, so a double click
+// cannot produce two notifications for one采集.
+func (s *UpMonAdminService) RefreshChannel(ctx context.Context, channelID int64) (*UpMonRefreshOutcome, error) {
+	if s == nil || s.Repo == nil {
+		return nil, UpMonAdminError(UpMonAdminErrUnavailable, "upstream monitor is not configured")
+	}
+	// Confirm the channel exists first: an unknown id is 404, not a silent
+	// "nothing to refresh" and not a 503 that hides a bad path.
+	channel, err := s.Repo.GetChannel(ctx, channelID)
+	if err != nil {
+		return nil, err
+	}
+	if !channel.MonitorEnabled {
+		return nil, UpMonAdminError(UpMonAdminErrInvalid, "monitor is disabled")
+	}
+	if s.Refresh == nil {
+		return nil, UpMonAdminError(UpMonAdminErrUnavailable, "refresh service is not configured")
+	}
+	result, took, err := s.Refresh.RefreshChannel(ctx, uint(channelID))
+	if err != nil {
+		return nil, UpMonAdminError(UpMonAdminErrUnavailable, err.Error())
+	}
+	outcome := &UpMonRefreshOutcome{ChannelID: channelID, Accepted: took}
+	if result == nil {
+		outcome.Merged = !took
+		outcome.LastSuccessAt, outcome.LastCheckedAt, outcome.LastError = s.refreshOutcomeTimes(ctx, channelID)
+		return outcome, nil
+	}
+	outcome.Applied = result.Applied
+	outcome.Canceled = result.Canceled
+	outcome.StoredGeneration = result.StoredGeneration
+	outcome.PersistError = result.PersistError
+	outcome.LastSuccessAt, outcome.LastCheckedAt, outcome.LastError = s.refreshOutcomeTimes(ctx, channelID)
+	return outcome, nil
+}
+
+// RefreshAll triggers one manual cycle over every monitor-enabled channel.
+func (s *UpMonAdminService) RefreshAll(ctx context.Context) ([]*UpMonRefreshOutcome, error) {
+	if s == nil || s.Repo == nil {
+		return nil, UpMonAdminError(UpMonAdminErrUnavailable, "upstream monitor is not configured")
+	}
+	if s.Refresh == nil {
+		return nil, UpMonAdminError(UpMonAdminErrUnavailable, "refresh service is not configured")
+	}
+	results, err := s.Refresh.RefreshAll(ctx)
+	if err != nil {
+		return nil, UpMonAdminError(UpMonAdminErrUnavailable, err.Error())
+	}
+	out := make([]*UpMonRefreshOutcome, 0, len(results))
+	for _, result := range results {
+		if result == nil {
+			continue
+		}
+		outcome := &UpMonRefreshOutcome{
+			ChannelID:        int64(result.ChannelID),
+			Accepted:         !result.Merged && (result.LeaseOwner != "" || result.PersistError == ""),
+			Merged:           result.Merged,
+			Applied:          result.Applied,
+			Canceled:         result.Canceled,
+			StoredGeneration: result.StoredGeneration,
+			PersistError:     result.PersistError,
+		}
+		outcome.LastSuccessAt, outcome.LastCheckedAt, outcome.LastError = s.refreshOutcomeTimes(ctx, int64(result.ChannelID))
+		out = append(out, outcome)
+	}
+	return out, nil
+}

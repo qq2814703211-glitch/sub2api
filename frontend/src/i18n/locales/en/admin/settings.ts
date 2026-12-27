@@ -868,6 +868,27 @@ export default {
         providerStripe: 'Stripe',
         providerAirwallex: 'Airwallex',
         providerEpusdt: 'EPUSDT',
+        nativeUsdt: {
+          assetDecimals: 'USDT · {decimals} decimals',
+          saveFailed: 'Could not save USDT settings.',
+          save: 'Save USDT settings',
+          status: {
+            available: 'Accepting new orders',
+            disabled: 'Disabled',
+            no_address: 'Receiving address missing or invalid',
+            not_configured: 'Needs configuration',
+            unsupported: 'Network adapter unavailable',
+          },
+          errors: {
+            INVALID_USDT_ADDRESS: 'Enter a valid receiving address for this network.',
+            INVALID_USDT_RPC_URL: 'Enter a valid HTTP or HTTPS endpoint for this network.',
+            INVALID_CONFIRMATIONS: 'Enter a confirmation count from 1 to 1000.',
+            NATIVE_USDT_VERSION_CONFLICT: 'Another administrator updated USDT settings. Refresh before saving again.',
+          },
+          title: 'In-site USDT', hint: 'Configure supported networks and the single receiving address. Existing order instructions stay frozen.', enabled: 'Enable in-site USDT',
+          balance_multiplier: 'Balance multiplier', fee_rate: 'Fee rate (%)', min_amount: 'Minimum CNY', max_amount: 'Maximum CNY (0 = unlimited)', daily_limit: 'Daily CNY limit (0 = unlimited)', grace_minutes: 'Payment grace minutes', max_tail_steps: 'Maximum amount tail steps', cooldown_minutes: 'Address reuse cooldown minutes', step: 'Payment amount step',
+          quoteUrl: 'Quote URL', quoteTtlSeconds: 'Quote TTL (seconds)', clearQuoteUrl: 'Clear configured quote URL', networks: 'Networks', networkEnabled: 'Accept new orders', receiveAddress: 'Unified receiving address', confirmations: 'Required confirmations', rpcUrl: 'RPC URL', clearRpcUrl: 'Clear configured RPC URL', configured: 'Configured. The URL is not returned by the server.', notConfigured: 'Not configured', urlConfigured: 'A URL is configured', adapterUnavailable: 'No verified adapter is available. New orders stay disabled.', networkStatus: 'Network status: {status}', version: 'Network settings version {version}', loadFailed: 'Could not load native USDT settings.', saved: 'Native USDT settings saved.'
+        },
         epusdt: {
           title: 'USDT Balance Recharge',
           description: 'USDT networks and gateway instances use independent CNY/USD currency rules.',

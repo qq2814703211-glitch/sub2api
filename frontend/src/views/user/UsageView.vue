@@ -1,177 +1,7 @@
 <template>
   <AppLayout>
-    <div class="space-y-6">
-      <UsageStatsCards v-if="usageStats" :stats="usageStats" :show-account-cost="false" :strike-standard-cost="true" />
-
-      <p v-else class="card p-4 text-sm text-gray-500" role="status">
-        {{ endpointStatsLoading ? t('common.loading') : t('usage.statsUnavailable') }}
-      </p>
-
-      <div class="space-y-4">
-        <div class="card p-4">
-          <div class="flex flex-wrap items-center gap-4">
-            <div class="flex items-center gap-2">
-              <span class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.dashboard.timeRange') }}:</span>
-              <DateRangePicker
-                v-model:start-date="startDate"
-                v-model:end-date="endDate"
-                @change="onDateRangeChange"
-              />
-            </div>
-            <div class="ml-auto flex items-center gap-2">
-              <span class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.dashboard.granularity') }}:</span>
-              <div class="w-28">
-                <Select v-model="granularity" :options="granularityOptions" @change="loadChartData" />
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
-          <ModelDistributionChart
-            v-model:metric="modelDistributionMetric"
-            :model-stats="requestedModelStats"
-            :loading="modelStatsLoading"
-            :show-source-toggle="false"
-            :show-metric-toggle="true"
-            :enable-breakdown="false"
-            :show-account-cost="false"
-            :start-date="startDate"
-            :end-date="endDate"
-          />
-          <GroupDistributionChart
-            v-model:metric="groupDistributionMetric"
-            :group-stats="groupStats"
-            :loading="chartsLoading"
-            :show-metric-toggle="true"
-            :enable-breakdown="false"
-            :show-account-cost="false"
-            :start-date="startDate"
-            :end-date="endDate"
-          />
-        </div>
-
-        <div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
-          <EndpointDistributionChart
-            v-model:source="endpointDistributionSource"
-            v-model:metric="endpointDistributionMetric"
-            :endpoint-stats="inboundEndpointStats"
-            :upstream-endpoint-stats="upstreamEndpointStats"
-            :endpoint-path-stats="endpointPathStats"
-            :loading="endpointStatsLoading"
-            :show-source-toggle="false"
-            :show-metric-toggle="true"
-            :enable-breakdown="false"
-            :show-account-cost="false"
-            :title="t('usage.endpointDistribution')"
-            :start-date="startDate"
-            :end-date="endDate"
-          />
-          <TokenUsageTrend :trend-data="trendData" :loading="chartsLoading" />
-        </div>
-      </div>
-
-      <div class="card p-6">
-        <div class="flex flex-wrap items-end justify-between gap-4">
-          <div v-if="activeTab === 'errors'" class="flex flex-1 flex-wrap items-end gap-4">
-            <div class="w-full sm:w-auto sm:min-w-[220px]">
-              <label class="input-label">{{ t('usage.errors.keyName') }}</label>
-              <Select v-model="errorFilter.api_key_id" :options="errorKeyOptions" @change="applyErrorFilters" />
-            </div>
-            <div class="w-full sm:w-auto sm:min-w-[220px]">
-              <label class="input-label">{{ t('usage.errors.model') }}</label>
-              <Select
-                v-model="errorFilter.model"
-                :options="errorModelOptions"
-                searchable
-                creatable
-                clearable
-                :placeholder="t('usage.errors.modelPlaceholder')"
-                @change="applyErrorFilters"
-              />
-            </div>
-            <div class="w-full sm:w-auto sm:min-w-[200px]">
-              <label class="input-label">{{ t('usage.errors.category') }}</label>
-              <Select v-model="errorFilter.category" :options="errorCategoryOptions" @change="applyErrorFilters" />
-            </div>
-            <div class="w-full sm:w-auto sm:min-w-[180px]">
-              <label class="input-label">{{ t('usage.errors.status') }}</label>
-              <Select v-model="errorFilter.status_code" :options="errorStatusOptions" @change="applyErrorFilters" />
-            </div>
-          </div>
-          <div v-else class="flex flex-1 flex-wrap items-end gap-4">
-            <div class="w-full sm:w-auto sm:min-w-[220px]">
-              <label class="input-label">{{ t('usage.apiKeyFilter') }}</label>
-              <Select v-model="filters.api_key_id" :options="apiKeyOptions" @change="applyFilters" />
-            </div>
-            <div class="w-full sm:w-auto sm:min-w-[220px]">
-              <label class="input-label">{{ t('usage.model') }}</label>
-              <Select v-model="filters.model" :options="modelOptions" searchable @change="applyFilters" />
-            </div>
-            <div class="w-full sm:w-auto sm:min-w-[200px]">
-              <label class="input-label">{{ t('admin.usage.group') }}</label>
-              <Select v-model="filters.group_id" :options="groupOptions" searchable @change="applyFilters" />
-            </div>
-            <div class="w-full sm:w-auto sm:min-w-[180px]">
-              <label class="input-label">{{ t('usage.type') }}</label>
-              <Select v-model="filters.request_type" :options="requestTypeOptions" @change="applyFilters" />
-            </div>
-            <div class="w-full sm:w-auto sm:min-w-[180px]">
-              <label class="input-label">{{ t('usage.compactionFilter') }}</label>
-              <Select v-model="filters.native_compaction_v2" :options="compactionOptions" @change="applyFilters" />
-            </div>
-            <div v-if="subscriptionFeatureEnabled" class="w-full sm:w-auto sm:min-w-[200px]">
-              <label class="input-label">{{ t('admin.usage.billingType') }}</label>
-              <Select v-model="filters.billing_type" :options="billingTypeOptions" @change="applyFilters" />
-            </div>
-            <div class="w-full sm:w-auto sm:min-w-[200px]">
-              <label class="input-label">{{ t('admin.usage.billingMode') }}</label>
-              <Select v-model="filters.billing_mode" :options="billingModeOptions" @change="applyFilters" />
-            </div>
-          </div>
-
-          <div class="flex w-full flex-wrap items-center justify-end gap-3 sm:w-auto">
-            <button type="button" @click="refreshData" :disabled="activeTab === 'errors' ? errorLoading : loading" class="btn btn-secondary">
-              {{ t('common.refresh') }}
-            </button>
-            <button type="button" @click="resetFilters" class="btn btn-secondary">
-              {{ t('common.reset') }}
-            </button>
-            <div class="relative" ref="columnDropdownRef">
-              <button
-                type="button"
-                data-testid="usage-column-settings"
-                @click="showColumnDropdown = !showColumnDropdown"
-                class="btn btn-secondary px-2 md:px-3"
-                :title="t('admin.users.columnSettings')"
-              >
-                <Icon name="grid" size="sm" />
-                <span class="hidden md:inline">{{ t('admin.users.columnSettings') }}</span>
-              </button>
-              <div
-                v-if="showColumnDropdown"
-                class="absolute right-0 top-full z-50 mt-1 max-h-80 w-48 overflow-y-auto rounded-lg border border-gray-200 bg-white py-1 shadow-pop dark:border-dark-600 dark:bg-dark-800"
-              >
-                <button
-                  v-for="col in currentToggleableColumns"
-                  :key="col.key"
-                  type="button"
-                  :data-testid="`usage-column-toggle-${col.key}`"
-                  @click="toggleCurrentColumn(col.key)"
-                  class="flex w-full items-center justify-between px-4 py-2 text-left text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-700"
-                >
-                  <span>{{ col.label }}</span>
-                  <Icon v-if="isCurrentColumnVisible(col.key)" name="check" size="sm" class="text-primary-500" />
-                </button>
-              </div>
-            </div>
-            <button v-if="activeTab !== 'errors'" type="button" @click="exportToCSV" :disabled="exporting" class="btn btn-primary">
-              {{ exporting ? t('usage.exporting') : t('usage.exportCsv') }}
-            </button>
-          </div>
-        </div>
-      </div>
-
+    <div class="usage-page min-w-0 space-y-4">
+      <InflightUsagePanel />
       <div v-if="errorViewEnabled" class="flex gap-2 border-b border-gray-200 dark:border-dark-700">
         <button class="tab" :class="{ 'tab-active': activeTab === 'usage' }" @click="activeTab = 'usage'">
           {{ t('usage.tabs.usage') }}
@@ -181,7 +11,182 @@
         </button>
       </div>
 
+      <div class="card space-y-4 p-4">
+        <div class="usage-range">
+          <div class="flex flex-wrap items-center gap-4">
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
+              <span class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.dashboard.timeRange') }}:</span>
+              <span class="text-xs text-gray-600 dark:text-gray-300">{{ timezone }}</span>
+              <DateRangePicker
+                v-model:start-date="startDate"
+                v-model:end-date="endDate"
+                @change="onDateRangeChange"
+              />
+            </div>
+            <div v-if="activeTab === 'usage'" class="flex flex-wrap items-center gap-2">
+              <span class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.dashboard.granularity') }}:</span>
+              <div class="w-28">
+                <Select :aria-label="t('admin.dashboard.granularity')" v-model="granularity" :options="granularityOptions" @change="loadChartData" />
+              </div>
+            </div>
+            <div class="ml-auto flex flex-wrap items-center justify-end gap-2">
+              <button type="button" @click="refreshData" :disabled="activeTab === 'errors' ? errorLoading : loading" class="btn btn-secondary">
+                {{ t('common.refresh') }}
+              </button>
+              <button type="button" @click="resetFilters" class="btn btn-secondary">
+                {{ t('common.reset') }}
+              </button>
+              <div class="relative" ref="columnDropdownRef">
+                <button
+                  type="button"
+                  data-testid="usage-column-settings" :aria-label="t('admin.users.columnSettings')"
+                  @click="showColumnDropdown = !showColumnDropdown"
+                  class="btn btn-secondary px-2 md:px-3"
+                  :title="t('admin.users.columnSettings')"
+                >
+                  <Icon name="grid" size="sm" />
+                  <span class="hidden md:inline">{{ t('admin.users.columnSettings') }}</span>
+                </button>
+                <div
+                  v-if="showColumnDropdown"
+                  class="absolute right-0 top-full z-50 mt-1 max-h-80 w-48 overflow-y-auto rounded-lg border border-gray-200 bg-white py-1 shadow-pop dark:border-dark-600 dark:bg-dark-800"
+                >
+                  <button
+                    v-for="col in currentToggleableColumns"
+                    :key="col.key"
+                    type="button"
+                    :data-testid="`usage-column-toggle-${col.key}`"
+                    @click="toggleCurrentColumn(col.key)"
+                    class="flex w-full items-center justify-between px-4 py-2 text-left text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-700"
+                  >
+                    <span>{{ col.label }}</span>
+                    <Icon v-if="isCurrentColumnVisible(col.key)" name="check" size="sm" class="text-primary-500" />
+                  </button>
+                </div>
+              </div>
+              <button v-if="activeTab !== 'errors'" type="button" @click="exportToCSV" :disabled="exporting || loading" class="btn btn-primary">
+                {{ exporting ? t('usage.exporting') : t('usage.exportCsv') }}
+              </button>
+            </div>
+          </div>
+        </div>
+        <div class="space-y-4">
+          <div v-if="activeTab === 'errors'" class="grid w-full grid-cols-1 items-end gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            <div class="min-w-0">
+              <label class="input-label">{{ t('usage.errors.keyName') }}</label>
+              <Select :aria-label="t('usage.errors.keyName')" v-model="errorFilter.api_key_id" :options="errorKeyOptions" @change="applyErrorFilters" />
+            </div>
+            <div class="min-w-0">
+              <label class="input-label">{{ t('usage.errors.model') }}</label>
+              <Select :aria-label="t('usage.errors.model')"
+                v-model="errorFilter.model"
+                :options="errorModelOptions"
+                searchable
+                creatable
+                clearable
+                :placeholder="t('usage.errors.modelPlaceholder')"
+                @change="applyErrorFilters"
+              />
+            </div>
+            <div class="min-w-0">
+              <label class="input-label">{{ t('usage.errors.category') }}</label>
+              <Select :aria-label="t('usage.errors.category')" v-model="errorFilter.category" :options="errorCategoryOptions" @change="applyErrorFilters" />
+            </div>
+            <div class="min-w-0">
+              <label class="input-label">{{ t('usage.errors.status') }}</label>
+              <Select :aria-label="t('usage.errors.status')" v-model="errorFilter.status_code" :options="errorStatusOptions" @change="applyErrorFilters" />
+            </div>
+          </div>
+          <div v-else class="grid w-full grid-cols-1 items-end gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            <div class="min-w-0">
+              <label class="input-label">{{ t('usage.apiKeyFilter') }}</label>
+              <Select :aria-label="t('usage.apiKeyFilter')" v-model="filters.api_key_id" :options="apiKeyOptions" @change="applyFilters" />
+            </div>
+            <div class="min-w-0">
+              <label class="input-label">{{ t('usage.model') }}</label>
+              <Select :aria-label="t('usage.model')" v-model="filters.model" creatable clearable :options="modelOptions" searchable @change="applyFilters" />
+            </div>
+            <div class="min-w-0">
+              <label class="input-label">{{ t('admin.usage.group') }}</label>
+              <Select :aria-label="t('admin.usage.group')" v-model="filters.group_id" :options="groupOptions" searchable @change="applyFilters" />
+            </div>
+            <div class="min-w-0">
+              <label class="input-label">{{ t('usage.type') }}</label>
+              <Select :aria-label="t('usage.type')" v-model="filters.request_type" :options="requestTypeOptions" @change="applyFilters" />
+            </div>
+            <div class="min-w-0">
+              <label class="input-label">{{ t('usage.compactionFilter') }}</label>
+              <Select :aria-label="t('usage.compactionFilter')" v-model="filters.native_compaction_v2" :options="compactionOptions" @change="applyFilters" />
+            </div>
+            <div v-if="subscriptionFeatureEnabled" class="min-w-0">
+              <label class="input-label">{{ t('admin.usage.billingType') }}</label>
+              <Select :aria-label="t('admin.usage.billingType')" v-model="filters.billing_type" :options="billingTypeOptions" @change="applyFilters" />
+            </div>
+            <div class="min-w-0">
+              <label class="input-label">{{ t('admin.usage.billingMode') }}</label>
+              <Select :aria-label="t('admin.usage.billingMode')" v-model="filters.billing_mode" :options="billingModeOptions" @change="applyFilters" />
+            </div>
+          </div>
+        </div>
+      </div>
+
       <template v-if="activeTab === 'usage'">
+        <UsageStatsCards v-if="usageStats" :stats="usageStats" :show-account-cost="false" :strike-standard-cost="true" />
+
+        <p v-else class="card p-4 text-sm text-gray-500" role="status">
+          {{ endpointStatsLoading ? t('common.loading') : t('usage.statsUnavailable') }}
+        </p>
+
+        <div class="space-y-4">
+          <div class="usage-charts grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <p v-if="modelError" role="alert" class="card p-4">
+              {{ t('usagePanel.modelError') }}
+              <button class="btn btn-secondary" @click="loadModelStats">{{ t('common.refresh') }}</button>
+            </p>
+            <ModelDistributionChart v-else
+              v-model:metric="modelDistributionMetric"
+              :model-stats="requestedModelStats"
+              :loading="modelStatsLoading"
+              :show-source-toggle="false"
+              :show-metric-toggle="true"
+              :enable-breakdown="false"
+              :show-account-cost="false"
+              :start-date="startDate"
+              :end-date="endDate"
+            />
+            <p v-if="trendError" role="alert" class="card p-4">
+              {{ t('usagePanel.trendError') }}
+              <button class="btn btn-secondary" data-test="retry-trend" @click="loadChartData">{{ t('common.refresh') }}</button>
+            </p>
+            <GroupDistributionChart v-else
+              v-model:metric="groupDistributionMetric"
+              :group-stats="groupStats"
+              :loading="chartsLoading"
+              :show-metric-toggle="true"
+              :enable-breakdown="false"
+              :show-account-cost="false"
+              :start-date="startDate"
+              :end-date="endDate"
+            />
+            <EndpointDistributionChart v-if="usageStats || endpointStatsLoading"
+              v-model:source="endpointDistributionSource"
+              v-model:metric="endpointDistributionMetric"
+              :endpoint-stats="inboundEndpointStats"
+              :upstream-endpoint-stats="upstreamEndpointStats"
+              :endpoint-path-stats="endpointPathStats"
+              :loading="endpointStatsLoading"
+              :show-source-toggle="false"
+              :show-metric-toggle="true"
+              :enable-breakdown="false"
+              :show-account-cost="false"
+              :title="t('usage.endpointDistribution')"
+              :start-date="startDate"
+              :end-date="endDate"
+            />
+            <TokenUsageTrend v-if="!trendError" :trend-data="trendData" :loading="chartsLoading" />
+          </div>
+        </div>
+
         <UsageTable
           :data="usageLogs"
           :loading="loading"
@@ -189,9 +194,10 @@
           :server-side-sort="true"
           :show-account-billing="false"
           :show-upstream-endpoint="false"
-          default-sort-key="created_at"
-          default-sort-order="desc"
+          :default-sort-key="sortState.sort_by"
+          :default-sort-order="sortState.sort_order"
           @sort="handleSort"
+          @openErrorDetail="openUsageError"
           @ipGeoBatchFailed="handleIpGeoBatchFailed"
         />
 
@@ -207,6 +213,8 @@
 
       <UserErrorRequestsTable
         v-else-if="errorViewEnabled"
+        :sort-by="errorSortBy"
+        :sort-order="errorSortOrder"
         :rows="errorRows"
         :total="errorTotal"
         :loading="errorLoading"
@@ -219,16 +227,19 @@
         @ipGeoBatchFailed="handleIpGeoBatchFailed"
       />
     </div>
+    <UserErrorDetailModal v-if="errorViewEnabled" v-model:show="showUsageError" :error-id="usageErrorID" />
   </AppLayout>
 
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { inject, computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { routerKey, routeLocationKey, type LocationQuery } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { FeatureFlags, resolveFeatureFlag } from '@/utils/featureFlags'
 import { keysAPI, usageAPI, userGroupsAPI } from '@/api'
+import InflightUsagePanel from '@/components/usage/InflightUsagePanel.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
@@ -240,6 +251,7 @@ import GroupDistributionChart from '@/components/charts/GroupDistributionChart.v
 import EndpointDistributionChart from '@/components/charts/EndpointDistributionChart.vue'
 import TokenUsageTrend from '@/components/charts/TokenUsageTrend.vue'
 import Icon from '@/components/icons/Icon.vue'
+import UserErrorDetailModal from '@/components/user/UserErrorDetailModal.vue'
 import UserErrorRequestsTable from '@/components/user/UserErrorRequestsTable.vue'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import { formatReasoningEffort } from '@/utils/format'
@@ -276,10 +288,19 @@ const upstreamEndpointStats = ref<EndpointStat[]>([])
 const endpointPathStats = ref<EndpointStat[]>([])
 
 const loading = ref(false)
+const trendError = ref(false)
+const modelError = ref(false)
 const chartsLoading = ref(false)
 const modelStatsLoading = ref(false)
 const endpointStatsLoading = ref(false)
 const exporting = ref(false)
+const showUsageError = ref(false)
+const usageErrorID = ref<number | null>(null)
+function openUsageError(id: number) {
+  usageErrorID.value = id
+  showUsageError.value = true
+}
+
 const errorRows = ref<UserErrorRequest[]>([])
 const errorLoading = ref(false)
 const errorPage = ref(1)
@@ -437,6 +458,7 @@ const normalizedFilters = computed<UsageQueryParams>(() => {
   const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
   return {
     ...filters.value,
+    timezone,
     start_date: startDate.value,
     end_date: endDate.value,
     stream: legacyStream === null ? undefined : legacyStream,
@@ -456,6 +478,8 @@ const loadLogs = async () => {
   const controller = new AbortController()
   abortController = controller
   loading.value = true
+  usageLogs.value = []
+  pagination.total = 0
   try {
     const res = await usageAPI.query(buildUsageListParams(pagination.page, pagination.page_size), {
       signal: controller.signal,
@@ -465,7 +489,7 @@ const loadLogs = async () => {
       pagination.total = res.total
     }
   } catch (error: any) {
-    if (error?.name !== 'AbortError' && error?.code !== 'ERR_CANCELED') {
+    if (!controller.signal.aborted && error?.name !== 'AbortError' && error?.code !== 'ERR_CANCELED') {
       appStore.showError(t('usage.failedToLoad'))
     }
   } finally {
@@ -484,9 +508,8 @@ const loadStats = async () => {
     inboundEndpointStats.value = stats.endpoints || []
     upstreamEndpointStats.value = []
     endpointPathStats.value = []
-  } catch (error) {
+  } catch {
     if (seq !== statsReqSeq) return
-    console.error('Failed to load usage stats:', error)
     inboundEndpointStats.value = []
     upstreamEndpointStats.value = []
     endpointPathStats.value = []
@@ -497,6 +520,7 @@ const loadStats = async () => {
 
 const loadModelStats = async () => {
   const seq = ++modelStatsReqSeq
+  modelError.value = false
   modelStatsLoading.value = true
   try {
     const response = await usageAPI.getDashboardModels({
@@ -506,9 +530,9 @@ const loadModelStats = async () => {
     if (seq !== modelStatsReqSeq) return
     requestedModelStats.value = response.models || []
     refreshModelOptions(response.models || [])
-  } catch (error) {
+  } catch {
     if (seq !== modelStatsReqSeq) return
-    console.error('Failed to load model stats:', error)
+    modelError.value = true
     requestedModelStats.value = []
   } finally {
     if (seq === modelStatsReqSeq) modelStatsLoading.value = false
@@ -517,6 +541,7 @@ const loadModelStats = async () => {
 
 const loadChartData = async () => {
   const seq = ++chartReqSeq
+  trendError.value = false
   chartsLoading.value = true
   try {
     const snapshot = await usageAPI.getDashboardSnapshotV2({
@@ -529,9 +554,9 @@ const loadChartData = async () => {
     if (seq !== chartReqSeq) return
     trendData.value = snapshot.trend || []
     groupStats.value = snapshot.groups || []
-  } catch (error) {
+  } catch {
     if (seq !== chartReqSeq) return
-    console.error('Failed to load chart data:', error)
+    trendError.value = true
     trendData.value = []
     groupStats.value = []
   } finally {
@@ -555,7 +580,6 @@ const applyFilters = () => {
   void loadStats()
   void loadModelStats()
   void loadChartData()
-  resetErrorRows()
 }
 
 const refreshData = () => {
@@ -567,6 +591,11 @@ const refreshData = () => {
 }
 
 const resetFilters = () => {
+  if (activeTab.value === 'errors') {
+    errorFilter.value = { model: '', category: '', api_key_id: null, status_code: null }
+    applyErrorFilters()
+    return
+  }
   const range = getLast24HoursRangeDates()
   startDate.value = range.start
   endDate.value = range.end
@@ -580,10 +609,7 @@ const resetFilters = () => {
   }
   granularity.value = getGranularityForRange(range.start, range.end)
   applyFilters()
-  if (activeTab.value === 'errors') {
-    errorFilter.value = { model: '', category: '', api_key_id: null, status_code: null }
-    applyErrorFilters()
-  }
+  resetErrorRows()
 }
 
 const onDateRangeChange = (range: { startDate: string; endDate: string; preset: string | null }) => {
@@ -593,6 +619,7 @@ const onDateRangeChange = (range: { startDate: string; endDate: string; preset: 
   filters.value.end_date = range.endDate
   granularity.value = getGranularityForRange(range.startDate, range.endDate)
   applyFilters()
+  resetErrorRows()
 }
 
 const handlePageChange = (page: number) => {
@@ -699,6 +726,7 @@ const exportToCSV = async () => {
       'Original Cost',
       'First Token (ms)',
       'Duration (ms)',
+      'Estimated Usage',
     ]
     const rows = allLogs.map((log) => [
       log.created_at,
@@ -708,7 +736,7 @@ const exportToCSV = async () => {
       log.inbound_endpoint || '',
       log.ip_address || '',
       getRequestTypeExportText(log),
-      getBillingModeLabel(getDisplayBillingMode(log), t),
+      log.request_error ? `HTTP ${log.request_error.status_code}` : getBillingModeLabel(getDisplayBillingMode(log), t),
       log.input_tokens,
       log.output_tokens,
       log.cache_read_tokens,
@@ -718,6 +746,7 @@ const exportToCSV = async () => {
       log.total_cost.toFixed(8),
       log.first_token_ms ?? '',
       log.duration_ms ?? '',
+      log.usage_estimated === true,
     ].map(escapeCSVValue))
     const csvContent = [
       headers.map(escapeCSVValue).join(','),
@@ -755,6 +784,7 @@ const allColumns = computed<Column[]>(() => [
   { key: 'tokens', label: t('usage.tokens'), sortable: false },
   { key: 'cost', label: t('usage.cost'), sortable: false },
   { key: 'latency', label: t('usage.latency'), sortable: false },
+  { key: 'request_id', label: t('admin.usage.requestId'), sortable: false },
   { key: 'created_at', label: t('usage.time'), sortable: true },
   { key: 'user_agent', label: t('usage.userAgent'), sortable: false },
 ])
@@ -883,9 +913,12 @@ const resetErrorRows = () => {
 
 const loadErrors = async () => {
   const seq = ++errorReqSeq
+  errorRows.value = []
+  errorTotal.value = 0
   errorLoading.value = true
   try {
     const resp = await usageAPI.listMyErrorRequests({
+      timezone,
       page: errorPage.value,
       page_size: errorPageSize.value,
       start_date: startDate.value,
@@ -900,11 +933,10 @@ const loadErrors = async () => {
     if (seq !== errorReqSeq) return
     errorRows.value = resp.items
     errorTotal.value = resp.total
-  } catch (error) {
+  } catch {
     if (seq !== errorReqSeq) return
     errorRows.value = []
     errorTotal.value = 0
-    console.error('[UsageView] loadErrors failed:', error)
     appStore.showError(t('usage.errors.failedToLoad'))
   } finally {
     if (seq === errorReqSeq) errorLoading.value = false
@@ -934,6 +966,78 @@ const switchToErrors = () => {
   if (errorRows.value.length === 0) void loadErrors()
 }
 
+// The first HTTP batch must use the dashboard window, not the default dates.
+const route = inject(routeLocationKey, undefined)
+const router = inject(routerKey, undefined)
+const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+function dateOnly(s: unknown): s is string {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false
+  const d = new Date(s + 'T00:00:00Z')
+  return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === s
+}
+function positive(s: unknown, max = Number.MAX_SAFE_INTEGER) {
+  if (typeof s !== 'string' || !/^[1-9]\d*$/.test(s) || Number(s) > max) return undefined
+  return Number(s)
+}
+function restore(q: LocationQuery) {
+  const { start_date: start, end_date: end } = q
+  const valid = dateOnly(start) && dateOnly(end) && start <= end
+  startDate.value = valid ? start : defaultRange.start
+  endDate.value = valid ? end : defaultRange.end
+  granularity.value = valid && (q.granularity === 'day' || q.granularity === 'hour')
+    ? q.granularity : getGranularityForRange(startDate.value, endDate.value)
+  filters.value = {
+    api_key_id: positive(q.api_key_id), group_id: positive(q.group_id),
+    model: valid && typeof q.model === 'string' ? q.model.trim() || undefined : undefined,
+    request_type: requestTypeOptions.value.some(o => o.value === q.request_type) ? q.request_type as UsageQueryParams['request_type'] : undefined,
+    native_compaction_v2: q.native_compaction_v2 === 'true' ? true : null,
+    billing_type: subscriptionFeatureEnabled.value && (q.billing_type === '0' || q.billing_type === '1') ? Number(q.billing_type) : null,
+    billing_mode: typeof q.billing_mode === 'string' && billingModeOptions.value.some(o => o.value === q.billing_mode) ? q.billing_mode : null,
+  }
+  refreshModelOptions([])
+  activeTab.value = q.tab === 'errors' && errorViewEnabled.value ? 'errors' : 'usage'
+  errorPage.value = positive(q.error_page, 1000000) ?? 1
+  errorPageSize.value = positive(q.error_size, 1000) ?? 20
+  errorSortBy.value = q.error_sort === 'model' || q.error_sort === 'status_code' ? q.error_sort : 'created_at'
+  errorSortOrder.value = q.error_order === 'asc' ? 'asc' : 'desc'
+  errorFilter.value = {
+    model: typeof q.error_model === 'string' ? q.error_model : '',
+    category: typeof q.error_category === 'string' && errorCategoryCodes.includes(q.error_category) ? q.error_category : '',
+    api_key_id: positive(q.error_key) ?? null,
+    status_code: positive(q.error_status, 599) ?? null,
+  }
+  pagination.page = positive(q.page, 1000000) ?? 1
+  pagination.page_size = positive(q.page_size, 1000) ?? getPersistedPageSize()
+  sortState.sort_by = q.sort_by === 'model' ? 'model' : 'created_at'
+  sortState.sort_order = q.sort_order === 'asc' ? 'asc' : 'desc'
+}
+const locationQuery = computed(() => {
+  const params = {
+    ...buildUsageListParams(pagination.page, pagination.page_size), granularity: granularity.value,
+    ...(errorViewEnabled.value && {
+      tab: activeTab.value, error_key: errorFilter.value.api_key_id, error_status: errorFilter.value.status_code,
+      error_model: errorFilter.value.model, error_category: errorFilter.value.category,
+      error_page: errorPage.value, error_size: errorPageSize.value,
+      error_sort: errorSortBy.value, error_order: errorSortOrder.value,
+    }),
+  }
+  const result: Record<string, string> = {}
+  for (const [key, value] of Object.entries(params)) {
+    if (key !== 'stream' && key !== 'timezone' && value != null && value !== '') result[key] = String(value)
+  }
+  return result
+})
+restore(route?.query ?? {})
+watch(locationQuery, query => {
+  if (router && JSON.stringify(query) !== JSON.stringify(route?.query)) void router.replace({ query })
+})
+watch(() => route?.query, query => {
+  if (!query || route?.path !== '/usage' || JSON.stringify(query) === JSON.stringify(locationQuery.value)) return
+  restore(query)
+  if (activeTab.value !== 'errors') resetErrorRows()
+  refreshData()
+})
+
 onMounted(() => {
   loadSavedColumns()
   loadSavedErrColumns()
@@ -944,11 +1048,44 @@ onMounted(() => {
 
 onUnmounted(() => {
   ++errorReqSeq
+  ++chartReqSeq
+  ++statsReqSeq
+  ++modelStatsReqSeq
   abortController?.abort()
   document.removeEventListener('click', handleColumnClickOutside)
 })
 
-watch(endpointDistributionSource, () => {
-  // Endpoint source switching is handled by the chart component using already loaded stats.
+watch(errorViewEnabled, enabled => {
+  if (!enabled) {
+    activeTab.value = 'usage'
+    resetErrorRows()
+  } else if (route?.query.tab === 'errors') {
+    activeTab.value = 'errors'
+    void loadErrors()
+  }
 })
 </script>
+
+<style scoped>
+.usage-page :deep(.card), .usage-page :deep(.grid > *) { min-width: 0; }
+@media (max-width: 639px) {
+  .usage-charts :deep(tr) {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0.25rem;
+  }
+  .usage-charts :deep(tr > :first-child) {
+    grid-column: 1 / -1;
+    max-width: none;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .usage-charts :deep(tr > *) { overflow-wrap: anywhere; }
+  .usage-page :deep(.btn), .usage-page :deep(.select-trigger), .usage-page .tab { min-height: 44px; }
+  .usage-range :deep(.date-picker-dropdown) { min-width: 0; width: min(100%, 20rem); }
+  .usage-range :deep(.date-picker-custom) { flex-direction: column; align-items: stretch; }
+  .usage-range :deep(.date-picker-separator) { display: none; }
+  .usage-range :deep(.date-picker-trigger) { font-size: 0.8125rem; padding-inline: 0.5rem; }
+  .usage-range :deep(.relative) { width: 100%; min-width: 0; }
+}
+</style>

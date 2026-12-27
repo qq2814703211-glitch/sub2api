@@ -242,6 +242,18 @@ func (h *OpsHandler) ListRequestErrors(c *gin.Context) {
 		filter.EndTime = &endTime
 	}
 	filter.View = parseOpsViewParam(c)
+	switch strings.TrimSpace(c.Query("request_scope")) {
+	case "":
+	case "sla_terminal":
+		filter.SLATerminalOnly = true
+		// The trend uses the SLA outcome, not the ordinary business flag.
+		if filter.View == opsListViewErrors {
+			filter.View = opsListViewAll
+		}
+	default:
+		response.BadRequest(c, "Invalid request_scope")
+		return
+	}
 	filter.Phase = strings.TrimSpace(c.Query("phase"))
 	filter.Owner = strings.TrimSpace(c.Query("error_owner"))
 	filter.Source = strings.TrimSpace(c.Query("error_source"))
@@ -251,7 +263,7 @@ func (h *OpsHandler) ListRequestErrors(c *gin.Context) {
 	// buildOpsErrorLogsWhere 以 COALESCE(requested_model, model) 比对。
 	filter.Model = strings.TrimSpace(c.Query("model"))
 
-	// 请求错误语义:client-visible status>=400 守卫恒生效（未设
+	// 普通请求错误语义:client-visible status>=400 守卫生效（未设
 	// IncludeRecoveredUpstream 时 phase=upstream 不再绕过守卫），故
 	// phase=upstream 作为普通过滤条件保留——此前这里清空该值，导致
 	// 错误类型下拉选「上游」等于不过滤。
@@ -471,10 +483,19 @@ func (h *OpsHandler) ListUpstreamErrors(c *gin.Context) {
 	}
 
 	filter.View = parseOpsViewParam(c)
-	filter.ErrorPhasesAny = []string{"upstream", "account_auth"}
-	// Provider-health list includes recovered inference and credential rows.
-	filter.IncludeRecoveredUpstream = true
 	filter.Owner = "provider"
+	filter.IncludeRecoveredUpstream = true
+	switch strings.TrimSpace(c.Query("upstream_scope")) {
+	case "":
+		filter.ErrorPhasesAny = []string{"upstream", "account_auth"}
+	case "excl_rate_limit":
+		// The trend counts provider rows across phases, but never count_tokens probes.
+		filter.UpstreamTrendOnly = true
+		filter.ExcludeCountTokens = true
+	default:
+		response.BadRequest(c, "Invalid upstream_scope")
+		return
+	}
 	filter.Source = strings.TrimSpace(c.Query("error_source"))
 	filter.Query = strings.TrimSpace(c.Query("q"))
 

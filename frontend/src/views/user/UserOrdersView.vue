@@ -22,6 +22,9 @@
               <Icon name="x" size="sm" />
               <span>{{ t('payment.orders.cancel') }}</span>
             </button>
+            <button v-if="row.payment_type === 'native_usdt'" type="button" class="inline-flex min-h-10 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-primary-700 hover:bg-primary-50 dark:text-primary-300 dark:hover:bg-primary-900/20" @click="selectedNativeOrderId = row.id">
+              {{ t('payment.nativeUsdt.viewProgress') }}
+            </button>
             <button v-if="canRequestRefund(row)" @click="openRefundDialog(row)" class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-purple-600 hover:bg-purple-50 dark:text-purple-400 dark:hover:bg-purple-900/20">
               <Icon name="dollar" size="sm" />
               <span>{{ t('payment.orders.requestRefund') }}</span>
@@ -40,6 +43,10 @@
         @update:pageSize="handlePageSizeChange"
       />
     </div>
+
+    <BaseDialog :show="selectedNativeOrderId > 0" :title="t('payment.nativeUsdt.checkoutTitle')" width="wide" @close="selectedNativeOrderId = 0">
+      <NativeUsdtCheckout v-if="selectedNativeOrderId > 0" :order-id="selectedNativeOrderId" @completed="fetchOrders" />
+    </BaseDialog>
 
     <!-- Cancel Confirm Dialog -->
     <BaseDialog :show="!!cancelTargetId" :title="t('payment.orders.cancel')" width="narrow" @close="cancelTargetId = null">
@@ -88,6 +95,7 @@ import { useAppStore } from '@/stores'
 import { paymentAPI } from '@/api/payment'
 import { extractI18nErrorMessage } from '@/utils/apiError'
 import type { PaymentOrder } from '@/types/payment'
+import NativeUsdtCheckout from '@/components/payment/NativeUsdtCheckout.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -101,6 +109,7 @@ const appStore = useAppStore()
 
 const loading = ref(false)
 const actionLoading = ref(false)
+const selectedNativeOrderId = ref(0)
 const orders = ref<PaymentOrder[]>([])
 const refundEligibleProviders = ref<Set<string>>(new Set())
 const currentFilter = ref('')

@@ -194,6 +194,7 @@ WITH usage_totals AS (
   LEFT JOIN groups g ON g.id = ul.group_id
   LEFT JOIN accounts a ON a.id = ul.account_id
   WHERE ul.created_at >= $1 AND ul.created_at < $2
+    AND ` + service.OpsUsageSuccessSQL + `
   GROUP BY 1
 ),
 error_totals AS (
@@ -265,6 +266,7 @@ WITH usage_totals AS (
   FROM usage_logs ul
   JOIN groups g ON g.id = ul.group_id
   WHERE ul.created_at >= $1 AND ul.created_at < $2
+    AND ` + service.OpsUsageSuccessSQL + `
     AND g.platform = $3
   GROUP BY 1, 2
 ),
@@ -449,16 +451,20 @@ func (r *opsRepository) GetErrorTrend(ctx context.Context, filter *service.OpsDa
 	bucketExpr := opsBucketExprForError(bucketSeconds)
 
 	q := `
+WITH sla_scoped_errors AS (
+  SELECT * FROM ops_error_logs
+  ` + where + `
+)` + service.OpsSLAErrorTerminalCTEsSQL() + `
 SELECT
   ` + bucketExpr + ` AS bucket,
   COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400) AS error_total,
   COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND is_business_limited) AS business_limited,
-  COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND NOT is_business_limited) AS error_sla,
+  COUNT(*) FILTER (WHERE tid.id IS NOT NULL AND ` + opsSLAErrorFailurePredicate() + `) AS error_sla,
   COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) NOT IN (429, 529)) AS upstream_excl,
   COUNT(*) FILTER (WHERE error_owner = 'provider' AND COALESCE(upstream_status_code, status_code, 0) = 429) AS upstream_429,
   COUNT(*) FILTER (WHERE error_owner = 'provider' AND COALESCE(upstream_status_code, status_code, 0) = 529) AS upstream_529
-FROM ops_error_logs
-` + where + `
+FROM sla_scoped_errors
+LEFT JOIN sla_terminal_ids tid ON tid.id = sla_scoped_errors.id
 GROUP BY 1
 ORDER BY 1 ASC`
 
@@ -561,14 +567,19 @@ func (r *opsRepository) GetErrorDistribution(ctx context.Context, filter *servic
 	where, args, _ := buildErrorWhere(filter, start, end, 1)
 
 	q := `
+WITH sla_scoped_errors AS (
+  SELECT * FROM ops_error_logs
+  ` + where + `
+)` + service.OpsSLAErrorTerminalCTEsSQL() + `
 SELECT
   COALESCE(upstream_status_code, status_code, 0) AS status_code,
   COUNT(*) AS total,
-  COUNT(*) FILTER (WHERE NOT is_business_limited) AS sla,
-  COUNT(*) FILTER (WHERE is_business_limited) AS business_limited
-FROM ops_error_logs
-` + where + `
-  AND COALESCE(status_code, 0) >= 400
+  COUNT(*) FILTER (WHERE tid.id IS NOT NULL AND ` + opsSLAErrorFailurePredicate() + `) AS sla,
+  COUNT(*) FILTER (WHERE ` + opsSLABusinessLimitedPredicate() + `) AS business_limited,
+  COUNT(*) FILTER (WHERE tid.id IS NOT NULL AND ` + opsSLAErrorUnknownPredicate() + `) AS sla_unknown
+FROM sla_scoped_errors
+LEFT JOIN sla_terminal_ids tid ON tid.id = sla_scoped_errors.id
+WHERE COALESCE(status_code, 0) >= 400
 GROUP BY 1
 ORDER BY total DESC
 LIMIT 20`
@@ -583,8 +594,8 @@ LIMIT 20`
 	var total int64
 	for rows.Next() {
 		var statusCode int
-		var cntTotal, cntSLA, cntBiz int64
-		if err := rows.Scan(&statusCode, &cntTotal, &cntSLA, &cntBiz); err != nil {
+		var cntTotal, cntSLA, cntBiz, cntUnknown int64
+		if err := rows.Scan(&statusCode, &cntTotal, &cntSLA, &cntBiz, &cntUnknown); err != nil {
 			return nil, err
 		}
 		total += cntTotal
@@ -593,6 +604,7 @@ LIMIT 20`
 			Total:           cntTotal,
 			SLA:             cntSLA,
 			BusinessLimited: cntBiz,
+			SLAUnknown:      cntUnknown,
 		})
 	}
 	if err := rows.Err(); err != nil {

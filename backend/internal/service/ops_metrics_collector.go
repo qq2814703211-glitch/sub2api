@@ -448,8 +448,9 @@ func (c *OpsMetricsCollector) queryUsageCounts(ctx context.Context, start, end t
 SELECT
   COALESCE(COUNT(*), 0) AS success_count,
   COALESCE(SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens), 0) AS token_consumed
-FROM usage_logs
-WHERE created_at >= $1 AND created_at < $2`
+FROM usage_logs ul
+WHERE created_at >= $1 AND created_at < $2
+  AND ` + OpsUsageSuccessSQL
 
 	var tokens sql.NullInt64
 	if err := c.db.QueryRowContext(ctx, q, start, end).Scan(&successCount, &tokens); err != nil {
@@ -471,8 +472,9 @@ SELECT
   percentile_cont(0.99) WITHIN GROUP (ORDER BY duration_ms) AS p99,
   AVG(duration_ms) AS avg_ms,
   MAX(duration_ms) AS max_ms
-FROM usage_logs
+FROM usage_logs ul
 WHERE created_at >= $1 AND created_at < $2
+  AND ` + OpsUsageSuccessSQL + `
   AND duration_ms IS NOT NULL`
 
 		var p50, p90, p95, p99 sql.NullFloat64
@@ -504,8 +506,9 @@ SELECT
   percentile_cont(0.99) WITHIN GROUP (ORDER BY first_token_ms) AS p99,
   AVG(first_token_ms) AS avg_ms,
   MAX(first_token_ms) AS max_ms
-FROM usage_logs
+FROM usage_logs ul
 WHERE created_at >= $1 AND created_at < $2
+  AND ` + OpsUsageSuccessSQL + `
   AND first_token_ms IS NOT NULL`
 
 		var p50, p90, p95, p99 sql.NullFloat64
@@ -540,17 +543,40 @@ func (c *OpsMetricsCollector) queryErrorCounts(ctx context.Context, start, end t
 	upstream529 int64,
 	err error,
 ) {
+	// 终态计数（SLA 失败 / 未知）按「逻辑请求终态」去重，与总览/趋势/预聚合同一口径
+	// （service.OpsSLAErrorTerminalCTEsSQL）；「全部错误总数 / 业务限制」保持原始行
+	// 口径（H02/H03），上游错误率仍按原始行统计。
 	q := `
+WITH sla_scoped_errors AS (
+  SELECT * FROM ops_error_logs
+  WHERE created_at >= $1 AND created_at < $2
+  AND is_count_tokens = FALSE
+)` + OpsSLAErrorTerminalCTEsSQL() + `
 SELECT
-  COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400), 0) AS error_total,
-  COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND is_business_limited), 0) AS business_limited,
-  COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND NOT is_business_limited), 0) AS error_sla,
-  COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) NOT IN (429, 529)), 0) AS upstream_excl,
-  COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) = 429), 0) AS upstream_429,
-  COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) = 529), 0) AS upstream_529
-FROM ops_error_logs
-WHERE created_at >= $1 AND created_at < $2
-  AND is_count_tokens = FALSE`
+  a.error_total,
+  a.business_limited,
+  t.error_sla,
+  u.upstream_excl,
+  u.upstream_429,
+  u.upstream_529
+FROM (
+  SELECT
+    COALESCE(COUNT(*) FILTER (WHERE ` + OpsSLAFailurePredicateSQL("status_code") + `), 0) AS error_sla
+  FROM sla_terminal_errors
+) t
+CROSS JOIN (
+  SELECT
+    COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400), 0) AS error_total,
+    COALESCE(COUNT(*) FILTER (WHERE COALESCE(status_code, 0) >= 400 AND is_business_limited), 0) AS business_limited
+  FROM sla_scoped_errors
+) a
+CROSS JOIN (
+  SELECT
+    COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) NOT IN (429, 529)), 0) AS upstream_excl,
+    COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) = 429), 0) AS upstream_429,
+    COALESCE(COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(upstream_status_code, status_code, 0) = 529), 0) AS upstream_529
+  FROM sla_scoped_errors
+) u`
 
 	if err := c.db.QueryRowContext(ctx, q, start, end).Scan(
 		&errorTotal,

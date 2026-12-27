@@ -248,6 +248,32 @@ var (
 		Mode:                    "chat",
 		SupportsPromptCaching:   true,
 	}
+	// GPT-5.5 有自己的官方价（$5/$30 per MTok，Fast 为标准价 2.5 倍），
+	// 与 BillingService.fallbackPrices["gpt-5.5"] 同一口径。旧实现在目录缺行时
+	// 让 gpt-5.5* 落回 GPT-5.4 的 $2.5/$15 卡片（GC320D04）。
+	openAIGPT55FallbackPricing = &LiteLLMModelPricing{
+		InputCostPerToken:                   5e-06,
+		InputCostPerTokenPriority:           12.5e-06,
+		OutputCostPerToken:                  30e-06,
+		OutputCostPerTokenPriority:          75e-06,
+		CacheCreationInputTokenCost:         5e-06,
+		CacheCreationInputTokenCostPriority: 12.5e-06,
+		CacheReadInputTokenCost:             0.5e-06,
+		CacheReadInputTokenCostPriority:     1.25e-06,
+		SupportsServiceTier:                 true,
+		SupportsPromptCaching:               true,
+		LiteLLMProvider:                     "openai",
+		Mode:                                "chat",
+	}
+	openAIGPT55ProFallbackPricing = &LiteLLMModelPricing{
+		InputCostPerToken:           30e-06,
+		OutputCostPerToken:          180e-06,
+		CacheCreationInputTokenCost: 30e-06,
+		CacheReadInputTokenCost:     30e-06,
+		SupportsPromptCaching:       true,
+		LiteLLMProvider:             "openai",
+		Mode:                        "chat",
+	}
 )
 
 // tokenPriceOverrides tracks explicit nonnegative rates from pricing.override_file.
@@ -315,7 +341,24 @@ type LiteLLMModelPricing struct {
 	// proven to be a USD estimate and must not settle as CNY. It is parsed from
 	// V2-owned metadata and never inferred from the numbers themselves.
 	legacyQuarantine string `json:"-"`
+
+	// ratePresence 记录源条目里哪些 token 价字段真的出现过。数值 0 既可能是
+	// 「显式免费」也可能是「该字段不存在」，只有源字段是否出现才能区分；
+	// 展示侧据此把显式 0 展成 0，而不是当成缺项吞掉。
+	ratePresence catalogRatePresence
 }
+
+// catalogRatePresence 是目录行 token 价字段的出现位图。
+type catalogRatePresence uint8
+
+const (
+	presenceInputToken catalogRatePresence = 1 << iota
+	presenceOutputToken
+	presenceCacheRead
+	presenceCacheWrite
+)
+
+func (p catalogRatePresence) has(f catalogRatePresence) bool { return p&f != 0 }
 
 // PricingRemoteClient 远程价格数据获取接口
 type PricingRemoteClient interface {
@@ -846,6 +889,22 @@ func (s *PricingService) parsePricingData(body []byte) (map[string]*LiteLLMModel
 			SupportsServiceTier:   entry.SupportsServiceTier,
 			TokenPricingAbsent:    entry.InputCostPerToken == nil && entry.OutputCostPerToken == nil,
 		}
+		// 记录源字段真实出现过哪些 token 价：显式 0 与缺项在数值上无法区分，
+		// 展示侧要按「出现过」把 0 展示成 0，而不是当缺项吞掉。
+		var presence catalogRatePresence
+		if entry.InputCostPerToken != nil {
+			presence |= presenceInputToken
+		}
+		if entry.OutputCostPerToken != nil {
+			presence |= presenceOutputToken
+		}
+		if entry.CacheReadInputTokenCost != nil {
+			presence |= presenceCacheRead
+		}
+		if entry.CacheCreationInputTokenCost != nil {
+			presence |= presenceCacheWrite
+		}
+		pricing.ratePresence = presence
 		pricing.CacheCreationInputTokenCost30m = entry.CacheCreationInputTokenCost30m
 		pricing.CacheCreationInputTokenCost12h = entry.CacheCreationInputTokenCost12h
 
@@ -1319,7 +1378,7 @@ func (s *PricingService) mergeOverrideOnlyModels(data map[string]*LiteLLMModelPr
 // current revision proved carries no usable managed CNY tariff. Withholding is
 // a decision about the SKU's identity, not about one catalog key, so it is
 // checked against every lookup candidate (the raw name, `models/…` prefix
-// forms, the last path segment): removing the exact row from the layered
+// forms, registered transport aliases): removing the exact row from the layered
 // catalog is not enough, because the fuzzy step would still resolve the name
 // through a dated sibling of the same base name. Only the withheld name is
 // refused; a sibling SKU queried under its own name keeps its own price.
@@ -1354,6 +1413,11 @@ func (s *PricingService) withheldModelLocked(modelName string) bool {
 	// never qualifies.
 	if strings.Contains(lower, "/") && !strings.HasPrefix(lower, "models/") && s.hasOwnCatalogRowLocked(name) {
 		return false
+	}
+	// The final segment may carry a withdrawal even when the prefix has no
+	// catalog identity. A withdrawal can veto a price but never supply one.
+	if strings.Contains(lower, "/") && s.withheldRowLocked(lastSegment(lower)) {
+		return true
 	}
 	for _, candidate := range s.buildModelLookupCandidates(lower) {
 		if s.withheldRowLocked(candidate) {
@@ -1669,7 +1733,7 @@ func (s *PricingService) modelPricingCandidate(modelName string) *LiteLLMModelPr
 	}
 
 	// 精确优先、折叠兜底：上游真实写法与请求写法不同大小写时命中同一行。
-	if p, ok := s.lookupCatalogLocked(name); ok && p != nil && (p.explicitMode() || p.tariff != nil) {
+	if p, ok := s.lookupCatalogLocked(name); ok && p != nil && (p.explicitMode() || p.tariff != nil || (strings.Contains(name, "/") && !strings.HasPrefix(lower, "models/"))) {
 		return p
 	}
 	// 标准化模型名称（同时兼容 "models/xxx"、VertexAI 资源名等前缀）
@@ -1682,6 +1746,9 @@ func (s *PricingService) modelPricingCandidate(modelName string) *LiteLLMModelPr
 		return pricing
 	}
 
+	if strings.Contains(pricingTransportModel(lower), "/") {
+		return nil
+	}
 	// 4. 基于模型系列匹配（Claude）
 	if pricing := s.matchByModelFamily(lookupCandidates[0]); pricing != nil && !pricing.GloryBillingMode.isCatalogUnit() {
 		return pricing
@@ -1692,8 +1759,9 @@ func (s *PricingService) modelPricingCandidate(modelName string) *LiteLLMModelPr
 	// OpenAI API 模型命名：不进本回退链 —— 否则 matchOpenAIModel 的末端 catch-all 会把未定价的
 	// 带 tag 模型落到 DefaultTestModel("gpt-5.4") 的价卡（$2.5/$15 per MTok）上静默误计并绕过
 	// ollama_cloud 无价门禁；合法基础模型带 ":tag"（如 gpt-5.4:latest、gpt-4o-mini:free）已在
-	// BillingService 剥 tag 二级确定性查价中命中。无 tag 的连字符形态如 Antigravity 的
-	// "gpt-oss-120b-medium" 不在排除内，保持进 OpenAI 链的既有行为。
+	// BillingService 剥 tag 二级确定性查价中命中。无 tag 的连字符形态（如 Antigravity 的
+	// "gpt-oss-120b-medium"）会进入本链，但 matchOpenAIModel 现在只认登记键/自有静态卡，
+	// 未登记型号（含 gpt-oss-120b-medium，无自有价行）在该链内 fail-closed 返回 nil。
 	if strings.HasPrefix(lookupCandidates[0], "gpt-") && !strings.Contains(lookupCandidates[0], ":") {
 		if p := s.matchOpenAIModel(lookupCandidates[0]); p != nil && !p.GloryBillingMode.isCatalogUnit() {
 			return p
@@ -1716,6 +1784,8 @@ func (s *PricingService) GetImagePrice(modelName string) float64 {
 	if len(candidates) == 0 {
 		return 0
 	}
+	// 只有已批准的同款图像 SKU（gpt-image-2.6 系列）可以沿用 gpt-image-2 的
+	// 每张价；其他未授权图像型号一律返回 0（缺价），不得借价。
 	switch candidates[0] {
 	case "gpt-image-2.6", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst":
 		// These SKUs intentionally opt out of token-family fallback.
@@ -1769,14 +1839,131 @@ func (s *PricingService) lookupIdentifiedModelPricingLocked(lookupCandidates []s
 	if baseName == "" {
 		return nil
 	}
+	// 同基名的日期/版本兄弟记录只有在能证明等价时才可复用：两条兄弟记录价不同
+	// 时不存在唯一答案，按 map 遍历顺序命中即随机收费。此处只在基名自身已有
+	// 精确行时才允许模糊命中（上面第 1 步），否则放弃，交回调用方 fail-closed。
+	var sibling *LiteLLMModelPricing
 	for key, pricing := range s.pricingData {
 		keyBase := s.extractBaseName(strings.ToLower(key))
-		if keyBase == baseName {
-			return pricing
+		if keyBase != baseName {
+			continue
+		}
+		if sibling == nil {
+			sibling = pricing
+			continue
+		}
+		if !sameTokenRateIdentity(sibling, pricing) {
+			return nil
 		}
 	}
 
-	return nil
+	return sibling
+}
+
+// sameTokenRateIdentity 报告两条目录行是否表达同一份 token 报价（价 + 各计量口径）。
+// 用于模糊同基名匹配：只有在所有计量口径一致时，才能证明兄弟记录之间可以互相
+// 代替；任一字段不同即视为「同基础名的不同价记录」，不得随机选中其一。
+func sameTokenRateIdentity(a, b *LiteLLMModelPricing) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.GloryBillingMode != b.GloryBillingMode {
+		return false
+	}
+	if a.InputCostPerToken != b.InputCostPerToken ||
+		a.OutputCostPerToken != b.OutputCostPerToken ||
+		a.CacheReadInputTokenCost != b.CacheReadInputTokenCost ||
+		a.CacheCreationInputTokenCost != b.CacheCreationInputTokenCost ||
+		a.OutputCostPerImage != b.OutputCostPerImage ||
+		a.OutputCostPerImageToken != b.OutputCostPerImageToken ||
+		a.InputCostPerImageToken != b.InputCostPerImageToken {
+		return false
+	}
+	// 基础价相同不代表同一份报价：长上下文分档、priority、缓存写寿命分档、
+	// 图像缓存读、service tier、上下文缓存存储都会改变实际结算金额。
+	if a.LongContextInputTokenThreshold != b.LongContextInputTokenThreshold ||
+		a.LongContextInputCostMultiplier != b.LongContextInputCostMultiplier ||
+		a.LongContextOutputCostMultiplier != b.LongContextOutputCostMultiplier ||
+		a.InputCostPerTokenPriority != b.InputCostPerTokenPriority ||
+		a.OutputCostPerTokenPriority != b.OutputCostPerTokenPriority ||
+		a.CacheCreationInputTokenCostPriority != b.CacheCreationInputTokenCostPriority ||
+		a.CacheCreationInputTokenCostAbove1hr != b.CacheCreationInputTokenCostAbove1hr ||
+		a.CacheReadInputTokenCostPriority != b.CacheReadInputTokenCostPriority ||
+		a.CacheReadInputImageTokenCost != b.CacheReadInputImageTokenCost ||
+		a.CacheStorageCostPerTokenPerHour != b.CacheStorageCostPerTokenPerHour ||
+		a.SupportsServiceTier != b.SupportsServiceTier ||
+		a.CacheCreationInputTokenCostExplicit != b.CacheCreationInputTokenCostExplicit {
+		return false
+	}
+	if !sameOptionalFloat(a.CacheCreationInputTokenCost30m, b.CacheCreationInputTokenCost30m) ||
+		!sameOptionalFloat(a.CacheCreationInputTokenCost12h, b.CacheCreationInputTokenCost12h) {
+		return false
+	}
+	if a.priceOverrides != b.priceOverrides || a.ratePresence != b.ratePresence {
+		return false
+	}
+	if a.TokenPricingAbsent != b.TokenPricingAbsent || a.CNYOfficial != b.CNYOfficial {
+		return false
+	}
+	if a.legacyQuarantine != b.legacyQuarantine {
+		return false
+	}
+	if !sameTokenTariffIdentity(a.tariff, b.tariff) {
+		return false
+	}
+	if a.unitPrice == nil || b.unitPrice == nil {
+		return a.unitPrice == b.unitPrice
+	}
+	return *a.unitPrice == *b.unitPrice
+}
+
+func sameOptionalFloat(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// sameTokenTariffIdentity 比较两份目录行内嵌的分档/分时 tariff 是否逐字段一致。
+func sameTokenTariffIdentity(a, b *priceSyncTariff) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.model != b.model || a.priority != b.priority {
+		return false
+	}
+	if len(a.base) != len(b.base) {
+		return false
+	}
+	for k, v := range a.base {
+		if bv, ok := b.base[k]; !ok || bv != v {
+			return false
+		}
+	}
+	if len(a.tiers) != len(b.tiers) {
+		return false
+	}
+	for i := range a.tiers {
+		if !priceSyncEqual(a.tiers[i], b.tiers[i]) {
+			return false
+		}
+	}
+	if len(a.windows) != len(b.windows) {
+		return false
+	}
+	for i := range a.windows {
+		if !priceSyncEqual(a.windows[i].rule, b.windows[i].rule) ||
+			a.windows[i].start != b.windows[i].start ||
+			a.windows[i].end != b.windows[i].end ||
+			a.windows[i].days != b.windows[i].days ||
+			(a.windows[i].zone == nil) != (b.windows[i].zone == nil) {
+			return false
+		}
+		if a.windows[i].zone != nil && a.windows[i].zone.String() != b.windows[i].zone.String() {
+			return false
+		}
+	}
+	return true
 }
 
 // GetIdentifiedModelPricing 在价格表中确定性地识别模型，识别不到时返回 nil。
@@ -1801,7 +1988,7 @@ func (s *PricingService) GetIdentifiedModelPricing(modelName string) *LiteLLMMod
 		return nil
 	}
 	// 精确优先、折叠兜底：与 modelPricingCandidate 同一条规则。
-	if p, ok := s.lookupCatalogLocked(name); ok && p != nil && (p.explicitMode() || p.tariff != nil) {
+	if p, ok := s.lookupCatalogLocked(name); ok && p != nil && (p.explicitMode() || p.tariff != nil || (strings.Contains(name, "/") && !strings.HasPrefix(modelLower, "models/"))) {
 		return p
 	}
 	p := s.lookupIdentifiedModelPricingLocked(s.buildModelLookupCandidates(modelLower))
@@ -1812,19 +1999,15 @@ func (s *PricingService) GetIdentifiedModelPricing(modelName string) *LiteLLMMod
 }
 
 func (s *PricingService) buildModelLookupCandidates(modelLower string) []string {
-	rawCandidates := []string{
-		modelLower,
-		strings.TrimPrefix(modelLower, "models/"),
-		lastSegment(modelLower),
-		lastSegment(strings.TrimPrefix(modelLower, "models/")),
-	}
-	normalized := normalizeModelNameForPricing(modelLower)
+	base := pricingTransportModel(modelLower)
+	rawCandidates := []string{modelLower, base}
+	normalized := normalizeModelNameForPricing(base)
 
 	// A tier-specific entry should take precedence when the pricing catalog gains
 	// one later. Antigravity's Gemini thinking tiers share the base rate,
 	// so the normalized base remains the fallback after the exact aliases.
 	candidates := rawCandidates
-	if isAntigravityThinkingTierAlias(lastSegment(modelLower)) {
+	if isAntigravityThinkingTierAlias(base) {
 		candidates = append(candidates, normalized)
 	} else {
 		// Prefer canonical model names for all other aliases (including models/xxx).
@@ -1850,24 +2033,60 @@ func (s *PricingService) buildModelLookupCandidates(modelLower string) []string 
 	return out
 }
 
-func normalizeModelNameForPricing(model string) string {
-	// Common Gemini/VertexAI forms:
-	// - models/gemini-2.0-flash-exp
-	// - publishers/google/models/gemini-2.5-pro
-	// - projects/.../locations/.../publishers/google/models/gemini-2.5-pro
-	model = strings.TrimSpace(model)
-	model = strings.TrimLeft(model, "/")
-	model = strings.TrimPrefix(model, "models/")
+// pricingTransportModel only removes documented resource or vendor spellings.
+// An arbitrary reseller path is a distinct price identity, even for a known SKU.
+func pricingTransportModel(model string) string {
+	model = strings.TrimLeft(strings.TrimSpace(model), "/")
+	if strings.HasPrefix(model, "projects/") {
+		parts := strings.Split(model, "/")
+		if len(parts) == 8 && parts[1] != "" && parts[2] == "locations" && parts[3] != "" &&
+			parts[4] == "publishers" && parts[5] == "google" && parts[6] == "models" {
+			return parts[7]
+		}
+	}
 	model = strings.TrimPrefix(model, "publishers/google/models/")
-
-	if idx := strings.LastIndex(model, "/publishers/google/models/"); idx != -1 {
-		model = model[idx+len("/publishers/google/models/"):]
+	model = strings.TrimPrefix(model, "models/")
+	provider, id, qualified := strings.Cut(model, "/")
+	if !qualified || strings.Contains(id, "/") {
+		return model
 	}
-	if idx := strings.LastIndex(model, "/models/"); idx != -1 {
-		model = model[idx+len("/models/"):]
+	switch provider {
+	case "openai":
+		if canonicalizeOpenAIModelAliasSpelling(id) != "" || strings.HasPrefix(id, "o1-") || strings.HasPrefix(id, "o3-") || strings.HasPrefix(id, "o4-") {
+			return id
+		}
+	case "anthropic":
+		if strings.HasPrefix(id, "claude-") {
+			return id
+		}
+	case "google":
+		if strings.HasPrefix(id, "gemini-") {
+			return id
+		}
+	case "xai", "x-ai":
+		if strings.HasPrefix(id, "grok-") {
+			return id
+		}
+	case "qwen", "deepseek", "minimax":
+		if strings.HasPrefix(id, provider) {
+			return id
+		}
+	case "kimi", "moonshot", "kimi-code":
+		if strings.HasPrefix(id, "kimi-") || id == "k3" || id == "k3-256k" || id == "k2" {
+			return id
+		}
+	case "zhipu", "z-ai", "zai":
+		if strings.HasPrefix(id, "glm-") {
+			return id
+		}
 	}
+	return model
+}
 
-	model = strings.TrimLeft(model, "/")
+func normalizeModelNameForPricing(model string) string {
+	if strings.Contains(model, "/") {
+		return model
+	}
 	if canonical := canonicalizeOpenAIModelAliasSpelling(model); canonical != "" {
 		if canonical == "gpt-6" {
 			return "gpt-6-astra"
@@ -2120,127 +2339,15 @@ func (s *PricingService) matchByModelFamily(model string) *LiteLLMModelPricing {
 	return nil
 }
 
-// matchOpenAIModel OpenAI 模型回退匹配策略
-// 回退顺序：
-// 1. gpt-5.3-codex-spark* -> gpt-5.1-codex（按业务要求固定计费）
-// 2. gpt-5.2-codex -> gpt-5.2（去掉后缀如 -codex, -mini, -max 等）
-// 3. gpt-5.2-20251222 -> gpt-5.2（去掉日期版本号）
-// 4. gpt-5.3-codex -> gpt-5.2-codex
-// 5. gpt-5.4* -> 业务静态兜底价
-// 6. 最终回退到 DefaultTestModel (gpt-5.1-codex)
+// matchOpenAIModel OpenAI 模型回退匹配策略（GC320D04 收口后只认有依据的同款/自有价卡）：
+//  1. gpt-image-2.5-flare/-sunburst（含 -2026-09-08）→ 自有静态图像价卡
+//  2. gpt-image-2.6 系列 → nil（CNY 计价，精确行由前置查价命中）；其余未知图像型号 fail-closed
+//  3. 文本型号先取登记键 publishedOpenAIBillingKey（与 BillingService 同一份登记表），
+//     再查该登记键自己的目录行 → 自有静态价卡 registeredOpenAIStaticCard → nil
+//  4. 未登记型号一律 fail-closed；仅请求名即 DefaultTestModel 本身时才取它的目录行
 func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
-	if strings.HasPrefix(model, "gpt-5.3-codex-spark") {
-		if pricing, ok := s.lookupCatalogLocked("gpt-5.1-codex"); ok {
-			logger.LegacyPrintf("service.pricing", "[Pricing][SparkBilling] %s -> %s billing", model, "gpt-5.1-codex")
-			logger.With(zap.String("component", "service.pricing")).
-				Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, "gpt-5.1-codex"))
-			return pricing
-		}
-	}
-
-	if openai.IsGPT61TerraModelSpelling(model) {
-		if pricing, ok := s.lookupCatalogLocked("gpt-6.1-terra"); ok {
-			return pricing
-		}
-		return openAIGPT61TerraFallbackPricing
-	}
-	if base := openai.GPT63ModelID(model); base != "" {
-		if pricing, ok := s.pricingData[base]; ok {
-			return pricing
-		}
-		return openAIGPT62AstraFallbackPricing // Same published token rates ($8/$40 per 1M).
-	}
-	if base := openai.GPT62ModelID(model); base != "" {
-		if pricing, ok := s.lookupCatalogLocked(base); ok {
-			return pricing
-		}
-		if base == "gpt-6.2-sol" {
-			return openAIGPT61SolFallbackPricing // Same published token rates.
-		}
-		return openAIGPT62AstraFallbackPricing
-	}
-	if openai.IsGPT61SolModelSpelling(model) {
-		if pricing, ok := s.lookupCatalogLocked("gpt-6.1-sol"); ok {
-			return pricing
-		}
-		return openAIGPT61SolFallbackPricing
-	}
-	if openai.IsGPT6SolOrLunaModelSpelling(model) {
-		if pricing, ok := s.lookupCatalogLocked(normalizeKnownOpenAICodexModel(model)); ok {
-			return pricing
-		}
-		if strings.HasPrefix(model, "gpt-6-sol") {
-			return openAIGPT6SolFallbackPricing
-		}
-		return openAIGPT6LunaFallbackPricing
-	}
-
-	// 尝试的回退变体
-	variants := s.generateOpenAIModelVariants(model, openAIModelDatePattern)
-
-	for _, variant := range variants {
-		if pricing, ok := s.lookupCatalogLocked(variant); ok {
-			logger.With(zap.String("component", "service.pricing")).
-				Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, variant))
-			return pricing
-		}
-	}
-
-	if strings.HasPrefix(model, "gpt-5.3-codex") {
-		if pricing, ok := s.lookupCatalogLocked("gpt-5.2-codex"); ok {
-			logger.With(zap.String("component", "service.pricing")).
-				Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, "gpt-5.2-codex"))
-			return pricing
-		}
-	}
-
-	if isOpenAIGPT6AstraModel(model) {
-		logger.With(zap.String("component", "service.pricing")).
-			Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, "gpt-6-astra(static)"))
-		return openAIGPT6AstraFallbackPricing
-	}
-
-	if strings.HasPrefix(model, "gpt-5.6-sol") {
-		logger.With(zap.String("component", "service.pricing")).
-			Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, "gpt-5.6-sol(static)"))
-		return openAIGPT56SolFallbackPricing
-	}
-	if strings.HasPrefix(model, "gpt-5.6-terra") {
-		logger.With(zap.String("component", "service.pricing")).
-			Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, "gpt-5.6-terra(static)"))
-		return openAIGPT56TerraFallbackPricing
-	}
-	if strings.HasPrefix(model, "gpt-5.6-luna") {
-		logger.With(zap.String("component", "service.pricing")).
-			Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, "gpt-5.6-luna(static)"))
-		return openAIGPT56LunaFallbackPricing
-	}
-
-	// GPT-5.5 回退到 GPT-5.4 定价
-	if strings.HasPrefix(model, "gpt-5.5") {
-		logger.With(zap.String("component", "service.pricing")).
-			Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, "gpt-5.4(static)"))
-		return openAIGPT54FallbackPricing
-	}
-
-	if strings.HasPrefix(model, "gpt-5.4-mini") {
-		logger.With(zap.String("component", "service.pricing")).
-			Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, "gpt-5.4-mini(static)"))
-		return openAIGPT54MiniFallbackPricing
-	}
-
-	if strings.HasPrefix(model, "gpt-5.4-nano") {
-		logger.With(zap.String("component", "service.pricing")).
-			Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, "gpt-5.4-nano(static)"))
-		return openAIGPT54NanoFallbackPricing
-	}
-
-	if strings.HasPrefix(model, "gpt-5.4") {
-		logger.With(zap.String("component", "service.pricing")).
-			Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, "gpt-5.4(static)"))
-		return openAIGPT54FallbackPricing
-	}
-
+	// 图像型号先处理：它们不走文本的登记拼写门（图像 SKU 的价卡是逐张/图像 token
+	// 口径，且 gpt-image-2.6 系列是 CNY 计价，不得落美元静态价）。
 	// Remote price mirrors can lag new releases. Never bill GPT Image 2.5
 	// using the older image model's rates when its entry is absent.
 	for _, imageModel := range []string{"gpt-image-2.5-flare", "gpt-image-2.5-sunburst"} {
@@ -2254,24 +2361,133 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 		// Do not assign USD or an older model's price to a new CNY-billed SKU.
 		return nil
 	}
+	// 未知图像型号不得借用其他图像型号的 token 价：精确行已在前面命中，
+	// 走到这里说明该 SKU 没有自己的可信报价。旧实现会依次借 gpt-image-2 /
+	// gpt-image-1.5 / gpt-image-1 的价，把未授权型号按既有型号计费
+	// （GC320D04：gpt-image-3 借到 gpt-image-2）。这里直接 fail-closed，
+	// 由调用方按 model_price_unavailable 拒绝，而不是猜一个同族价。
 	if isOpenAIImageGenerationModel(model) {
-		for _, candidate := range []string{"gpt-image-2", "gpt-image-1.5", "gpt-image-1"} {
-			if pricing, ok := s.lookupCatalogLocked(candidate); ok {
-				logger.LegacyPrintf("service.pricing", "[Pricing] OpenAI image fallback matched %s -> %s", model, candidate)
-				return pricing
-			}
-		}
 		return nil
 	}
 
-	// 最终回退到 DefaultTestModel
-	defaultModel := strings.ToLower(openai.DefaultTestModel)
-	if pricing, ok := s.lookupCatalogLocked(defaultModel); ok {
-		logger.LegacyPrintf("service.pricing", "[Pricing] OpenAI fallback to default model %s -> %s", model, defaultModel)
+	// 只承认登记过的拼写：codexModelMap 的精确别名、codexVersionModelPrefixes 的
+	// 版本前缀 + 合法档位/日期后缀（与 BillingService 的 publishedOpenAIBillingKey
+	// 同一份登记表），以及 GPT-5.6 的 -preview 预览拼写。未登记尾部
+	// （gpt-5.4-nonexistent / gpt-5.4-mini-future / gpt-5.5-madeup /
+	// gpt-5.6-sol-future）一律 fail-closed：前缀命中不是同款等价证明（GC320D04）。
+	registered := publishedOpenAIBillingKey(model)
+	if registered == "" {
+		if base, ok := gpt56PreviewBase(model); ok {
+			registered = base
+		}
+	}
+	if registered == "" && isOpenAIGPT6AstraModel(model) {
+		registered = "gpt-6-astra"
+	}
+	if registered == "" {
+		return nil
+	}
+
+	if registered == "gpt-5.3-codex-spark" {
+		if pricing, ok := s.lookupCatalogLocked("gpt-5.1-codex"); ok {
+			logger.LegacyPrintf("service.pricing", "[Pricing][SparkBilling] %s -> %s billing", model, "gpt-5.1-codex")
+			logger.With(zap.String("component", "service.pricing")).
+				Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, "gpt-5.1-codex"))
+			return pricing
+		}
+	}
+
+	// 已登记拼写先查它自己的目录行（精确、折叠都算）。
+	if pricing, ok := s.lookupCatalogLocked(registered); ok {
+		logger.With(zap.String("component", "service.pricing")).
+			Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, registered))
 		return pricing
 	}
 
+	// GPT-5.3 Codex 系列在目录里没有自有行时按既有业务口径落 gpt-5.2-codex。
+	if registered == "gpt-5.3-codex" {
+		if pricing, ok := s.lookupCatalogLocked("gpt-5.2-codex"); ok {
+			logger.With(zap.String("component", "service.pricing")).
+				Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s", model, "gpt-5.2-codex"))
+			return pricing
+		}
+	}
+
+	// 静态内置价按登记键取：目录缺行时仍落到该型号自己的价卡，不借邻档。
+	if pricing := registeredOpenAIStaticCard(registered); pricing != nil {
+		logger.With(zap.String("component", "service.pricing")).
+			Info(fmt.Sprintf("[Pricing] OpenAI fallback matched %s -> %s(static)", model, registered))
+		return pricing
+	}
+
+	// 最终回退到 DefaultTestModel：只有请求名就是默认测试型号本身（规范化后）
+	// 才允许取它的目录行。任何别的名字——包括已登记大版本前缀下的未知成员
+	// （gpt-5.7-nonexistent、gpt-6.9-unknown、gpt-4o-future）与走错目录的名字
+	// （gpt-4o 在本目录没有自己的行）——都不得借 gpt-5.4 的价卡结算（GC320D04）：
+	// 「大版本前缀命中」不是同款等价证明。自己的行由上面的精确/变体查找负责。
+	defaultModel := strings.ToLower(openai.DefaultTestModel)
+	if strings.EqualFold(strings.TrimSpace(model), defaultModel) {
+		if pricing, ok := s.lookupCatalogLocked(defaultModel); ok {
+			logger.LegacyPrintf("service.pricing", "[Pricing] OpenAI fallback to default model %s -> %s", model, defaultModel)
+			return pricing
+		}
+	}
+
 	return nil
+}
+
+// gpt56PreviewBase 只接受 GPT-5.6 三个已发布档位加 "-preview" 的预览拼写
+// （gpt-5.6-sol-preview / terra-preview / luna-preview）：这些在
+// pricing_service_test.go 的 GPT-5.6 内置价用例里作为已批准拼写存在。
+// 其他 -preview 名字不由这里放行。
+func gpt56PreviewBase(model string) (string, bool) {
+	canonical := canonicalizeOpenAIModelAliasSpelling(model)
+	for _, base := range []string{"gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"} {
+		if canonical == base+"-preview" {
+			return base, true
+		}
+	}
+	return "", false
+}
+
+// registeredOpenAIStaticCard 按已登记的计费键返回该型号自己的静态内置价卡。
+// 目录缺行时只落自己的卡，不借邻档或默认测试型号（GC320D04）。
+// 未定义静态卡的登记键（gpt-5.2 / gpt-5.3-codex）返回 nil，交上层 fallback。
+func registeredOpenAIStaticCard(registered string) *LiteLLMModelPricing {
+	switch registered {
+	case "gpt-6.3-astra", "gpt-6.2-astra":
+		return openAIGPT62AstraFallbackPricing // Same published token rates ($8/$40 per 1M).
+	case "gpt-6.2-sol":
+		return openAIGPT61SolFallbackPricing // Same published token rates.
+	case "gpt-6.1-terra":
+		return openAIGPT61TerraFallbackPricing
+	case "gpt-6.1-sol":
+		return openAIGPT61SolFallbackPricing
+	case "gpt-6-sol":
+		return openAIGPT6SolFallbackPricing
+	case "gpt-6-luna":
+		return openAIGPT6LunaFallbackPricing
+	case "gpt-6-astra":
+		return openAIGPT6AstraFallbackPricing
+	case "gpt-5.6-sol":
+		return openAIGPT56SolFallbackPricing
+	case "gpt-5.6-terra":
+		return openAIGPT56TerraFallbackPricing
+	case "gpt-5.6-luna":
+		return openAIGPT56LunaFallbackPricing
+	case "gpt-5.5-pro":
+		return openAIGPT55ProFallbackPricing
+	case "gpt-5.5":
+		return openAIGPT55FallbackPricing
+	case "gpt-5.4-mini":
+		return openAIGPT54MiniFallbackPricing
+	case "gpt-5.4-nano":
+		return openAIGPT54NanoFallbackPricing
+	case "gpt-5.4":
+		return openAIGPT54FallbackPricing
+	default:
+		return nil
+	}
 }
 
 // generateOpenAIModelVariants 生成 OpenAI 模型的回退变体列表

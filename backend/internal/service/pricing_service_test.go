@@ -561,10 +561,20 @@ func TestGetModelPricing_OpenAICompactAliasUsesStaticFallback(t *testing.T) {
 		},
 	}
 
+	// GC320D04：gpt-5.5 有自己的官方价（$5/$30 per MTok，见
+	// TestFallbackPricing_OpenAIGPT55UsesOfficialPrices），不再借 gpt-5.4 的
+	// $2.5/$15。本用例保留「openai/ 前缀与 gpt5.5 写法」的别名规范化断言，
+	// 但期望值改为 gpt-5.5 自己的价卡。
 	got := svc.GetModelPricing("openai/gpt5.5")
 	require.NotNil(t, got)
-	require.InDelta(t, 2.5e-6, got.InputCostPerToken, 1e-12)
-	require.InDelta(t, 1.5e-5, got.OutputCostPerToken, 1e-12)
+	require.InDelta(t, 5e-6, got.InputCostPerToken, 1e-12)
+	require.InDelta(t, 3e-5, got.OutputCostPerToken, 1e-12)
+
+	// 同代别名仍落自己的卡：openai/gpt5.4 -> gpt-5.4 静态价。
+	got54 := svc.GetModelPricing("openai/gpt5.4")
+	require.NotNil(t, got54)
+	require.InDelta(t, 2.5e-6, got54.InputCostPerToken, 1e-12)
+	require.InDelta(t, 1.5e-5, got54.OutputCostPerToken, 1e-12)
 }
 
 func TestPricingService_GeminiFlashThinkingTiersUseBasePricing(t *testing.T) {
@@ -965,6 +975,9 @@ func TestGetModelPricing_Gpt54NanoUsesDedicatedStaticFallbackWhenRemoteMissing(t
 	require.Zero(t, got.LongContextInputTokenThreshold)
 }
 
+// 旧断言要求未知图像型号 gpt-image-3 借用 gpt-image-2 的价，与 0.3.20 的
+// 缺价拒绝口径冲突（计划 D04「未知图像不借 gpt-image-2」）。图像家族不再跨
+// 型号借价：未知型号必须缺价，而同款 gpt-image-2 自己的价不受影响。
 func TestGetModelPricing_ImageModelDoesNotFallbackToTextModel(t *testing.T) {
 	imagePricing := &LiteLLMModelPricing{InputCostPerToken: 3}
 	textPricing := &LiteLLMModelPricing{InputCostPerToken: 9}
@@ -976,8 +989,10 @@ func TestGetModelPricing_ImageModelDoesNotFallbackToTextModel(t *testing.T) {
 		},
 	}
 
-	got := svc.GetModelPricing("gpt-image-3")
-	require.Same(t, imagePricing, got)
+	require.Nil(t, svc.GetModelPricing("gpt-image-3"),
+		"未知图像型号不得借 gpt-image-2 的价，也不得借文本型号的价")
+	// 正控：同款 gpt-image-2 仍按自己的价命中。
+	require.Same(t, imagePricing, svc.GetModelPricing("gpt-image-2"))
 }
 
 func TestParsePricingData_PreservesPriorityAndServiceTierFields(t *testing.T) {

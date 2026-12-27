@@ -88,12 +88,24 @@ type OpsInsertErrorLogInput struct {
 	RequestType *int16
 	UserAgent   string
 
-	ErrorPhase        string
-	ErrorType         string
+	ErrorPhase string
+	ErrorType  string
+	// ErrorCode 是网关回写或拒绝源登记的错误码（如 INSUFFICIENT_BALANCE、
+	// model_price_unavailable）。它比 error_type 更精确，用于终因判定。
+	ErrorCode         string
 	Severity          string
 	StatusCode        int
 	IsBusinessLimited bool
-	IsCountTokens     bool // 是否为 count_tokens 请求
+	// SLAOutcome 是结构化终因（见 OpsSLAOutcome）；由各写入点按来源登记。
+	SLAOutcome OpsSLAOutcome
+	// SLACounted 是终因是否计入 SLA 失败分子的落库快照；NULL 表示旧行（未登记终因）。
+	SLACounted *bool
+	// SLAOutcomeVersion 是登记该行终因时的口径版本。
+	SLAOutcomeVersion *int
+	// ClientBusinessLimitedReason 是网关侧业务限制拒绝点登记的结构化原因
+	// （见 OpsClientBusinessLimitedReason* 常量）；仅在 IsBusinessLimited 为真时有意义。
+	ClientBusinessLimitedReason string
+	IsCountTokens               bool // 是否为 count_tokens 请求
 
 	ErrorMessage string
 	ErrorBody    string

@@ -2,10 +2,11 @@ package handler
 
 import (
 	"context"
+	"strings"
+
 	middleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
-	"strings"
 )
 
 type keyRouteBillingProvider interface {
@@ -22,9 +23,16 @@ func withKeyRouteEstimate(ctx context.Context, req service.InflightEstimateReque
 }
 
 type keyRouteBindingState struct {
-	groupID int64
-	done    func()
-	body    []byte
+	groupID               int64
+	done                  func()
+	body                  []byte
+	reserveAfterAdmission bool
+}
+
+func newKeyRouteAdmissionState(c *gin.Context, key *service.APIKey, gateway keyRouteBillingProvider, billing *service.BillingCacheService) *keyRouteBindingState {
+	state := newKeyRouteBindingState(c, key, gateway, billing)
+	state.reserveAfterAdmission = true
+	return state
 }
 
 func newKeyRouteBindingState(c *gin.Context, key *service.APIKey, gateway keyRouteBillingProvider, billing *service.BillingCacheService) *keyRouteBindingState {
@@ -51,6 +59,17 @@ func (s *keyRouteBindingState) Close() {
 		s.done()
 		s.done = nil
 	}
+}
+
+func (s *keyRouteBindingState) reserveAdmittedAttempt(c *gin.Context, billing *service.BillingCacheService, gateway keyRouteBillingProvider, key *service.APIKey, subscription *service.UserSubscription, estimate service.InflightEstimateRequest) error {
+	s.Close()
+	c.Request = c.Request.WithContext(service.WithoutInflightReservation(c.Request.Context()))
+	estimate.SelectedBillingModel = true
+	done, err := reserveInflightBalance(c, billing, gateway, key, subscription, estimate)
+	if err == nil {
+		s.done = done
+	}
+	return err
 }
 func (s *keyRouteBindingState) bind(c *gin.Context, gateway keyRouteBillingProvider, billing *service.BillingCacheService, previous, selected *service.APIKey, sub **service.UserSubscription, mapping *service.ChannelMappingResult, model string, body []byte) error {
 	if selected == nil || !selected.HasMultipleRoutes() {
@@ -94,22 +113,25 @@ func (s *keyRouteBindingState) bind(c *gin.Context, gateway keyRouteBillingProvi
 		resolved.Mapped = true
 		resolved.MappedModel = selected.RouteDecision.UpstreamModel
 	}
-	estimate, saved := ctx.Value(keyRouteEstimateContextKey{}).(service.InflightEstimateRequest)
-	if saved {
-		estimate.Model = model
-	} else {
-		estimate = tokenInflightEstimate(model, body)
-	}
-	if resolved.Mapped {
-		estimate.Model = resolved.MappedModel
-	}
 	s.Close()
 	ctx = service.WithoutInflightReservation(ctx)
-	ctx, done, err := reserveInflightBalanceCtx(ctx, billing, gateway, selected, subscription, estimate)
-	if err != nil {
-		return err
+	if !s.reserveAfterAdmission {
+		estimate, saved := ctx.Value(keyRouteEstimateContextKey{}).(service.InflightEstimateRequest)
+		if saved {
+			estimate.Model = model
+		} else {
+			estimate = tokenInflightEstimate(model, body)
+		}
+		if resolved.Mapped {
+			estimate.Model = resolved.MappedModel
+		}
+		var done func()
+		ctx, done, err = reserveInflightBalanceCtx(ctx, billing, gateway, selected, subscription, estimate)
+		if err != nil {
+			return err
+		}
+		s.done = done
 	}
-	s.done = done
 	s.groupID = *selected.GroupID
 	*sub = subscription
 	if mapping != nil {

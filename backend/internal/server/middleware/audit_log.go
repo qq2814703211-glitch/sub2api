@@ -60,6 +60,10 @@ var auditExtraAllowedKeys = map[string]struct{}{
 	"http_status": {}, "latency_ms": {}, "token_applied": {}, "retryable": {},
 	"event_id": {}, "requested_count": {}, "deleted_events": {}, "deleted_jobs": {},
 	"matched_count": {}, "snapshot_max_id": {}, "filter_hash": {}, "confirm": {},
+	// 个人接口密钥（uak_）只记脱敏前缀与布尔开关状态，杜绝明文凭据进入审计。
+	"personal_api_key_prefix": {}, "personal_api_key_regenerated": {},
+	"personal_api_key_allow_api_key_write": {}, "previous_allow_api_key_write": {},
+	"deny_reason": {},
 }
 
 // SetAuditExtra adds allowlisted, scalar details to the current audit entry.
@@ -150,16 +154,21 @@ var auditActionOverrides = map[string]string{
 // auditBodyOmittedRoutes 请求体几乎整体由凭证构成的路由（如整块粘贴 auth JSON 的导入接口）。
 // 这类 body 的凭证内嵌在普通字符串值里，键级脱敏无法覆盖，整体不入库。
 var auditBodyOmittedRoutes = map[string]struct{}{
-	"POST /api/v1/auth/passkey/login/finish":                    {},
-	"POST /api/v1/user/passkeys/register/finish":                {},
-	"POST /api/v1/admin/accounts/import/codex-session":          {},
-	"PUT /api/v1/admin/accounts/:id/ollama-cloud-usage/session": {},
-	"PUT /api/v1/admin/prompt-audit/config":                     {},
-	"POST /api/v1/admin/prompt-audit/endpoints/probe":           {},
-	"DELETE /api/v1/admin/prompt-audit/events/:id":              {},
-	"POST /api/v1/admin/prompt-audit/events/batch-delete":       {},
-	"POST /api/v1/admin/prompt-audit/events/delete-preview":     {},
-	"POST /api/v1/admin/prompt-audit/events/delete-by-filter":   {},
+	"PUT /api/v1/admin/settings/native-usdt":                     {},
+	"POST /api/v1/auth/passkey/login/finish":                     {},
+	"POST /api/v1/user/passkeys/register/finish":                 {},
+	"POST /api/v1/admin/upstream-monitor/channels":               {},
+	"PATCH /api/v1/admin/upstream-monitor/channels/:id":          {},
+	"PUT /api/v1/admin/upstream-monitor/channels/:id/credential": {},
+	"PUT /api/v1/admin/settings/upstream-monitor-email":          {},
+	"POST /api/v1/admin/accounts/import/codex-session":           {},
+	"PUT /api/v1/admin/accounts/:id/ollama-cloud-usage/session":  {},
+	"PUT /api/v1/admin/prompt-audit/config":                      {},
+	"POST /api/v1/admin/prompt-audit/endpoints/probe":            {},
+	"DELETE /api/v1/admin/prompt-audit/events/:id":               {},
+	"POST /api/v1/admin/prompt-audit/events/batch-delete":        {},
+	"POST /api/v1/admin/prompt-audit/events/delete-preview":      {},
+	"POST /api/v1/admin/prompt-audit/events/delete-by-filter":    {},
 }
 
 // NewAuditLogMiddleware 创建审计中间件。

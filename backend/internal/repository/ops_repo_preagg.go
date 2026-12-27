@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 func (r *opsRepository) UpsertHourlyMetrics(ctx context.Context, startTime, endTime time.Time) error {
@@ -31,14 +33,16 @@ func (r *opsRepository) UpsertHourlyMetrics(ctx context.Context, startTime, endT
 WITH usage_base AS (
   SELECT
     date_trunc('hour', ul.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS bucket_start,
-    g.platform AS platform,
+    COALESCE(NULLIF(g.platform,''), NULLIF(a.platform,''), 'unknown') AS platform,
     ul.group_id AS group_id,
     ul.duration_ms AS duration_ms,
     ul.first_token_ms AS first_token_ms,
     (ul.input_tokens + ul.output_tokens + ul.cache_creation_tokens + ul.cache_read_tokens) AS tokens
   FROM usage_logs ul
-  JOIN groups g ON g.id = ul.group_id
+  LEFT JOIN groups g ON g.id = ul.group_id
+  LEFT JOIN accounts a ON a.id = ul.account_id
   WHERE ul.created_at >= $1 AND ul.created_at < $2
+    AND ` + service.OpsUsageSuccessSQL + `
 ),
 usage_agg AS (
   SELECT
@@ -68,6 +72,9 @@ usage_agg AS (
     (bucket_start, platform),
     (bucket_start, platform, group_id)
   )
+  -- A request without a group belongs to the overall and platform buckets
+  -- only. A null group here would collide with its platform subtotal.
+  HAVING GROUPING(group_id) = 1 OR group_id IS NOT NULL
 ),
 error_base AS (
   SELECT
@@ -79,11 +86,25 @@ error_base AS (
     is_business_limited AS is_business_limited,
     error_owner AS error_owner,
     status_code AS client_status_code,
-    COALESCE(upstream_status_code, status_code, 0) AS effective_status_code
+    COALESCE(upstream_status_code, status_code, 0) AS effective_status_code,
+    sla_counted AS sla_counted,
+    sla_outcome AS sla_outcome,
+    id AS id,
+    created_at AS created_at,
+    user_id AS user_id,
+    api_key_id AS api_key_id,
+    request_id AS request_id,
+    client_request_id AS client_request_id
   FROM ops_error_logs
   -- Exclude count_tokens requests from error metrics as they are informational probes
   WHERE created_at >= $1 AND created_at < $2
     AND is_count_tokens = FALSE
+),
+error_terminal AS (
+  SELECT
+    e.*,
+    ` + opsSLAPreaggTerminalPredicate("e") + ` AS sla_terminal
+  FROM error_base e
 ),
 error_agg AS (
   SELECT
@@ -92,11 +113,15 @@ error_agg AS (
     CASE WHEN GROUPING(group_id) = 1 THEN NULL ELSE group_id END AS group_id,
     COUNT(*) FILTER (WHERE COALESCE(client_status_code, 0) >= 400) AS error_count_total,
     COUNT(*) FILTER (WHERE COALESCE(client_status_code, 0) >= 400 AND is_business_limited) AS business_limited_count,
-    COUNT(*) FILTER (WHERE COALESCE(client_status_code, 0) >= 400 AND NOT is_business_limited) AS error_count_sla,
+    COUNT(*) FILTER (WHERE sla_terminal AND ` + opsSLAPreaggFailurePredicate() + `) AS error_count_sla,
+    COUNT(*) FILTER (WHERE sla_terminal AND ` + opsSLAPreaggUnknownPredicate() + `) AS sla_unknown_count,
+    -- 尝试级非业务失败原始行数（基线 66879ea 旧 error_sla 谓词），只用于上游错误率
+    -- （排除 429/529）的分母；不加 sla_terminal 过滤，保持原始行口径。
+    COUNT(*) FILTER (WHERE COALESCE(client_status_code, 0) >= 400 AND NOT is_business_limited) AS sla_attempt_failure_count,
     COUNT(*) FILTER (WHERE error_owner = 'provider' AND NOT is_business_limited AND COALESCE(effective_status_code, 0) NOT IN (429, 529)) AS upstream_error_count_excl_429_529,
     COUNT(*) FILTER (WHERE error_owner = 'provider' AND COALESCE(effective_status_code, 0) = 429) AS upstream_429_count,
     COUNT(*) FILTER (WHERE error_owner = 'provider' AND COALESCE(effective_status_code, 0) = 529) AS upstream_529_count
-  FROM error_base
+  FROM error_terminal
   GROUP BY GROUPING SETS (
     (bucket_start),
     (bucket_start, platform),
@@ -115,6 +140,8 @@ combined AS (
     COALESCE(e.error_count_total, 0) AS error_count_total,
     COALESCE(e.business_limited_count, 0) AS business_limited_count,
     COALESCE(e.error_count_sla, 0) AS error_count_sla,
+    COALESCE(e.sla_unknown_count, 0) AS sla_unknown_count,
+    COALESCE(e.sla_attempt_failure_count, 0) AS sla_attempt_failure_count,
     COALESCE(e.upstream_error_count_excl_429_529, 0) AS upstream_error_count_excl_429_529,
     COALESCE(e.upstream_429_count, 0) AS upstream_429_count,
     COALESCE(e.upstream_529_count, 0) AS upstream_529_count,
@@ -149,6 +176,10 @@ INSERT INTO ops_metrics_hourly (
   error_count_total,
   business_limited_count,
   error_count_sla,
+  sla_unknown_count,
+  sla_attempt_failure_count,
+  sla_outcome_version,
+  sla_build_token,
   upstream_error_count_excl_429_529,
   upstream_429_count,
   upstream_529_count,
@@ -176,6 +207,10 @@ SELECT
   error_count_total,
   business_limited_count,
   error_count_sla,
+  sla_unknown_count,
+  sla_attempt_failure_count,
+  ` + opsSLAOutcomeVersionLiteral() + `,
+  nextval('ops_sla_bucket_build_seq'),
   upstream_error_count_excl_429_529,
   upstream_429_count,
   upstream_529_count,
@@ -202,6 +237,10 @@ ON CONFLICT (bucket_start, COALESCE(platform, ''), COALESCE(group_id, 0)) DO UPD
   error_count_total = EXCLUDED.error_count_total,
   business_limited_count = EXCLUDED.business_limited_count,
   error_count_sla = EXCLUDED.error_count_sla,
+  sla_unknown_count = EXCLUDED.sla_unknown_count,
+  sla_attempt_failure_count = EXCLUDED.sla_attempt_failure_count,
+  sla_outcome_version = EXCLUDED.sla_outcome_version,
+  sla_build_token = EXCLUDED.sla_build_token,
   upstream_error_count_excl_429_529 = EXCLUDED.upstream_error_count_excl_429_529,
   upstream_429_count = EXCLUDED.upstream_429_count,
   upstream_529_count = EXCLUDED.upstream_529_count,
@@ -249,6 +288,10 @@ INSERT INTO ops_metrics_daily (
   error_count_total,
   business_limited_count,
   error_count_sla,
+  sla_unknown_count,
+  sla_attempt_failure_count,
+  sla_outcome_version,
+  sla_build_token,
   upstream_error_count_excl_429_529,
   upstream_429_count,
   upstream_529_count,
@@ -277,6 +320,10 @@ SELECT
   COALESCE(SUM(error_count_total), 0) AS error_count_total,
   COALESCE(SUM(business_limited_count), 0) AS business_limited_count,
   COALESCE(SUM(error_count_sla), 0) AS error_count_sla,
+  COALESCE(SUM(sla_unknown_count), 0) AS sla_unknown_count,
+  COALESCE(SUM(sla_attempt_failure_count), 0) AS sla_attempt_failure_count,
+  COALESCE(MIN(sla_outcome_version), 0) AS sla_outcome_version,
+  nextval('ops_sla_bucket_build_seq') AS sla_build_token,
   COALESCE(SUM(upstream_error_count_excl_429_529), 0) AS upstream_error_count_excl_429_529,
   COALESCE(SUM(upstream_429_count), 0) AS upstream_429_count,
   COALESCE(SUM(upstream_529_count), 0) AS upstream_529_count,
@@ -315,6 +362,10 @@ ON CONFLICT (bucket_date, COALESCE(platform, ''), COALESCE(group_id, 0)) DO UPDA
   error_count_total = EXCLUDED.error_count_total,
   business_limited_count = EXCLUDED.business_limited_count,
   error_count_sla = EXCLUDED.error_count_sla,
+  sla_unknown_count = EXCLUDED.sla_unknown_count,
+  sla_attempt_failure_count = EXCLUDED.sla_attempt_failure_count,
+  sla_outcome_version = EXCLUDED.sla_outcome_version,
+  sla_build_token = EXCLUDED.sla_build_token,
   upstream_error_count_excl_429_529 = EXCLUDED.upstream_error_count_excl_429_529,
   upstream_429_count = EXCLUDED.upstream_429_count,
   upstream_529_count = EXCLUDED.upstream_529_count,

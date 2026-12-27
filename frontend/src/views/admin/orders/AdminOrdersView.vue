@@ -33,8 +33,9 @@
             </div>
             <div class="mt-1 text-xs text-gray-500">{{ t('payment.admin.manualReviewTrade') }}: {{ review.trade_no || '—' }}</div>
             <div class="mt-2 flex flex-wrap gap-2">
-              <button class="btn btn-primary text-xs" @click="approveManualReview(review)">{{ t('payment.admin.manualReviewApprove') }}</button>
-              <button class="btn btn-secondary text-xs" @click="rejectManualReview(review)">{{ t('payment.admin.manualReviewReject') }}</button>
+              <button class="btn btn-secondary text-xs" type="button" @click="showReviewEvidence(review)">{{ t('common.view') }}</button>
+              <button class="btn btn-primary text-xs" type="button" :disabled="reviewInFlight.has(review.order_id)" @click="decideManualReview(review.order_id, true)">{{ t('payment.admin.manualReviewApprove') }}</button>
+              <button class="btn btn-secondary text-xs" type="button" :disabled="reviewInFlight.has(review.order_id)" @click="decideManualReview(review.order_id, false)">{{ t('payment.admin.manualReviewReject') }}</button>
             </div>
           </div>
         </div>
@@ -52,11 +53,12 @@
               <Icon name="x" size="sm" />
               {{ t('payment.orders.cancel') }}
             </button>
-            <button v-if="row.status === 'FAILED'" @click="handleRetryOrder(row)" class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-900/20">
+            <button v-if="row.status === 'FAILED' && row.payment_type !== 'native_usdt'" @click="handleRetryOrder(row)" class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-900/20">
               <Icon name="refresh" size="sm" />
               {{ t('payment.admin.retry') }}
             </button>
-            <template v-if="row.status === 'REFUND_REQUESTED'">
+            <span v-if="needsOfflineRefund(row)" class="max-w-44 whitespace-normal px-2 text-xs text-gray-600 dark:text-gray-300">{{ t('payment.admin.usdtRefundOffline') }}</span>
+            <template v-else-if="row.status === 'REFUND_REQUESTED'">
               <span v-if="row.refund_amount" class="rounded-full bg-purple-100 px-1.5 py-0.5 text-xs font-medium text-purple-700 dark:bg-purple-900/30 dark:text-purple-300">{{ creditedAmountSymbol }}{{ row.refund_amount.toFixed(2) }}</span>
               <button @click="openRefundDialog(row)" class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-purple-600 hover:bg-purple-50 dark:text-purple-400 dark:hover:bg-purple-900/20">
                 <Icon name="check" size="sm" />
@@ -82,7 +84,7 @@
     </div>
 
     <!-- Order Detail Dialog -->
-    <BaseDialog :show="showDetailDialog" :title="t('payment.admin.orderDetail')" width="wide" @close="showDetailDialog = false">
+    <BaseDialog :show="showDetailDialog" :title="t('payment.admin.orderDetail')" width="wide" @close="closeOrderDetail">
       <div v-if="selectedOrder" class="space-y-4">
         <div class="grid grid-cols-2 gap-4">
           <div><p class="text-xs text-gray-500 dark:text-gray-400">{{ t('payment.orders.orderId') }}</p><p class="font-mono text-sm font-medium text-gray-900 dark:text-white">#{{ selectedOrder.id }}</p></div>
@@ -97,6 +99,7 @@
           <div v-if="selectedOrder.paid_at"><p class="text-xs text-gray-500 dark:text-gray-400">{{ t('payment.admin.paidAt') }}</p><p class="text-sm text-gray-700 dark:text-gray-300">{{ formatDateTime(selectedOrder.paid_at) }}</p></div>
           <div v-if="selectedOrder.refund_amount"><p class="text-xs text-gray-500 dark:text-gray-400">{{ t('payment.admin.refundAmount') }}</p><p class="text-sm font-medium text-red-600 dark:text-red-400">{{ creditedAmountSymbol }}{{ selectedOrder.refund_amount.toFixed(2) }}</p></div>
           <div v-if="selectedOrder.refund_reason" class="col-span-2"><p class="text-xs text-gray-500 dark:text-gray-400">{{ t('payment.admin.refundReason') }}</p><p class="text-sm text-gray-700 dark:text-gray-300">{{ selectedOrder.refund_reason }}</p></div>
+          <p v-if="needsOfflineRefund(selectedOrder)" class="col-span-2 text-sm text-gray-600 dark:text-gray-300">{{ t('payment.admin.usdtRefundOffline') }}</p>
           <!-- Refund request info -->
           <div v-if="selectedOrder.refund_requested_at" class="col-span-2 border-t border-gray-200 pt-3 dark:border-dark-600">
             <p class="mb-2 text-xs font-medium text-purple-600 dark:text-purple-400">{{ t('payment.admin.refundRequestInfo') }}</p>
@@ -116,6 +119,66 @@
             </div>
           </div>
         </div>
+        <section v-if="selectedOrder.payment_type === 'native_usdt'" class="border-t border-gray-200 pt-4 dark:border-dark-600" data-testid="native-usdt-evidence">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="font-semibold text-gray-900 dark:text-white">{{ t('payment.nativeUsdt.adminEvidence') }}</h3>
+            <button v-if="nativeEvidence && selectedOrder.paid_at && ['PAID', 'RECHARGING', 'FAILED'].includes(nativeEvidence.order_status)" type="button" class="btn btn-secondary min-h-10" :disabled="retryingOrders.has(selectedOrder.id)" data-testid="native-usdt-retry" @click="retryNativeUsdtFulfillment">{{ retryingOrders.has(selectedOrder.id) ? t('common.processing') : t('payment.nativeUsdt.adminRetry') }}</button>
+          </div>
+          <p v-if="nativeEvidenceLoading && !nativeEvidence" class="mt-3 text-sm text-gray-500" role="status">{{ t('common.loading') }}</p>
+          <div v-if="nativeEvidenceError" class="mt-3 flex flex-wrap items-center gap-2" role="alert">
+            <p class="text-sm text-red-700 dark:text-red-300">{{ nativeEvidenceError }}</p><button type="button" class="btn btn-secondary min-h-10" @click="loadNativeUsdtEvidence(selectedOrder.id, detailGeneration)">{{ t('common.refresh') }}</button>
+          </div>
+          <template v-if="nativeEvidence">
+            <dl class="mt-3 grid gap-3 text-sm sm:grid-cols-2">
+              <div>
+                <dt class="text-xs text-gray-500">{{ t('payment.nativeUsdt.network') }}</dt>
+                <dd>{{ nativeEvidence.network }} · {{ nativeEvidence.chain_identity }}</dd>
+              </div>
+              <div>
+                <dt class="text-xs text-gray-500">{{ t('payment.orders.status') }}</dt>
+                <dd>{{ nativeEvidence.order_status }} · {{ nativeEvidence.intent_status }}</dd>
+              </div>
+              <div>
+                <dt class="text-xs text-gray-500">{{ t('payment.nativeUsdt.payable') }}</dt>
+                <dd class="font-mono">{{ nativeEvidence.payable_usdt }} USDT</dd>
+              </div>
+              <div>
+                <dt class="text-xs text-gray-500">{{ t('payment.nativeUsdt.creditAmount') }}</dt>
+                <dd>{{ creditedAmountSymbol }}{{ nativeEvidence.expected_credit }}</dd>
+              </div>
+              <div class="sm:col-span-2">
+                <dt class="text-xs text-gray-500">{{ t('payment.nativeUsdt.receiveAddress') }}</dt>
+                <dd class="break-all font-mono">{{ nativeEvidence.receive_address }}</dd>
+              </div>
+              <div v-if="nativeEvidence.review_reason" class="sm:col-span-2">
+                <dt class="text-xs text-gray-500">{{ t('payment.nativeUsdt.reviewReason') }}</dt>
+                <dd class="break-words">{{ nativeEvidence.review_reason }}</dd>
+              </div>
+            </dl>
+            <div class="mt-4 space-y-2">
+              <p class="text-xs font-medium text-gray-500">{{ t('payment.nativeUsdt.chainEvents') }}</p>
+              <p v-if="nativeEvidenceLoading" class="text-sm text-gray-500">{{ t('common.loading') }}</p>
+              <p v-else-if="nativeEvidence.events.length === 0" class="text-sm text-gray-500">{{ t('payment.nativeUsdt.noEvidence') }}</p>
+              <div v-for="event in nativeEvidence.events" :key="event.tx_hash + ':' + event.event_index" class="break-all border-l-2 border-gray-300 pl-3 text-xs dark:border-dark-500">
+                <p class="font-mono text-gray-900 dark:text-white">{{ event.tx_hash }}</p>
+                <p class="mt-1 text-gray-500">
+                  {{ event.finality }} · {{ event.confirmations }} / {{ nativeEvidence.required_confirmations }} ·
+                  {{ t('payment.nativeUsdt.rawUnits', { units: event.amount_raw_units }) }} · #{{ event.event_index }}
+                </p>
+              </div>
+            </div>
+            <div v-if="nativeEvidence.claims.length" class="mt-4 space-y-1 text-xs text-gray-500">
+              <p>{{ t('payment.nativeUsdt.claims') }}</p>
+              <p v-for="claim in nativeEvidence.claims" :key="claim.tx_hash + ':' + claim.event_index" class="break-all font-mono">
+                {{ claim.status }} · {{ claim.tx_hash }} · #{{ claim.event_index }}
+              </p>
+            </div>
+            <div v-if="selectedReview" class="mt-4 flex flex-wrap gap-2">
+              <button type="button" class="btn btn-primary min-h-10" :disabled="reviewInFlight.has(selectedOrder.id)" data-testid="native-usdt-approve" @click="decideManualReview(selectedOrder.id, true)">{{ t('payment.admin.manualReviewApprove') }}</button>
+              <button type="button" class="btn btn-secondary min-h-10" :disabled="reviewInFlight.has(selectedOrder.id)" data-testid="native-usdt-reject" @click="decideManualReview(selectedOrder.id, false)">{{ t('payment.admin.manualReviewReject') }}</button>
+            </div>
+          </template>
+        </section>
         <!-- Audit Logs -->
         <div v-if="orderAuditLogs.length > 0" class="border-t border-gray-200 pt-4 dark:border-dark-600">
           <p class="mb-2 text-xs font-medium text-gray-500 dark:text-gray-400">{{ t('payment.admin.auditLogs') }}</p>
@@ -144,8 +207,7 @@ import { useAppStore } from '@/stores/app'
 import { adminPaymentAPI } from '@/api/admin/payment'
 import { extractI18nErrorMessage } from '@/utils/apiError'
 import { formatOrderDateTime } from '@/components/payment/orderUtils'
-import type { PaymentOrder } from '@/types/payment'
-import type { PaymentManualReview } from '@/types/payment'
+import type { NativeUsdtOrderEvidence, PaymentManualReview, PaymentOrder, PaymentOrderAuditLog } from '@/types/payment'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -155,14 +217,6 @@ import AdminRefundDialog from '@/components/admin/payment/AdminRefundDialog.vue'
 import OrderStatusBadge from '@/components/payment/OrderStatusBadge.vue'
 import OrderTable from '@/components/payment/OrderTable.vue'
 import { currencySymbol } from '@/components/payment/currency'
-
-interface AuditLog {
-  id: number
-  action: string
-  detail: string | null
-  operator: string | null
-  created_at: string
-}
 
 const { t } = useI18n()
 const appStore = useAppStore()
@@ -179,10 +233,22 @@ const refundSubmitting = ref(false)
 const refundRequireForce = ref(false)
 const refundWarning = ref('')
 const refundQueryingIds = ref(new Set<number>())
-const orderAuditLogs = ref<AuditLog[]>([])
+const orderAuditLogs = ref<PaymentOrderAuditLog[]>([])
+const nativeEvidence = ref<NativeUsdtOrderEvidence | null>(null)
+const nativeEvidenceLoading = ref(false)
+const nativeEvidenceError = ref('')
+const retryingOrders = ref(new Set<number>())
+const reviewInFlight = ref(new Set<number>())
+let detailGeneration = 0
 const manualReviews = ref<PaymentManualReview[]>([])
 const manualReviewsLoading = ref(false)
+const selectedReview = computed(() => manualReviews.value.find(review => review.order_id === selectedOrder.value?.id))
 const creditedAmountSymbol = currencySymbol('USD')
+
+function needsOfflineRefund(order: PaymentOrder): boolean {
+  return ['native_usdt', 'epusdt'].includes(order.payment_type) &&
+    ['COMPLETED', 'PARTIALLY_REFUNDED', 'REFUND_REQUESTED', 'REFUND_FAILED', 'REFUND_PENDING'].includes(order.status)
+}
 
 function paymentAmountSymbol(order: PaymentOrder | null | undefined): string {
   return currencySymbol(order?.currency)
@@ -219,24 +285,21 @@ async function loadManualReviews() {
   } finally { manualReviewsLoading.value = false }
 }
 
-async function approveManualReview(review: PaymentManualReview) {
-  const note = window.prompt(t('payment.admin.manualReviewApprovePrompt'))
-  if (!note?.trim()) return
+async function decideManualReview(orderId: number, approve: boolean) {
+  if (reviewInFlight.value.has(orderId)) return
+  const note = window.prompt(t(approve ? 'payment.admin.manualReviewApprovePrompt' : 'payment.admin.manualReviewRejectPrompt'))?.trim()
+  if (!note) return
+  reviewInFlight.value.add(orderId)
   try {
-    await adminPaymentAPI.approveManualReview(review.order_id, note.trim())
-    appStore.showSuccess(t('payment.admin.manualReviewApproved'))
-    await Promise.all([loadManualReviews(), loadOrders()])
-  } catch (err: unknown) { appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error'))) }
-}
-
-async function rejectManualReview(review: PaymentManualReview) {
-  const note = window.prompt(t('payment.admin.manualReviewRejectPrompt'))
-  if (!note?.trim()) return
-  try {
-    await adminPaymentAPI.rejectManualReview(review.order_id, note.trim())
-    appStore.showSuccess(t('payment.admin.manualReviewRejected'))
-    await Promise.all([loadManualReviews(), loadOrders()])
-  } catch (err: unknown) { appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error'))) }
+    if (approve) await adminPaymentAPI.approveManualReview(orderId, note)
+    else await adminPaymentAPI.rejectManualReview(orderId, note)
+    await Promise.all([loadManualReviews(), loadOrders(), refreshOpenDetail(orderId)])
+    appStore.showSuccess(t(approve ? 'payment.admin.manualReviewApproved' : 'payment.admin.manualReviewRejected'))
+  } catch (err: unknown) {
+    appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error')))
+  } finally {
+    reviewInFlight.value.delete(orderId)
+  }
 }
 
 
@@ -263,6 +326,7 @@ const paymentTypeFilterOptions = computed(() => [
   { value: 'wxpay', label: t('payment.methods.wxpay') },
   { value: 'stripe', label: t('payment.methods.stripe') },
   { value: 'airwallex', label: t('payment.methods.airwallex') },
+  { value: 'native_usdt', label: t('payment.methods.native_usdt') },
 ])
 
 const orderTypeFilterOptions = computed(() => [
@@ -271,16 +335,76 @@ const orderTypeFilterOptions = computed(() => [
   { value: 'subscription', label: t('payment.admin.subscriptionOrder') },
 ])
 
-async function showOrderDetail(order: PaymentOrder) {
+function showOrderDetail(order: PaymentOrder) {
+  openOrderDetail(order.id, order)
+}
+
+function showReviewEvidence(review: PaymentManualReview) {
+  openOrderDetail(review.order_id, orders.value.find(order => order.id === review.order_id) ?? null)
+}
+
+function openOrderDetail(orderId: number, order: PaymentOrder | null) {
+  const generation = ++detailGeneration
   selectedOrder.value = order
   orderAuditLogs.value = []
+  nativeEvidence.value = null
+  nativeEvidenceLoading.value = false
+  nativeEvidenceError.value = ''
   showDetailDialog.value = true
+  void readOrderDetail(orderId, generation)
+}
+
+function closeOrderDetail() {
+  detailGeneration += 1
+  showDetailDialog.value = false
+}
+
+async function readOrderDetail(orderId: number, generation: number) {
   try {
-    const res = await adminPaymentAPI.getOrder(order.id)
-    const data = res.data as unknown as Record<string, unknown>
-    if (data.order) selectedOrder.value = data.order as PaymentOrder
-    orderAuditLogs.value = ((data.auditLogs || data.audit_logs || []) as unknown) as AuditLog[]
-  } catch (_err: unknown) { /* keep cached order data */ }
+    const res = await adminPaymentAPI.getOrder(orderId)
+    if (generation !== detailGeneration) return
+    if (res.data.order?.id === orderId) selectedOrder.value = res.data.order
+    orderAuditLogs.value = res.data.auditLogs ?? res.data.audit_logs ?? []
+  } catch (error: unknown) {
+    if (generation === detailGeneration) appStore.showError(extractI18nErrorMessage(error, t, 'payment.errors', t('common.error')))
+  }
+  if (generation === detailGeneration && selectedOrder.value?.payment_type === 'native_usdt') {
+    await loadNativeUsdtEvidence(orderId, generation)
+  }
+}
+
+async function refreshOpenDetail(orderId: number) {
+  if (showDetailDialog.value && selectedOrder.value?.id === orderId) {
+    await readOrderDetail(orderId, ++detailGeneration)
+  }
+}
+
+async function loadNativeUsdtEvidence(orderId: number, generation: number) {
+  nativeEvidenceLoading.value = true
+  nativeEvidenceError.value = ''
+  try {
+    const { data } = await adminPaymentAPI.getNativeUsdtEvidence(orderId)
+    if (generation === detailGeneration && data.order_id === orderId) nativeEvidence.value = data
+  } catch (error: unknown) {
+    if (generation === detailGeneration) nativeEvidenceError.value = extractI18nErrorMessage(error, t, 'payment.errors', t('payment.nativeUsdt.evidenceReadFailed'))
+  } finally {
+    if (generation === detailGeneration) nativeEvidenceLoading.value = false
+  }
+}
+
+async function retryNativeUsdtFulfillment() {
+  const orderId = selectedOrder.value?.id
+  if (!orderId || retryingOrders.value.has(orderId)) return
+  retryingOrders.value.add(orderId)
+  try {
+    await adminPaymentAPI.retryNativeUsdtFulfillment(orderId)
+    await Promise.all([refreshOpenDetail(orderId), loadOrders(), loadManualReviews()])
+    appStore.showSuccess(t('payment.nativeUsdt.retrySubmitted'))
+  } catch (error: unknown) {
+    appStore.showError(extractI18nErrorMessage(error, t, 'payment.errors', t('common.error')))
+  } finally {
+    retryingOrders.value.delete(orderId)
+  }
 }
 
 async function handleCancelOrder(order: PaymentOrder) {

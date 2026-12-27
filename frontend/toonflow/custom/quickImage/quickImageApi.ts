@@ -1,3 +1,4 @@
+import { decodeModelMeta, discoveryPath } from "../../../src/features/creative/modelDiscovery";
 import { translate } from "../../upstream/packages/i18n/src/index";
 import {
   getHostContext,
@@ -25,6 +26,10 @@ import {
   type RewriteProtocol,
 } from "../../../src/features/imagegen/rewriteConfig";
 import type { ImageRequestPayload } from "../../../src/features/imagegen/types";
+import { imageRoute, isGrokEditOnlyModel, maxImageRequests, type ProtocolChoice } from "./imageProtocol";
+import { imageData } from "./imageData";
+import { grokImageBody } from "./grokImage";
+import { geminiImageBody, geminiImagePath, geminiImages } from "./geminiImage";
 
 export { effortOptionsForModel, detectRewriteProtocol };
 export type { RewriteEffort, RewriteProtocol };
@@ -111,28 +116,6 @@ export function getActiveTextKey(): Sub2ApiKeyInfo | null {
 
 export type SiteKeyRole = "image" | "text" | "video" | "audio";
 
-function normalizeEffortEntries(
-  raw: unknown,
-): { value: string; label?: string; default?: boolean }[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const list: { value: string; label?: string; default?: boolean }[] = [];
-  for (const item of raw) {
-    if (typeof item === "string" && item.trim()) {
-      list.push({ value: item.trim() });
-    } else if (item && typeof item === "object") {
-      const rec = item as { value?: unknown; label?: unknown; default?: unknown };
-      const value = String(rec.value ?? "").trim();
-      if (!value) continue;
-      list.push({
-        value,
-        ...(typeof rec.label === "string" ? { label: rec.label } : {}),
-        ...(rec.default === true ? { default: true } : {}),
-      });
-    }
-  }
-  return list.length ? list : undefined;
-}
-
 export function getDiscoveredModelsForKey(keyId: number | null, role?: SiteKeyRole): string[] {
   const host = getHostContext();
   const resolvedId = keyId ?? (role ? resolveSub2ApiKey(role)?.id ?? null : null);
@@ -171,74 +154,87 @@ export async function verifySiteKey(
 ): Promise<{ ok: boolean; modelCount: number; models: string[]; meta: DiscoveredModelMeta[] }> {
   const key = rawKey.trim();
   if (!key) return { ok: false, modelCount: 0, models: [], meta: [] };
-  const resp = await fetch(siteGatewayUrl("/v1/models"), {
+  const resp = await fetch(siteGatewayUrl(discoveryPath), {
     method: "GET",
     headers: { Authorization: `Bearer ${key}` },
     signal,
   });
   if (!resp.ok) return { ok: false, modelCount: 0, models: [], meta: [] };
   const payload = (await resp.json().catch(() => ({}))) as { data?: Array<Record<string, unknown>> };
-  const seen = new Set<string>();
-  const meta: DiscoveredModelMeta[] = [];
-  for (const entry of payload.data ?? []) {
-    const id = String(entry?.id ?? entry?.model ?? "").trim();
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    const supportsRaw = entry?.supports_reasoning_effort ?? entry?.supportsReasoningEffort;
-    const effortRaw = entry?.reasoning_effort ?? entry?.reasoningEffort;
-    const effortsRaw = entry?.reasoning_efforts ?? entry?.reasoningEfforts;
-    const reasoningEfforts = normalizeEffortEntries(effortsRaw);
-    meta.push({
-      id,
-      ...(typeof supportsRaw === "boolean" ? { supportsReasoningEffort: supportsRaw } : {}),
-      ...(typeof effortRaw === "string" && effortRaw.trim() ? { reasoningEffort: effortRaw.trim() } : {}),
-      ...(reasoningEfforts ? { reasoningEfforts } : {}),
-    });
-  }
-  meta.sort((a, b) => a.id.localeCompare(b.id));
+  const meta = decodeModelMeta(payload);
   const models = meta.map((item) => item.id);
   return { ok: models.length > 0, modelCount: models.length, models, meta };
+}
+
+export class PartialImageError extends Error {
+  constructor(readonly images: string[], cause: unknown) {
+    super(cause instanceof Error ? cause.message : translate("生成失败"), { cause });
+  }
 }
 
 export async function requestSiteImages(options: {
   key: string;
   payload: ImageRequestPayload;
+  protocol?: ProtocolChoice;
+  meta?: DiscoveredModelMeta;
   references: File[];
   mask: File | null;
   format: string;
+  beforePost?: () => void;
   signal: AbortSignal;
 }): Promise<string[]> {
-  const { key, payload, references, mask, format, signal } = options;
+  const { key, payload, references, mask, signal } = options;
+  signal.throwIfAborted();
+  if (!key.trim()) throw new Error(translate("请先在「密钥与模型」中选择站内 API 密钥"));
+  if (!Number.isInteger(payload.n) || payload.n < 1 || payload.n > 4) throw new Error(translate("请选择 1 至 4 张图片"));
   const editing = references.length > 0;
-  const url = siteGatewayUrl(editing ? "/v1/images/edits" : "/v1/images/generations");
+  const route = imageRoute(payload.model, options.protocol, options.meta);
+  if (!route.protocol) throw new Error(translate(route.error));
+  if (isGrokEditOnlyModel(payload.model) && !editing) throw new Error(translate("该模型需要上传参考图"));
+  const headers: Record<string, string> = { Authorization: `Bearer ${key}` };
+  if (route.hint) headers["X-Image-Protocol"] = route.protocol;
+  const gemini = route.protocol === "gemini";
+  if (mask && !editing) throw new Error(translate("使用 Mask 需先上传参考图"));
+  if (mask && route.protocol !== "openai") throw new Error(translate("此协议不支持蒙版，请移除蒙版或切换协议"));
+  const url = siteGatewayUrl(gemini ? geminiImagePath(payload.model) : editing ? "/v1/images/edits" : "/v1/images/generations");
 
-  let response: Response;
-  if (editing) {
-    const body = new FormData();
-    for (const [field, value] of Object.entries(payload)) {
+  const fields = route.protocol === "grok" ? grokImageBody(payload, references.length) : payload;
+  let body: FormData | string;
+  if (editing && !gemini) {
+    body = new FormData();
+    for (const [field, value] of Object.entries(fields)) {
       if (value !== undefined && value !== null) body.append(field, String(value));
     }
     for (const file of references) body.append("image[]", file);
     if (mask) body.append("mask", mask);
-    response = await fetch(url, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${key}` },
-      body,
-      signal,
-    });
   } else {
-    response = await fetch(url, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${key}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-      signal,
-    });
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(gemini ? await geminiImageBody(payload, references, signal) : fields);
   }
 
-  const data = (await response.json().catch(() => ({}))) as {
+  const limit = maxImageRequests(route.protocol, payload.n);
+  const results: string[] = [];
+  try {
+    for (let attempt = 0; attempt < limit && results.length < payload.n; attempt++) {
+      signal.throwIfAborted();
+      options.beforePost?.();
+      const response = await fetch(url, { method: "POST", headers, body, signal });
+      const images = await readImages(response, gemini, signal);
+      if (!gemini || payload.n === 1) return images;
+      results.push(...images.slice(0, payload.n - results.length));
+    }
+    return results;
+  } catch (cause) {
+    if (results.length) throw new PartialImageError(results, cause);
+    throw cause;
+  }
+}
+
+async function readImages(response: Response, gemini: boolean, signal: AbortSignal) {
+  const raw: unknown = await response.json().catch(() => null);
+  signal.throwIfAborted();
+  if (response.ok && (!raw || typeof raw !== "object")) throw new Error(translate("图片响应无效"));
+  const data = (raw ?? {}) as Parameters<typeof geminiImages>[0] & {
     data?: { b64_json?: string; url?: string }[];
     error?: { message?: string; type?: string; code?: string; param?: string };
     message?: string;
@@ -257,8 +253,9 @@ export async function requestSiteImages(options: {
     throw new Error(detail);
   }
 
+  if (gemini) return geminiImages(data);
   const images = (data.data ?? [])
-    .map((entry) => (entry.b64_json ? `data:image/${format};base64,${entry.b64_json}` : entry.url))
+    .map((entry) => imageData(entry.b64_json) ?? (entry.url && /^(https?:\/\/|\/|data:image\/)/i.test(entry.url) ? entry.url : undefined))
     .filter((src): src is string => Boolean(src));
 
   if (!images.length) throw new Error(translate("未返回图片数据"));

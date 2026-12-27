@@ -1,5 +1,21 @@
 export default {
   dashboard: {
+    trendTotal: '总量',
+    breakdown: '明细',
+    share: '占比',
+    cacheCreation: '缓存写入',
+    cacheRead: '缓存读取',
+    cacheHit: '缓存命中率',
+    rangeActual: '区间实扣',
+    rangeRequests: '区间请求',
+    lastFive: '近 5 分钟',
+    lifetime: '累计',
+    statsFailed: '概览加载失败',
+    chartsFailed: '趋势与模型加载失败',
+    quotaFailed: '配额加载失败',
+    recentFailed: '最近使用加载失败',
+    profileFailed: '账户信息刷新失败',
+    retry: '重试',
     title: '仪表盘',
     welcomeMessage: '欢迎回来！这是您账户的概览。',
     balance: '余额',
@@ -431,6 +447,7 @@ export default {
 	  modelVariant: '疑似版本变体',
 	  modelMismatch: '模型不一致',
     reasoningEffort: '推理强度',
+    persistentMode: '持续模式',
     requestedReasoningEffort: '请求推理强度',
     endpoint: '端点',
     endpointDistribution: '端点分布',
@@ -708,6 +725,10 @@ export default {
 
   // Model Plaza (public group/model pricing showcase)
   modelPlaza: {
+    noReference: '暂无目录参考价',
+    topUp: '充值比例：1 RMB = 1 USD 余额',
+    overseas: '海外模型：按官方美元价计费。标注 0.07x 表示按官方价格的 0.07 倍扣减余额；叠加 1 RMB = 1 USD 充值比例后，实际折合官方原价约 0.01x（约官方 1%）。',
+    domestic: '国内模型：基准价与官方人民币价数值一致，仅计价单位显示为 USD（因充值比例为 1 RMB = 1 USD）。例如 DeepSeek 官 Key 标注 0.3x，实际即为直接充值官方 API 的 3 折（而非 0.4 折）。',
     title: '模型广场',
     description: '按分组浏览可用模型与价格',
     loading: '加载中...',

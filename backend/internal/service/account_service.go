@@ -142,6 +142,57 @@ type AccountBillingSettingsUpdate struct {
 	ProbeEnabled, RateSyncEnabled, GroupSyncEnabled *bool
 	RateMultiplier                                  *float64
 	SetName, SetNotes                               bool
+	// Binding is the tri-state upstream-monitor binding intent of this edit:
+	// nil keeps the current relation, Unbind closes it, Target replaces it.
+	// While a binding is active it is the only writer of RateMultiplier.
+	Binding *UpstreamMonitorBindingUpdate
+}
+
+// UpstreamMonitorBindingUpdate is the resolved (already grammar-checked)
+// binding intent of one account edit. The HTTP layer distinguishes "omitted"
+// from an explicit null before it reaches this struct: nil pointer means
+// omitted, an update with Unbind=true means an explicit null.
+type UpstreamMonitorBindingUpdate struct {
+	Unbind bool
+	Target *UpstreamMonitorBindingTarget
+}
+
+// UpstreamMonitorBindingTarget selects one pinned remote group (and optionally
+// one remote key of the same channel) to bind the account to.
+type UpstreamMonitorBindingTarget struct {
+	GroupID      int64
+	RemoteKeyRef string
+	// Revision is the group revision the caller saw. Zero skips the check;
+	// a stale non-zero revision must be refused rather than silently re-read.
+	Revision int64
+}
+
+// UpstreamMonitorBindingState describes the relation actually in force after a
+// write, including the group status that made a rate unusable.
+type UpstreamMonitorBindingState struct {
+	BindingID       int64
+	GroupID         int64
+	ChannelID       int64
+	RemoteKeyID     *int64
+	RemoteKeyMasked string
+	GroupName       string
+	GroupStatus     string
+	// RateApplied is the verified base rate currently in force for this
+	// binding, nil when the relation could not price the account (anomaly).
+	// A read path fills it from the binding's own base_rate_source so the
+	// effective origin is visible without re-reading the account (P01/P03).
+	RateApplied *float64
+	// PriorRate is the pre-binding rate an explicit unbind restores. It is
+	// reported on reads so the UI can show the restore value before unbinding.
+	PriorRate *float64
+	// Anomaly is empty for a healthy relation.
+	Anomaly string
+	// LastSuccessAt is the last time this binding's baseline was successfully
+	// observed/synced (nil when never).
+	LastSuccessAt *time.Time
+	// BaseRateSource is the stored source of the applied baseline
+	// (upstream_monitor_binding / manual ...). Empty when unknown.
+	BaseRateSource string
 }
 
 type AccountBillingSettingsRepository interface {

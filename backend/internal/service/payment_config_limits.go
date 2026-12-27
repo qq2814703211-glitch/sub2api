@@ -39,8 +39,54 @@ func (s *PaymentConfigService) GetAvailableMethodLimits(ctx context.Context) (*M
 		ml.Currency = currency
 		resp.Methods[ml.PaymentType] = ml
 	}
+	s.pcAttachNativeUsdtMethodLimits(ctx, resp)
 	resp.GlobalMin, resp.GlobalMax = pcComputeGlobalRange(resp.Methods)
 	return resp, nil
+}
+
+// pcAttachNativeUsdtMethodLimits exposes native_usdt only when the channel is
+// enabled and at least one network is both enabled and has a valid canonical
+// receive address. Adapter capability or a bare payment-config entry is never
+// enough on its own.
+func (s *PaymentConfigService) pcAttachNativeUsdtMethodLimits(ctx context.Context, resp *MethodLimitsResponse) {
+	if s == nil || resp == nil || s.settingRepo == nil {
+		return
+	}
+	cfg, err := s.GetNativeUsdtConfig(ctx)
+	if err != nil || cfg == nil || !cfg.Enabled {
+		return
+	}
+	ml := s.NativeUsdtMethodLimits(cfg)
+	if ml == nil {
+		return
+	}
+	resp.Methods[payment.TypeNativeUsdt] = *ml
+}
+
+// NativeUsdtMethodLimits builds the user-facing limits for native_usdt from
+// the channel configuration, listing only networks that may create new orders.
+func (s *PaymentConfigService) NativeUsdtMethodLimits(cfg *NativeUsdtConfig) *MethodLimits {
+	if s == nil || cfg == nil || !cfg.Enabled {
+		return nil
+	}
+	avail := s.NativeUsdtAvailableNetworks(cfg)
+	if len(avail) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(avail))
+	for _, st := range avail {
+		keys = append(keys, st.Network.Key)
+	}
+	return &MethodLimits{
+		PaymentType: payment.TypeNativeUsdt,
+		DisplayName: "USDT",
+		Currency:    payment.DefaultPaymentCurrency,
+		FeeRate:     cfg.FeeRate,
+		DailyLimit:  cfg.DailyLimit,
+		SingleMin:   cfg.MinAmount,
+		SingleMax:   cfg.MaxAmount,
+		Networks:    keys,
+	}
 }
 
 func (s *PaymentConfigService) pcApplyEnabledVisibleMethodInstances(ctx context.Context, typeInstances map[string][]*dbent.PaymentProviderInstance, instances []*dbent.PaymentProviderInstance) map[string][]*dbent.PaymentProviderInstance {

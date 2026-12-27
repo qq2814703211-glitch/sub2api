@@ -66,7 +66,13 @@ func TestBuildUpstreamBillingRateSnapshotItemsPreservesAllAPIKeyPlatforms(t *tes
 	require.Equal(t, 0.045, items[0].Snapshot.Data["effective_rate_multiplier"])
 	require.Equal(t, 0.047, items[1].Snapshot.Data["effective_rate_multiplier"])
 	require.Equal(t, UpstreamBillingProbeStatusFailed, items[2].Snapshot.Status)
-	require.Nil(t, items[3].Snapshot)
+	// GloryCode 0.3.20 (lane up-bind): the read side is no longer limited to
+	// API-key accounts. The periodic probe still only targets API keys, but a
+	// binding applies a pinned-group baseline to every bindable local account
+	// type, so the projection must preserve that account's persisted snapshot
+	// instead of erasing it from the rate-refresh payload.
+	require.NotNil(t, items[3].Snapshot)
+	require.Equal(t, UpstreamBillingProbeStatusOK, items[3].Snapshot.Status)
 }
 
 func upstreamBillingProbeValidBody() io.ReadCloser {

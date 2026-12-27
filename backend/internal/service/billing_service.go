@@ -15,7 +15,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 )
 
 // APIKeyRateLimitCacheData holds rate limit usage data cached in Redis.
@@ -140,6 +139,9 @@ type ModelPricing struct {
 	legacyQuarantineReason string
 	legacyQuarantineModel  string
 	commercialRates        commercialTokenRates
+	// ratePresence 透传源条目里真实出现过的 token 价字段，使展示侧能区分
+	// 「显式 0（免费）」与「缺项」。内置兜底价没有源字段，保留零值即位图空。
+	ratePresence catalogRatePresence
 }
 
 type commercialTokenRates uint8
@@ -1359,9 +1361,66 @@ func (s *BillingService) initFallbackPricing() {
 	}
 }
 
+// publishedOpenAIBillingKey 把已登记的 OpenAI/Codex 型号拼写折算成内置价卡键。
+// 只承认代码里显式登记过的别名（codexModelMap）与可核的版本前缀 + 档位/日期后缀
+// （codexVersionModelPrefixes + isKnownCodexModelSuffix）。未登记的拼写一律返回 ""，
+// 让调用方 fail-closed —— GC320D04：normalizeKnownOpenAICodexModel 末尾的
+// Contains("gpt-5") 宽匹配会把 gpt-5.7-nonexistent / gpt-5.9-turbo 挂到 gpt-5.4 上。
+func publishedOpenAIBillingKey(model string) string {
+	normalized := canonicalizeOpenAIModelAliasSpelling(model)
+	if normalized == "" {
+		return ""
+	}
+	candidates := []string{normalized}
+	if trimmed := strings.TrimSuffix(normalized, "-openai-compact"); trimmed != normalized && trimmed != "" {
+		candidates = append(candidates, trimmed)
+	}
+	for _, candidate := range candidates {
+		if mapped, ok := lookupPublishedOpenAIBillingKey(candidate); ok {
+			return mapped
+		}
+	}
+	return ""
+}
+
+func lookupPublishedOpenAIBillingKey(canonical string) (string, bool) {
+	if canonical == "" {
+		return "", false
+	}
+	if mapped := getNormalizedCodexModel(canonical); mapped != "" {
+		return mapped, true
+	}
+	for _, item := range codexVersionModelPrefixes {
+		if canonical == item.prefix {
+			return item.target, true
+		}
+		if suffix, ok := strings.CutPrefix(canonical, item.prefix+"-"); ok {
+			// GPT-6.x 的公开档位含 max（见 openai.IsGPT61TerraModelSpelling /
+			// GPT62ModelID / GPT63ModelID）；GPT-5.x 只认 none/low/medium/high/xhigh 与日期。
+			if isKnownCodexModelSuffix(suffix) || (strings.HasPrefix(item.prefix, "gpt-6") && (suffix == "max" || suffix == "openai-compact")) {
+				return item.target, true
+			}
+		}
+	}
+	switch canonical {
+	case "gpt-5.6":
+		return "gpt-5.6-sol", true
+	case "gpt-6":
+		return "gpt-6-astra", true
+	}
+	if suffix, ok := strings.CutPrefix(canonical, "gpt-5.6-"); ok && (suffix == "max" || isKnownCodexModelSuffix(suffix)) {
+		return "gpt-5.6-sol", true
+	}
+	return "", false
+}
+
 // getFallbackPricing 根据模型系列获取回退价格
 func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
-	modelLower := normalizeAntigravityClaudeTierAlias(strings.ToLower(model))
+	base := pricingTransportModel(strings.ToLower(model))
+	if strings.Contains(base, "/") {
+		return s.fallbackPrices[base]
+	}
+	modelLower := normalizeAntigravityClaudeTierAlias(base)
 	if isGPTImage26Model(modelLower) {
 		return nil
 	}
@@ -1682,8 +1741,10 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 		return s.fallbackPrices["doubao-embedding-vision"]
 	}
 
-	// OpenAI（GPT-5 / Codex 族）：仅匹配已知型号，避免未知 OpenAI 型号误计价。
-	if normalized := normalizeKnownOpenAICodexModel(modelLower); normalized != "" {
+	// OpenAI（GPT-5 / Codex 族）：只承认明确登记过的别名与版本拼写，
+	// 避免未知 OpenAI 型号（如 gpt-5.7-nonexistent）被宽松猜测挂上 gpt-5.4
+	// 等既有价卡（GC320D04）。
+	if normalized := publishedOpenAIBillingKey(modelLower); normalized != "" {
 		switch normalized {
 		case "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna":
 			return s.fallbackPrices[normalized]
@@ -1740,53 +1801,10 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 		return s.fallbackPrices["grok-build-0.1"]
 	}
 
-	// Unknown Grok text IDs (grok-5, dated snapshots, provider-prefixed) inherit
-	// the current default text card so a new model cannot ship unbilled.
-	if pricing := s.grokUnknownTextFamilyFallback(modelLower); pricing != nil {
-		return pricing
-	}
-
+	// GC320D04：未知 Grok 文本型号不得继承任何已知卡片（旧实现把 grok-5 /
+	// grok-99-unknown / grok-4.9-preview 等一律落到 grok-4.6 价卡）。已知卡片
+	// 只按上面的精确 switch 分支匹配；未列出的名字一律 fail-closed 返回 nil。
 	return nil
-}
-
-func (s *BillingService) grokUnknownTextFamilyFallback(model string) *ModelPricing {
-	if s == nil || !isGrokUnknownTextFamilyModel(model) {
-		return nil
-	}
-	return s.fallbackPrices["grok-4.6"]
-}
-
-func isGrokUnknownTextFamilyModel(model string) bool {
-	native := strings.ToLower(strings.TrimSpace(xai.StripGrokProviderPrefix(model)))
-	if isGrokMediaFamilyModel(native) {
-		return false
-	}
-	switch {
-	case native == "grok", native == "grok-latest":
-		return true
-	case strings.HasPrefix(native, "grok-build"),
-		strings.HasPrefix(native, "grok-composer"),
-		strings.HasPrefix(native, "composer-"):
-		return true
-	case len(native) > 5 && strings.HasPrefix(native, "grok-"):
-		rest := native[len("grok-"):]
-		return rest[0] >= '0' && rest[0] <= '9'
-	default:
-		return false
-	}
-}
-
-// isGrokMediaFamilyModel matches ids that are billed per image/video/audio unit
-// rather than per token, so version-numbered media ids (grok-2-image-1212,
-// grok-5-video) cannot slip into the unknown-text fallback and pick up a token
-// card. "vision" is deliberately absent: multimodal chat models are token billed.
-func isGrokMediaFamilyModel(native string) bool {
-	for _, marker := range []string{"imagine", "image", "video", "audio", "speech", "tts", "transcribe", "realtime"} {
-		if strings.Contains(native, marker) {
-			return true
-		}
-	}
-	return false
 }
 
 // HasIdentifiedTokenPricing 判断模型能否在价格表中被"确定性识别"出 token 价格。
@@ -1939,6 +1957,7 @@ func (s *BillingService) getModelPricingAtOnce(model string, pricingAt time.Time
 			enableBreakdown := (price1h > 0 && price1h > price5m) || litellmPricing.tariff.has("cache_creation_input_token_cost_above_1hr")
 			pricing := &ModelPricing{
 				rowIdentity:                        litellmPricing.rowIdentity,
+				ratePresence:                       litellmPricing.ratePresence,
 				tariff:                             litellmPricing.tariff,
 				priceOverrides:                     litellmPricing.priceOverrides,
 				InputPricePerToken:                 litellmPricing.InputCostPerToken,
@@ -2498,7 +2517,10 @@ func normalizeCacheCreationBreakdown(tokens UsageTokens) (int, int) {
 	return cacheCreation5mTokens, aggregate - cacheCreation5mTokens
 }
 
-// calculatePerRequestCost 按次/图片计费
+// calculatePerRequestCost 按次/图片计费。
+// 档位取价与准入（CheckRequestPrice → ResolvedPricing.resolveRequestUnitPrice）同源：
+// 没有任何可信售价时返回 ErrModelPricingUnavailable，绝不静默算 0；显式 0 免费档
+// 不再被 DefaultPerRequestPrice 顶替。
 func (s *BillingService) calculatePerRequestCost(resolved *ResolvedPricing, input CostInput) (*CostBreakdown, error) {
 	units := input.UsageUnits
 	if units <= 0 {
@@ -2509,20 +2531,13 @@ func (s *BillingService) calculatePerRequestCost(resolved *ResolvedPricing, inpu
 		units = float64(count)
 	}
 
-	var unitPrice float64
-
-	if input.SizeTier != "" {
-		unitPrice = input.Resolver.GetRequestTierPrice(resolved, input.SizeTier)
-	}
-
-	if unitPrice == 0 {
-		totalContext := input.Tokens.InputTokens + input.Tokens.CacheCreationTokens + input.Tokens.CacheReadTokens
-		unitPrice = input.Resolver.GetRequestTierPriceByContext(resolved, totalContext)
-	}
-
-	// 回退到默认按次价格
-	if unitPrice == 0 {
-		unitPrice = resolved.DefaultPerRequestPrice
+	totalContext := input.Tokens.InputTokens + input.Tokens.CacheCreationTokens + input.Tokens.CacheReadTokens
+	unitPrice, ok := resolved.resolveRequestUnitPrice(input.SizeTier, totalContext)
+	if !ok {
+		if input.SizeTier != "" {
+			return nil, fmt.Errorf("model %s size tier %s rate missing: %w", input.Model, input.SizeTier, ErrModelPricingUnavailable)
+		}
+		return nil, fmt.Errorf("model %s %s rate missing: %w", input.Model, resolved.Mode, ErrModelPricingUnavailable)
 	}
 
 	totalCost := unitPrice * units

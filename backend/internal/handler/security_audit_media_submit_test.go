@@ -106,6 +106,10 @@ func TestAsyncImageSuccessfulPrecheckIsNotRepeatedByDetachedExecution(t *testing
 	var executionMu sync.Mutex
 	repeatedDecision := false
 	h.execute = func(_ string, c *gin.Context) {
+		if !acceptAsyncImage(c) {
+			t.Error("failed to accept the admitted image task")
+			return
+		}
 		apiKey, _ := middleware2.GetAPIKeyFromContext(c)
 		subject, _ := middleware2.GetAuthSubjectFromContext(c)
 		decision := openAI.checkSecurityAudit(c, nil, apiKey, subject, service.ContentModerationProtocolOpenAIImages, "gpt-image-2", []byte(`{"prompt":"must not rescan"}`))

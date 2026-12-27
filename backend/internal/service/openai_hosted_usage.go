@@ -15,6 +15,7 @@ func sumOpenAIUsageComponents(base, image OpenAIUsage) OpenAIUsage {
 		return a + min(b, int(^uint(0)>>1)-a)
 	}
 	return OpenAIUsage{
+		meterIssue:               firstNonEmpty(base.meterIssue, image.meterIssue),
 		InputTokens:              add(base.InputTokens, image.InputTokens),
 		ImageInputTokens:         add(base.ImageInputTokens, image.ImageInputTokens),
 		ImageCacheReadTokens:     add(base.ImageCacheReadTokens, image.ImageCacheReadTokens),
@@ -42,7 +43,7 @@ func mergeOpenAIHostedUsage(dst *OpenAIUsage, src OpenAIUsage, terminal bool) bo
 	previous, next := openAIUsageComponents(*dst), openAIUsageComponents(src)
 	if next.hasBase {
 		if terminal {
-			if openAIUsageHasTokens(&next.base) || !openAIUsageHasTokens(&previous.base) {
+			if next.base.meterIssue != "" || openAIUsageHasTokens(&next.base) || !openAIUsageHasTokens(&previous.base) {
 				previous.base = next.base
 			}
 		} else {
@@ -64,7 +65,7 @@ func replaceOpenAITerminalUsage(dst *OpenAIUsage, src OpenAIUsage) {
 	if dst == nil || mergeOpenAIHostedUsage(dst, src, true) {
 		return
 	}
-	if !openAIUsageHasTokens(&src) && openAIUsageHasTokens(dst) {
+	if src.meterIssue == "" && !openAIUsageHasTokens(&src) && openAIUsageHasTokens(dst) {
 		return
 	}
 	*dst = src

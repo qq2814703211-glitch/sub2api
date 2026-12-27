@@ -162,19 +162,23 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 		// Key 状态检查（状态字段可能因后台异步刷新而滞后，故显式拦截）。
 		switch apiKey.Status {
 		case service.StatusAPIKeyQuotaExhausted:
+			service.MarkOpsSLAOutcome(c, service.OpsSLAOutcomeClientQuota)
 			abortWithGoogleError(c, 429, "API key 额度已用完")
 			return
 		case service.StatusAPIKeyExpired:
+			service.MarkOpsSLAOutcome(c, service.OpsSLAOutcomeClientAuth)
 			abortWithGoogleError(c, 403, "API key 已过期")
 			return
 		}
 
 		// 运行时过期/配额检查（即使状态是 active，也要检查时间和用量，与主中间件一致）。
 		if apiKey.IsExpired() {
+			service.MarkOpsSLAOutcome(c, service.OpsSLAOutcomeClientAuth)
 			abortWithGoogleError(c, 403, "API key 已过期")
 			return
 		}
 		if apiKey.IsQuotaExhausted() {
+			service.MarkOpsSLAOutcome(c, service.OpsSLAOutcomeClientQuota)
 			abortWithGoogleError(c, 429, "API key 额度已用完")
 			return
 		}
@@ -187,6 +191,7 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 				apiKey.Group.ID,
 			)
 			if err != nil {
+				service.MarkOpsSLAOutcome(c, service.OpsSLAOutcomeClientSubscription)
 				abortWithGoogleError(c, 403, "No active subscription found for this group")
 				return
 			}
@@ -195,6 +200,7 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 			if needsMaintenance {
 				refreshed, maintenanceErr := subscriptionService.EnsureWindowMaintenance(c.Request.Context(), subscription)
 				if maintenanceErr != nil {
+					service.MarkOpsSLAOutcome(c, service.OpsSLAOutcomeGatewayError)
 					abortWithGoogleError(c, 500, "Failed to maintain subscription usage windows")
 					return
 				}
@@ -207,6 +213,9 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 					errors.Is(err, service.ErrWeeklyLimitExceeded) ||
 					errors.Is(err, service.ErrMonthlyLimitExceeded) {
 					status = 429
+					service.MarkOpsSLAOutcome(c, service.OpsSLAOutcomeClientQuota)
+				} else {
+					service.MarkOpsSLAOutcome(c, service.OpsSLAOutcomeClientSubscription)
 				}
 				abortWithGoogleError(c, status, err.Error())
 				return
@@ -215,6 +224,7 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 			c.Set(string(ContextKeySubscription), subscription)
 		} else {
 			if (!apiKey.HasMultipleRoutes() || !service.APIKeyRouteSelectionRequest(c.Request.Method, c.Request.URL.Path)) && apiKeyBalanceBelowAuthThreshold(apiKey.User, cfg) {
+				service.MarkOpsSLAOutcome(c, service.OpsSLAOutcomeClientBalance)
 				abortWithGoogleError(c, 403, "Insufficient account balance")
 				return
 			}

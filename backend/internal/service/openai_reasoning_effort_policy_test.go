@@ -88,7 +88,10 @@ func TestForwardedReasoningEffortFromConfigurationUpdates(t *testing.T) {
 		{"latest known effort", astra, `[{"type":"configuration_update","reasoning":{"effort":"high"}},{"type":"configuration_update","reasoning":{"effort":"max"}},{"type":"configuration_update","reasoning":{"effort":"unknown"}}]`, "max"},
 		{"back to xhigh", astra, `[{"type":"configuration_update","reasoning":{"effort":"max"}},{"type":"configuration\u005fupdate","reasoning":{"effort":"xhigh"}},{"type":"configuration_update","text":{"verbosity":"low"}}]`, "xhigh"},
 		{"legacy max", "gpt-5.5", `[{"type":"configuration_update","reasoning":{"effort":"max"}}]`, "xhigh"},
-		{"persistent has no fixed effort", astra, `[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]`, ""},
+		// Codex CLI sends reasoning.effort="disabled" for GPT-6.3 Persistent mode; it still has
+		// no fixed effort tier, and the usage-log semantic is recorded as "persistent"
+		// (KISS 2.5.33 telemetry behavior; the wire value stays "disabled").
+		{"persistent has no fixed effort", astra, `[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]`, "persistent"},
 		{"ignore nested update", astra, `[{"role":"user","content":[{"type":"configuration_update","reasoning":{"effort":"max"}}]}]`, "low"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -109,6 +112,113 @@ func TestForwardedReasoningEffortFromConfigurationUpdates(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPersistentUsageSignal 锁定 GPT-6.3 Astra 原生 Responses Persistent 请求
+// （基线 openai_gpt63_test.go:28：reasoning.experimental.persistent.deadline=24h +
+// tools[].type=clock，无固定 effort）在请求侧与转发侧的使用记录语义都应为 persistent。
+func TestPersistentUsageSignal(t *testing.T) {
+	const astra = "gpt-6.3-astra"
+	nativeBody := []byte(`{"model":"gpt-6.3-astra","tools":[{"type":"clock"}],"reasoning":{"summary":"auto","experimental":{"persistent":{"deadline":"24h"}}}}`)
+
+	requested := CanonicalRequestedReasoningEffort(nativeBody, astra)
+	require.NotNil(t, requested, "native persistent request should record requested reasoning effort")
+	require.Equal(t, "persistent", *requested)
+
+	unbounded, changed, err := ApplyOpenAIReasoningEffortPolicy(nativeBody, "", nil, ReasoningEffortOverLimitDowngrade)
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.JSONEq(t, string(nativeBody), string(unbounded))
+
+	forwarded := extractOpenAIReasoningEffortFromBody(unbounded, astra)
+	require.NotNil(t, forwarded, "unbounded native persistent request should record forwarded reasoning effort")
+	require.Equal(t, "persistent", *forwarded)
+
+	forwardedFromView := extractOpenAIReasoningEffortFromView(newOpenAIRequestView(unbounded), astra)
+	require.NotNil(t, forwardedFromView, "unbounded native persistent request should record forwarded reasoning effort from view")
+	require.Equal(t, "persistent", *forwardedFromView)
+}
+
+// TestPersistentUsageSignalMatrix 覆盖 GPT-6.3 Persistent 使用记录语义矩阵：
+// 原生 persistent、input[] 最后有效续期、之后固定 effort 覆盖/切回、非 GPT-6.3、
+// 普通 disabled、空值、thinking disabled/none，以及 map 路径（Canonical...FromReqBody）。
+// 所有期望都经 body 与 map 两个真实提取面验证，policy 侧不注入固定档。
+func TestPersistentUsageSignalMatrix(t *testing.T) {
+	const astra = "gpt-6.3-astra"
+	for _, tc := range []struct {
+		name, model, body, want string
+	}{
+		{"native persistent object", astra,
+			`{"model":"gpt-6.3-astra","tools":[{"type":"clock"}],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}`, "persistent"},
+		{"persistent renewed in input update", astra,
+			`{"model":"gpt-6.3-astra","input":[{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}]}`, "persistent"},
+		{"fixed effort after persistent wins", astra,
+			`{"model":"gpt-6.3-astra","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"input":[{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}},{"type":"configuration_update","reasoning":{"effort":"high"}}]}`, "high"},
+		{"back to fixed effort explicit", astra,
+			`{"model":"gpt-6.3-astra","input":[{"type":"configuration_update","reasoning":{"effort":"high"}},{"type":"configuration_update","reasoning":{"effort":"max"}}]}`, "max"},
+		{"codex disabled on gpt-6.3", astra,
+			`{"model":"gpt-6.3-astra","reasoning":{"effort":"disabled"}}`, "persistent"},
+		{"disabled on non-gpt-6.3 stays unrecorded", "gpt-5.5",
+			`{"model":"gpt-5.5","reasoning":{"effort":"disabled"}}`, ""},
+		{"persistent object on non-gpt-6.3 stays unrecorded", "gpt-5.5",
+			`{"model":"gpt-5.5","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}`, ""},
+		{"plain fixed effort unaffected", astra,
+			`{"model":"gpt-6.3-astra","reasoning":{"effort":"medium"}}`, "medium"},
+		{"empty body records nothing", astra, ``, ""},
+		{"no reasoning records nothing", astra, `{"model":"gpt-6.3-astra","input":"hi"}`, ""},
+		{"explicit none records none", astra,
+			`{"model":"gpt-6.3-astra","reasoning":{"effort":"none"}}`, "none"},
+		{"thinking disabled records nothing", astra,
+			`{"model":"gpt-6.3-astra","thinking":{"type":"disabled"},"input":"hi"}`, ""},
+		{"persistent with trailing unrelated configuration_update stays persistent", astra,
+			`{"model":"gpt-6.3-astra","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"input":[{"role":"user","content":"hi"},{"type":"configuration_update","text":{"verbosity":"low"}}]}`, "persistent"},
+		{"explicit empty reasoning effort records nothing", astra,
+			`{"model":"gpt-6.3-astra","reasoning":{"effort":""}}`, ""},
+		{"explicit null reasoning effort records nothing", astra,
+			`{"model":"gpt-6.3-astra","reasoning":{"effort":null}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body)
+			gotBody := extractOpenAIReasoningEffortFromBody(body, tc.model)
+			gotView := extractOpenAIReasoningEffortFromView(newOpenAIRequestView(body), tc.model)
+			var parsed map[string]any
+			if tc.body != "" {
+				require.NoError(t, json.Unmarshal(body, &parsed))
+			}
+			var gotMap *string
+			if parsed != nil {
+				gotMap = extractOpenAIReasoningEffort(parsed, tc.model)
+				// map 路径另经由 Canonical...FromReqBody 验证请求侧语义一致。
+				req := CanonicalRequestedReasoningEffortFromReqBody(parsed, tc.model)
+				if tc.want == "" {
+					// 矩阵模型（gpt-6.3-astra / gpt-5.5）无 effort 后缀，无信号时必须为 nil。
+					require.Nil(t, req, "CanonicalRequestedReasoningEffortFromReqBody")
+				} else {
+					require.NotNil(t, req, "CanonicalRequestedReasoningEffortFromReqBody")
+					require.Equal(t, tc.want, *req, "CanonicalRequestedReasoningEffortFromReqBody")
+				}
+			}
+			for name, got := range map[string]*string{"fromBody": gotBody, "fromView": gotView, "fromMap": gotMap} {
+				if tc.want == "" {
+					require.Nil(t, got, "%s must leave the signal unrecorded", name)
+					continue
+				}
+				require.NotNil(t, got, name)
+				require.Equal(t, tc.want, *got, name)
+			}
+		})
+	}
+}
+
+// TestPersistentReasoningEffortBillingMultiplierIsOne 确认 persistent 日志语义
+// 不进入计费倍率表：未知/未配置档位回落 1，且与既有固定档行为一致。
+func TestPersistentReasoningEffortBillingMultiplierIsOne(t *testing.T) {
+	multipliers := map[string]float64{"none": 0.5, "minimal": 0.75, "low": 0.9, "medium": 1.25, "high": 1.5, "xhigh": 2, "max": 3}
+	require.Equal(t, 1.0, reasoningEffortBillingMultiplier("persistent", multipliers))
+	require.Equal(t, 1.0, reasoningEffortBillingMultiplier("persistent", nil))
+	// 正控：既有固定档仍按表命中，未受本卡改动影响。
+	require.Equal(t, 1.5, reasoningEffortBillingMultiplier("high", multipliers))
+	require.Equal(t, 3.0, reasoningEffortBillingMultiplier("max", multipliers))
 }
 
 func TestRequestedReasoningEffortContext(t *testing.T) {

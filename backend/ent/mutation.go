@@ -46094,6 +46094,8 @@ type UsageLogMutation struct {
 	addvideo_duration_seconds    *int
 	cache_ttl_overridden         *bool
 	created_at                   *time.Time
+	pricing_at                   *time.Time
+	usage_estimated              *bool
 	clearedFields                map[string]struct{}
 	user                         *int64
 	cleareduser                  bool
@@ -48723,6 +48725,91 @@ func (m *UsageLogMutation) ResetCreatedAt() {
 	m.created_at = nil
 }
 
+// SetPricingAt sets the "pricing_at" field.
+func (m *UsageLogMutation) SetPricingAt(t time.Time) {
+	m.pricing_at = &t
+}
+
+// PricingAt returns the value of the "pricing_at" field in the mutation.
+func (m *UsageLogMutation) PricingAt() (r time.Time, exists bool) {
+	v := m.pricing_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldPricingAt returns the old "pricing_at" field's value of the UsageLog entity.
+// If the UsageLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UsageLogMutation) OldPricingAt(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldPricingAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldPricingAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldPricingAt: %w", err)
+	}
+	return oldValue.PricingAt, nil
+}
+
+// ClearPricingAt clears the value of the "pricing_at" field.
+func (m *UsageLogMutation) ClearPricingAt() {
+	m.pricing_at = nil
+	m.clearedFields[usagelog.FieldPricingAt] = struct{}{}
+}
+
+// PricingAtCleared returns if the "pricing_at" field was cleared in this mutation.
+func (m *UsageLogMutation) PricingAtCleared() bool {
+	_, ok := m.clearedFields[usagelog.FieldPricingAt]
+	return ok
+}
+
+// ResetPricingAt resets all changes to the "pricing_at" field.
+func (m *UsageLogMutation) ResetPricingAt() {
+	m.pricing_at = nil
+	delete(m.clearedFields, usagelog.FieldPricingAt)
+}
+
+// SetUsageEstimated sets the "usage_estimated" field.
+func (m *UsageLogMutation) SetUsageEstimated(b bool) {
+	m.usage_estimated = &b
+}
+
+// UsageEstimated returns the value of the "usage_estimated" field in the mutation.
+func (m *UsageLogMutation) UsageEstimated() (r bool, exists bool) {
+	v := m.usage_estimated
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldUsageEstimated returns the old "usage_estimated" field's value of the UsageLog entity.
+// If the UsageLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UsageLogMutation) OldUsageEstimated(ctx context.Context) (v bool, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldUsageEstimated is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldUsageEstimated requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldUsageEstimated: %w", err)
+	}
+	return oldValue.UsageEstimated, nil
+}
+
+// ResetUsageEstimated resets all changes to the "usage_estimated" field.
+func (m *UsageLogMutation) ResetUsageEstimated() {
+	m.usage_estimated = nil
+}
+
 // ClearUser clears the "user" edge to the User entity.
 func (m *UsageLogMutation) ClearUser() {
 	m.cleareduser = true
@@ -48892,7 +48979,7 @@ func (m *UsageLogMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *UsageLogMutation) Fields() []string {
-	fields := make([]string, 0, 49)
+	fields := make([]string, 0, 51)
 	if m.user != nil {
 		fields = append(fields, usagelog.FieldUserID)
 	}
@@ -49040,6 +49127,12 @@ func (m *UsageLogMutation) Fields() []string {
 	if m.created_at != nil {
 		fields = append(fields, usagelog.FieldCreatedAt)
 	}
+	if m.pricing_at != nil {
+		fields = append(fields, usagelog.FieldPricingAt)
+	}
+	if m.usage_estimated != nil {
+		fields = append(fields, usagelog.FieldUsageEstimated)
+	}
 	return fields
 }
 
@@ -49146,6 +49239,10 @@ func (m *UsageLogMutation) Field(name string) (ent.Value, bool) {
 		return m.CacheTTLOverridden()
 	case usagelog.FieldCreatedAt:
 		return m.CreatedAt()
+	case usagelog.FieldPricingAt:
+		return m.PricingAt()
+	case usagelog.FieldUsageEstimated:
+		return m.UsageEstimated()
 	}
 	return nil, false
 }
@@ -49253,6 +49350,10 @@ func (m *UsageLogMutation) OldField(ctx context.Context, name string) (ent.Value
 		return m.OldCacheTTLOverridden(ctx)
 	case usagelog.FieldCreatedAt:
 		return m.OldCreatedAt(ctx)
+	case usagelog.FieldPricingAt:
+		return m.OldPricingAt(ctx)
+	case usagelog.FieldUsageEstimated:
+		return m.OldUsageEstimated(ctx)
 	}
 	return nil, fmt.Errorf("unknown UsageLog field %s", name)
 }
@@ -49604,6 +49705,20 @@ func (m *UsageLogMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetCreatedAt(v)
+		return nil
+	case usagelog.FieldPricingAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetPricingAt(v)
+		return nil
+	case usagelog.FieldUsageEstimated:
+		v, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetUsageEstimated(v)
 		return nil
 	}
 	return fmt.Errorf("unknown UsageLog field %s", name)
@@ -49980,6 +50095,9 @@ func (m *UsageLogMutation) ClearedFields() []string {
 	if m.FieldCleared(usagelog.FieldVideoDurationSeconds) {
 		fields = append(fields, usagelog.FieldVideoDurationSeconds)
 	}
+	if m.FieldCleared(usagelog.FieldPricingAt) {
+		fields = append(fields, usagelog.FieldPricingAt)
+	}
 	return fields
 }
 
@@ -50059,6 +50177,9 @@ func (m *UsageLogMutation) ClearField(name string) error {
 		return nil
 	case usagelog.FieldVideoDurationSeconds:
 		m.ClearVideoDurationSeconds()
+		return nil
+	case usagelog.FieldPricingAt:
+		m.ClearPricingAt()
 		return nil
 	}
 	return fmt.Errorf("unknown UsageLog nullable field %s", name)
@@ -50214,6 +50335,12 @@ func (m *UsageLogMutation) ResetField(name string) error {
 		return nil
 	case usagelog.FieldCreatedAt:
 		m.ResetCreatedAt()
+		return nil
+	case usagelog.FieldPricingAt:
+		m.ResetPricingAt()
+		return nil
+	case usagelog.FieldUsageEstimated:
+		m.ResetUsageEstimated()
 		return nil
 	}
 	return fmt.Errorf("unknown UsageLog field %s", name)

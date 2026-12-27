@@ -66,6 +66,10 @@ func TestAsyncImageHandlerSubmitAndPoll(t *testing.T) {
 	release := make(chan struct{})
 	h := &AsyncImageHandler{tasks: tasks}
 	h.execute = func(_ string, c *gin.Context) {
+		if !acceptAsyncImage(c) {
+			t.Error("failed to accept the admitted image task")
+			return
+		}
 		<-release
 		c.JSON(http.StatusOK, gin.H{"created": 123, "data": []gin.H{{"url": "https://example.test/image.png"}}})
 	}
@@ -134,6 +138,10 @@ func TestAsyncImageHandlerTaskUsesOwnBodyReservation(t *testing.T) {
 	submitted := make(chan struct{})
 	h := &AsyncImageHandler{tasks: tasks}
 	h.execute = func(_ string, c *gin.Context) {
+		if !acceptAsyncImage(c) {
+			t.Error("failed to accept the admitted image task")
+			return
+		}
 		<-submitted
 		body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
 		if err != nil || string(body) != requestBody {
@@ -209,6 +217,10 @@ func TestAsyncImageHandlerSubmitRejectsWhenBodyCannotBeRetained(t *testing.T) {
 			h := &AsyncImageHandler{tasks: tasks}
 			ran := make(chan struct{})
 			h.execute = func(_ string, c *gin.Context) {
+				if !acceptAsyncImage(c) {
+					t.Error("failed to accept the admitted image task")
+					return
+				}
 				if !tt.chargeRequest {
 					t.Error("task must not run")
 				}

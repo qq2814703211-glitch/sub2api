@@ -38,6 +38,7 @@ func TestBatchImageRepository_CreateJobAndDuplicates(t *testing.T) {
 	require.Equal(t, batchID, job.BatchID)
 	require.Equal(t, service.BatchImageJobStatusCreated, job.Status)
 	require.Equal(t, "USD", job.Currency)
+	require.Nil(t, job.GroupID, "historical and direct job creation without a group remains valid")
 
 	_, err = repo.CreateBatchImageJob(ctx, service.CreateBatchImageJobParams{
 		BatchID:   batchID,

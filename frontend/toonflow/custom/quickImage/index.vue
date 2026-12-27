@@ -25,6 +25,7 @@
           <div class="fieldStack">
             <el-input
               v-model="prompt"
+              @keydown.enter="submitShortcut"
               type="textarea"
               :rows="5"
               resize="none"
@@ -124,35 +125,49 @@
 
         <el-card class="panelCard" shadow="never">
           <div class="paramsGrid">
-            <div class="paramField full">
-              <label>{{ translate("模型") }}</label>
-              <el-select
-                v-model="model"
-                filterable
-                defaultFirstOption
-                :placeholder="translate('请先在「密钥与模型」校验密钥')"
-                :noDataText="translate('当前密钥未返回可用模型，请先校验密钥')"
-              >
-                <el-option v-for="m in modelOptions" :key="m" :label="m" :value="m" />
-              </el-select>
+            <div class="modelRow">
+              <div class="paramField" :title="model">
+                <label>{{ translate("模型") }}</label>
+                <el-select
+                  v-model="model"
+                  :aria-label="translate('模型')"
+                  filterable
+                  defaultFirstOption
+                  :placeholder="translate('请先在「密钥与模型」校验密钥')"
+                  :noDataText="translate('当前密钥未返回可用模型，请先校验密钥')"
+                >
+                  <el-option v-for="m in modelOptions" :key="m" :title="m" :label="m" :value="m" />
+                </el-select>
+              </div>
+              <div class="paramField">
+                <label>{{ translate("协议") }}</label>
+                <el-select v-model="protocol" :aria-label="translate('协议')" data-test="quick-image-protocol">
+                  <el-option value="auto" :label="translate('自动')" />
+                  <el-option value="openai" label="OpenAI Images" />
+                  <el-option value="grok" label="Grok Images" />
+                  <el-option value="gemini" label="Gemini v1beta" />
+                </el-select>
+              </div>
             </div>
 
             <div class="paramField full">
               <label>{{ translate("尺寸") }}</label>
               <el-select v-model="size">
+                <el-option v-if="!isOpenAI" value="auto" :label="translate('自动')" />
                 <el-option-group v-for="group in SIZE_GROUPS" :key="group.label" :label="group.label">
                   <el-option
                     v-for="opt in group.options"
                     :key="opt.value"
+                    :disabled="!supportsSize(opt.value)"
                     :label="opt.label"
                     :value="opt.value"
                   />
                 </el-option-group>
-                <el-option value="custom" :label="translate('自定义')" />
+                <el-option v-if="isOpenAI" value="custom" :label="translate('自定义')" />
               </el-select>
             </div>
 
-            <template v-if="size === 'custom'">
+            <template v-if="isOpenAI && size === 'custom'">
               <div class="paramField">
                 <label>{{ translate("宽度") }}</label>
                 <el-input-number v-model="customWidth" :min="256" :max="4096" :step="64" controlsPosition="right" />
@@ -163,7 +178,7 @@
               </div>
             </template>
 
-            <div class="paramField">
+            <div v-if="isOpenAI" class="paramField">
               <label>{{ translate("质量") }}</label>
               <el-select v-model="quality">
                 <el-option value="auto" label="auto" />
@@ -178,7 +193,7 @@
               <el-input-number v-model="count" :min="1" :max="4" controlsPosition="right" />
             </div>
 
-            <div class="paramField">
+            <div v-if="isOpenAI" class="paramField">
               <label>{{ translate("格式") }}</label>
               <el-select v-model="format">
                 <el-option value="png" label="PNG" />
@@ -200,7 +215,7 @@
             </div>
           </div>
 
-          <div class="advancedToggle">
+          <div v-if="isOpenAI" class="advancedToggle">
             <button type="button" class="collapseTrigger" @click="advancedOpen = !advancedOpen">
               <span>{{ translate("高级参数") }}</span>
               <component :is="advancedOpen ? IconChevronUp : IconChevronDown" :size="15" aria-hidden="true" />
@@ -228,18 +243,24 @@
             </div>
           </div>
 
+          <div v-if="validation" role="alert" class="routeNotice">{{ translate(validation) }}</div>
+          <div v-else-if="route.protocol" role="status" class="routeNotice">
+            {{ requestSummary(route.protocol, count) }}
+          </div>
           <div class="actionRow">
             <el-button
               type="primary"
               class="generateBtn"
               :loading="generating"
+              :disabled="!!validation"
               :icon="IconSparkles"
               data-test="quick-image-generate"
               @click="submit"
             >
               {{ generating ? `${translate("生成中")} ${elapsedSeconds}s` : translate("生成图片") }}
             </el-button>
-            <el-button :icon="IconListCheck" @click="enqueue">{{ translate("加入队列") }}</el-button>
+            <el-button v-if="generating" data-test="quick-image-cancel" @click="activeRequest?.abort()">{{ translate("取消") }}</el-button>
+            <el-button :disabled="!!validation" :icon="IconListCheck" @click="enqueue">{{ translate("加入队列") }}</el-button>
             <el-button text :icon="IconBookmark" :title="translate('保存模板')" @click="saveTemplate" />
             <el-button text :icon="IconRotate" :title="translate('重置')" @click="resetParams" />
           </div>
@@ -259,6 +280,7 @@
             <el-button size="small" type="primary" :loading="queueRunning" :disabled="!queue.length" @click="runQueue">
               {{ translate("运行队列") }}
             </el-button>
+            <el-button v-if="queueRunning" size="small" @click="queueRequest?.abort()">{{ translate("取消") }}</el-button>
             <el-button size="small" text :disabled="!queue.length || queueRunning" @click="queue = []">
               {{ translate("清空") }}
             </el-button>
@@ -305,7 +327,8 @@
               <div class="queueMeta">
                 <el-tag size="small" :type="queueTagType(task.state)">{{ task.state }}</el-tag>
                 <span class="queuePrompt">{{ task.prompt }}</span>
-                <span class="queueSub">{{ task.model }} · {{ task.size }}</span>
+                <span v-if="task.error" role="alert">{{ task.error }}</span>
+                <span class="queueSub">{{ task.model }} · {{ task.size }} · {{ queueSummary(task) }}</span>
               </div>
               <div class="queueActions">
                 <el-button size="small" text :disabled="idx === 0 || queueRunning" @click="moveQueue(idx, idx - 1)">↑</el-button>
@@ -414,6 +437,12 @@ import type {
 
 interface StudioQueueTask {
   id: string;
+  protocol: ProtocolChoice;
+  resolved?: ImageProtocol;
+  sent: number;
+  completed: number;
+  references: File[];
+  mask: File | null;
   prompt: string;
   model: string;
   size: string;
@@ -425,17 +454,20 @@ interface StudioQueueTask {
   compression: number;
   style: string;
   retouch: RetouchParams;
+  customSize: boolean;
   state: QueueState;
   error: string;
 }
 import { getHostContext, subscribeHostContext, type Sub2ApiHostContext } from "../../runtime/sub2apiBridge";
+import type { ImageProtocol } from "@host/features/creative/modelDiscovery";
 import {
-  getActiveImageKey,
-  getDiscoveredImageModels,
+  PartialImageError,
   requestSiteImages,
   saveImageToStudioAssets,
   sendImageToWorkspaceCanvas,
 } from "./quickImageApi";
+import { imageFormat, localImage } from "./imageData";
+import { imageRoute, geometry, geminiSize, isGrokEditOnlyModel, maxImageRequests, type ProtocolChoice } from "./imageProtocol";
 import retouchPanel from "./retouchPanel.vue";
 import templateDrawer from "./templateDrawer.vue";
 
@@ -504,6 +536,7 @@ let unsubscribeHost: (() => void) | undefined;
 
 const prompt = ref("");
 const model = ref("");
+const protocol = ref<ProtocolChoice>("auto");
 const size = ref("1024x1024");
 const customWidth = ref(1024);
 const customHeight = ref(1024);
@@ -541,6 +574,8 @@ const refInput = ref<HTMLInputElement | null>(null);
 const maskInput = ref<HTMLInputElement | null>(null);
 const dragActive = ref(false);
 
+let activeRequest: AbortController | undefined;
+let queueRequest: AbortController | undefined;
 const activeStageTab = ref<"results" | "queue" | "history">("results");
 const results = ref<GeneratedImage[]>([]);
 const previewSize = ref(loadPreviewSize());
@@ -558,13 +593,27 @@ const favoriteOnly = ref(false);
 const templateDrawerVisible = ref(false);
 const customTemplates = ref<ImageTemplate[]>([]);
 
-const hasImageKey = computed(() => Boolean(getActiveImageKey()?.key));
-const activeImageKeyLabel = computed(() => {
-  const key = getActiveImageKey();
-  return key?.name || translate("密钥配置");
+const imageKey = computed(() => {
+  const { keys, selectedImageKeyId } = hostCtx.value;
+  return selectedImageKeyId == null ? keys[0] : keys.find(key => key.id === selectedImageKeyId);
 });
-
-const modelOptions = computed(() => getDiscoveredImageModels(hostCtx.value.selectedImageKeyId));
+// A -> B -> A within one Vue tick still invalidates the first A request.
+let imageKeyEpoch = 0;
+watch([() => imageKey.value?.id, () => imageKey.value?.key], () => {
+  imageKeyEpoch++;
+  activeRequest?.abort();
+  queueRequest?.abort();
+}, { flush: "sync" });
+const hasImageKey = computed(() => Boolean(imageKey.value?.key.trim()));
+const activeImageKeyLabel = computed(() => imageKey.value?.name || translate("密钥配置"));
+const modelOptions = computed(() => imageKey.value ? hostCtx.value.discoveredModels[imageKey.value.id] ?? [] : []);
+const finalModel = computed(() => {
+  const selected = model.value.trim();
+  const fallback = hostCtx.value.defaultImageModel?.trim();
+  const available = modelOptions.value;
+  if (selected) return available.includes(selected) ? selected : "";
+  return fallback && available.includes(fallback) ? fallback : available[0] || "";
+});
 
 watch(
   [modelOptions, () => hostCtx.value.defaultImageModel],
@@ -594,6 +643,70 @@ watch(
     }
   }
 );
+
+function metadataFor(id: number, name: string) {
+  return hostCtx.value.discoveredModelMeta?.[id]?.find(item => item.id === name);
+}
+
+const route = computed(() => imageRoute(finalModel.value, protocol.value,
+  imageKey.value && metadataFor(imageKey.value.id, finalModel.value)));
+function requestSummary(resolved: ImageProtocol, imageCount: number) {
+  const requests = maxImageRequests(resolved, imageCount);
+  const label = resolved === "gemini" && imageCount > 1 ? "最多请求次数：" : "请求次数：";
+  return `${translate(label)}${requests}`;
+}
+const isOpenAI = computed(() => route.value.protocol === "openai");
+function supportsSize(value: string, resolved = route.value.protocol, name = finalModel.value) {
+  if (resolved === "gemini") return Boolean(geminiSize(name, value));
+  if (resolved === "grok") {
+    const config = geometry(value);
+    return config && config.imageSize !== "4K";
+  }
+  return true;
+}
+function operationError(name: string, resolved: ImageProtocol, refs: number, mask: File | null, dimensions: string, amount: number) {
+  if (isGrokEditOnlyModel(name) && !refs) return "该模型需要上传参考图";
+  if (mask && resolved !== "openai") return "此协议不支持蒙版，请移除蒙版或切换协议";
+  if (mask && !refs) return "使用 Mask 需先上传参考图";
+  if (resolved === "grok" && refs > 5) return "Grok 最多支持 5 张参考图";
+  if (resolved !== "openai" && (dimensions === "custom" || !supportsSize(dimensions, resolved, name))) return "请选择支持的尺寸";
+  if (!Number.isInteger(amount) || amount < 1 || amount > 4) return "请选择 1 至 4 张图片";
+  return "";
+}
+const validation = computed(() => {
+  if (!finalModel.value) return "";
+  if (!route.value.protocol) return route.value.error;
+  return operationError(finalModel.value, route.value.protocol, references.value.length, maskFile.value, size.value, count.value);
+});
+
+// A queued task owns its input, never a key or a cached grant.
+function taskPlan(task: StudioQueueTask) {
+  const key = imageKey.value;
+  if (!key?.key.trim() || !modelOptions.value.includes(task.model)) return { error: "请重新选择图像模型" };
+  const meta = metadataFor(key.id, task.model);
+  const path = imageRoute(task.model, task.protocol, meta);
+  if (!path.protocol) return { error: path.error };
+  const error = operationError(task.model, path.protocol, task.references.length, task.mask,
+    task.customSize ? "custom" : task.size, task.count - task.completed);
+  if (error) return { error };
+  return { protocol: path.protocol, hint: path.hint, meta };
+}
+
+const protocolNames = { gemini: "Gemini v1beta", grok: "Grok Images", openai: "OpenAI Images" };
+function queueSummary(task: StudioQueueTask) {
+  const images = translate(task.completed && task.state !== "success" ? "剩余张数：" : "张数：");
+  if (task.state === "success" && task.resolved) {
+    return `${protocolNames[task.resolved]} · ${images}${task.completed} · ${translate("请求次数：")}${task.sent}`;
+  }
+  if (task.state === "running" && task.resolved) {
+    return `${protocolNames[task.resolved]} · ${images}${task.count - task.completed} · ${translate("已发请求：")}${task.sent}`;
+  }
+  const plan = taskPlan(task);
+  const remaining = task.count - task.completed;
+  const detail = plan.protocol ? `${protocolNames[plan.protocol]} · ${requestSummary(plan.protocol, remaining)}` : translate(plan.error);
+  const sent = task.sent ? `${translate("已发请求：")}${task.sent} · ` : "";
+  return `${sent}${images}${remaining} · ${detail}`;
+}
 
 watch(previewSize, (val) => savePreviewSize(val));
 
@@ -700,38 +813,29 @@ function resolvedSize(): string {
   return size.value === "custom" ? `${customWidth.value}x${customHeight.value}` : size.value;
 }
 
-function buildPayload(rawPrompt: string): ImageRequestPayload {
-  const finalPrompt = buildPromptPayload(rawPrompt, effectiveStyle(style.value), retouchParams.value);
-  const resolvedModel = model.value.trim() || hostCtx.value.defaultImageModel?.trim() || modelOptions.value[0] || "";
+function buildPayload(task: StudioQueueTask): ImageRequestPayload {
   const payload: ImageRequestPayload = {
-    model: resolvedModel,
-    prompt: finalPrompt,
-    n: count.value,
-    size: resolvedSize(),
-    quality: quality.value,
-    output_format: format.value,
+    model: task.model,
+    prompt: buildPromptPayload(task.prompt, task.style, task.retouch),
+    n: task.count - task.completed,
+    size: task.size,
+    quality: task.quality,
+    output_format: task.format,
   };
-  if (background.value !== "auto") payload.background = background.value;
-  if (moderation.value !== "auto") payload.moderation = moderation.value;
-  if (format.value !== "png") payload.output_compression = compression.value;
+  if (task.background !== "auto") payload.background = task.background;
+  if (task.moderation !== "auto") payload.moderation = task.moderation;
+  if (task.format !== "png") payload.output_compression = task.compression;
   return payload;
 }
 
-async function persistHistoryEntry(rawPrompt: string, usedModel: string, usedSize: string, urls: string[]) {
+async function persistHistoryEntry(task: StudioQueueTask, urls: string[]) {
+  const {prompt, model, size, quality, background, moderation, compression, style, retouch} = task;
   const entry: HistoryItem = {
-    id: newId(),
-    prompt: rawPrompt,
-    model: usedModel,
-    size: usedSize,
-    quality: quality.value,
+    id: newId(), prompt, model, size, quality, background, moderation, compression, style, retouch,
     count: urls.length,
     imageCount: urls.length,
-    format: format.value,
-    background: background.value,
-    moderation: moderation.value,
-    compression: compression.value,
-    style: effectiveStyle(style.value),
-    retouch: { ...retouchParams.value },
+    format: imageFormat(urls[0], task.format),
+    imageFormats: urls.map(src => imageFormat(src, task.format)),
     images: urls,
     favorite: false,
     time: new Date().toLocaleString(),
@@ -746,15 +850,20 @@ async function persistHistoryEntry(rawPrompt: string, usedModel: string, usedSiz
   void pruneHistoryImages(history.value.map((h) => h.id));
 }
 
-async function submit() {
-  if (generating.value) return;
-  const keyInfo = getActiveImageKey();
+function submitShortcut(event: KeyboardEvent) {
+  if (!(event.ctrlKey || event.metaKey) || event.isComposing || event.repeat) return;
+  event.preventDefault();
+  void submit();
+}
+
+function snapshot(): StudioQueueTask | undefined {
+  const keyInfo = imageKey.value;
   if (!keyInfo?.key) {
     ElMessage.warning(translate("请先在「密钥与模型」中选择站内 API 密钥"));
     openKeySettings();
     return;
   }
-  const selectedModel = model.value.trim() || hostCtx.value.defaultImageModel?.trim() || modelOptions.value[0] || "";
+  const selectedModel = finalModel.value;
   if (!selectedModel) {
     ElMessage.warning(translate("请先在「密钥与模型」校验密钥并选择图像模型"));
     openKeySettings();
@@ -765,57 +874,14 @@ async function submit() {
     ElMessage.warning(translate("请输入提示词"));
     return;
   }
-  if (maskFile.value && !references.value.length) {
-    ElMessage.warning(translate("使用 Mask 需先上传参考图"));
-    return;
-  }
-
-  generating.value = true;
-  errorText.value = "";
-  elapsedSeconds.value = 0;
-  activeStageTab.value = "results";
-  const timer = window.setInterval(() => {
-    elapsedSeconds.value += 1;
-  }, 1000);
-  const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), 20 * 60 * 1000);
-
-  try {
-    const payload = buildPayload(rawPrompt);
-    const urls = await requestSiteImages({
-      key: keyInfo.key,
-      payload,
-      references: references.value.map((r) => r.file),
-      mask: maskFile.value,
-      format: format.value,
-      signal: controller.signal,
-    });
-    results.value = urls.map((src, index) => ({ src, format: format.value, index }));
-    await persistHistoryEntry(rawPrompt, payload.model, payload.size, urls);
-    ElMessage.success(translate("生成完成"));
-  } catch (err) {
-    errorText.value = err instanceof Error ? err.message : translate("生成失败");
-  } finally {
-    window.clearInterval(timer);
-    window.clearTimeout(timeout);
-    generating.value = false;
-  }
-}
-
-function enqueue() {
-  const selectedModel = model.value.trim() || hostCtx.value.defaultImageModel?.trim() || modelOptions.value[0] || "";
-  if (!selectedModel) {
-    ElMessage.warning(translate("请先在「密钥与模型」校验密钥并选择图像模型"));
-    openKeySettings();
-    return;
-  }
-  const rawPrompt = prompt.value.trim();
-  if (!rawPrompt) {
-    ElMessage.warning(translate("请输入提示词"));
-    return;
-  }
-  queue.value.push({
+  if (validation.value || !route.value.protocol) return;
+  return {
     id: newId(),
+    protocol: protocol.value,
+    sent: 0,
+    completed: 0,
+    references: references.value.map(item => item.file),
+    mask: maskFile.value,
     prompt: rawPrompt,
     model: selectedModel,
     size: resolvedSize(),
@@ -826,10 +892,100 @@ function enqueue() {
     moderation: moderation.value,
     compression: compression.value,
     style: effectiveStyle(style.value),
-    retouch: { ...retouchParams.value },
+    retouch: { ...retouchParams.value, selections: retouchSelections.value.map(item => ({ ...item })) },
+    customSize: size.value === "custom",
     state: "pending",
     error: "",
-  });
+  };
+}
+
+function errorMessage(err: unknown) {
+  const cause = err instanceof PartialImageError ? err.cause : err;
+  if (cause instanceof Error && cause.name === "AbortError") return translate("已取消");
+  if (cause instanceof Error && cause.name === "TimeoutError") return translate("生成超时");
+  return err instanceof Error ? err.message : translate("生成失败");
+}
+
+async function executeTask(task: StudioQueueTask, parent: AbortSignal) {
+  parent.throwIfAborted();
+  const controller = new AbortController();
+  const cancel = () => controller.abort(parent.reason);
+  parent.addEventListener("abort", cancel, { once: true });
+  const timeout = window.setTimeout(() => controller.abort(new DOMException("Timeout", "TimeoutError")), 20 * 60 * 1000);
+  try {
+    await generateImages(task, controller.signal);
+  } finally {
+    window.clearTimeout(timeout);
+    parent.removeEventListener("abort", cancel);
+  }
+}
+
+async function generateImages(task: StudioQueueTask, signal: AbortSignal) {
+  const epoch = imageKeyEpoch;
+  const key = imageKey.value;
+  const plan = taskPlan(task);
+  if (!key || !plan.protocol) throw new Error(translate(plan.error || "请重新选择图像模型"));
+  task.resolved = plan.protocol;
+  let urls: string[];
+  let partial: PartialImageError | undefined;
+  try {
+    urls = await requestSiteImages({
+      key: key.key, payload: buildPayload(task), protocol: task.protocol, meta: plan.meta,
+      beforePost() {
+        const current = taskPlan(task);
+        if (epoch !== imageKeyEpoch || current.protocol !== plan.protocol || current.hint !== plan.hint) {
+          throw new Error(translate(current.error || "请重新选择图像模型"));
+        }
+        task.sent++;
+      },
+      references: task.references, mask: task.mask, format: task.format, signal,
+    });
+  } catch (err) {
+    if (!(err instanceof PartialImageError)) throw err;
+    partial = err;
+    urls = err.images;
+  }
+  urls = await Promise.all(urls.map(src => localImage(src, signal)));
+  // Keep completed images in history after cancellation, not in a different key’s results.
+  if (epoch === imageKeyEpoch) results.value = urls.map((src, index) => ({ src, format: imageFormat(src, task.format), index }));
+  try {
+    await persistHistoryEntry(task, urls);
+  } catch {
+    ElMessage.warning(translate("历史记录保存失败"));
+  }
+  // Keep all returned images in history, but only credit the outstanding quantity.
+  task.completed = Math.min(task.count, task.completed + urls.length);
+  if (partial) throw partial;
+  if (task.completed < task.count) throw new Error(translate("返回的图片少于请求张数"));
+}
+
+async function submit() {
+  if (generating.value) return;
+  const task = snapshot();
+  if (!task) return;
+  generating.value = true;
+  errorText.value = "";
+  elapsedSeconds.value = 0;
+  activeStageTab.value = "results";
+  const timer = window.setInterval(() => elapsedSeconds.value++, 1000);
+  const epoch = imageKeyEpoch;
+  activeRequest = new AbortController();
+  try {
+    await executeTask(task, activeRequest.signal);
+    if (epoch === imageKeyEpoch) ElMessage.success(translate("生成完成"));
+  } catch (err) {
+    if (epoch === imageKeyEpoch) errorText.value = errorMessage(err);
+  } finally {
+    window.clearInterval(timer);
+    activeRequest = undefined;
+    generating.value = false;
+  }
+}
+
+function enqueue() {
+  const task = snapshot();
+  if (!task) return;
+  queue.value.push(task);
   activeStageTab.value = "queue";
 }
 
@@ -852,45 +1008,33 @@ function queueTagType(state: QueueState): "info" | "warning" | "success" | "dang
 
 async function runQueue() {
   if (queueRunning.value) return;
-  const keyInfo = getActiveImageKey();
+  const keyInfo = imageKey.value;
   if (!keyInfo?.key) {
     ElMessage.warning(translate("请先在「密钥与模型」中选择站内 API 密钥"));
     openKeySettings();
     return;
   }
+  const controller = new AbortController();
+  queueRequest = controller;
   queueRunning.value = true;
-  const pending = queue.value.filter((t) => t.state === "pending" || t.state === "failed");
+  const pending = queue.value
+    .filter(task => task.state === "pending" || task.state === "failed")
+    .map(task => ({ task, protocol: taskPlan(task).protocol }));
   let cursor = 0;
 
   const worker = async () => {
-    while (cursor < pending.length) {
-      const task = pending[cursor++]!;
+    while (!controller.signal.aborted && cursor < pending.length) {
+      const { task, protocol } = pending[cursor++]!;
+      // No removal, grant change or new insertion can silently change this run.
+      if (!protocol || !queue.value.includes(task) || taskPlan(task).protocol !== protocol) continue;
       task.state = "running";
       task.error = "";
-      const controller = new AbortController();
       try {
-        const payload: ImageRequestPayload = {
-          model: task.model,
-          prompt: buildPromptPayload(task.prompt, task.style, task.retouch),
-          n: task.count,
-          size: task.size,
-          quality: task.quality,
-          output_format: task.format,
-        };
-        const urls = await requestSiteImages({
-          key: keyInfo.key,
-          payload,
-          references: [],
-          mask: null,
-          format: task.format,
-          signal: controller.signal,
-        });
+        await executeTask(task, controller.signal);
         task.state = "success";
-        results.value = urls.map((src, index) => ({ src, format: task.format, index }));
-        await persistHistoryEntry(task.prompt, task.model, task.size, urls);
       } catch (err) {
         task.state = "failed";
-        task.error = err instanceof Error ? err.message : translate("生成失败");
+        task.error = errorMessage(err);
       }
     }
   };
@@ -898,6 +1042,7 @@ async function runQueue() {
   try {
     await Promise.all(Array.from({ length: Math.min(queueConcurrency.value, Math.max(1, pending.length)) }, () => worker()));
   } finally {
+    queueRequest = undefined;
     queueRunning.value = false;
   }
 }
@@ -1025,7 +1170,7 @@ function applyHistory(item: HistoryItem) {
   if (item.model) model.value = item.model;
   if (item.size) size.value = item.size;
   if (item.images.length) {
-    results.value = item.images.map((src, index) => ({ src, format: item.format || "png", index }));
+    results.value = item.images.map((src, index) => ({ src, format: imageFormat(src, item.imageFormats?.[index] || item.format || "png"), index }));
     activeStageTab.value = "results";
   }
 }
@@ -1099,6 +1244,7 @@ async function loadInitialData() {
       count: row.count || imgs.length || 1,
       imageCount: row.imageCount ?? imgs.length,
       format: row.format || "png",
+      imageFormats: row.imageFormats,
       background: row.background || "auto",
       moderation: row.moderation || "auto",
       compression: row.compression ?? 80,
@@ -1122,6 +1268,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  activeRequest?.abort();
+  queueRequest?.abort();
   unsubscribeHost?.();
   window.removeEventListener("paste", onPaste);
   clearReferences();
@@ -1323,6 +1471,30 @@ onBeforeUnmount(() => {
     }
   }
 
+  .controlColumn {
+    min-width: 0;
+    container-type: inline-size;
+  }
+
+  .paramsGrid .modelRow {
+    display: grid;
+    grid-column: 1 / -1;
+    grid-template-columns: minmax(0, 1fr) minmax(9.25rem, 34%);
+    gap: 12px;
+
+    & > .paramField > label { color: var(--el-text-color-regular); }
+
+    :deep(.el-select__placeholder) {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+
+  @container (max-width: 350px) {
+    .paramsGrid .modelRow { grid-template-columns: minmax(0, 1fr); }
+  }
+
   .paramsGrid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1360,6 +1532,12 @@ onBeforeUnmount(() => {
     }
   }
 
+  .routeNotice {
+    margin-top: 12px;
+    font-size: 13px;
+    color: var(--el-text-color-primary);
+  }
+
   .actionRow {
     display: flex;
     align-items: center;
@@ -1367,6 +1545,7 @@ onBeforeUnmount(() => {
     gap: 8px;
     margin-top: 16px;
 
+    :deep(.el-button + .el-button) { margin-left: 0; }
     .generateBtn {
       flex: 1;
       min-width: 140px;
@@ -1389,6 +1568,13 @@ onBeforeUnmount(() => {
       justify-content: space-between;
       flex-wrap: wrap;
       gap: 12px;
+      container-type: inline-size;
+
+      @container (max-width: 320px) {
+        :deep(.el-segmented) { max-width: 100%; }
+        :deep(.el-segmented__item) { padding-inline: 4px; }
+        :deep(.el-segmented__item-label) { white-space: normal; }
+      }
 
       .stageTools {
         display: flex;
@@ -1396,6 +1582,7 @@ onBeforeUnmount(() => {
         gap: 10px;
 
         .sizeSlider { width: 100px; }
+        &:has(.concurrencyInput) { flex-wrap: wrap; }
         .concurrencyInput { width: 88px; }
       }
     }
@@ -1446,6 +1633,7 @@ onBeforeUnmount(() => {
 
       .queueRow {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
         gap: 12px;
@@ -1456,9 +1644,11 @@ onBeforeUnmount(() => {
         .queueMeta {
           display: flex;
           align-items: center;
+          flex-wrap: wrap;
           gap: 8px;
           min-width: 0;
-          flex: 1;
+          flex: 1 1 13rem;
+          overflow-wrap: anywhere;
 
           .queuePrompt {
             overflow: hidden;
@@ -1468,14 +1658,17 @@ onBeforeUnmount(() => {
           }
 
           .queueSub {
-            flex-shrink: 0;
-            color: var(--el-text-color-secondary);
+            min-width: 0;
+            max-width: 100%;
+            color: var(--el-text-color-regular);
             font-size: 12px;
+            word-break: keep-all;
           }
         }
 
         .queueActions {
           display: flex;
+          margin-left: auto;
           align-items: center;
           flex-shrink: 0;
         }
@@ -1553,7 +1746,7 @@ onBeforeUnmount(() => {
 
   @media (max-width: 960px) {
     .studioGrid {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
     }
   }
 }

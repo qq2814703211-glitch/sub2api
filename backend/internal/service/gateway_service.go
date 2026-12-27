@@ -969,6 +969,10 @@ type GatewayService struct {
 	tlsFPProfileService   *TLSFingerprintProfileService
 	balanceNotifyService  *BalanceNotifyService
 	userPlatformQuotaRepo UserPlatformQuotaRepository
+	// authCacheInvalidator 认证缓存失效器（gc320 B3）。用于 cached content 等
+	// 直调 usageBillingRepo.Apply 的收费路径在团队预算/成员配额打满后驱逐快照。
+	// 装配点：handler.ProvideGatewayHandler（与真实启动同一绑定）。
+	authCacheInvalidator APIKeyAuthCacheInvalidator
 }
 
 // NewGatewayService creates a new GatewayService

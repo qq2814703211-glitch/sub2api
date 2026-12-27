@@ -161,6 +161,11 @@ type UpdateAccountRequest struct {
 	GroupSyncEnabled        *bool          `json:"upstream_billing_group_sync_enabled"`
 	RateSyncEnabled         *bool          `json:"upstream_billing_rate_sync_enabled"`
 	ConfirmMixedChannelRisk *bool          `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
+	// UpstreamMonitorBinding is tri-state on the wire and must stay raw JSON:
+	//   absent -> keep the current relation
+	//   null   -> explicit unbind (restores the pre-binding manual rate)
+	//   object -> {group_id, remote_key_ref, revision} set/replace the binding
+	UpstreamMonitorBinding json.RawMessage `json:"upstream_monitor_binding"`
 }
 
 // BulkUpdateAccountsRequest represents the payload for bulk editing accounts
@@ -1175,6 +1180,14 @@ func (h *AccountHandler) Update(c *gin.Context) {
 		response.BadRequest(c, "rate_multiplier must be >= 0")
 		return
 	}
+	// Parse the tri-state binding field before any write: absent keeps the
+	// relation, null unbinds, an object sets/replaces it. A malformed payload is
+	// an error, never a silent unbind.
+	bindingUpdate, err := service.UpstreamMonitorBindingField(req.UpstreamMonitorBinding)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	// base_rpm 输入校验：负值归零，超过 10000 截断
 	sanitizeExtraBaseRPM(req.Extra)
 	if err := service.ValidateUpstreamRequestIDHeaderExtra(req.Extra); err != nil {
@@ -1204,6 +1217,7 @@ func (h *AccountHandler) Update(c *gin.Context) {
 		GroupSyncEnabled:      req.GroupSyncEnabled,
 		RateSyncEnabled:       req.RateSyncEnabled,
 		SkipMixedChannelCheck: skipCheck,
+		Binding:               bindingUpdate,
 	})
 	if err != nil {
 		// 检查是否为混合渠道错误

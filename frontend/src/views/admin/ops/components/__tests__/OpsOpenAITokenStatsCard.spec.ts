@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { defineComponent } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
+import type { OpsOpenAITokenStatsResponse } from '@/api/admin/ops'
 import OpsOpenAITokenStatsCard from '../OpsOpenAITokenStatsCard.vue'
 
 const mockGetOpenAITokenStats = vi.fn()
@@ -252,6 +253,117 @@ describe('OpsOpenAITokenStatsCard', () => {
         top_n: 50,
       })
     )
+  })
+
+  it('跟随主筛选的预设时间、平台和分组，并隐藏本地时间选择器', async () => {
+    mockGetOpenAITokenStats.mockResolvedValue(sampleResponse)
+    const wrapper = mount(OpsOpenAITokenStatsCard, {
+      props: { timeRange: '30m', platformFilter: 'openai', groupIdFilter: 7, refreshToken: 0 },
+      global: { stubs: { Select: SelectStub, EmptyState: EmptyStateStub } },
+    })
+    await flushPromises()
+
+    expect(wrapper.findAllComponents(SelectStub).map(select => select.props('modelValue'))).toEqual(['topn', 20])
+    const filters = { platform: 'openai', group_id: 7, top_n: 20 }
+    expect(mockGetOpenAITokenStats.mock.calls).toEqual([[{ ...filters, time_range: '30m' }]])
+
+    for (const timeRange of ['5m', '1h', '6h', '24h'] as const) {
+      mockGetOpenAITokenStats.mockClear()
+      await wrapper.setProps({ timeRange })
+      await flushPromises()
+      expect(mockGetOpenAITokenStats.mock.calls).toEqual([[{ ...filters, time_range: timeRange }]])
+    }
+  })
+
+  it('只在自定义起止时间成对时请求，任一时间变化都重置分页', async () => {
+    mockGetOpenAITokenStats.mockResolvedValue(sampleResponse)
+    const start = '2026-01-01T00:00:00Z'
+    const end = '2026-01-04T00:00:00Z'
+    const wrapper = mount(OpsOpenAITokenStatsCard, {
+      props: { timeRange: 'custom', customStartTime: start, refreshToken: 0 },
+      global: { stubs: { Select: SelectStub, EmptyState: EmptyStateStub } },
+    })
+    await flushPromises()
+    expect(mockGetOpenAITokenStats).not.toHaveBeenCalled()
+
+    await wrapper.setProps({ customEndTime: end })
+    await flushPromises()
+    const common = { time_range: 'custom', platform: undefined, group_id: undefined }
+    expect(mockGetOpenAITokenStats.mock.calls).toEqual([[{
+      ...common, start_time: start, end_time: end, top_n: 20,
+    }]])
+    await wrapper.findAllComponents(SelectStub)[0].vm.$emit('update:modelValue', 'pagination')
+    await flushPromises()
+
+    const moveToSecondPage = async () => {
+      await wrapper.findAll('button')[1].trigger('click')
+      await flushPromises()
+      expect(mockGetOpenAITokenStats).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2 }))
+      mockGetOpenAITokenStats.mockClear()
+    }
+    const nextStart = '2026-01-02T00:00:00Z'
+    const nextEnd = '2026-01-05T00:00:00Z'
+    await moveToSecondPage()
+    await wrapper.setProps({ customStartTime: nextStart })
+    await flushPromises()
+    const firstPage = { ...common, page: 1, page_size: 20 }
+    expect(mockGetOpenAITokenStats.mock.calls).toEqual([[{
+      ...firstPage, start_time: nextStart, end_time: end,
+    }]])
+
+    await moveToSecondPage()
+    await wrapper.setProps({ customEndTime: nextEnd })
+    await flushPromises()
+    expect(mockGetOpenAITokenStats.mock.calls).toEqual([[{
+      ...firstPage, start_time: nextStart, end_time: nextEnd,
+    }]])
+
+    mockGetOpenAITokenStats.mockClear()
+    await wrapper.setProps({ timeRange: '30m' })
+    await flushPromises()
+    expect(mockGetOpenAITokenStats.mock.calls).toEqual([[{ ...firstPage, time_range: '30m' }]])
+  })
+
+  it('切换主时间后忽略旧请求的迟到结果', async () => {
+    let resolveOlder!: (response: OpsOpenAITokenStatsResponse) => void
+    const older = new Promise<OpsOpenAITokenStatsResponse>(resolve => { resolveOlder = resolve })
+    mockGetOpenAITokenStats.mockReturnValueOnce(older).mockResolvedValueOnce({
+      ...sampleResponse,
+      time_range: '30m',
+      items: [{ ...sampleResponse.items[0], model: 'current-model' }],
+    })
+    const wrapper = mount(OpsOpenAITokenStatsCard, {
+      props: { timeRange: '1h', refreshToken: 0 },
+      global: { stubs: { Select: SelectStub, EmptyState: EmptyStateStub } },
+    })
+
+    await wrapper.setProps({ timeRange: '30m' })
+    await flushPromises()
+    expect(wrapper.text()).toContain('current-model')
+
+    resolveOlder(sampleResponse)
+    await flushPromises()
+    expect(wrapper.text()).toContain('current-model')
+    expect(wrapper.text()).not.toContain('gpt-4o-mini')
+  })
+
+  it('分页被缩小的结果集挤出末页时只回退并请求一次', async () => {
+    mockGetOpenAITokenStats.mockResolvedValue(sampleResponse)
+    const wrapper = mount(OpsOpenAITokenStatsCard, {
+      props: { refreshToken: 0 },
+      global: { stubs: { Select: SelectStub, EmptyState: EmptyStateStub } },
+    })
+    await flushPromises()
+    await wrapper.findAllComponents(SelectStub)[1].vm.$emit('update:modelValue', 'pagination')
+    await flushPromises()
+
+    mockGetOpenAITokenStats.mockClear()
+    mockGetOpenAITokenStats.mockResolvedValue({ ...sampleResponse, total: 1 })
+    await wrapper.findAll('button')[1].trigger('click')
+    await flushPromises()
+
+    expect(mockGetOpenAITokenStats.mock.calls.map(([params]) => params.page)).toEqual([2, 1])
+    expect(wrapper.text()).toContain('第 1/1 页')
   })
 
   it('接口返回空数据时显示空态', async () => {
