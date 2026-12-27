@@ -1068,9 +1068,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			)
 			continue
 		}
-		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.openAISecurityAuditError) {
-			return
-		}
 		if filteredSource == "" {
 			sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		}

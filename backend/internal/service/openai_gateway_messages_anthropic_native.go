@@ -74,25 +74,13 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeAnthropicEndpoint(
 		}
 		body = rewritten
 	}
-	hasPolicyEffort := strings.TrimSpace(gjson.GetBytes(body, "output_config.effort").String()) != ""
-	if hasPolicyEffort {
-		if normalized, changed := NormalizeGLM53AnthropicThinking(body, upstreamModel); changed {
-			body = normalized
-		}
-	}
-	capped, _, policyErr := applyFinalOpenAIReasoningEffortCeiling(ctx, account, body, upstreamModel)
+	body, policyErr := applyNativeAnthropicMessagesReasoningEffortPolicy(ctx, account, body, originalModel, upstreamModel)
 	if policyErr != nil {
 		if IsReasoningEffortPolicyDenied(policyErr) {
 			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
 			writeAnthropicError(c, http.StatusForbidden, "forbidden_error", policyErr.Error())
 		}
 		return nil, policyErr
-	}
-	body = capped
-	if !hasPolicyEffort {
-		if normalized, changed := NormalizeGLM53AnthropicThinking(body, upstreamModel); changed {
-			body = normalized
-		}
 	}
 
 	// 记录客户端请求的推理强度：优先 Claude 协议的 output_config.effort；

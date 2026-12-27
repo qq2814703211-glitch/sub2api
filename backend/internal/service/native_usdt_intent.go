@@ -375,7 +375,7 @@ func getNativeUsdtIntent(ctx context.Context, client *dbent.Client, orderID int6
 	if nativeUsdtPG(client) {
 		query = `SELECT id, order_id, user_id, out_trade_no, status, network_key, chain_identity, chain_family,
 			chain_id, cluster, asset_symbol, asset_contract, asset_decimals, receive_address, receive_address_canonical,
-			currency, base_amount::text, payable_amount::text, payable_raw_units::text,
+			currency, base_amount::text, payable_raw_units::text,
 			quote_source, quote_trade_type, quote_cny_per_usdt::text, quote_fetched_at, quote_expires_at,
 			credit_base_amount::text, credit_multiplier::text, expected_credit::text,
 			required_confirmations, grace_minutes, cooldown_minutes, payment_deadline, config_version, snapshot_version, idempotency_key, created_at
@@ -383,7 +383,7 @@ func getNativeUsdtIntent(ctx context.Context, client *dbent.Client, orderID int6
 	} else {
 		query = `SELECT id, order_id, user_id, out_trade_no, status, network_key, chain_identity, chain_family,
 			chain_id, cluster, asset_symbol, asset_contract, asset_decimals, receive_address, receive_address_canonical,
-			currency, CAST(base_amount AS TEXT), CAST(payable_amount AS TEXT), CAST(payable_raw_units AS TEXT),
+			currency, CAST(base_amount AS TEXT), CAST(payable_raw_units AS TEXT),
 			quote_source, quote_trade_type, CAST(quote_cny_per_usdt AS TEXT), quote_fetched_at, quote_expires_at,
 			CAST(credit_base_amount AS TEXT), CAST(credit_multiplier AS TEXT), CAST(expected_credit AS TEXT),
 			required_confirmations, grace_minutes, cooldown_minutes, payment_deadline, config_version, snapshot_version, idempotency_key, created_at
@@ -403,21 +403,20 @@ func getNativeUsdtIntent(ctx context.Context, client *dbent.Client, orderID int6
 	rec := &NativeUsdtIntentRecord{}
 	if err := rows.Scan(&rec.ID, &rec.OrderID, &rec.UserID, &rec.OutTradeNo, &rec.Status, &rec.NetworkKey, &rec.ChainIdentity,
 		&rec.ChainFamily, &rec.ChainID, &rec.Cluster, &rec.AssetSymbol, &rec.AssetContract, &rec.AssetDecimals,
-		&rec.ReceiveAddress, &rec.ReceiveAddressCanonical, &rec.Currency, &rec.BaseAmount, &rec.PayableAmount,
+		&rec.ReceiveAddress, &rec.ReceiveAddressCanonical, &rec.Currency, &rec.BaseAmount,
 		&rec.PayableRawUnits, &rec.QuoteSource, &rec.QuoteTradeType, &rec.QuoteCNYPerUSDT, &rec.QuoteFetchedAt,
 		&rec.QuoteExpiresAt, &rec.CreditBaseAmount, &rec.CreditMultiplier, &rec.ExpectedCredit,
 		&rec.RequiredConfirmations, &rec.GraceMinutes, &rec.CooldownMinutes, &rec.PaymentDeadline, &rec.ConfigVersion,
 		&rec.SnapshotVersion, &rec.IdempotencyKey, &rec.CreatedAt); err != nil {
 		return nil, fmt.Errorf("scan usdt intent: %w", err)
 	}
-	// NUMERIC(38,18) columns render with trailing-zero padding; strip it for the
-	// exact on-chain amount only. Fiat/credit columns keep their fixed 2-decimal
-	// display form (70.00), never rounded.
 	rec.BaseAmount = normalizeFiatAmountText(rec.BaseAmount)
-	rec.PayableAmount = trimDecimalPadding(rec.PayableAmount)
 	rec.QuoteCNYPerUSDT = trimDecimalPadding(rec.QuoteCNYPerUSDT)
 	rec.CreditMultiplier = trimDecimalPadding(rec.CreditMultiplier)
+	// Earlier instructions could lose trailing integer zeros in payable_amount.
+	// The frozen raw units are also the amount the chain matcher expects.
 	rec.PayableRawUnits = trimIntegerPadding(rec.PayableRawUnits)
+	rec.PayableAmount = slotPayableAmount(rec.PayableRawUnits, rec.AssetDecimals)
 	_ = rows.Close()
 	return rec, nil
 }
@@ -517,7 +516,7 @@ func nativeUsdtAmountsFromRecords(order *dbent.PaymentOrder, intent *NativeUsdtI
 		ExpectedCredit:   intent.ExpectedCredit,
 		BaseRawUnits:     intent.PayableRawUnits,
 		PayableRawUnits:  intent.PayableRawUnits,
-		PayableUSDT:      slotPayableAmount(intent.PayableRawUnits, intent.AssetDecimals),
+		PayableUSDT:      intent.PayableAmount,
 		QuoteCNYPerUSDT:  intent.QuoteCNYPerUSDT,
 		StepUSDT:         "",
 		AssetDecimals:    intent.AssetDecimals,

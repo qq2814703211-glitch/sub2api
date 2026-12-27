@@ -290,19 +290,25 @@ func TestForwardAsAnthropic_IntervalTimeoutReleasesPrelude(t *testing.T) {
 
 func TestWriteAnthropicErrorAfterCommittedSSE(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
-	setSSEHeaders(c)
-	_, err := io.WriteString(c.Writer, "event: ping\ndata: {\"type\":\"ping\"}\n\n")
-	require.NoError(t, err)
+	const ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n"
+	for _, tc := range []struct{ name, code, data string }{
+		{"without code", "", `{"error":{"message":"prompt is too long","type":"invalid_request_error"},"type":"error"}`},
+		{"with code", "DataInspectionFailed", `{"error":{"code":"DataInspectionFailed","message":"prompt is too long","type":"invalid_request_error"},"type":"error"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			setSSEHeaders(c)
+			_, err := io.WriteString(c.Writer, ping)
+			require.NoError(t, err)
 
-	writeAnthropicErrorWithCode(c, http.StatusBadRequest, "invalid_request_error", "prompt is too long", "DataInspectionFailed")
+			writeAnthropicErrorWithCode(c, http.StatusBadRequest, "invalid_request_error", "prompt is too long", tc.code)
 
-	body := rec.Body.String()
-	require.True(t, strings.HasSuffix(body, "event: error\ndata: {\"error\":{\"message\":\"prompt is too long\",\"type\":\"invalid_request_error\"},\"type\":\"error\"}\n\n"), "body: %q", body)
-	for _, line := range strings.Split(body, "\n") {
-		require.False(t, strings.HasPrefix(line, "{"), "bare JSON line in SSE body: %q", line)
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, "text/event-stream", rec.Header().Get("Content-Type"))
+			require.Equal(t, ping+"event: error\ndata: "+tc.data+"\n\n", rec.Body.String())
+		})
 	}
 }
 

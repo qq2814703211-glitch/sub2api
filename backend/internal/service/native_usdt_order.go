@@ -499,9 +499,7 @@ func slotPayableAmount(rawUnits string, decimals int) string {
 	if err != nil {
 		return ""
 	}
-	// Trim the storage padding of NUMERIC(38,18) so 10.0001 does not come back
-	// as 10.000100000000000000; never rounds.
-	return strings.TrimRight(strings.TrimRight(raw.Shift(-int32(decimals)).String(), "0"), ".")
+	return rawUnitsToDecimal(raw, decimals).String()
 }
 
 func nativeUsdtOrderResult(order *dbent.PaymentOrder, intent *NativeUsdtIntentRecord, slot *nativeUsdtSlotRecord, network usdt.Network, state NativeUsdtNetworkSource, amounts *NativeUsdtAmounts, replayed bool) *NativeUsdtOrderResult {

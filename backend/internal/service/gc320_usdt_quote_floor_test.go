@@ -4,10 +4,13 @@ package service
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/payment"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/usdt"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
@@ -104,34 +107,132 @@ func gc320R11QuoteFloor6_63(t *testing.T) {
 	})
 }
 
-// Sanity: the order path still reports the floor/zero boundary with
-// INVALID_AMOUNT and never INVALID_QUOTE. The fiat minimum is enforced before
-// the quote, so drive the pinned amount helper directly with the production
-// quote and a fiat that floors to zero.
 func gc320R11FloorZeroIsInvalidAmount(t *testing.T) {
 	now := time.Date(2026, 12, 27, 13, 52, 0, 0, time.UTC)
-	out, err := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
+	input := nativeUsdtAmountInput{
 		Currency: "CNY", BaseAmountFiat: "0.01", PayAmountFiat: "0.01",
 		CreditBaseAmount: "0.01", ExpectedCredit: "0.01",
 		CNYPerUSDT: "6.63", Step: "0.0001", MaxTailSteps: 100, AssetDecimals: 6,
 		QuoteSource: "binance-p2p", QuoteTradeType: "BUY",
 		QuoteFetchedAt: now.Add(-10 * time.Second).Format(time.RFC3339Nano),
 		QuoteExpiresAt: now.Add(50 * time.Second).Format(time.RFC3339Nano),
-	})
+	}
+	out, err := calculateNativeUsdtAmounts(input)
 	require.NoError(t, err, "0.01 CNY floors to 1508 raw and stays valid")
 	require.Equal(t, "1508", out.BaseRawUnits)
 
-	zero, err := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
-		Currency: "CNY", BaseAmountFiat: "0.01", PayAmountFiat: "0.01",
-		CreditBaseAmount: "0.01", ExpectedCredit: "0.01",
-		CNYPerUSDT: "10000000000", Step: "0.0001", MaxTailSteps: 100, AssetDecimals: 6,
-		QuoteSource: "binance-p2p", QuoteTradeType: "BUY",
-		QuoteFetchedAt: now.Add(-10 * time.Second).Format(time.RFC3339Nano),
-		QuoteExpiresAt: now.Add(50 * time.Second).Format(time.RFC3339Nano),
-	})
-	require.Error(t, err)
-	require.Nil(t, zero)
-	require.Equal(t, "INVALID_AMOUNT", infraerrors.Reason(err))
+	for _, tc := range []struct {
+		decimals     int
+		oneUnitQuote string
+		zeroQuote    string
+	}{
+		{decimals: 6, oneUnitQuote: "10000", zeroQuote: "10000.01"},
+		{decimals: 18, oneUnitQuote: "10000000000000000", zeroQuote: "10000000000000000.01"},
+	} {
+		input.AssetDecimals = tc.decimals
+		input.CNYPerUSDT = tc.oneUnitQuote
+		one, err := calculateNativeUsdtAmounts(input)
+		require.NoError(t, err)
+		require.Equal(t, "1", one.BaseRawUnits)
+
+		input.CNYPerUSDT = tc.zeroQuote
+		zero, err := calculateNativeUsdtAmounts(input)
+		require.Nil(t, zero)
+		require.Equal(t, "INVALID_AMOUNT", infraerrors.Reason(err))
+	}
+}
+
+func TestNativeUsdtWholePayablePreservesIntegerZeros(t *testing.T) {
+	for _, tc := range []struct {
+		network    string
+		baseRaw    string
+		payableRaw string
+	}{
+		{network: "binance", baseRaw: "9000000000000000000", payableRaw: "10000000000000000000"},
+		{network: "ethereum", baseRaw: "9000000", payableRaw: "10000000"},
+	} {
+		t.Run(tc.network, func(t *testing.T) {
+			client, db, ctx := gc320Postgres(t)
+			gc320ApplyExtraMigrations(t, db, ctx)
+			userID := gc320SeedUser(t, db, ctx)
+			settings := gc320NativeSettings(tc.network, gc320BinanceAddress)
+			settings[SettingNativeUsdtStep] = "1"
+			svc, cfg, _ := gc320CreditService(t, client, db, settings)
+			cfg.nativeUsdtQuoteFunc = func(context.Context, *NativeUsdtConfig) (*NativeUsdtQuote, error) {
+				return gc320QuoteFixture(time.Now(), "6.63"), nil
+			}
+			req := CreateOrderRequest{
+				UserID: userID, Amount: 59.67, PaymentType: payment.TypeNativeUsdt,
+				RequestedNetwork: tc.network, IdempotencyKey: "whole-payable",
+			}
+			created, err := svc.CreateOrder(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, "10", created.NativeUsdt.PayableUSDT)
+			require.Equal(t, tc.payableRaw, created.NativeUsdt.PayableRawUnits)
+			require.Equal(t, "59.67", created.NativeUsdt.CreditAmount)
+			slot, err := getNativeUsdtSlotByOrder(ctx, client, created.OrderID)
+			require.NoError(t, err)
+			require.Equal(t, tc.baseRaw, slot.BaseRawUnits)
+			require.Equal(t, 1, slot.SlotOffset)
+
+			var stored string
+			readStored := func() {
+				t.Helper()
+				require.NoError(t, db.QueryRowContext(ctx,
+					`SELECT payable_amount::text FROM usdt_intents WHERE order_id=$1`, created.OrderID).Scan(&stored))
+			}
+			readStored()
+			require.Equal(t, "10", trimDecimalPadding(stored))
+			// Recreate the old amount column while keeping the frozen raw amount.
+			_, err = db.ExecContext(ctx, `UPDATE usdt_intents SET payable_amount=1 WHERE order_id=$1`, created.OrderID)
+			require.NoError(t, err)
+			cfg.nativeUsdtQuoteFunc = func(context.Context, *NativeUsdtConfig) (*NativeUsdtQuote, error) {
+				t.Fatal("reading or replaying a frozen order must not fetch a quote")
+				return nil, nil
+			}
+
+			view, _, _, err := svc.NativeUsdtOrderViewForOrder(ctx, created.OrderID)
+			require.NoError(t, err)
+			require.Equal(t, "10", view.PayableUSDT)
+			require.Equal(t, tc.payableRaw, view.PayableRawUnits)
+			replayed, err := svc.CreateOrder(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, created.OrderID, replayed.OrderID)
+			require.True(t, replayed.NativeUsdt.IdempotencyReplayed)
+			require.Equal(t, "10", replayed.NativeUsdt.PayableUSDT)
+			require.Equal(t, tc.payableRaw, replayed.NativeUsdt.PayableRawUnits)
+			evidence, err := svc.NativeUsdtOrderEvidence(ctx, created.OrderID)
+			require.NoError(t, err)
+			require.Equal(t, "10", evidence.PayableUSDT)
+			require.Equal(t, tc.payableRaw, evidence.PayableRawUnits)
+			readStored()
+			require.Equal(t, "1", trimDecimalPadding(stored))
+
+			intent, err := svc.GetNativeUsdtIntent(ctx, created.OrderID)
+			require.NoError(t, err)
+			obs := usdt.Observation{
+				NetworkKey: intent.NetworkKey, ChainIdentity: intent.ChainIdentity,
+				AssetContract: intent.AssetContract, AssetDecimals: intent.AssetDecimals,
+				ToAddress: intent.ReceiveAddressCanonical, TxHash: "0x" + strings.Repeat("c", 64), EventIndex: 1,
+				BlockTime: intent.CreatedAt.Truncate(time.Second).Add(time.Second),
+				AmountRaw: gc320MustBig(t, trimIntegerPadding(slot.SlotStep)), Finality: usdt.FinalityFinal,
+				Confirmations: uint64(intent.RequiredConfirmations), Source: usdt.SourceScan,
+			}
+			underpaid, err := svc.claimAndCreditNativeUsdtTransaction(ctx, intent, []usdt.Observation{obs}, nil, false)
+			require.NoError(t, err)
+			require.Equal(t, usdt.ReasonUnderAmount, underpaid.Reason)
+			require.False(t, underpaid.Credited)
+
+			obs.AmountRaw = gc320MustBig(t, tc.payableRaw)
+			scan := &NativeUsdtScanResult{}
+			require.NoError(t, svc.processNativeUsdtObservations(ctx, []usdt.Observation{obs}, scan))
+			require.Equal(t, 1, scan.Credits)
+			verified, err := svc.VerifyNativeUsdtTx(ctx, userID, created.OrderID, obs.TxHash)
+			require.NoError(t, err)
+			require.True(t, verified.AlreadyCredited)
+			require.Equal(t, "10", verified.PayableUSDT)
+		})
+	}
 }
 
 func TestGC320R11(t *testing.T) {

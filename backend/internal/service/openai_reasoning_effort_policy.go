@@ -75,18 +75,17 @@ func (e *ReasoningEffortOverLimitError) Error() string {
 	if e == nil {
 		return "reasoning effort exceeds this group's limit"
 	}
-	requested := strings.TrimSpace(e.Requested)
 	max := strings.TrimSpace(e.Max)
-	if requested == "" && max == "" {
-		return "reasoning effort exceeds this group's limit"
-	}
-	if requested == "" {
+	if strings.TrimSpace(e.Requested) == "" {
+		if max == "" {
+			return "reasoning effort exceeds this group's limit"
+		}
 		return fmt.Sprintf("reasoning effort exceeds this group's limit of %q", max)
 	}
 	if max == "" {
-		return fmt.Sprintf("reasoning effort %q exceeds this group's limit", requested)
+		return fmt.Sprintf("reasoning effort %q exceeds this group's limit", e.Requested)
 	}
-	return fmt.Sprintf("reasoning effort %q exceeds this group's limit of %q", requested, max)
+	return fmt.Sprintf("reasoning effort %q exceeds this group's limit of %q", e.Requested, max)
 }
 
 // ReasoningEffortMappingDeniedError is returned when a group mapping target is
@@ -99,11 +98,10 @@ func (e *ReasoningEffortMappingDeniedError) Error() string {
 	if e == nil {
 		return "reasoning effort is denied by this group's mapping policy"
 	}
-	requested := strings.TrimSpace(e.Requested)
-	if requested == "" {
+	if strings.TrimSpace(e.Requested) == "" {
 		return "reasoning effort is denied by this group's mapping policy"
 	}
-	return fmt.Sprintf("reasoning effort %q is denied by this group's mapping policy", requested)
+	return fmt.Sprintf("reasoning effort %q is denied by this group's mapping policy", e.Requested)
 }
 
 // IsReasoningEffortPolicyDenied reports whether err is a local reasoning-effort
@@ -584,10 +582,7 @@ func WithOpenAIReasoningEffortPolicyForMessages(ctx context.Context, body []byte
 // ApplyOpenAIReasoningEffortPolicyFromContext applies a policy previously bound
 // to the request. An unbound request is returned byte-for-byte unchanged.
 func ApplyOpenAIReasoningEffortPolicyFromContext(ctx context.Context, body []byte) ([]byte, bool, error) {
-	if ctx == nil {
-		return body, false, nil
-	}
-	policy, ok := ctx.Value(openAIReasoningEffortPolicyContextKey{}).(openAIReasoningEffortPolicy)
+	policy, ok := openAIReasoningEffortPolicyFromContext(ctx)
 	if !ok {
 		return body, false, nil
 	}
@@ -598,17 +593,113 @@ func ApplyOpenAIReasoningEffortPolicyFromContext(ctx context.Context, body []byt
 	return applyReasoningEffortPolicyForModel(body, policy.maxEffort, policy.mappings, policy.overLimit, model, diagnosticRequestedReasoningEffortFromContext(ctx))
 }
 
+func openAIReasoningEffortPolicyFromContext(ctx context.Context) (openAIReasoningEffortPolicy, bool) {
+	if ctx == nil {
+		return openAIReasoningEffortPolicy{}, false
+	}
+	policy, bound := ctx.Value(openAIReasoningEffortPolicyContextKey{}).(openAIReasoningEffortPolicy)
+	return policy, bound
+}
+
 func isGLMThreeTierForcedThinkingModel(model string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(model))
 	return normalized == "glm-5.3" || normalized == "glm-5.4" ||
 		strings.HasPrefix(normalized, "glm-5.3-") || strings.HasPrefix(normalized, "glm-5.4-")
 }
 
+// normalizeGLMOpenAICompatEffort translates the OpenAI scale for GLM
+// compatibility routes. Call it before enforcing any outbound ceiling.
+func normalizeGLMOpenAICompatEffort(body []byte, upstreamModel string) ([]byte, bool) {
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(upstreamModel)), "glm-") {
+		return body, false
+	}
+	path := "reasoning.effort"
+	field := gjson.GetBytes(body, path)
+	if strings.TrimSpace(field.String()) == "" {
+		path = "reasoning_effort"
+		field = gjson.GetBytes(body, path)
+	}
+	value := reasoningEffortSeparatorRemover.Replace(strings.ToLower(strings.TrimSpace(field.String())))
+	var native string
+	switch value {
+	case "low":
+		native = "high"
+		if isGLMThreeTierForcedThinkingModel(upstreamModel) {
+			native = "low"
+		}
+	case "medium", "high":
+		native = "high"
+	case "xhigh", "extrahigh", "max", "ultracode":
+		native = "max"
+	default:
+		return body, false
+	}
+	if native == field.String() {
+		return body, false
+	}
+	modified, err := sjson.SetBytes(body, path, native)
+	if err != nil {
+		return body, false
+	}
+	return modified, true
+}
+
+// normalizeGLMAnthropicCompatThinking adapts Anthropic thinking preferences to
+// the forced-thinking protocol used by three-tier GLM models.
+func normalizeGLMAnthropicCompatThinking(body []byte) []byte {
+	thinking := gjson.GetBytes(body, "thinking.type").String()
+	raw := firstNonEmpty(gjson.GetBytes(body, "output_config.effort").String(), thinking)
+	var native string
+	switch reasoningEffortSeparatorRemover.Replace(strings.ToLower(raw)) {
+	case "disabled", "off", "none", "minimal", "low":
+		native = "low"
+	case "enabled", "adaptive", "medium", "high":
+		native = "high"
+	case "xhigh", "max", "ultra":
+		native = "max"
+	default:
+		return body
+	}
+	updated, err := sjson.SetBytes(body, "thinking.type", "enabled")
+	if err != nil {
+		return body
+	}
+	updated, err = sjson.SetBytes(updated, "output_config.effort", native)
+	if err != nil {
+		return body
+	}
+	return updated
+}
+
+// applyNativeAnthropicMessagesReasoningEffortPolicy uses the GLM compatibility
+// scale for public aliases and configured group policies. Explicit effort is
+// checked on its native tier. A thinking-only request keeps the bridge default.
+func applyNativeAnthropicMessagesReasoningEffortPolicy(ctx context.Context, account *Account, body []byte, requestedModel, upstreamModel string) ([]byte, error) {
+	policy, _ := openAIReasoningEffortPolicyFromContext(ctx)
+	publicModel, _ := RequestedPublicModelFromContext(ctx)
+	clientModel := firstNonEmpty(publicModel, policy.model, requestedModel)
+	aliased := clientModel != "" && !strings.EqualFold(clientModel, upstreamModel)
+	compat := IsCNProvider(account.Platform) && isGLMThreeTierForcedThinkingModel(upstreamModel) &&
+		(aliased || policy.maxEffort != "" || len(policy.mappings) > 0)
+	hasExplicitEffort := strings.TrimSpace(gjson.GetBytes(body, "output_config.effort").String()) != ""
+	if compat && hasExplicitEffort {
+		body = normalizeGLMAnthropicCompatThinking(body)
+	}
+	capped, _, err := applyFinalOpenAIReasoningEffortCeiling(ctx, account, body, upstreamModel)
+	if err != nil {
+		return body, err
+	}
+	if compat && !hasExplicitEffort {
+		capped = normalizeGLMAnthropicCompatThinking(capped)
+	}
+	return capped, nil
+}
+
 func applyFinalOpenAIReasoningEffortCeiling(ctx context.Context, account *Account, body []byte, upstreamModel string) ([]byte, bool, error) {
-	if ctx == nil || account == nil || !IsCNProvider(account.Platform) {
+	if account == nil || !IsCNProvider(account.Platform) {
 		return body, false, nil
 	}
-	policy, bound := ctx.Value(openAIReasoningEffortPolicyContextKey{}).(openAIReasoningEffortPolicy)
+	policy, bound := openAIReasoningEffortPolicyFromContext(ctx)
 	maxRank, hasMax := reasoningEffortRank(policy.maxEffort)
 	if !bound || !hasMax {
 		return body, false, nil
@@ -662,40 +753,24 @@ func applyFinalOpenAIReasoningEffortCeiling(ctx context.Context, account *Accoun
 	return result, changed, nil
 }
 
-// applyMessagesConvertedReasoningEffortPolicy validates the final outbound effort.
+// applyMessagesConvertedReasoningEffortPolicy validates converted Responses bodies.
 // CN mappings already ran on the original Messages model/effort before conversion;
-// only recheck the ceiling here, since conversion/provider normalization may raise
-// the effort. Reapplying mappings would chain rules or match the mapped model.
+// recheck the ceiling after provider normalization since conversion may raise the effort.
 // OpenAI keeps its existing post-conversion mapping semantics.
 func applyMessagesConvertedReasoningEffortPolicy(ctx context.Context, account *Account, body []byte, upstreamModel string) ([]byte, bool, error) {
-	if account.Platform != PlatformOpenAI && !IsCNProvider(account.Platform) {
+	if account.Platform == PlatformOpenAI {
+		return ApplyOpenAIReasoningEffortPolicyFromContext(ctx, body)
+	}
+	policy, _ := openAIReasoningEffortPolicyFromContext(ctx)
+	if !IsCNProvider(account.Platform) || (policy.maxEffort == "" && len(policy.mappings) == 0) {
 		return body, false, nil
 	}
-	updated, changed := body, false
-	if account.Platform == PlatformOpenAI {
-		var err error
-		updated, changed, err = ApplyOpenAIReasoningEffortPolicyFromContext(ctx, body)
-		if err != nil {
-			return body, false, err
-		}
+	normalized, normalizedChanged := normalizeGLMOpenAICompatEffort(body, upstreamModel)
+	capped, cappedChanged, err := applyFinalOpenAIReasoningEffortCeiling(ctx, account, normalized, upstreamModel)
+	if err != nil {
+		return body, false, err
 	}
-	if ctx != nil && IsCNProvider(account.Platform) {
-		policy, bound := ctx.Value(openAIReasoningEffortPolicyContextKey{}).(openAIReasoningEffortPolicy)
-		if bound && (policy.maxEffort != "" || len(policy.mappings) > 0) {
-			glmModel := strings.HasPrefix(strings.ToLower(strings.TrimSpace(upstreamModel)), "glm-")
-			if glmModel {
-				if normalized, normalizedChanged := NormalizeGLMOpenAIReasoningEffort(updated, upstreamModel); normalizedChanged {
-					updated, changed = normalized, true
-				}
-			}
-			capped, cappedChanged, capErr := applyFinalOpenAIReasoningEffortCeiling(ctx, account, updated, upstreamModel)
-			if capErr != nil {
-				return body, false, capErr
-			}
-			updated, changed = capped, changed || cappedChanged
-		}
-	}
-	return updated, changed, nil
+	return capped, normalizedChanged || cappedChanged, nil
 }
 
 func mapReasoningEffort(raw string, mappings []ReasoningEffortMapping, requestModel string) (string, bool) {

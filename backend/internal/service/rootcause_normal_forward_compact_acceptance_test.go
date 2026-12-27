@@ -82,9 +82,12 @@ func TestRootcauseNormalForwardLargeCompactEncryptedRecoverySessionAcceptance(t 
 			spill.observeResponse(upstream.responses[0], upstream, marker, "gpt-5.5", 1)
 			spill.observeResponse(upstream.responses[2], upstream, marker, "gpt-5.4", 2)
 			c, recorder := normalCompactAcceptanceContext(body, 71)
-			sessionHash := svc.GenerateSessionHash(c, body)
-			require.NotEmpty(t, sessionHash)
-			require.False(t, svc.getOpenAIWSStateStore().HasAnySessionInvalidEncryptedContent())
+			apiKeyID := getAPIKeyIDFromContext(c)
+			scope, _ := resolveOpenAIWSExecutionScope(c, body, apiKeyID)
+			require.NotEmpty(t, scope)
+			lineageKey := openAIWSSessionInvalidEncryptedLineageKey(scope, account.ID)
+			state := svc.getOpenAIWSStateStore()
+			require.False(t, state.HasAnySessionInvalidEncryptedContent())
 
 			result, err := svc.Forward(context.Background(), c, account, body)
 
@@ -108,8 +111,15 @@ func TestRootcauseNormalForwardLargeCompactEncryptedRecoverySessionAcceptance(t 
 			require.True(t, bytes.Equal(original, body), "combined retries must not mutate caller body")
 			spill.assertReleased(t, 2)
 			normalCompactAcceptanceOutput(t, recorder, stream)
-			state := svc.getOpenAIWSStateStore()
-			require.Len(t, state.GetSessionInvalidEncryptedContentDigests(71, sessionHash), 1)
+			wantDigests := map[string]struct{}{openAIEncryptedContentDigest(stale): {}}
+			require.Equal(t, wantDigests, state.GetSessionInvalidEncryptedContentDigests(71, lineageKey))
+			// The upstream error did not name an item. Its digest stays in the
+			// current execution scope and upstream account.
+			require.Empty(t, state.GetSessionInvalidEncryptedContentDigests(71, openAIWSAccountInvalidEncryptedLineageKey(apiKeyID, account.ID)))
+			require.Empty(t, svc.invalidEncryptedContentDigestsForAccount(71, scope, apiKeyID, account.ID+1))
+			otherKeyScope, _ := resolveOpenAIWSExecutionScope(c, body, apiKeyID+1)
+			require.NotEqual(t, scope, otherKeyScope)
+			require.Empty(t, svc.invalidEncryptedContentDigestsForAccount(71, otherKeyScope, apiKeyID+1, account.ID))
 
 			turns := []struct {
 				name, session, cipher, expectedCipher string
@@ -138,15 +148,15 @@ func TestRootcauseNormalForwardLargeCompactEncryptedRecoverySessionAcceptance(t 
 					require.NoError(t, err)
 					nextOriginal := append([]byte(nil), nextBody...)
 					nextContext, nextRecorder := normalCompactAcceptanceContext(nextBody, turn.group)
-					nextHash := svc.GenerateSessionHash(nextContext, nextBody)
+					nextScope, _ := resolveOpenAIWSExecutionScope(nextContext, nextBody, apiKeyID)
 					if turn.session == session {
-						require.Equal(t, sessionHash, nextHash)
+						require.Equal(t, scope, nextScope)
 					} else {
-						require.NotEqual(t, sessionHash, nextHash)
-						require.Empty(t, state.GetSessionInvalidEncryptedContentDigests(turn.group, nextHash))
+						require.NotEqual(t, scope, nextScope)
+						require.Empty(t, svc.invalidEncryptedContentDigestsForAccount(turn.group, nextScope, apiKeyID, account.ID))
 					}
 					if turn.group != 71 {
-						require.Empty(t, state.GetSessionInvalidEncryptedContentDigests(turn.group, nextHash))
+						require.Empty(t, svc.invalidEncryptedContentDigestsForAccount(turn.group, nextScope, apiKeyID, account.ID))
 					}
 					success := normalCompactAcceptanceSuccess(stream, "gpt-5.5")
 					spill.observeResponse(success, upstream, nextMarker, "gpt-5.5", 3+i)
@@ -168,7 +178,7 @@ func TestRootcauseNormalForwardLargeCompactEncryptedRecoverySessionAcceptance(t 
 				})
 			}
 			require.Len(t, upstream.bodies, 7)
-			require.Len(t, state.GetSessionInvalidEncryptedContentDigests(71, sessionHash), 1, "successful fresh ciphertext must not be marked invalid")
+			require.Equal(t, wantDigests, state.GetSessionInvalidEncryptedContentDigests(71, lineageKey), "successful fresh ciphertext must not be marked invalid")
 			spill.assertReleased(t, 6)
 		})
 	}

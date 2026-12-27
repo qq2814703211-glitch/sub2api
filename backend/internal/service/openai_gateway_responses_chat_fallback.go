@@ -124,9 +124,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		return nil, fmt.Errorf("marshal chat completions fallback request: %w", err)
 	}
 	if IsCNProvider(account.Platform) {
-		if normalized, changed := NormalizeGLMOpenAIReasoningEffort(chatBody, upstreamModel); changed {
-			chatBody = normalized
-		}
+		chatBody, _ = normalizeGLMOpenAICompatEffort(chatBody, upstreamModel)
 		capped, _, policyErr := applyFinalOpenAIReasoningEffortCeiling(ctx, account, chatBody, upstreamModel)
 		if policyErr != nil {
 			if IsReasoningEffortPolicyDenied(policyErr) {

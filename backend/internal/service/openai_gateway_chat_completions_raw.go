@@ -114,9 +114,6 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	if upstreamModel != originalModel {
 		upstreamBody = ReplaceModelInBody(body, upstreamModel)
 	}
-	if normalizedBody, normalized := NormalizeGLMOpenAIReasoningEffort(upstreamBody, upstreamModel); normalized {
-		upstreamBody = normalizedBody
-	}
 	if cappedBody, changed, policyErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, upstreamModel, upstreamBody); policyErr != nil {
 		if IsReasoningEffortPolicyDenied(policyErr) {
 			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
@@ -227,6 +224,12 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	if err != nil {
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
+	}
+	// CN group routing and legacy OpenAI GLM relays with a ceiling use the
+	// GLM compatibility scale.
+	policy, bound := openAIReasoningEffortPolicyFromContext(ctx)
+	if bound && (IsCNProvider(account.Platform) || (account.Platform == PlatformOpenAI && policy.maxEffort != "")) {
+		upstreamBody, _ = normalizeGLMOpenAICompatEffort(upstreamBody, upstreamModel)
 	}
 	if cappedBody, changed, policyErr := applyFinalOpenAIReasoningEffortCeiling(ctx, account, upstreamBody, upstreamModel); policyErr != nil {
 		if IsReasoningEffortPolicyDenied(policyErr) {

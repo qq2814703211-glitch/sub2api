@@ -98,13 +98,16 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	if err != nil {
 		return nil, fmt.Errorf("marshal chat completions request: %w", err)
 	}
-	if !IsCNProvider(account.Platform) {
-		if normalizedBody, normalized := NormalizeGLMOpenAIReasoningEffort(chatBody, upstreamModel); normalized {
-			chatBody = normalizedBody
-		}
-	}
+	// CN Messages already applied explicit mappings before conversion. OpenAI
+	// applies mappings to the converted effort, with an existing clamp.
 	if account.Platform == PlatformOpenAI || IsCNProvider(account.Platform) {
-		policyBody, changed, policyErr := applyMessagesConvertedReasoningEffortPolicy(ctx, account, chatBody, upstreamModel)
+		var policyErr error
+		if IsCNProvider(account.Platform) {
+			chatBody, _ = normalizeGLMOpenAICompatEffort(chatBody, upstreamModel)
+			chatBody, _, policyErr = applyFinalOpenAIReasoningEffortCeiling(ctx, account, chatBody, upstreamModel)
+		} else {
+			chatBody, _, policyErr = ApplyOpenAIReasoningEffortPolicyFromContext(ctx, chatBody)
+		}
 		if policyErr != nil {
 			if IsReasoningEffortPolicyDenied(policyErr) {
 				MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
@@ -113,14 +116,6 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 				writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", policyErr.Error())
 			}
 			return nil, policyErr
-		}
-		if changed {
-			chatBody = policyBody
-		}
-	}
-	if IsCNProvider(account.Platform) {
-		if normalizedBody, normalized := NormalizeGLMOpenAIReasoningEffort(chatBody, upstreamModel); normalized {
-			chatBody = normalizedBody
 		}
 	}
 	if err := validateGPT61CompatRequest(chatBody, upstreamModel); err != nil {

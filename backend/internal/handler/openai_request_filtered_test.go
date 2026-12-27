@@ -434,7 +434,7 @@ func TestResponsesRequestFilteredTerminalCheck(t *testing.T) {
 			accounts := filteredAccounts(tc.count)
 			if tc.name == "privacy revoked" {
 				for i := range accounts {
-					accounts[i].Extra["privacy_mode"] = service.PrivacyModeTrainingOff
+					accounts[i].Extra = map[string]any{"privacy_mode": service.PrivacyModeTrainingOff}
 				}
 			}
 			state := &filteredSnapshot{acquired: map[int64]int{}, released: map[int64]int{}, reads: map[int64]int{}, mode: tc.name}
