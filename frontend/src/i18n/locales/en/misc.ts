@@ -324,7 +324,6 @@ export default {
     epusdtNetworkHint: 'Continue to EPUSDT checkout to choose the network, then use the final USDT amount and receiving address shown there. No network selection is required on this site.',
     nativeUsdt: {
       copyAmount: 'Copy exact amount',
-      asset: 'USDT contract or mint',
       staleRead: 'The order could not be refreshed. Check its status before sending funds.',
       qrFailed: 'The address QR code could not be generated. Use the address shown above.',
       lookupFailed: 'Could not check the transaction. Refresh the order or try the hash again.',

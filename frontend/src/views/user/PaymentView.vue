@@ -124,7 +124,7 @@
                 <label for="native-usdt-network" class="input-label">{{ t('payment.nativeUsdt.chooseNetwork') }}</label>
                 <select id="native-usdt-network" v-model="selectedNativeUsdtNetwork" class="input mt-1 min-h-11 w-full" :disabled="nativeUsdtNetworks.length === 0 || submitting">
                   <option value="" disabled>{{ t('payment.nativeUsdt.chooseNetwork') }}</option>
-                  <option v-for="network in nativeUsdtNetworks" :key="network.key" :value="network.key">{{ network.display_name }} · {{ network.chain_identity }}</option>
+                  <option v-for="network in nativeUsdtNetworks" :key="network.key" :value="network.key">{{ network.display_name }}</option>
                 </select>
                 <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">{{ t('payment.nativeUsdt.networkSelectionHint') }}</p>
               </div>

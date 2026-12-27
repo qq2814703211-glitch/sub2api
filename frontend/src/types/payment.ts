@@ -113,6 +113,7 @@ export interface NativeUsdtOrderEvidence {
   order_status: string
   payment_type: string
   network: string
+  network_display_name?: string
   chain_identity: string
   receive_address: string
   payable_usdt: string

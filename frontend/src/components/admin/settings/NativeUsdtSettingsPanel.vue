@@ -55,9 +55,8 @@
               <div class="min-w-0">
                 <h5 class="font-medium text-gray-900 dark:text-white">{{ network.display_name }}</h5>
                 <p class="text-xs text-gray-500 dark:text-gray-400">
-                  {{ network.chain_identity }} · {{ t('admin.settings.payment.nativeUsdt.assetDecimals', { decimals: network.asset_decimals }) }}
+                  {{ t('admin.settings.payment.nativeUsdt.assetDecimals', { decimals: network.asset_decimals }) }}
                 </p>
-                <p class="break-all font-mono text-xs text-gray-500 dark:text-gray-400">{{ network.asset_contract }}</p>
               </div>
               <label class="flex min-h-10 items-center gap-2 text-sm">
                 <input v-model="network.enabled" type="checkbox" :disabled="!network.adapter_support" class="h-4 w-4 rounded border-gray-300" />

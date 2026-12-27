@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -199,6 +200,49 @@ func gc320Q03PatchIsolation(t *testing.T) {
 		"ton": {ReceiveAddress: &addr},
 	}, "admin:1")
 	require.Error(t, err)
+}
+
+func gc320Q03RejectTokenRecipient(t *testing.T) {
+	binance := usdt.MustResolve("binance")
+	tron := usdt.MustResolve("tron")
+	tronHex, err := tron.CanonicalContract(tron.AssetContract)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name    string
+		network string
+		address string
+	}{
+		{name: "bsc_uppercase", network: binance.Key, address: " " + strings.ToUpper(binance.AssetContract) + " "},
+		{name: "tron_base58", network: tron.Key, address: tron.AssetContract},
+		{name: "tron_hex", network: tron.Key, address: "0x" + strings.ToUpper(tronHex)},
+		{name: "solana_mint", network: "solana", address: usdt.MustResolve("solana").AssetContract},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &nativeUsdtSettingRepoStub{}
+			repo.values = map[string]string{SettingNativeUsdtEnabled: "true"}
+			svc := &PaymentConfigService{settingRepo: repo}
+			ctx := t.Context()
+			_, err := svc.UpdateNativeUsdtNetworks(ctx, map[string]NativeUsdtNetworkUpdate{
+				tc.network: {ReceiveAddress: &tc.address},
+			}, "admin:1")
+			require.Equal(t, "INVALID_USDT_ADDRESS", infraerrors.Reason(err))
+			require.NotContains(t, repo.values, SettingNativeUsdtNetworks)
+
+			// A document written before the guard can still be read and repaired,
+			// but this network must not be offered for new payments.
+			doc, err := json.Marshal(nativeUsdtNetworksDocument{
+				SchemaVersion: nativeUsdtConfigSchemaVersion,
+				Version:       1,
+				Networks:      []NativeUsdtNetworkConfig{{Key: tc.network, Enabled: true, ReceiveAddress: tc.address}},
+			})
+			require.NoError(t, err)
+			repo.values[SettingNativeUsdtNetworks] = string(doc)
+			cfg, err := svc.GetNativeUsdtConfig(ctx)
+			require.NoError(t, err)
+			require.Empty(t, svc.NativeUsdtAvailableNetworks(cfg))
+			require.Nil(t, svc.NativeUsdtMethodLimits(cfg))
+		})
+	}
 }
 
 func gc320Q04Quote(t *testing.T) {
@@ -602,6 +646,7 @@ func TestGC320Q02(t *testing.T) {
 func TestGC320Q03(t *testing.T) {
 	t.Run("states", gc320Q03States)
 	t.Run("patch_isolation", gc320Q03PatchIsolation)
+	t.Run("reject_token_recipient", gc320Q03RejectTokenRecipient)
 }
 
 // Q04: quote direction (CNY/USDT divide vs USDT/CNY multiply), expiry and bad

@@ -198,9 +198,23 @@ describe('W02 server-completed balance and result', () => {
 
 describe('W03 official admin evidence and review', () => {
   it('loads exact evidence and reads back after native fulfillment retry', async () => {
-    mocks.listAdminOrders.mockResolvedValue({ data: { items: [order('PAID')], total: 1 } })
-    mocks.adminDetail.mockResolvedValueOnce({ data: { order: order('PAID'), auditLogs: [] } }).mockResolvedValueOnce({ data: { order: order('COMPLETED'), auditLogs: [] } })
-    mocks.evidence.mockResolvedValueOnce({ data: evidence('PAID') }).mockResolvedValueOnce({ data: evidence('COMPLETED') })
+    const paid = order('PAID')
+    const completed = order('COMPLETED')
+    delete paid.native_usdt
+    delete completed.native_usdt
+    const receiveAddress = '0x1234567890abcdef1234567890abcdef12345678'
+    const contract = '0x1111111111111111111111111111111111111111'
+    const chain = 'evm:56'
+    const paidEvidence = evidence('PAID')
+    const bscEvidence = {
+      ...paidEvidence, network: 'binance',
+      chain_identity: chain, receive_address: receiveAddress,
+      events: [{ ...paidEvidence.events[0], asset_contract: contract }],
+    }
+    mocks.listAdminOrders.mockResolvedValue({ data: { items: [paid], total: 1 } })
+    mocks.adminDetail.mockResolvedValueOnce({ data: { order: paid, auditLogs: [] } }).mockResolvedValueOnce({ data: { order: completed, auditLogs: [] } })
+    mocks.evidence.mockResolvedValueOnce({ data: { ...bscEvidence, network_display_name: 'BSC' } })
+      .mockResolvedValueOnce({ data: { ...bscEvidence, order_status: 'COMPLETED' } })
     mocks.retry.mockResolvedValue({})
     const wrapper = await openAdmin()
     await wrapper.findAll('button').find(button => button.text() === 'common.view')!.trigger('click')
@@ -208,12 +222,18 @@ describe('W03 official admin evidence and review', () => {
     const panel = wrapper.get('[data-testid="native-usdt-evidence"]')
     expect(panel.text()).toContain('10.000100 USDT')
     expect(panel.text()).toContain(finalHash)
+    expect(panel.text()).toContain(receiveAddress)
+    expect(panel.text()).not.toContain(chain)
+    expect(panel.text()).not.toContain(contract)
+    expect(panel.findAll('dd').map(item => item.text())).toContain('BSC')
     await panel.get('[data-testid="native-usdt-retry"]').trigger('click')
     await flushPromises()
     expect(mocks.retry).toHaveBeenCalledTimes(1)
     expect(mocks.retry).toHaveBeenCalledWith(42)
     expect(mocks.evidence).toHaveBeenCalledTimes(2)
     expect(panel.text()).toContain('COMPLETED')
+    expect(panel.findAll('dd').map(item => item.text())).toContain('binance')
+    expect(panel.text()).not.toContain(chain)
     expect(panel.find('[data-testid="native-usdt-retry"]').exists()).toBe(false)
   })
 

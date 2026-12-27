@@ -132,7 +132,7 @@
             <dl class="mt-3 grid gap-3 text-sm sm:grid-cols-2">
               <div>
                 <dt class="text-xs text-gray-500">{{ t('payment.nativeUsdt.network') }}</dt>
-                <dd>{{ nativeEvidence.network }} · {{ nativeEvidence.chain_identity }}</dd>
+                <dd>{{ nativeEvidence.network_display_name || nativeEvidence.network }}</dd>
               </div>
               <div>
                 <dt class="text-xs text-gray-500">{{ t('payment.orders.status') }}</dt>

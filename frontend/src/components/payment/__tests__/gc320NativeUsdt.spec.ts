@@ -24,6 +24,9 @@ import NativeUsdtCheckout from '../NativeUsdtCheckout.vue'
 import NativeUsdtSettingsPanel from '@/components/admin/settings/NativeUsdtSettingsPanel.vue'
 
 const address = '0x1234567890abcdef1234567890abcdef12345678'
+const contract = '0x1111111111111111111111111111111111111111'
+const solanaAddress = '7YttLkHDoNj9wyDur5c3rhthAauz7MFR8DX7mG5LgTFt'
+const solanaMint = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB'
 const exact = '10.000100000000000001'
 const fixture = (status: PaymentOrder['status'] = 'PENDING', id = 42): PaymentOrder => ({
   id, user_id: 7, amount: 105, pay_amount: 70, fee_rate: 0, currency: 'CNY', payment_type: 'native_usdt',
@@ -31,7 +34,7 @@ const fixture = (status: PaymentOrder['status'] = 'PENDING', id = 42): PaymentOr
   expires_at: '2099-01-02T00:00:00Z', refund_amount: 0,
   native_usdt: {
     intent_id: 33, network: 'binance', network_display_name: 'BNB Smart Chain', chain_identity: 'evm:56',
-    asset: 'USDT', asset_contract: '0x1111111111111111111111111111111111111111', asset_decimals: 18,
+    asset: 'USDT', asset_contract: contract, asset_decimals: 18,
     receive_address: address, currency: 'CNY', base_amount: '70.00', payable_usdt: exact,
     payable_raw_units: '10000100000000000001', credit_amount: '105.00000000', required_confirmations: 3,
     quote_source: 'test', quote_expires_at: '2026-12-27T00:05:00Z', payment_deadline: '2099-01-02T00:00:00Z', config_version: 4,
@@ -64,7 +67,7 @@ function settingsFixture(): NativeUsdtAdminSettings {
     enabled: true, balance_multiplier: 1.5, fee_rate: 0, min_amount: 1, max_amount: 0, daily_limit: 0,
     grace_minutes: 5, step: '0.0001', max_tail_steps: 20, cooldown_minutes: 10,
     quote_url_configured: true, quote_ttl_seconds: 120, networks_version: 7,
-    networks: [{ key: network.network, display_name: network.network_display_name, family: 'evm', chain_identity: 'evm:56',
+    networks: [{ key: network.network, display_name: network.network_display_name, family: 'evm', chain_identity: network.chain_identity,
       asset_contract: network.asset_contract, asset_decimals: 18, status: 'available', adapter_support: true, configured: true,
       enabled: true, address_ok: true, receive_address: address, min_confirmations: 3, rpc_url_configured: true }],
   }
@@ -84,6 +87,12 @@ describe('GC320 native USDT cashier', () => {
   it('V01 patches only edited settings and omits redacted endpoint fields', async () => {
     const wrapper = mount(NativeUsdtSettingsPanel)
     await flushPromises()
+    const network = settingsFixture().networks[0]
+    const panel = wrapper.get('[data-network="binance"]')
+    expect(panel.get('h5').text()).toBe(network.display_name)
+    expect(panel.text()).not.toContain(network.chain_identity)
+    expect(panel.text()).not.toContain(network.asset_contract)
+    expect(panel.get('input[type="text"]').element.value).toBe(address)
     await wrapper.get('[data-testid="native-usdt-confirmations-binance"]').setValue(5)
     await wrapper.get('[data-testid="native-usdt-save-settings"]').trigger('click')
     await flushPromises()
@@ -131,16 +140,40 @@ describe('GC320 native USDT cashier', () => {
     wrapper.unmount()
   })
 
-  it('V03 preserves all amount digits in the UI and clipboard and encodes the exact address', async () => {
+  it.each([
+    { network: 'binance', name: 'BSC', chain: 'evm:56', assetAddress: contract, receiveAddress: address },
+    { network: 'solana', name: 'Solana', chain: 'solana:mainnet-beta', assetAddress: solanaMint, receiveAddress: solanaAddress },
+  ])('V03 shows only the $name network name and preserves the payable amount and receiving address', async ({ network, name, chain, assetAddress, receiveAddress }) => {
+    const order = fixture()
+    Object.assign(order.native_usdt!, {
+      network, network_display_name: name, chain_identity: chain, asset_contract: assetAddress, receive_address: receiveAddress,
+      ...(network === 'solana' ? { asset_decimals: 6, payable_usdt: '10.000001', payable_raw_units: '10000001' } : {}),
+    })
+    mocks.getOrder.mockResolvedValue({ data: order })
     const wrapper = mount(NativeUsdtCheckout, { props: { orderId: 42 } })
-    await flushPromises()
-    expect(wrapper.get('[data-testid="native-usdt-payable"]').text()).toBe(exact + ' USDT')
-    await wrapper.get('[data-testid="native-usdt-copy-amount"]').trigger('click')
-    expect(mocks.copy).toHaveBeenCalledWith(exact)
-    const payload = vi.mocked(QRCode.toDataURL).mock.calls[0]?.[0]
-    expect(payload).toBe(address)
-    expect(decodeAddress(payload as string)).toBe(address)
-    wrapper.unmount()
+    try {
+      await flushPromises()
+      const payable = order.native_usdt!.payable_usdt
+      expect(wrapper.get('[data-testid="native-usdt-payable"]').text()).toBe(payable + ' USDT')
+      await wrapper.get('[data-testid="native-usdt-copy-amount"]').trigger('click')
+      expect(mocks.copy).toHaveBeenLastCalledWith(payable)
+      expect(wrapper.findAll('dd').map(item => item.text())).toContain(receiveAddress)
+      const copyAddress = wrapper.findAll('button').find(button => button.text() === 'payment.nativeUsdt.copyAddress')
+      expect(copyAddress).toBeDefined()
+      await copyAddress!.trigger('click')
+      expect(mocks.copy).toHaveBeenLastCalledWith(receiveAddress)
+      expect(wrapper.get('[data-testid="native-usdt-qr"]').attributes('src')).toBe('data:image/png;base64,dGVzdA==')
+      const payload = vi.mocked(QRCode.toDataURL).mock.calls[0]?.[0]
+      expect(payload).toBe(receiveAddress)
+      expect(decodeAddress(payload as string)).toBe(receiveAddress)
+      const text = wrapper.text()
+      expect.soft(text).not.toContain(assetAddress)
+      expect.soft(wrapper.findAll('dt').map(item => item.text())).not.toContain('payment.nativeUsdt.asset')
+      expect.soft(text).not.toContain(chain)
+      expect(wrapper.findAll('dd').map(item => item.text())).toContain(name)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it.each(['EXPIRED', 'CANCELLED', 'COMPLETED'] as const)('V04 hides actionable payment instructions for a %s order', async status => {

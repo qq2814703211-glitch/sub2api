@@ -331,23 +331,24 @@ type NativeUsdtClaimEvidence struct {
 // one order: the frozen intent, every event that touched it, every claim and
 // the latest manual-review reason.
 type NativeUsdtOrderEvidenceView struct {
-	OrderID          int64                     `json:"order_id"`
-	OutTradeNo       string                    `json:"out_trade_no"`
-	OrderStatus      string                    `json:"order_status"`
-	PaymentType      string                    `json:"payment_type"`
-	Network          string                    `json:"network"`
-	ChainIdentity    string                    `json:"chain_identity"`
-	ReceiveAddress   string                    `json:"receive_address"`
-	PayableUSDT      string                    `json:"payable_usdt"`
-	PayableRawUnits  string                    `json:"payable_raw_units"`
-	ExpectedCredit   string                    `json:"expected_credit"`
-	RequiredConfs    int                       `json:"required_confirmations"`
-	IntentStatus     string                    `json:"intent_status"`
-	PaymentDeadline  string                    `json:"payment_deadline"`
-	Events           []NativeUsdtEventEvidence `json:"events"`
-	Claims           []NativeUsdtClaimEvidence `json:"claims"`
-	ReviewReason     string                    `json:"review_reason,omitempty"`
-	FulfillmentLease string                    `json:"fulfillment_lease,omitempty"`
+	OrderID            int64                     `json:"order_id"`
+	OutTradeNo         string                    `json:"out_trade_no"`
+	OrderStatus        string                    `json:"order_status"`
+	PaymentType        string                    `json:"payment_type"`
+	Network            string                    `json:"network"`
+	NetworkDisplayName string                    `json:"network_display_name,omitempty"`
+	ChainIdentity      string                    `json:"chain_identity"`
+	ReceiveAddress     string                    `json:"receive_address"`
+	PayableUSDT        string                    `json:"payable_usdt"`
+	PayableRawUnits    string                    `json:"payable_raw_units"`
+	ExpectedCredit     string                    `json:"expected_credit"`
+	RequiredConfs      int                       `json:"required_confirmations"`
+	IntentStatus       string                    `json:"intent_status"`
+	PaymentDeadline    string                    `json:"payment_deadline"`
+	Events             []NativeUsdtEventEvidence `json:"events"`
+	Claims             []NativeUsdtClaimEvidence `json:"claims"`
+	ReviewReason       string                    `json:"review_reason,omitempty"`
+	FulfillmentLease   string                    `json:"fulfillment_lease,omitempty"`
 }
 
 // NativeUsdtOrderEvidence returns the stored chain evidence for one order.
@@ -384,6 +385,9 @@ func (s *PaymentService) NativeUsdtOrderEvidence(ctx context.Context, orderID in
 		PaymentDeadline: intent.PaymentDeadline.UTC().Format(time.RFC3339),
 		Events:          []NativeUsdtEventEvidence{},
 		Claims:          []NativeUsdtClaimEvidence{},
+	}
+	if network, err := usdt.Resolve(intent.NetworkKey); err == nil {
+		view.NetworkDisplayName = network.DisplayName
 	}
 	pg := nativeUsdtIsPG(s.entClient)
 	claimQ := `SELECT c.id, c.event_id, c.intent_id, c.tx_hash, c.event_index, c.payable_raw_units, c.status, c.claimed_at,

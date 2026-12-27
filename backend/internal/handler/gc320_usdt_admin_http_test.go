@@ -332,6 +332,7 @@ func TestGC320B06ScanAdminReadback(t *testing.T) {
 			var view service.NativeUsdtOrderEvidenceView
 			api.request(t, "GET", evidence, api.adminToken, "", 200, &view)
 			require.Equal(t, order.OrderID, view.OrderID)
+			require.Equal(t, "BSC", view.NetworkDisplayName)
 			require.Len(t, view.Events, 1)
 			require.Equal(t, "scan", view.Events[0].Source)
 			require.Equal(t, txHash, view.Events[0].TxHash)

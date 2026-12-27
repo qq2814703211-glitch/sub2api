@@ -1330,11 +1330,14 @@ describe('PaymentView external card purchase', () => {
 })
 
 describe('V02 native USDT payment entry', () => {
-  const network = (key: string, displayName: string, chainIdentity: string) => ({
+  const network = (key: string, displayName: string, chainIdentity: string, assetAddress: string) => ({
     key, display_name: displayName, chain_identity: chainIdentity, family: key === 'tron' ? 'tron' : 'evm',
-    asset_contract: 'local-fixture-only', asset_decimals: 6, min_confirmations: 3, step: '0.0001',
+    asset_contract: assetAddress, asset_decimals: 6, min_confirmations: 3, step: '0.0001',
   })
-  const networks = [network('binance', 'BNB Smart Chain', 'evm:56'), network('tron', 'TRON', 'tron:mainnet')]
+  const networks = [
+    network('binance', 'BSC', 'evm:56', '0x2222222222222222222222222222222222222222'),
+    network('tron', 'TRON', 'tron:mainnet', 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'),
+  ]
   const mounted: Array<ReturnType<typeof shallowMount>> = []
 
   beforeEach(() => {
@@ -1380,11 +1383,18 @@ describe('V02 native USDT payment entry', () => {
     selector.vm.$emit('select', 'native_usdt')
     await flushPromises()
     expect(wrapper.getComponent(AmountInput).props('multiplier')).toBe(1.5)
-    expect(wrapper.findAll('#native-usdt-network option').map(option => option.element.value)).toEqual(['', 'binance', 'tron'])
+    const options = wrapper.findAll('#native-usdt-network option')
+    expect(options.map(option => option.element.value)).toEqual(['', 'binance', 'tron'])
+    expect.soft(options.slice(1).map(option => option.text())).toEqual(['BSC', 'TRON'])
     const button = () => wrapper.findAll('button').find(item => item.text().includes('payment.createOrder'))!
     expect(button().attributes('disabled')).toBeDefined()
     await wrapper.get('#native-usdt-network').setValue('tron')
     expect(button().attributes('disabled')).toBeUndefined()
+    const text = wrapper.text()
+    for (const network of networks) {
+      expect.soft(text).not.toContain(network.chain_identity)
+      expect.soft(text).not.toContain(network.asset_contract)
+    }
     createOrder.mockResolvedValue({ order_id: 42, payment_type: 'native_usdt', native_usdt: { payable_usdt: '10.0001' } })
     const open = vi.spyOn(window, 'open')
     await button().trigger('click')

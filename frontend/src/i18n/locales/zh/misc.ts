@@ -348,7 +348,6 @@ export default {
     epusdtNetworkHint: '点击充值后前往 EPUSDT 收银台选择网络，并按收银台最终显示的 USDT 金额和收款地址转账。本站无需选择网络。',
     nativeUsdt: {
       copyAmount: '复制精确金额',
-      asset: 'USDT 合约或 Mint 地址',
       staleRead: '订单刷新失败。请先确认订单状态再转账。',
       qrFailed: '地址二维码生成失败，可使用上方收款地址。',
       lookupFailed: '未能查到交易结果，可刷新订单或重新查询该哈希。',

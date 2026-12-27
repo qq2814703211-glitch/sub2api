@@ -233,11 +233,7 @@ func (s *PaymentConfigService) NativeUsdtNetworkStates(cfg *NativeUsdtConfig) []
 			if entry.MinConfirmations > 0 {
 				st.MinConfirmations = entry.MinConfirmations
 			}
-			if st.ReceiveAddress != "" {
-				if _, err := network.CanonicalAddress(st.ReceiveAddress); err == nil {
-					st.AddressOK = true
-				}
-			}
+			st.AddressOK = st.ReceiveAddress != "" && isValidNativeUsdtReceiveAddress(network, st.ReceiveAddress)
 		}
 		switch {
 		case !st.AdapterSupport:
@@ -254,6 +250,15 @@ func (s *PaymentConfigService) NativeUsdtNetworkStates(cfg *NativeUsdtConfig) []
 		states = append(states, st)
 	}
 	return states
+}
+
+func isValidNativeUsdtReceiveAddress(network usdt.Network, address string) bool {
+	recipient, err := network.CanonicalAddress(address)
+	if err != nil {
+		return false
+	}
+	contract, err := network.CanonicalContract(network.AssetContract)
+	return err == nil && recipient != contract
 }
 
 // NativeUsdtAvailableNetworks returns only the networks that may create new
@@ -364,11 +369,9 @@ func patchNativeUsdtNetworksDocument(raw string, patch map[string]NativeUsdtNetw
 		patched[network.Key] = true
 		if update.ReceiveAddress != nil {
 			addr := strings.TrimSpace(*update.ReceiveAddress)
-			if addr != "" {
-				if _, err := network.CanonicalAddress(addr); err != nil {
-					return "", 0, infraerrors.BadRequest("INVALID_USDT_ADDRESS", "invalid receive address for "+network.Key).
-						WithMetadata(map[string]string{"network": network.Key})
-				}
+			if addr != "" && !isValidNativeUsdtReceiveAddress(network, addr) {
+				return "", 0, infraerrors.BadRequest("INVALID_USDT_ADDRESS", "invalid receive address for "+network.Key).
+					WithMetadata(map[string]string{"network": network.Key})
 			}
 		}
 		if update.RPCURL != nil && strings.TrimSpace(*update.RPCURL) != "" {

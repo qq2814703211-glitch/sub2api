@@ -22,11 +22,7 @@
         <dl class="space-y-3 text-sm">
           <div class="flex flex-wrap justify-between gap-2 border-b border-gray-100 pb-2 dark:border-dark-700">
             <dt class="text-gray-500 dark:text-gray-400">{{ t('payment.nativeUsdt.network') }}</dt>
-            <dd class="font-medium text-gray-900 dark:text-white">{{ order.native_usdt.network_display_name }} · {{ order.native_usdt.chain_identity }}</dd>
-          </div>
-          <div v-if="canPay" class="space-y-1">
-            <dt class="text-gray-500 dark:text-gray-400">{{ t('payment.nativeUsdt.asset') }}</dt>
-            <dd class="break-all font-mono text-xs text-gray-800 dark:text-gray-200">{{ order.native_usdt.asset_contract }}</dd>
+            <dd class="font-medium text-gray-900 dark:text-white">{{ order.native_usdt.network_display_name }}</dd>
           </div>
           <div class="flex flex-wrap justify-between gap-2 border-b border-gray-100 pb-2 dark:border-dark-700">
             <dt class="text-gray-500 dark:text-gray-400">{{ t('payment.nativeUsdt.payable') }}</dt>
