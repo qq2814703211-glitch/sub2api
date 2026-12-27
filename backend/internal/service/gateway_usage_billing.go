@@ -1031,9 +1031,10 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		if !isTariffPriceIssue(err) || ctx.Value(preparedCachedContentChargeKey{}) != nil {
 			return err
 		}
+		searchCount, _ := usageSearchSurcharge(result, apiKey)
 		return recordTariffUsageIssue(ctx, s.usageLogRepo, err, user, apiKey, account, tariffUsageEvidence{
 			RequestID: resolveUsageBillingRequestID(ctx, result.RequestID), PricingAt: pricingAt,
-			Tokens: evidenceUsage.billingUsageTokens(), RateMultiplier: multiplier, SearchCount: result.SearchCount,
+			Tokens: evidenceUsage.billingUsageTokens(), RateMultiplier: multiplier, SearchCount: searchCount,
 			CacheStorageTokenHours: result.CacheStorageTokenHours, UpstreamPriceFactor: result.upstreamPriceFactor(),
 			RequestedModel: requestedModel, UpstreamModel: result.UpstreamModel, SubscriptionID: optionalSubscriptionID(subscription), ChannelID: input.ChannelID,
 			ServiceTier: optionalStringValue(result.ServiceTier), ReasoningEffort: optionalStringValue(result.ReasoningEffort),
@@ -1044,11 +1045,12 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	// 采纳条件见 responseModelBillingDeclaration + hasIdentifiedResponseModelPricing
 	// + responseModelBillingAdoptable。任一条件不满足都静默回落基线，即开启本模式前的
 	// 既有行为。响应模型与基线同名时直接跳过：重算必然同价，白跑一次定价解析。
+	searchCount, _ := usageSearchSurcharge(result, apiKey)
 	if responseModel := responseModelBillingDeclaration(
 		input.BillingModelSource,
 		result.UpstreamResponseModel,
 		result.UpstreamResponseModelConflict,
-		result.ImageCount > 0 || result.AudioUsage != nil || result.SearchCount > 0 || result.CacheStorageTokenHours > 0 || (cost != nil && cost.BillingMode != "" && cost.BillingMode != string(BillingModeToken)),
+		result.ImageCount > 0 || result.AudioUsage != nil || searchCount > 0 || result.CacheStorageTokenHours > 0 || (cost != nil && cost.BillingMode != "" && cost.BillingMode != string(BillingModeToken)),
 	); responseModel != "" && !strings.EqualFold(responseModel, strings.TrimSpace(billingModel)) {
 		if identified, responseChannelPriced := s.hasIdentifiedResponseModelPricing(ctx, responseModel, apiKey); identified &&
 			(!accountServesHostedModels(account) || !strings.Contains(strings.ToLower(responseModel), "claude") || responseChannelPriced) {
@@ -1276,7 +1278,7 @@ func isCacheStorageOnlyResult(result *ForwardResult) bool {
 	u := result.Usage
 	return result.CacheStorageTokenHours > 0 && u.InputTokens == 0 && u.OutputTokens == 0 &&
 		u.CacheCreationInputTokens == 0 && u.CacheReadInputTokens == 0 && u.ImageOutputTokens == 0 &&
-		result.ImageCount == 0 && result.AudioUsage == nil && result.SearchCount == 0
+		result.ImageCount == 0 && result.AudioUsage == nil && result.SearchCount == 0 && result.geminiGroundingQueryCount == 0
 }
 
 // CacheStoragePriced 判断 RecordUsage 对 input.Result 采用的计费模型（含回退候选）是否配置了显式缓存存储单价。
@@ -1299,7 +1301,7 @@ func (s *GatewayService) QuoteUsageCost(ctx context.Context, input *RecordUsageI
 		// This storage reservation estimate is not a settlement: preserve the
 		// pre-existing known surcharge; RecordUsage still refuses a partial debit.
 		cost = &CostBreakdown{}
-		s.addTokenUsageSurcharges(ctx, cost, input.Result, key, billingModel, multiplier)
+		s.addRecordUsageSurcharges(ctx, cost, input.Result, key, billingModel, multiplier)
 	}
 	if cost == nil {
 		return 0
@@ -1355,15 +1357,7 @@ func (s *GatewayService) recordUsageCost(
 				u := result.catalogUsage()
 				cost, err := u.cost(row.resolvedCatalogUnit(), rate)
 				if err == nil {
-					if result.SearchCount > 0 {
-						extra := s.billingService.CalculateSearchCost(result.SearchCount, groupSearchPricePer1kFromAPIKey(apiKey), multiplier)
-						cost.TotalCost += extra.TotalCost
-						cost.ActualCost += extra.ActualCost
-					}
-					if storage := s.cacheStorageCost(ctx, result, billingModel); storage > 0 {
-						cost.TotalCost += storage
-						cost.ActualCost += storage * multiplier
-					}
+					s.addRecordUsageSurcharges(ctx, cost, result, apiKey, billingModel, multiplier)
 				}
 				return cost, err
 			}
@@ -1410,7 +1404,7 @@ func (s *GatewayService) recordUsageCost(
 		return s.billingService.CalculateAudioCost(result.AudioUsage.Mode, result.AudioUsage.DurationOrUnits, cfg, multiplier), nil
 	}
 
-	// Token 计费；SearchCount 为叠加 surcharge（不替代 token）。纯存储费不是一次模型请求，不计 token / 按次费用。
+	// 搜索费叠加在 token 费用上。纯缓存存储操作仅收存储费。
 	var tokenCost *CostBreakdown
 	if isCacheStorageOnlyResult(result) {
 		tokenCost = &CostBreakdown{}
@@ -1425,26 +1419,38 @@ func (s *GatewayService) recordUsageCost(
 			applyUpstreamPriceFactor(tokenCost, result)
 		}
 	}
-	s.addTokenUsageSurcharges(ctx, tokenCost, result, apiKey, billingModel, multiplier)
+	s.addRecordUsageSurcharges(ctx, tokenCost, result, apiKey, billingModel, multiplier)
 	return tokenCost, nil
 }
 
-func (s *GatewayService) addTokenUsageSurcharges(ctx context.Context, tokenCost *CostBreakdown, result *ForwardResult, apiKey *APIKey, billingModel string, multiplier float64) {
+func usageSearchSurcharge(result *ForwardResult, apiKey *APIKey) (int, *float64) {
 	if result.SearchCount > 0 {
-		price := groupSearchPricePer1kFromAPIKey(apiKey)
-		if price != nil && *price == 0 {
-			logger.LegacyPrintf("service.gateway", "[Billing] search_price_per_1k explicit 0; search free group_model=%s count=%d", billingModel, result.SearchCount)
-		}
-		searchCost := s.billingService.CalculateSearchCost(result.SearchCount, price, multiplier)
-		if searchCost != nil && (searchCost.TotalCost > 0 || searchCost.ActualCost > 0) {
-			tokenCost.TotalCost += searchCost.TotalCost
-			tokenCost.ActualCost += searchCost.ActualCost
+		return result.SearchCount, groupSearchPricePer1kFromAPIKey(apiKey)
+	}
+	if result.geminiGroundingQueryCount > 0 {
+		if price := configuredGeminiGroundingPrice(apiKey); price != nil {
+			return result.geminiGroundingQueryCount, price
 		}
 	}
-	// 显式缓存存储费同为叠加 surcharge，与 token 费用使用同一计费模型与倍率。
+	return 0, nil
+}
+
+func (s *GatewayService) addRecordUsageSurcharges(ctx context.Context, cost *CostBreakdown, result *ForwardResult, apiKey *APIKey, billingModel string, multiplier float64) {
+	searchCount, price := usageSearchSurcharge(result, apiKey)
+	if searchCount > 0 {
+		if price != nil && *price == 0 {
+			logger.LegacyPrintf("service.gateway", "[Billing] search_price_per_1k explicit 0; search free group_model=%s count=%d", billingModel, searchCount)
+		}
+		searchCost := s.billingService.CalculateSearchCost(searchCount, price, multiplier)
+		if searchCost != nil && (searchCost.TotalCost > 0 || searchCost.ActualCost > 0) {
+			cost.TotalCost += searchCost.TotalCost
+			cost.ActualCost += searchCost.ActualCost
+		}
+	}
+	// 缓存存储费使用同一个计费模型及分组倍率。
 	if storageCost := s.cacheStorageCost(ctx, result, billingModel); storageCost > 0 {
-		tokenCost.TotalCost += storageCost
-		tokenCost.ActualCost += storageCost * multiplier
+		cost.TotalCost += storageCost
+		cost.ActualCost += storageCost * multiplier
 	}
 }
 

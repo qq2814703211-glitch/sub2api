@@ -350,7 +350,11 @@ func (s *AccountTestService) doOpenAIResponsesProbe(
 	} else {
 		req.Header.Set("Accept", "application/json")
 	}
-	applyOpenAICodexProbeHeaders(req.Header)
+	// Official API keys can reject synthetic Codex identity (#9506).
+	// Cascaded relays may require it, matching the account connectivity test.
+	if !isOfficialOpenAIModelsBaseURL(probeURL) {
+		applyOpenAICodexProbeHeaders(req.Header)
+	}
 
 	// 账号级请求头覆写：能力探测与真实转发保持一致的最终头
 	account.ApplyHeaderOverrides(req.Context(), req.Header)

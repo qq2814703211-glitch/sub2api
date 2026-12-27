@@ -281,6 +281,9 @@ func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(account *Acc
 	if isClaudeSafeguardForAccount(account, statusCode, upstreamBody) {
 		return false
 	}
+	if isOpenAIUpstreamSafetyRefusal(statusCode, upstreamBody) {
+		return false
+	}
 	if isOpenAIContextWindowError(upstreamMsg, upstreamBody) {
 		return false
 	}
@@ -539,15 +542,19 @@ func openAIUpstreamErrorBodyReadLimitForConfig(cfg *config.Config) int64 {
 }
 
 func (s *OpenAIGatewayService) readUpstreamErrorBody(resp *http.Response) []byte {
+	body, _ := s.readUpstreamErrorBodyWithError(resp)
+	return body
+}
+
+func (s *OpenAIGatewayService) readUpstreamErrorBodyWithError(resp *http.Response) ([]byte, error) {
 	if resp == nil || resp.Body == nil {
-		return nil
+		return nil, io.ErrUnexpectedEOF
 	}
 	cfg := (*config.Config)(nil)
 	if s != nil {
 		cfg = s.cfg
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, openAIUpstreamErrorBodyReadLimitForConfig(cfg)))
-	return body
+	return io.ReadAll(io.LimitReader(resp.Body, openAIUpstreamErrorBodyReadLimitForConfig(cfg)))
 }
 
 // qwenHTTPUpstreamErrorCode is the allowlist shared by client and Ops errors.
@@ -623,12 +630,17 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 			UpstreamStatus: resp.StatusCode,
 		})
 		setOpsUpstreamError(c, resp.StatusCode, cyberMsg, truncateString(string(body), 2048))
-		writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-		contentType := resp.Header.Get("Content-Type")
-		if contentType == "" {
-			contentType = "application/json"
+		if isOpenAISSEStreamCommitted(c) {
+			MarkResponseCommitted(c)
+			writeOpenAICompactSSEFailureWithCode(c, resp.StatusCode, code, firstNonEmpty(cyberMsg, "Upstream request failed"))
+		} else {
+			writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+			contentType := resp.Header.Get("Content-Type")
+			if contentType == "" {
+				contentType = "application/json"
+			}
+			c.Data(resp.StatusCode, contentType, body)
 		}
-		c.Data(resp.StatusCode, contentType, body)
 		if cyberMsg == "" {
 			return nil, fmt.Errorf("openai cyber_policy: %d", resp.StatusCode)
 		}
@@ -650,14 +662,18 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		// safety-check marker. Pass that cost through to the calling credential so
 		// it stays attributable; the marker check keeps plain refusals free.
 		s.chargeGrokViolationFeeForRefusal(ctx, c, account, resp.StatusCode, body, requestedModel...)
-		writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 		MarkResponseCommitted(c)
-		c.JSON(http.StatusForbidden, gin.H{
-			"error": gin.H{
-				"type":    "invalid_request_error",
-				"message": clientMsg,
-			},
-		})
+		if isOpenAISSEStreamCommitted(c) {
+			writeOpenAICompactSSERequestScopedFailureEvent(c, http.StatusForbidden, "invalid_request_error", "content_policy_violation", clientMsg)
+		} else {
+			writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+			c.JSON(http.StatusForbidden, gin.H{
+				"error": gin.H{
+					"type":    "invalid_request_error",
+					"message": clientMsg,
+				},
+			})
+		}
 		return nil, fmt.Errorf("grok content policy rejection: %s", clientMsg)
 	}
 
@@ -667,8 +683,9 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		markModels = append(markModels, strings.TrimSpace(bodyModel))
 	}
 	safeguardHit := MarkClaudeSafeguardErrorForAccount(c, account, resp.StatusCode, body, nil, markModels...)
+	openAISafetyHit := false
 	if !safeguardHit {
-		MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, body, resp.Header.Get("x-request-id"))
+		openAISafetyHit = MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, body, resp.Header.Get("x-request-id"))
 	}
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessageForAccount(account, body))
@@ -725,25 +742,23 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		// 4A egress 归一：命中规则后的文案若来自上游提取器（passthrough_body=true 或
 		// 未配置 CustomMessage），剥去尾部 request id 写 X-Upstream-Request-Id，并把
 		// Go unmarshal 原文改写为标准 invalid_request_error；CustomMessage 是管理员
-		// 自定义文案，原字节输出。status/errType 命中规则与 ops 上游原文均不变。
-		errorPayload := gin.H{
-			"type":    errType,
-			"message": errMsg,
-		}
+		// 自定义文案，原字节输出。规则指定的状态码和 Ops 上游原文继续沿用。
+		StopOpenAICompactSSEKeepaliveCommitted(c)
+		clientMsg := errMsg
+		var code, param, requestID string
 		if openAIErrorPassthroughRuleMessageFromUpstream(rule) {
 			view := normalizeOpenAIUpstreamErrorClientMessage(errMsg)
-			applyOpenAIUpstreamRequestIDHeaderFromResponse(c, resp.Header, view.RequestID)
-			errorPayload["message"] = view.Message
+			clientMsg = view.Message
+			requestID = view.RequestID
 			if view.Rewritten {
-				errorPayload["type"] = openAIUpstreamClientErrorFallbackType
-				errorPayload["code"] = view.Code
-				errorPayload["param"] = view.Param
+				errType = openAIUpstreamClientErrorFallbackType
+				code = view.Code
+				param = view.Param
 			}
-		} else {
-			applyOpenAIUpstreamRequestIDHeaderFromResponse(c, resp.Header, "")
 		}
+		applyOpenAIUpstreamRequestIDHeaderFromResponse(c, resp.Header, requestID)
 		MarkResponseCommitted(c)
-		c.JSON(status, gin.H{"error": errorPayload})
+		writeOpenAIJSONOrCommittedSSEErrorWithFields(c, status, errType, clientMsg, code, param)
 		if upstreamMsg == "" {
 			upstreamMsg = errMsg
 		}
@@ -768,12 +783,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 			Detail:             upstreamDetail,
 		})
 		MarkResponseCommitted(c)
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"error": gin.H{
-				"type":    "upstream_error",
-				"message": "Upstream gateway error",
-			},
-		})
+		writeOpenAIJSONOrCommittedSSEError(c, http.StatusInternalServerError, "upstream_error", "Upstream gateway error")
 		if upstreamMsg == "" {
 			return nil, fmt.Errorf("upstream error: %d (not in custom error codes)", resp.StatusCode)
 		}
@@ -790,7 +800,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		reqModel = canonicalOpenAIAccountSchedulingModel(account, reqModel)
 	}
 	shouldDisable := false
-	if !safeguardHit {
+	if !safeguardHit && !openAISafetyHit {
 		shouldDisable = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, reqModel)
 	}
 	kind := "http_error"
@@ -818,6 +828,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		}).withQwenHTTPErrorCode(account, qwenCode)
 	}
 
+	StopOpenAICompactSSEKeepaliveCommitted(c)
 	MarkResponseCommitted(c)
 
 	// 上游 400 是确定性的请求错误：同一份请求体换账号、重试多少次都会失败。归一成
@@ -906,14 +917,25 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	// the provider's own cooldown hint is safe to forward.
 	SetUpstreamRateLimitRetryAfter(c, resp.StatusCode, resp.Header, body, s.cfg)
 
-	// GloryCode keeps the 5-argument writer so the qwen upstream error code is
-	// still surfaced to clients.
-	writeOpenAIErrorWithCode(c, statusCode, errType, errMsg, qwenCode)
+	writeOpenAIJSONOrCommittedSSEErrorWithFields(c, statusCode, errType, errMsg, qwenCode, "")
 
 	if upstreamMsg == "" {
 		return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
 	}
 	return nil, fmt.Errorf("upstream error: %d message=%s", resp.StatusCode, upstreamMsg)
+}
+
+func writeOpenAIJSONOrCommittedSSEError(c *gin.Context, statusCode int, errType, message string) {
+	writeOpenAIJSONOrCommittedSSEErrorWithFields(c, statusCode, errType, message, "", "")
+}
+
+func writeOpenAIJSONOrCommittedSSEErrorWithFields(c *gin.Context, statusCode int, errType, message, code, param string) {
+	if isOpenAISSEStreamCommitted(c) {
+		writeOpenAICompactSSEFailureEvent(c, statusCode, errType, firstNonEmpty(code, errType), message)
+		return
+	}
+	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+	writeOpenAIErrorJSON(c, statusCode, errType, message, code, param)
 }
 
 // compatErrorWriter is the signature for format-specific error writers used by
@@ -981,8 +1003,9 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	}
 
 	safeguardHit := MarkClaudeSafeguardErrorForAccount(c, account, resp.StatusCode, body, nil, requestedModel...)
+	openAISafetyHit := false
 	if !safeguardHit {
-		MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, body, resp.Header.Get("x-request-id"))
+		openAISafetyHit = MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, body, resp.Header.Get("x-request-id"))
 	}
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessageForAccount(account, body))
@@ -1074,7 +1097,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		modelForCooldown = requestedModel[0]
 	}
 	shouldDisable := false
-	if !safeguardHit {
+	if !safeguardHit && !openAISafetyHit {
 		reqCtx := context.Background()
 		if c != nil && c.Request != nil {
 			reqCtx = c.Request.Context()

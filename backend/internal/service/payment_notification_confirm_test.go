@@ -169,6 +169,7 @@ func TestToPaidEpusdtValidSuccessClaimsEvidenceBeforePaying(t *testing.T) {
 	ensureEpusdtPaymentClaimsTable(t, ctx, client)
 	order := createEpusdtManualReviewOrder(t, ctx, client, "sub2_auto_credit_success", "")
 	order, err := client.PaymentOrder.UpdateOneID(order.ID).
+		SetPayAmount(20).
 		SetProviderSnapshot(map[string]any{
 			"schema_version":       2,
 			"provider_key":         payment.TypeEpusdt,
@@ -193,7 +194,7 @@ func TestToPaidEpusdtValidSuccessClaimsEvidenceBeforePaying(t *testing.T) {
 	err = svc.HandlePaymentNotification(ctx, &payment.PaymentNotification{
 		OrderID: order.OutTradeNo,
 		TradeNo: "trade-auto-credit",
-		Amount:  10,
+		Amount:  20.01,
 		Status:  payment.NotificationStatusSuccess,
 		Metadata: map[string]string{
 			"pid":                  "1000",
@@ -435,7 +436,7 @@ func TestRecordPaymentManualReviewUsesCNYOrderTolerance(t *testing.T) {
 	require.NoError(t, svc.RecordPaymentManualReview(ctx, &payment.PaymentNotification{
 		OrderID: order.OutTradeNo,
 		TradeNo: "trade-cny-tolerance",
-		Amount:  67.009,
+		Amount:  67.01,
 		Status:  payment.ProviderStatusPending,
 		Metadata: map[string]string{
 			"network_verification": "manual_review",
@@ -452,7 +453,7 @@ func TestRecordPaymentManualReviewUsesCNYOrderTolerance(t *testing.T) {
 	var claimedAmount float64
 	require.NoError(t, claimRows.Scan(&claimedAmount))
 	require.NoError(t, claimRows.Close())
-	require.InDelta(t, 67.009, claimedAmount, 1e-9)
+	require.InDelta(t, 67.01, claimedAmount, 1e-9)
 }
 
 func TestRecordPaymentManualReviewLeavesOrderPending(t *testing.T) {
@@ -668,8 +669,17 @@ func TestRecordPaymentManualReviewSameOrderRetryIsIdempotent(t *testing.T) {
 	order := createEpusdtManualReviewOrder(t, ctx, client, "sub2_claim_retry", "")
 	svc := &PaymentService{entClient: client}
 
-	require.NoError(t, svc.RecordPaymentManualReview(ctx, epusdtManualReviewNotification(order, "trade-first", "0xAbCd")))
-	require.NoError(t, svc.RecordPaymentManualReview(ctx, epusdtManualReviewNotification(order, "trade-child", "0xABCD")))
+	first := epusdtManualReviewNotification(order, "trade-first", "0xAbCd")
+	first.Metadata["actual_amount"] = "20.00"
+	require.NoError(t, svc.RecordPaymentManualReview(ctx, first))
+	replay := epusdtManualReviewNotification(order, "trade-child", "0xABCD")
+	replay.Amount = 10.01
+	replay.Metadata["actual_amount"] = "20.01"
+	require.NoError(t, svc.RecordPaymentManualReview(ctx, replay))
+
+	changed := epusdtManualReviewNotification(order, "changed-evidence", "0xabcd")
+	changed.Metadata["actual_amount"] = "20.02"
+	require.ErrorContains(t, svc.RecordPaymentManualReview(ctx, changed), "blockchain transaction evidence amount changed")
 
 	reviewCount, err := client.PaymentAuditLog.Query().Where(
 		paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)),
@@ -771,10 +781,12 @@ func TestApprovePaymentManualReviewAllowsCreatedGatewayTradeAndIsIdempotent(t *t
 	client := newPaymentConfigServiceTestClient(t)
 	ensureEpusdtPaymentClaimsTable(t, ctx, client)
 	order := createEpusdtManualReviewOrder(t, ctx, client, "sub2_approve_parent", "gateway-parent-trade")
-	_, err := client.PaymentAuditLog.Create().
+	order, err := client.PaymentOrder.UpdateOneID(order.ID).SetPayAmount(20).Save(ctx)
+	require.NoError(t, err)
+	_, err = client.PaymentAuditLog.Create().
 		SetOrderID(strconv.FormatInt(order.ID, 10)).
 		SetAction(PaymentManualReviewAction).
-		SetDetail(`{"tradeNo":"gateway-child-trade","amount":10,"actualAmount":"12.34","blockTransactionID":"0xapprove"}`).
+		SetDetail(`{"tradeNo":"gateway-child-trade","amount":20.01,"actualAmount":"12.34","blockTransactionID":"0xapprove"}`).
 		SetOperator(payment.TypeEpusdt).
 		Save(ctx)
 	require.NoError(t, err)

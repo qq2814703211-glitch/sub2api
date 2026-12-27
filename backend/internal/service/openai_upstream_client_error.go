@@ -33,6 +33,10 @@ func isOpenAIDeterministicClientError(statusCode int) bool {
 // prompt that does not fit the model's context window, so clients can tell it
 // apart from other rejected requests (for example to compact and resend).
 func writeOpenAIContextLengthExceededError(c *gin.Context, statusCode int, message string) {
+	if isOpenAISSEStreamCommitted(c) {
+		writeOpenAICompactSSERequestScopedFailureEvent(c, statusCode, "invalid_request_error", "context_length_exceeded", message)
+		return
+	}
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
 			"type":    "invalid_request_error",
@@ -53,9 +57,9 @@ func writeOpenAIContextLengthExceededError(c *gin.Context, statusCode int, messa
 // redactAgentIdentitySensitiveBody；这里不重复清洗，也不回落读取原始 body 的
 // message，避免绕开那两道脱敏。
 func WriteOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte, upstreamMsg string, qwenCode *string) {
-	errorPayload := gin.H{"type": openAIUpstreamClientErrorFallbackType}
-	if errType := strings.TrimSpace(gjson.GetBytes(body, "error.type").String()); errType != "" {
-		errorPayload["type"] = errType
+	errType := strings.TrimSpace(gjson.GetBytes(body, "error.type").String())
+	if errType == "" {
+		errType = openAIUpstreamClientErrorFallbackType
 	}
 	var code string
 	if qwenCode != nil {
@@ -63,28 +67,22 @@ func WriteOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte,
 	} else {
 		code = strings.TrimSpace(extractUpstreamErrorCode(body))
 	}
-	if code != "" {
-		errorPayload["code"] = code
-	}
-	if param := strings.TrimSpace(gjson.GetBytes(body, "error.param").String()); param != "" {
-		errorPayload["param"] = param
-	}
+	param := strings.TrimSpace(gjson.GetBytes(body, "error.param").String())
 	view := normalizeOpenAIUpstreamErrorClientMessage(upstreamMsg)
-	applyOpenAIUpstreamRequestIDHeader(c, view.RequestID)
 	if view.Rewritten {
 		// Go encoding/json 原文改写为规范 invalid_request_error：结构体名、字段路径与
 		// 类型名不再回给客户端，只保留字段名与 invalid_type。
-		errorPayload["type"] = openAIUpstreamClientErrorFallbackType
-		errorPayload["param"] = view.Param
-		errorPayload["code"] = view.Code
+		errType = openAIUpstreamClientErrorFallbackType
+		param = view.Param
+		code = view.Code
 	}
-	message := view.Message
-	if message == "" {
-		message = openAIUpstreamClientErrorFallbackMessage
+	message := firstNonEmpty(view.Message, openAIUpstreamClientErrorFallbackMessage)
+	if isOpenAISSEStreamCommitted(c) {
+		writeOpenAICompactSSERequestScopedFailureEvent(c, statusCode, errType, firstNonEmpty(code, errType), message)
+		return
 	}
-	errorPayload["message"] = message
-
-	c.JSON(statusCode, gin.H{"error": errorPayload})
+	applyOpenAIUpstreamRequestIDHeader(c, view.RequestID)
+	writeOpenAIErrorJSON(c, statusCode, errType, message, code, param)
 }
 
 // openAIUpstreamRequestIDHeader 是上游 request id 的回传响应头；网关自身的
@@ -180,18 +178,25 @@ func applyOpenAIUpstreamRequestIDHeaderFromResponse(c *gin.Context, respHeader h
 }
 
 func writeOpenAIErrorWithCode(c *gin.Context, statusCode int, errType, message, code string) {
-	errorPayload := gin.H{"type": errType, "message": message}
-	if code != "" {
-		errorPayload["code"] = code
-	}
+	var param string
 	if c != nil {
 		if v, ok := c.Get(openAIUpstreamErrorParamContextKey); ok {
 			// 归一后的 error.param 是一次性的：消费后清掉，避免同请求后续错误写入带上旧字段。
 			c.Set(openAIUpstreamErrorParamContextKey, "")
-			if param, _ := v.(string); strings.TrimSpace(param) != "" {
-				errorPayload["param"] = strings.TrimSpace(param)
-			}
+			param, _ = v.(string)
+			param = strings.TrimSpace(param)
 		}
+	}
+	writeOpenAIErrorJSON(c, statusCode, errType, message, code, param)
+}
+
+func writeOpenAIErrorJSON(c *gin.Context, statusCode int, errType, message, code, param string) {
+	errorPayload := gin.H{"type": errType, "message": message}
+	if code != "" {
+		errorPayload["code"] = code
+	}
+	if param != "" {
+		errorPayload["param"] = param
 	}
 	c.JSON(statusCode, gin.H{"error": errorPayload})
 }

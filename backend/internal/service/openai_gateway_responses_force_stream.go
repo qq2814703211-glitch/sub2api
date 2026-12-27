@@ -61,7 +61,7 @@ func (s *OpenAIGatewayService) handleResponsesBufferedStreamingResponse(
 	if detail.err != nil {
 		// 读错误按既有 buffered 读失败分类：可分类的传输故障转成 failover，
 		// 这样 handler 在尚未写出任何字节时仍可换号。
-		return nil, s.newOpenAICompatBufferedReadFailoverError(c, account, resp, requestID, detail.err)
+		return nil, s.newOpenAICompatBufferedReadFailoverError(c, account, resp, requestID, detail.err, upstreamModel)
 	}
 	if finalResponse == nil {
 		// 上游流在终止事件前结束：客户端一个字节都还没收到，按既有文案回 502。

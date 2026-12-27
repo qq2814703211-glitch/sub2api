@@ -284,6 +284,8 @@ type tokenPriceOverrides struct {
 // LiteLLMModelPricing LiteLLM价格数据结构
 // 只保留我们需要的字段，使用指针来处理可能缺失的值
 type LiteLLMModelPricing struct {
+	aliasTarget      string // Final catalog key for model-specific billing policies.
+	aliasBase        *catalogAliasTarget
 	rowIdentity      catalogRowIdentity
 	GloryBillingMode BillingMode `json:"glory_billing_mode,omitempty"`
 	// UnitPrice belongs only to this exact catalog SKU. Nil means missing, zero is free.
@@ -366,6 +368,7 @@ type PricingRemoteClient interface {
 
 // LiteLLMRawEntry 用于解析原始JSON数据
 type LiteLLMRawEntry struct {
+	AliasOf string `json:"alias_of,omitempty"`
 	// Keep optional provenance opaque to the pricing decoder.
 	PriceSource      json.RawMessage `json:"glory_price_source"`
 	GloryBillingMode BillingMode     `json:"glory_billing_mode"`
@@ -845,7 +848,7 @@ func (s *PricingService) parsePricingData(body []byte) (map[string]*LiteLLMModel
 	if err := json.Unmarshal(body, &rawData); err != nil {
 		return nil, fmt.Errorf("parse raw JSON: %w", err)
 	}
-	rawData, priceOverrides := s.applyPricingOverrides(rawData)
+	priceOverrides, aliases := s.resolvePricingEntries(rawData)
 
 	result := make(map[string]*LiteLLMModelPricing)
 	skipped := 0
@@ -873,19 +876,23 @@ func (s *PricingService) parsePricingData(body []byte) (map[string]*LiteLLMModel
 		}
 
 		// 只保留有有效价格的条目
-		unitPrice := entry.catalogUnitPrice()
-		if !entry.GloryBillingMode.isCatalogUnit() && entry.InputCostPerToken == nil && entry.OutputCostPerToken == nil && entry.OutputCostPerImage == nil && entry.OutputCostPerImageToken == nil && entry.InputCostPerImageToken == nil {
+		if !entry.hasPrice() {
 			continue
 		}
 
 		pricing := &LiteLLMModelPricing{
-			GloryBillingMode: entry.GloryBillingMode, unitPrice: unitPrice,
+			GloryBillingMode:      entry.GloryBillingMode,
+			unitPrice:             entry.catalogUnitPrice(),
 			priceOverrides:        priceOverrides[modelName],
 			LiteLLMProvider:       entry.LiteLLMProvider,
 			Mode:                  entry.Mode,
 			SupportsPromptCaching: entry.SupportsPromptCaching,
 			SupportsServiceTier:   entry.SupportsServiceTier,
 			TokenPricingAbsent:    entry.InputCostPerToken == nil && entry.OutputCostPerToken == nil,
+		}
+		if alias, ok := aliases[modelName]; ok {
+			pricing.aliasTarget = alias.canonical
+			pricing.aliasBase = alias
 		}
 		// 记录源字段真实出现过哪些 token 价：显式 0 与缺项在数值上无法区分，
 		// 展示侧要按「出现过」把 0 展示成 0，而不是当缺项吞掉。
@@ -1167,36 +1174,118 @@ func warnOrphanCacheTierFields(entries []string) {
 	logger.LegacyPrintf("service.pricing", "[Pricing] Warning: %d model(s) carry cache above-tier prices without a base cache price; that cache item bills at $0 until the catalog/override supplies the base: %s", total, strings.Join(entries, ", "))
 }
 
-// applyPricingOverrides 把 override 文件的条目逐字段修补进原始目录数据。目录与回退
+// resolvePricingEntries 解析目录内的 alias_of 引用并逐字段应用 override。目录与回退
 // 文件的解析都经过 parsePricingData，因此 override 是最高优先级的数据源。这里只修补
 // 已存在的条目：目录/回退里都没有的模型由 mergeOverrideOnlyModels 在两层数据合并后
 // 统一并入——若在此处抢先建条目，纯 override 条目会挡住回退文件中同名完整条目的合并。
 //
-// 匹配按「精确优先、折叠兜底」：目录按上游真实大小写存放，运营手配可能写另一种
-// 大小写（`glm-5.3-prime` 对目录 `GLM-5.3-Prime`）。不折叠就会另起一条仅大小写
-// 不同的行，两条价格互相竞争，实收金额取决于请求写法（A4/A6）。
-func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessage) (map[string]json.RawMessage, map[string]tokenPriceOverrides) {
+// 别名和覆盖均按精确键优先、大小写折叠兜底进行匹配。
+func (s *PricingService) resolvePricingEntries(rawData map[string]json.RawMessage) (map[string]tokenPriceOverrides, map[string]*catalogAliasTarget) {
 	overrides := s.loadPricingOverrideEntries()
-	if len(overrides) == 0 {
-		return rawData, nil
-	}
+	flags := make(map[string]tokenPriceOverrides, len(overrides))
+	aliases := make(map[string]*catalogAliasTarget)
 	fold := priceSyncFoldRawKeys(rawData)
-	priceOverrides := make(map[string]tokenPriceOverrides, len(overrides))
-	for name, patch := range overrides {
+	patches := make(map[string]json.RawMessage, len(overrides))
+	for _, name := range sortedStrings(overrides) {
 		key, ok := rawDataKey(rawData, fold, name)
 		if !ok {
 			continue
 		}
-		base := rawData[key]
-		merged, valid := mergePricingOverrideEntry(base, patch)
+		if _, exists := patches[key]; !exists || name == key {
+			patches[key] = overrides[name]
+		}
+	}
+	apply := func(name string) {
+		patch, ok := patches[name]
+		if !ok {
+			return
+		}
+		merged, valid := mergePricingOverrideEntry(rawData[name], patch)
 		if !valid {
 			logger.LegacyPrintf("service.pricing", "[Pricing] Warning: override entry %q skipped: not a JSON object", name)
+			return
+		}
+		rawData[name] = merged
+		flags[name] = tokenPriceOverridesFromPatch(flags[name], patch)
+	}
+
+	// 自带价格或隔离标记的条目优先。目标价卡先打补丁，再逐级应用别名自己的覆盖。
+	dependents := make(map[string][]string)
+	pending := make(map[string]bool)
+	for name, raw := range rawData {
+		if name == "sample_spec" || !bytes.Contains(raw, []byte(`"alias_of"`)) {
 			continue
 		}
-		rawData[key] = merged
-		priceOverrides[key] = tokenPriceOverridesFromPatch(patch)
+		var entry LiteLLMRawEntry
+		if json.Unmarshal(raw, &entry) != nil || strings.TrimSpace(entry.AliasOf) == "" || entry.hasPrice() || declaresTokenTariff(raw) {
+			continue
+		}
+		// The publisher may supply a complete, independent quote for this SKU.
+		if patch := patches[name]; len(patch) > 0 {
+			var override LiteLLMRawEntry
+			if json.Unmarshal(patch, &override) == nil && (override.GloryBillingMode.isCatalogUnit() ||
+				(override.InputCostPerToken != nil && override.OutputCostPerToken != nil && declaresTokenTariff(patch))) {
+				continue
+			}
+		}
+		target, ok := rawDataKey(rawData, fold, entry.AliasOf)
+		if !ok {
+			target = strings.TrimSpace(entry.AliasOf)
+		}
+		dependents[target] = append(dependents[target], name)
+		pending[name] = true
 	}
-	return rawData, priceOverrides
+	for name := range patches {
+		if !pending[name] {
+			apply(name)
+		}
+	}
+	var ready []string
+	for target := range dependents {
+		if !pending[target] {
+			ready = append(ready, target)
+		}
+	}
+	for i := 0; i < len(ready); i++ {
+		target := ready[i]
+		base := rawData[target]
+		var entry LiteLLMRawEntry
+		priced := target != "sample_spec" && json.Unmarshal(base, &entry) == nil && entry.hasPrice()
+		// Managed quotes and unit prices belong to the SKU that was quoted.
+		exactSKU := entry.GloryBillingMode.isCatalogUnit() || declaresTokenTariff(base)
+		for _, name := range dependents[target] {
+			if priced && (!exactSKU || priceSyncFoldedModelKey(name) == priceSyncFoldedModelKey(target)) {
+				rawData[name], flags[name] = base, flags[target]
+				alias := &catalogAliasTarget{key: target, canonical: target, parent: aliases[target]}
+				if alias.parent != nil {
+					alias.canonical = alias.parent.canonical
+				}
+				aliases[name] = alias
+			}
+			apply(name)
+			delete(pending, name)
+			if len(dependents[name]) > 0 {
+				ready = append(ready, name)
+			}
+		}
+	}
+	// Circular references can still carry independent, locally configured prices.
+	for name := range pending {
+		apply(name)
+	}
+	return flags, aliases
+}
+
+type catalogAliasTarget struct {
+	key       string
+	canonical string
+	parent    *catalogAliasTarget
+}
+
+func (e *LiteLLMRawEntry) hasPrice() bool {
+	return e.GloryBillingMode.isCatalogUnit() || e.InputCostPerToken != nil || e.OutputCostPerToken != nil ||
+		e.OutputCostPerImage != nil || e.OutputCostPerImageToken != nil || e.InputCostPerImageToken != nil ||
+		(len(e.LegacyPrice) > 0 && !bytes.Equal(e.LegacyPrice, []byte("null")))
 }
 
 // priceSyncFoldRawKeys 为原始目录建 折叠键 → 目录真实键 的索引，规则与
@@ -1240,21 +1329,28 @@ func rawDataKey(raw map[string]json.RawMessage, fold map[string]string, name str
 	return key, true
 }
 
-func tokenPriceOverridesFromPatch(patch json.RawMessage) tokenPriceOverrides {
+func tokenPriceOverridesFromPatch(inherited tokenPriceOverrides, patch json.RawMessage) tokenPriceOverrides {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(patch, &fields) != nil {
-		return tokenPriceOverrides{}
+		return inherited
 	}
-	explicitRate := func(field string) bool {
+	if source := fields["glory_price_source"]; len(source) > 0 && !bytes.Equal(source, []byte("null")) {
+		inherited = tokenPriceOverrides{}
+	}
+	explicitRate := func(field string, previous bool) bool {
+		value, ok := fields[field]
+		if !ok {
+			return previous
+		}
 		var rate *float64
-		return json.Unmarshal(fields[field], &rate) == nil && rate != nil && *rate >= 0
+		return json.Unmarshal(value, &rate) == nil && rate != nil && *rate >= 0
 	}
 	return tokenPriceOverrides{
-		input:         explicitRate("input_cost_per_token"),
-		output:        explicitRate("output_cost_per_token"),
-		cacheRead:     explicitRate("cache_read_input_token_cost"),
-		cacheWrite30m: explicitRate("cache_creation_input_token_cost_30m"),
-		cacheWrite12h: explicitRate("cache_creation_input_token_cost_12h"),
+		input:         explicitRate("input_cost_per_token", inherited.input),
+		output:        explicitRate("output_cost_per_token", inherited.output),
+		cacheRead:     explicitRate("cache_read_input_token_cost", inherited.cacheRead),
+		cacheWrite30m: explicitRate("cache_creation_input_token_cost_30m", inherited.cacheWrite30m),
+		cacheWrite12h: explicitRate("cache_creation_input_token_cost_12h", inherited.cacheWrite12h),
 	}
 }
 
@@ -1340,7 +1436,7 @@ func (s *PricingService) mergeOverrideOnlyModels(data map[string]*LiteLLMModelPr
 		}
 		if key, ok := fold[priceSyncFoldedModelKey(name)]; ok && key != name {
 			if base, ok := data[key]; ok && base != nil {
-				// 已有同身份行：把补丁按字段并进那一条（与 applyPricingOverrides 同一口径）。
+				// 已有同身份行：把补丁按字段并进那一条（与 resolvePricingEntries 同一口径）。
 				continue
 			}
 		}
@@ -1349,7 +1445,7 @@ func (s *PricingService) mergeOverrideOnlyModels(data map[string]*LiteLLMModelPr
 	if len(leftover) == 0 {
 		return data, nil
 	}
-	// 复用主解析路径（含 above_XXXk 折算与有效性过滤）；applyPricingOverrides
+	// 复用主解析路径（含 above_XXXk 折算与有效性过滤）；resolvePricingEntries
 	// 对已存在条目做的自我修补是幂等的，不会二次改值。
 	if body, err := json.Marshal(leftover); err == nil {
 		if parsed, err := s.parsePricingData(body); err == nil {
@@ -1402,6 +1498,9 @@ func (s *PricingService) withheldModelLocked(modelName string) bool {
 	if s.withheldRowLocked(name) {
 		return true
 	}
+	if row, ok := s.lookupCatalogLocked(name); ok && s.withheldAliasLocked(row) {
+		return true
+	}
 	lower := strings.ToLower(name)
 	// A namespaced route with a row of its own is its own SKU. The catalog key
 	// is matched in its original spelling first (`partner/Qwen-Flash` is stored
@@ -1418,7 +1517,8 @@ func (s *PricingService) withheldModelLocked(modelName string) bool {
 		return true
 	}
 	for _, candidate := range s.buildModelLookupCandidates(lower) {
-		if s.withheldRowLocked(candidate) {
+		row, _ := s.lookupCatalogLocked(candidate)
+		if s.withheldRowLocked(candidate) || s.withheldAliasLocked(row) {
 			return true
 		}
 	}
@@ -1477,6 +1577,19 @@ func (s *PricingService) IsModelWithheld(modelName string) bool {
 func (s *PricingService) hasOwnCatalogRowLocked(key string) bool {
 	_, ok := s.lookupCatalogLocked(key)
 	return ok
+}
+
+// Caller holds s.mu. A reference inherits any withdrawal along its price chain.
+func (s *PricingService) withheldAliasLocked(row *LiteLLMModelPricing) bool {
+	if row == nil || len(s.withheldCatalogRows) == 0 {
+		return false
+	}
+	for target := row.aliasBase; target != nil; target = target.parent {
+		if s.withheldRowLocked(target.key) {
+			return true
+		}
+	}
+	return false
 }
 
 // dropWithheldCatalogRows removes SKUs whose current revision proves the base
@@ -1731,7 +1844,7 @@ func (s *PricingService) modelPricingCandidate(modelName string) *LiteLLMModelPr
 	}
 
 	// 精确优先、折叠兜底：上游真实写法与请求写法不同大小写时命中同一行。
-	if p, ok := s.lookupCatalogLocked(name); ok && p != nil && (p.explicitMode() || p.tariff != nil || (strings.Contains(name, "/") && !strings.HasPrefix(lower, "models/"))) {
+	if p, ok := s.lookupCatalogLocked(name); ok && p != nil && (p.aliasTarget != "" || p.explicitMode() || p.tariff != nil || (strings.Contains(name, "/") && !strings.HasPrefix(lower, "models/"))) {
 		return p
 	}
 	// 标准化模型名称（同时兼容 "models/xxx"、VertexAI 资源名等前缀）
@@ -1748,7 +1861,7 @@ func (s *PricingService) modelPricingCandidate(modelName string) *LiteLLMModelPr
 		return nil
 	}
 	// 4. 基于模型系列匹配（Claude）
-	if pricing := s.matchByModelFamily(lookupCandidates[0]); pricing != nil && !pricing.GloryBillingMode.isCatalogUnit() {
+	if pricing := s.matchByModelFamily(lookupCandidates[0]); pricing != nil && !pricing.GloryBillingMode.isCatalogUnit() && !s.withheldAliasLocked(pricing) {
 		return pricing
 	}
 
@@ -1761,7 +1874,7 @@ func (s *PricingService) modelPricingCandidate(modelName string) *LiteLLMModelPr
 	// "gpt-oss-120b-medium"）会进入本链，但 matchOpenAIModel 现在只认登记键/自有静态卡，
 	// 未登记型号（含 gpt-oss-120b-medium，无自有价行）在该链内 fail-closed 返回 nil。
 	if strings.HasPrefix(lookupCandidates[0], "gpt-") && !strings.Contains(lookupCandidates[0], ":") {
-		if p := s.matchOpenAIModel(lookupCandidates[0]); p != nil && !p.GloryBillingMode.isCatalogUnit() {
+		if p := s.matchOpenAIModel(lookupCandidates[0]); p != nil && !p.GloryBillingMode.isCatalogUnit() && !s.withheldAliasLocked(p) {
 			return p
 		}
 	}
@@ -1791,7 +1904,7 @@ func (s *PricingService) GetImagePrice(modelName string) float64 {
 		return 0
 	}
 	for _, model := range []string{"gpt-image-2", "gpt-image-1.5", "gpt-image-1"} {
-		if pricing, _ := s.lookupCatalogLocked(model); pricing != nil && !pricing.GloryBillingMode.isCatalogUnit() {
+		if pricing, _ := s.lookupCatalogLocked(model); pricing != nil && !pricing.GloryBillingMode.isCatalogUnit() && !s.withheldAliasLocked(pricing) {
 			return pricing.OutputCostPerImage
 		}
 	}
@@ -1823,7 +1936,7 @@ func (s *PricingService) lookupIdentifiedModelPricingLocked(lookupCandidates []s
 	// claude-opus-4-5-20251101 -> claude-opus-4.5-20251101
 	for _, candidate := range lookupCandidates {
 		normalized := strings.ReplaceAll(candidate, "-4-5-", "-4.5-")
-		if pricing, ok := s.lookupCatalogLocked(normalized); ok {
+		if pricing, ok := s.lookupCatalogLocked(normalized); ok && !s.withheldAliasLocked(pricing) {
 			return pricing
 		}
 	}
@@ -1843,7 +1956,7 @@ func (s *PricingService) lookupIdentifiedModelPricingLocked(lookupCandidates []s
 	var sibling *LiteLLMModelPricing
 	for key, pricing := range s.pricingData {
 		keyBase := s.extractBaseName(strings.ToLower(key))
-		if keyBase != baseName {
+		if keyBase != baseName || s.withheldAliasLocked(pricing) {
 			continue
 		}
 		if sibling == nil {
@@ -1865,7 +1978,7 @@ func sameTokenRateIdentity(a, b *LiteLLMModelPricing) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if a.GloryBillingMode != b.GloryBillingMode {
+	if a.GloryBillingMode != b.GloryBillingMode || a.aliasTarget != b.aliasTarget {
 		return false
 	}
 	if a.InputCostPerToken != b.InputCostPerToken ||
@@ -1986,7 +2099,7 @@ func (s *PricingService) GetIdentifiedModelPricing(modelName string) *LiteLLMMod
 		return nil
 	}
 	// 精确优先、折叠兜底：与 modelPricingCandidate 同一条规则。
-	if p, ok := s.lookupCatalogLocked(name); ok && p != nil && (p.explicitMode() || p.tariff != nil || (strings.Contains(name, "/") && !strings.HasPrefix(modelLower, "models/"))) {
+	if p, ok := s.lookupCatalogLocked(name); ok && p != nil && (p.aliasTarget != "" || p.explicitMode() || p.tariff != nil || (strings.Contains(name, "/") && !strings.HasPrefix(modelLower, "models/"))) {
 		return p
 	}
 	p := s.lookupIdentifiedModelPricingLocked(s.buildModelLookupCandidates(modelLower))
@@ -2012,6 +2125,10 @@ func (s *PricingService) buildModelLookupCandidates(modelLower string) []string 
 		candidates = append([]string{normalized}, candidates...)
 	}
 
+	// Prefer a dedicated price for the exact route or tier when available.
+	if base := geminiRoutePriceModel(normalized); base != "" {
+		candidates = append(candidates, base)
+	}
 	seen := make(map[string]struct{}, len(candidates))
 	out := make([]string, 0, len(candidates))
 	for _, c := range candidates {
@@ -2122,13 +2239,37 @@ func isAntigravityThinkingTierAlias(model string) bool {
 	return normalizeGeminiThinkingTierAlias(model) != model || normalizeAntigravityClaudeTierAlias(model) != model
 }
 
+// geminiRoutePriceModel follows the existing Antigravity route mappings
+// and the Helium compatibility ID in the price catalog. No prefix guesses.
+func geminiRoutePriceModel(model string) string {
+	switch model {
+	case "gemini-4-helium", "gemini-4-helium-eap":
+		return "gemini-helium"
+	case "gemini-3-pro-high", "gemini-3-pro-low":
+		return "gemini-3-pro-preview"
+	case domain.AntigravityGemini31ProAgentModel:
+		return "gemini-3.1-pro-preview"
+	case "gemini-2.5-flash-thinking":
+		return "gemini-2.5-flash"
+	case "gemini-2.5-flash-image-preview":
+		return "gemini-2.5-flash-image"
+	default:
+		return ""
+	}
+}
+
 // normalizeGeminiThinkingTierAlias maps Antigravity's Gemini thinking-tier
 // model IDs to the public base model. The tier controls reasoning behavior, not
-// the published token rate, so this keeps -high/-low/-medium and -tiered
-// requests on the corresponding base model's price card.
+// the published token rate, so this keeps all thinking-tier variants
+// (-minimal/-low/-medium/-high/-xhigh/-max/-tiered) on the corresponding base
+// model's price card.
 func normalizeGeminiThinkingTierAlias(model string) string {
-	for _, baseModel := range []string{"gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash", "gemini-4-argon", "gemini-4-carbon"} {
-		for _, tier := range []string{"-high", "-low", "-medium", "-tiered"} {
+	for _, baseModel := range []string{
+		"gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash",
+		"gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon",
+		"gemini-helium", "gemini-4-helium",
+	} {
+		for _, tier := range geminiThinkingTierSuffixes {
 			if model == baseModel+tier {
 				return baseModel
 			}

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"math"
 	"math/rand/v2"
 	"os"
 	"strconv"
@@ -562,7 +561,7 @@ func (s *PaymentService) ApprovePaymentManualReview(ctx context.Context, orderID
 		return infraerrors.BadRequest("MANUAL_REVIEW_EVIDENCE_MISSING", "manual review has no upstream trade")
 	}
 	evidenceAmount, evidenceAmountErr := manualReviewAmount(review.Detail)
-	if evidenceAmountErr != nil || !isValidProviderAmount(evidenceAmount) || math.Abs(evidenceAmount-o.PayAmount) > paymentAmountToleranceForCurrency(PaymentOrderCurrency(o)) {
+	if evidenceAmountErr != nil || !isValidProviderAmount(evidenceAmount) || paymentAmountDiffExceedsTolerance(evidenceAmount, o.PayAmount, PaymentOrderCurrency(o)) {
 		return infraerrors.BadRequest("MANUAL_REVIEW_AMOUNT_MISMATCH", "manual review evidence amount does not match the order")
 	}
 	evidenceActualAmount, evidenceActualAmountErr := manualReviewActualAmount(review.Detail)

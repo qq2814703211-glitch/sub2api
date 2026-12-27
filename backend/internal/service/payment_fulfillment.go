@@ -21,6 +21,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
+	"github.com/shopspring/decimal"
 )
 
 // ErrOrderNotFound is returned by HandlePaymentNotification when the webhook
@@ -114,7 +115,7 @@ func (s *PaymentService) RecordPaymentManualReview(ctx context.Context, n *payme
 	if order.OrderType != payment.OrderTypeBalance || (orderCurrency != "USD" && orderCurrency != "CNY") || !strings.EqualFold(snapshot.Asset, "USDT") {
 		return fmt.Errorf("record payment manual review: unsupported order currency, asset, or type")
 	}
-	if !isValidProviderAmount(n.Amount) || math.Abs(n.Amount-order.PayAmount) > paymentAmountToleranceForCurrency(orderCurrency) {
+	if !isValidProviderAmount(n.Amount) || paymentAmountDiffExceedsTolerance(n.Amount, order.PayAmount, orderCurrency) {
 		return fmt.Errorf("record payment manual review: amount mismatch")
 	}
 	actualAmountText := strings.TrimSpace(n.Metadata["actual_amount"])
@@ -297,7 +298,7 @@ func claimEpusdtBlockTransactionForCurrency(ctx context.Context, client *dbent.C
 	if claimedOrderID != orderID {
 		return claimedOrderID, nil
 	}
-	if math.Abs(claimedAmount-amount) > paymentAmountToleranceForCurrency(currency) || math.Abs(claimedActualAmount-actualAmount) > paymentAmountToleranceForCurrency("USD") {
+	if paymentAmountDiffExceedsTolerance(amount, claimedAmount, currency) || paymentAmountDiffExceedsTolerance(actualAmount, claimedActualAmount, "USD") {
 		return 0, errors.New("blockchain transaction evidence amount changed")
 	}
 	if claimedTradeNo != tradeNo {
@@ -453,19 +454,38 @@ func (s *PaymentService) confirmPayment(ctx context.Context, oid int64, tradeNo 
 		})
 		return fmt.Errorf("invalid paid amount from provider: %v", paid)
 	}
-	if math.Abs(paid-o.PayAmount) > paymentAmountToleranceForCurrency(PaymentOrderCurrency(o)) {
+	if paymentAmountDiffExceedsTolerance(paid, o.PayAmount, PaymentOrderCurrency(o)) {
 		s.writeAuditLog(ctx, o.ID, "PAYMENT_AMOUNT_MISMATCH", pk, map[string]any{"expected": o.PayAmount, "paid": paid, "tradeNo": tradeNo})
 		return fmt.Errorf("amount mismatch: expected %s, got %s", strconv.FormatFloat(o.PayAmount, 'f', -1, 64), strconv.FormatFloat(paid, 'f', -1, 64))
 	}
 	return s.toPaid(ctx, o, tradeNo, paid, pk, metadata)
 }
 
-func paymentAmountToleranceForCurrency(currency string) float64 {
+func paymentAmountToleranceDecimalForCurrency(currency string) decimal.Decimal {
 	minorUnit := payment.CurrencyMinorUnit(currency)
 	if minorUnit <= 2 {
-		return amountToleranceCNY
+		return decimal.NewFromFloat(amountToleranceCNY)
 	}
-	return math.Pow10(-minorUnit) / 2
+	return decimal.New(5, -int32(minorUnit+1))
+}
+
+func paymentAmountDiffExceedsTolerance(actual, expected float64, currency string) bool {
+	if math.IsNaN(actual) || math.IsInf(actual, 0) || math.IsNaN(expected) || math.IsInf(expected, 0) {
+		return true
+	}
+	return decimal.NewFromFloat(actual).
+		Sub(decimal.NewFromFloat(expected)).
+		Abs().
+		GreaterThan(paymentAmountToleranceDecimalForCurrency(currency))
+}
+
+func paymentAmountExceedsByMoreThanTolerance(amount, limit float64, currency string) bool {
+	if math.IsNaN(amount) || math.IsInf(amount, 0) || math.IsNaN(limit) || math.IsInf(limit, 0) {
+		return true
+	}
+	return decimal.NewFromFloat(amount).
+		Sub(decimal.NewFromFloat(limit)).
+		GreaterThan(paymentAmountToleranceDecimalForCurrency(currency))
 }
 
 func isValidProviderAmount(amount float64) bool {
@@ -564,7 +584,7 @@ func (s *PaymentService) toPaidEpusdt(ctx context.Context, o *dbent.PaymentOrder
 	if currency != "USD" && currency != "CNY" {
 		return fmt.Errorf("unsupported USDT payment currency: %s", currency)
 	}
-	if !isValidProviderAmount(paid) || math.Abs(paid-current.PayAmount) > paymentAmountToleranceForCurrency(currency) {
+	if !isValidProviderAmount(paid) || paymentAmountDiffExceedsTolerance(paid, current.PayAmount, currency) {
 		return fmt.Errorf("USDT payment amount mismatch: expected %s, got %s", strconv.FormatFloat(current.PayAmount, 'f', -1, 64), strconv.FormatFloat(paid, 'f', -1, 64))
 	}
 	actualAmountText := strings.TrimSpace(metadata["actual_amount"])
