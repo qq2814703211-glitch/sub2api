@@ -73,4 +73,12 @@ func TestGC320L12LateProbeAcrossBindUnbindCycle(t *testing.T) {
 	require.NoError(t, err)
 	require.InDelta(t, 1.0, upmonReadAccountRate(t, account.ID), 1e-9,
 		"a probe that resolved before a bind->unbind cycle must not write its rate afterwards")
+
+	// A new attempt after unbinding can use the preserved legacy settings.
+	freshAccount := upmonLoadAccountForEdit(t, repo, account.ID)
+	require.NoError(t, repo.UpdateUpstreamBillingProbeSnapshot(ctx, freshAccount, &service.UpstreamBillingProbeSnapshot{
+		Status:        service.UpstreamBillingProbeStatusOK,
+		LastAttemptAt: time.Now().UTC(),
+	}, &stale, service.BillingGroupInfo{}))
+	require.InDelta(t, 0.9, upmonReadAccountRate(t, account.ID), 1e-9)
 }

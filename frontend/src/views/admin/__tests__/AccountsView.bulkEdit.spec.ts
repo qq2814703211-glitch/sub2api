@@ -27,6 +27,7 @@ vi.mock('@/api/admin', () => ({
       list: listAccounts,
       listWithEtag,
       getBatchTodayStats,
+      getUpstreamBillingProbeSettings: vi.fn().mockResolvedValue({ enabled: false }),
       delete: vi.fn(),
       batchClearError: vi.fn(),
       batchRefresh: vi.fn(),
@@ -87,11 +88,6 @@ const AccountBulkActionsBarStub = {
       <button data-test="edit-filtered" @click="$emit('edit-filtered')">edit filtered</button>
     </div>
   `
-}
-
-const PaginationStub = {
-  emits: ['update:page'],
-  template: '<button data-test="next-page" @click="$emit(\'update:page\', 2)">next</button>'
 }
 
 const BulkEditAccountModalStub = {

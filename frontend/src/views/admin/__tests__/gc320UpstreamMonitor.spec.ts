@@ -51,12 +51,17 @@ it('O01 上游监控和渠道监控是两个管理员页面', async () => {
 })
 import { mount, flushPromises } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
-import { defineComponent } from 'vue'
+import { defineComponent, nextTick } from 'vue'
+import zh from '@/i18n/locales/zh/admin/upstreamMonitor'
+import en from '@/i18n/locales/en/admin/upstreamMonitor'
 const http = vi.hoisted(() => ({ get: vi.fn(), patch: vi.fn(), post: vi.fn(), delete: vi.fn() }))
 vi.mock('@/api/client', () => ({ apiClient: http }))
 vi.mock('@/components/layout/AppLayout.vue', () => ({
   default: { template: '<main><slot/></main>' }
 }))
+const copy = zh.upstreamMonitor
+const checked = '2026-12-01T10:00:00Z'
+const due = '2026-12-01T10:05:00Z'
 const amount = (value: string | null, currency = 'USD') => ({ value, currency })
 const channel = {
   id: 4,
@@ -66,7 +71,14 @@ const channel = {
   type: 'sub2api',
   balance: amount('0'),
   today_spent: amount(null),
-  monitor_enabled: true
+  monitor_enabled: true,
+  refresh_status: 'partial',
+  refresh_interval_seconds: 300,
+  next_refresh_at: due,
+  last_checked_at: checked,
+  last_success_at: '2026-12-01T09:55:00Z',
+  balance_observed_at: checked,
+  last_error: 'costs: timeout; rates: forbidden (status 403)'
 }
 const group = {
   group_id: 8,
@@ -86,13 +98,15 @@ beforeEach(() => {
         data: {
           items: [
             channel,
-            { ...channel, id: 5, name: 'West', display_name: 'West', monitor_enabled: false }
+            { ...channel, id: 5, name: 'West', display_name: 'West', monitor_enabled: false, balance: amount('6', 'CNY'), next_refresh_at: null, last_error: '' }
           ]
         }
       }
     if (path.endsWith('/overview'))
       return {
         data: {
+          as_of: checked,
+          default_refresh_interval_seconds: 300,
           series: [{ day, currency: 'USD', amount: amount(null) }],
           selected_day: selected ? day : '2026-12-01',
           selected_spend: [
@@ -176,7 +190,7 @@ beforeEach(() => {
     }
   })
 })
-async function render() {
+async function render(locale: 'zh' | 'en' = 'zh') {
   await import('@/router')
   const route = (captured.routes as RouteRecordRaw[]).find(
     (r) => r.path === '/admin/upstream-monitor'
@@ -188,20 +202,20 @@ async function render() {
   const w = mount(View, {
     global: {
       plugins: [
-        createI18n({ legacy: false, locale: 'zh', missingWarn: false, fallbackWarn: false })
+        createI18n({ legacy: false, locale, messages: { zh: { admin: zh }, en: { admin: en } }, missingWarn: false, fallbackWarn: false })
       ],
-      stubs: { teleport: true, DateRangePicker: true, Icon: true }
+      stubs: { teleport: true, DateRangePicker: true, Icon: true, RouterLink: true }
     }
   })
   await flushPromises()
   return w
 }
-it('O02 搜索只过滤渠道卡', async () => {
+it('O02 搜索只过滤渠道列表', async () => {
   const w = await render()
-  expect(w.findAll('article')).toHaveLength(2)
+  expect(w.findAll('[data-channel-id]')).toHaveLength(2)
   await w.get('input[type=search]').setValue('West')
-  expect(w.findAll('article')).toHaveLength(1)
-  expect(w.get('article').text()).toContain('West')
+  expect(w.findAll('[data-channel-id]')).toHaveLength(1)
+  expect(w.get('[data-channel-id]').text()).toContain('West')
   w.unmount()
 })
 it('O03 选择空观测日也查所有上游消费，不重查今日渠道', async () => {
@@ -213,18 +227,20 @@ it('O03 选择空观测日也查所有上游消费，不重查今日渠道', asy
   expect(http.get.mock.calls.filter(([p]) => p.endsWith('/channels'))).toHaveLength(1)
   w.unmount()
 })
-it('O04 独立分币种余额，真零和未知分开', async () => {
+it('O04 单值余额合计标明覆盖渠道，真零和未知分开', async () => {
   const w = await render()
   const box = w.get('[data-balances]')
   expect(box.text()).toContain('USD 0.00')
-  expect(box.text()).toContain('CNY 6.00')
-  expect(w.get('article').text()).toContain('noData')
+  expect(box.text()).toContain('涵盖 2 个渠道中的 1 个')
+  expect(box.text()).not.toContain('CNY')
+  expect(w.get('[data-row-id="5"]').text()).toContain('CNY 6.00')
+  expect(w.get('[data-row-id="4"]').text()).toContain(copy.noData)
   w.unmount()
 })
-it('O05 整卡使用原生按钮；编辑不打开详情', async () => {
+it('O05 渠道名可打开详情，行内编辑独立', async () => {
   const w = await render()
-  expect(w.get('article button[aria-haspopup=dialog]').text()).toContain('North')
-  await w.get('article [data-edit]').trigger('click')
+  expect(w.get('[data-channel-details]').text()).toContain('North')
+  await w.get('[data-edit]').trigger('click')
   await flushPromises()
   expect(w.find('[data-bindings]').exists()).toBe(false)
   expect(w.find('[role=dialog] form').exists()).toBe(true)
@@ -232,29 +248,43 @@ it('O05 整卡使用原生按钮；编辑不打开详情', async () => {
 })
 it('O06 现绑和历史分开，实扣未知，本站真实零', async () => {
   const w = await render()
-  await w.get('article button[aria-haspopup=dialog]').trigger('click')
+  await w.get('[data-channel-details]').trigger('click')
   await flushPromises()
+  await w.get('[data-section=bindings]').trigger('click')
+  await flushPromises()
+  await w.get('[data-bindings] summary').trigger('click')
   const text = w.get('[data-bindings]').text()
-  for (const word of ['Lily', 'Gold', '1.50', '0.00', '2.40', 'noData', 'Silver', '0.50'])
+  for (const word of ['Lily', 'Gold', '1.50', '0.00', '2.40', copy.noData, 'Silver', '0.50'])
     expect(text).toContain(word)
   w.unmount()
 })
-it('O07 停用带版本且不打开详情', async () => {
+it('O07 详情中的暂停操作带版本，更新后保持当前详情', async () => {
   const w = await render()
-  await w.get('article [data-toggle]').trigger('click')
+  await w.get('[data-channel-details]').trigger('click')
+  await flushPromises()
+  await w.get('[data-toggle]').trigger('click')
   await flushPromises()
   expect(http.patch).toHaveBeenCalledWith('/admin/upstream-monitor/channels/4', {
     revision: 3,
     monitor_enabled: false
   })
-  expect(w.find('[role=dialog]').exists()).toBe(false)
+  expect(w.get('[role=dialog]').text()).toContain('North')
   w.unmount()
 })
-it('O06 未配置间隔显示系统默认，不把排序文案当成刷新设置', async () => {
-  const w = await render()
-  await w.get('article button[aria-haspopup=dialog]').trigger('click')
+it('O06 显示默认周期、每渠道下次刷新时间，以及检查失败的范围与时间', async () => {
+  const w = await render('en')
+  expect(w.text()).toContain('Default refresh interval')
+  expect(w.text()).toContain('Every 5 minutes')
+  const north = w.get('[data-row-id="4"]')
+  expect(north.find('time[datetime="' + due + '"]').exists()).toBe(true)
+  expect(north.findAll('time[datetime="' + checked + '"]')).toHaveLength(2)
+  expect(north.text()).toContain('Partially synced')
+  expect(north.text()).toContain('Daily spend · Upstream request timed out')
+  expect(north.text()).toContain('Rates · Upstream refused access')
+  expect(w.get('[data-row-id="5"]').find('time[datetime="' + due + '"]').exists()).toBe(false)
+  await north.get('[data-channel-details]').trigger('click')
   await flushPromises()
-  expect(w.get('[role=dialog] dl').text()).toContain('defaultInterval')
+  expect(w.get('[role=dialog] dl').text()).toContain('Next refresh')
   w.unmount()
 })
 it('O02 单渠道刷新失败不展示上游内部连接信息，保留其他成功结果', async () => {
@@ -267,26 +297,31 @@ it('O02 单渠道刷新失败不展示上游内部连接信息，保留其他成
     }
   })
   const w = await render()
-  const refresh = w.findAll('button').find((b) => b.text().includes('allRefresh'))!
+  const refresh = w.findAll('button').find((b) => b.text().includes(copy.allRefresh))!
   expect(refresh).toBeDefined()
   await refresh.trigger('click')
   await flushPromises()
-  expect(w.text()).toContain('refreshFailed')
-  expect(w.text()).toContain('refreshed')
+  expect(w.text()).toContain(copy.refreshFailed)
+  expect(w.text()).toContain(copy.refreshed)
   expect(w.text()).not.toContain('internal-path')
   w.unmount()
 })
 
 it('O06 一次请求展示三窗、去重汇总及覆盖，双向置顶使用组版本', async () => {
   const w = await render()
-  await w.get('article button[aria-haspopup=dialog]').trigger('click')
+  await w.get('[data-channel-details]').trigger('click')
+  await flushPromises()
+  expect(http.get.mock.calls.filter(([p]) => p.endsWith('/bindings'))).toHaveLength(0)
+  await w.get('[data-section=bindings]').trigger('click')
   await flushPromises()
   expect(w.get('[data-bindings]').text()).toContain('2026-10-01')
   expect(w.get('[data-key-summary]').text()).toContain('0.53')
-  expect(w.get('[data-bindings]').text()).toContain('sharedKey')
+  expect(w.get('[data-bindings]').text()).toContain(copy.sharedKey)
   await w.get('[data-bindings] input').setValue('2026-11-30')
   await flushPromises()
   expect(http.get.mock.calls.filter(([p]) => p.endsWith('/bindings'))).toHaveLength(2)
+  await w.get('[data-section=groups]').trigger('click')
+  await flushPromises()
   await w.get('[data-pin]').trigger('click')
   expect(http.patch).toHaveBeenCalledWith('/admin/upstream-monitor/groups/8', {
     pinned: true,
@@ -296,7 +331,7 @@ it('O06 一次请求展示三窗、去重汇总及覆盖，双向置顶使用组
 })
 it('O07 保留旧凭据，非空替换连同修订号提交', async () => {
   const w = await render()
-  await w.get('article [data-edit]').trigger('click')
+  await w.get('[data-edit]').trigger('click')
   await flushPromises()
   expect((w.get('[data-credential-mode]').element as HTMLSelectElement).value).toBe('token')
   const field = w.get('[data-credential]')
@@ -306,24 +341,24 @@ it('O07 保留旧凭据，非空替换连同修订号提交', async () => {
   await w.get('form').trigger('submit')
   await flushPromises()
   expect(http.patch.mock.calls[0][1]).not.toHaveProperty('credential')
-  expect(w.get('[role=alert]').text()).toContain('conflict')
+  expect(w.get('[role=alert]').text()).toContain(copy.conflict)
   await field.setValue('only-for-test')
   await w.get('form').trigger('submit')
   expect(http.patch.mock.calls[1][1]).toMatchObject({
     revision: 3,
-    credential: 'only-for-test',
+    credential: JSON.stringify({ access_token: 'only-for-test' }),
     credential_mode: 'token'
   })
   w.unmount()
 })
 it('O06 登录测试读取真实结果，历史与缓存公告按需展开', async () => {
   const w = await render()
-  await w.get('article button[aria-haspopup=dialog]').trigger('click')
+  await w.get('[data-channel-details]').trigger('click')
   await flushPromises()
   http.post.mockResolvedValueOnce({ data: { ok: false, kind: 'login_failed' } })
   await w.get('[data-test-login]').trigger('click')
   await flushPromises()
-  expect(w.text()).toContain('login_failed')
+  expect(w.text()).toContain(copy.login_failed)
   await w.get('[data-changes]').trigger('click')
   await flushPromises()
   expect(w.text()).toContain('Standard')
@@ -331,7 +366,7 @@ it('O06 登录测试读取真实结果，历史与缓存公告按需展开', asy
   await w.get('[data-announcements]').trigger('click')
   await flushPromises()
   expect(w.text()).toContain('New rates')
-  expect(w.text()).toContain('cached')
+  expect(w.text()).toContain(copy.cached)
   w.unmount()
 })
 
@@ -346,16 +381,117 @@ it('M06 渠道翻页保留筛选条件，搜索重置页码且忽略迟到结果
     return { data: { items: [{ ...channel, display_name: search || 'first-page' }], total: 25, pages: 2 } }
   })
   const w = await render()
-  expect(w.get('article').text()).toContain('first-page')
+  expect(w.get('[data-channel-id]').text()).toContain('first-page')
   await w.get('.table-pager button:nth-of-type(2)').trigger('click')
   await flushPromises()
   await w.get('input[type=search]').setValue('new-query')
   await flushPromises()
   finishOld({ data: { items: [{ ...channel, display_name: 'late-result' }], total: 25, pages: 2 } })
   await flushPromises()
-  expect(w.get('article').text()).toContain('new-query')
+  expect(w.get('[data-channel-id]').text()).toContain('new-query')
   const pages = http.get.mock.calls.filter(([url]) => url.endsWith('/channels'))
     .map(([, opts]) => [opts.params.page, opts.params.search])
   expect(pages).toEqual([['1', ''], ['2', ''], ['1', 'new-query']])
+  w.unmount()
+})
+
+
+it('自动读取在标签页隐藏或编辑时暂停，恢复后只读取已保存数据', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: false, toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  let isHidden = false
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockImplementation(() => isHidden)
+  let wrapper: Awaited<ReturnType<typeof render>> | undefined
+  try {
+    wrapper = await render()
+    const channelReads = () => http.get.mock.calls.filter(([p]) => p.endsWith('/channels')).length
+    isHidden = true
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(301_000)
+    expect(channelReads()).toBe(1)
+    isHidden = false
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(channelReads()).toBe(2)
+
+    await wrapper.get('[data-edit]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-credential]').setValue('typed-while-open')
+    await vi.advanceTimersByTimeAsync(301_000)
+    expect(channelReads()).toBe(2)
+    expect((wrapper.get('[data-credential]').element as HTMLInputElement).value).toBe('typed-while-open')
+    await wrapper.get('[role=dialog] form button[type=button]').trigger('click')
+    await nextTick()
+    await flushPromises()
+    expect(channelReads()).toBe(3)
+    expect(http.post).not.toHaveBeenCalled()
+  } finally {
+    wrapper?.unmount()
+    hidden.mockRestore()
+    vi.useRealTimers()
+  }
+})
+
+
+it('更换 Sub2API 登录方式时保存结构化令牌，保存完成才刷新渠道', async () => {
+  http.post.mockResolvedValueOnce({ data: { channel_id: 4, applied: true, last_checked_at: checked } })
+  const w = await render()
+  await w.get('[data-edit]').trigger('click')
+  await flushPromises()
+  expect((w.get('[data-credential]').element as HTMLInputElement).type).toBe('password')
+  await w.get('[data-credential-mode]').setValue('password')
+  await w.get('[data-credential]').setValue('discarded-on-mode-change')
+  await w.get('[data-credential-mode]').setValue('token')
+  expect((w.get('[data-credential]').element as HTMLInputElement).value).toBe('')
+  await w.get('[data-credential]').setValue('fixture-access')
+  await w.get('[data-refresh-token]').setValue('fixture-refresh')
+  const button = w.get('[data-save-refresh]').element as HTMLButtonElement
+  w.get('form').element.dispatchEvent(new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: button }))
+  await flushPromises()
+  expect(http.patch.mock.calls[0][1]).toMatchObject({
+    revision: 3,
+    credential_mode: 'token',
+    credential: JSON.stringify({ access_token: 'fixture-access', refresh_token: 'fixture-refresh' })
+  })
+  expect(http.post).toHaveBeenCalledWith('/admin/upstream-monitor/channels/4/refresh', null, { timeout: 120000 })
+  expect(http.patch.mock.invocationCallOrder[0]).toBeLessThan(http.post.mock.invocationCallOrder[0])
+  expect(w.text()).toContain(copy.savedChannel)
+  w.unmount()
+})
+
+it('新增 NewAPI 可使用会话 Cookie 和用户 ID，错误响应不回显凭据', async () => {
+  http.post.mockRejectedValueOnce({ status: 400, message: 'session=fixture-cookie' })
+  const w = await render()
+  await w.findAll('button').find((button) => button.text().includes(copy.add))!.trigger('click')
+  await w.get('form select').setValue('newapi')
+  await w.get('[data-credential-mode]').setValue('token')
+  await w.get('[data-token-type]').setValue('cookie')
+  await w.get('[data-newapi-id]').setValue('123')
+  await w.get('[data-credential]').setValue('session=fixture-cookie')
+  await w.get('form').trigger('submit')
+  await flushPromises()
+  expect(http.post.mock.calls[0][1]).toMatchObject({
+    type: 'newapi',
+    credential_mode: 'token',
+    credential: JSON.stringify({ cookie: 'session=fixture-cookie', user_id: '123' })
+  })
+  expect(w.get('[role=alert]').text()).toContain(copy.credentialSaveFailed)
+  expect(w.text()).not.toContain('session=fixture-cookie')
+  w.unmount()
+})
+
+
+it('自动采集因验证码暂停时仍可手动刷新，并显示具体原因', async () => {
+  const original = http.get.getMockImplementation()!
+  http.get.mockImplementation(async (path: string, opts) => path.endsWith('/channels') ? {
+    data: { items: [{ ...channel, refresh_status: 'failed', last_error: 'upstream captcha_required (status 400)', next_refresh_at: null, auto_refresh_paused: true }] }
+  } : original(path, opts))
+  const w = await render()
+  const row = w.get('[data-row-id="4"]')
+  expect(row.text()).toContain(copy.autoRefreshPaused)
+  expect(row.text()).toContain(copy.captchaRequired)
+  expect(row.get('button.btn-secondary').attributes('disabled')).toBeUndefined()
+  await row.get('[data-channel-details]').trigger('click')
+  await flushPromises()
+  expect(w.get('[role=dialog]').text()).toContain(copy.autoRefreshPaused)
   w.unmount()
 })

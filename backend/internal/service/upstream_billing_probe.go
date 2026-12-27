@@ -398,7 +398,7 @@ func (s *UpstreamBillingProbeService) RunDue(ctx context.Context) error {
 	due := make([]Account, 0, len(accounts))
 	for i := range accounts {
 		account := accounts[i]
-		if !isUpstreamBillingProbeAccount(&account) || !account.IsActive() || !upstreamBillingProbeEnabled(&account) {
+		if !isUpstreamBillingProbeAccount(&account) || !canScheduleUpstreamBillingProbe(&account) {
 			continue
 		}
 		snapshot := decodeUpstreamBillingProbeSnapshot(account.Extra)
@@ -504,7 +504,7 @@ func (s *UpstreamBillingProbeService) probeAccountWithMode(ctx context.Context, 
 			return nil, ErrUpstreamBillingProbeAccountInvalid
 		}
 		if requireEnabled {
-			if !account.IsActive() || !upstreamBillingProbeEnabled(account) {
+			if !canScheduleUpstreamBillingProbe(account) {
 				return nil, nil
 			}
 			if snapshot := decodeUpstreamBillingProbeSnapshot(account.Extra); snapshot != nil &&
@@ -525,6 +525,10 @@ func (s *UpstreamBillingProbeService) probeAccountWithMode(ctx context.Context, 
 		return nil, fmt.Errorf("invalid upstream billing probe result")
 	}
 	return snapshot, nil
+}
+
+func canScheduleUpstreamBillingProbe(account *Account) bool {
+	return account.UpstreamMonitorBinding == nil && account.IsActive() && upstreamBillingProbeEnabled(account)
 }
 
 // ProbeAccounts performs a bounded manual batch with the same concurrency limit as the runner.

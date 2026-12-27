@@ -16,6 +16,7 @@ import (
 
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
@@ -99,6 +100,9 @@ func TestGC320R16ChannelHTTP(t *testing.T) {
 	body["only_created_key_groups_enabled"] = true
 	body["refresh_interval_seconds"] = 42
 	created := call("POST", root, body, 200)
+	require.Equal(t, "pending", created["RefreshStatus"])
+	require.EqualValues(t, 42, created["EffectiveRefreshIntervalSeconds"])
+	require.NotEmpty(t, created["NextRefreshAt"])
 	id := int64(created["ID"].(float64))
 	path := fmt.Sprintf("%s/%d", root, id)
 	readSecret := func(want string) string {
@@ -124,8 +128,14 @@ func TestGC320R16ChannelHTTP(t *testing.T) {
 	require.Equal(t, true, saved["OnlyCreatedKeyGroupsEnable"])
 	require.EqualValues(t, 42, saved["RefreshIntervalSeconds"])
 	ciphertext := readSecret("r16-secret-a")
+	_, err = h.db.ExecContext(ctx, `UPDATE upmon_channels SET last_error=$2 WHERE id=$1`, id, "upstream session_invalid (status 401): r16-secret-legacy-echo")
+	require.NoError(t, err)
 	blank := call("PATCH", path, map[string]any{"revision": created["Revision"], "credential": "  ", "credential_mode": "token", "notes": "retained", "refresh_interval_seconds": nil, "ignore_announcements": false, "recharge_multiplier": nil}, 200)
-	require.Nil(t, call("GET", path, nil, 200)["RefreshIntervalSeconds"])
+	require.Nil(t, blank["RefreshIntervalSeconds"])
+	require.EqualValues(t, 300, blank["EffectiveRefreshIntervalSeconds"])
+	require.Equal(t, "failed", blank["RefreshStatus"])
+	require.Equal(t, "upstream session_invalid (status 401)", blank["LastError"])
+	require.Equal(t, blank["LastError"], call("GET", path, nil, 200)["LastError"])
 	require.Equal(t, ciphertext, readSecret("r16-secret-a"))
 	require.Equal(t, "password", call("GET", path+"/credential", nil, 200)["credential_mode"])
 	call("PATCH", path, map[string]any{"revision": created["Revision"], "credential": "r16-secret-b"}, 409)
@@ -164,7 +174,7 @@ func TestGC320R16ChannelHTTP(t *testing.T) {
 		require.Equal(t, true, outcome["applied"], outcome)
 		require.Empty(t, outcome["last_error"], outcome)
 	}
-	require.EqualValues(t, 3, upstream.loginHits.Load())
+	require.EqualValues(t, 1, upstream.loginHits.Load(), "refreshes should reuse an authenticated session for the same revision")
 	changes := call("GET", path+"/rate-changes", nil, 200)
 	require.EqualValues(t, 1, changes["total"])
 	row := changes["items"].([]any)[0].(map[string]any)
@@ -177,7 +187,7 @@ func TestGC320R16ChannelHTTP(t *testing.T) {
 	require.EqualValues(t, 1, stored["total"])
 	call("POST", path+"/disable", nil, 200)
 	call("POST", path+"/refresh", nil, 400)
-	require.EqualValues(t, 3, upstream.loginHits.Load())
+	require.EqualValues(t, 1, upstream.loginHits.Load())
 	call("POST", path+"/enable", nil, 200)
 	keys := call("GET", path+"/remote-keys", nil, 200)["items"].([]any)
 	require.Len(t, keys, 1)
@@ -229,6 +239,92 @@ func TestGC320R16ChannelHTTP(t *testing.T) {
 	call("DELETE", path, nil, 200)
 }
 
+func TestGC320R16TokenRotationSurvivesWorkerRestart(t *testing.T) {
+	h := mTestHarness(t)
+	ctx := context.Background()
+	enc, err := repository.NewAESEncryptor(&config.Config{Totp: config.TotpConfig{EncryptionKey: strings.Repeat("12", 32)}})
+	require.NoError(t, err)
+	const oldAccess, oldRefresh = "r16-expired-token-fixture", "r16-refresh-token-fixture"
+	const newAccess, newRefresh = "r16-rotated-token-fixture", "r16-rotated-refresh-fixture"
+	oldPair := fmt.Sprintf(`{"access_token":%q,"refresh_token":%q}`, oldAccess, oldRefresh)
+	newPair := fmt.Sprintf(`{"access_token":%q,"refresh_token":%q}`, newAccess, newRefresh)
+	var exchanges atomic.Int32
+	mux := http.NewServeMux()
+	upstream := (&m10Sub2Upstream{remoteGroupID: 77, groupName: "rotation", groupRate: 0.5}).handler()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+newAccess || exchanges.Load() != 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = fmt.Fprintf(w, `{"code":401,"message":%q}`, oldAccess)
+			return
+		}
+		upstream.ServeHTTP(w, r)
+	})
+	mux.HandleFunc("/api/v1/auth/refresh", func(w http.ResponseWriter, r *http.Request) {
+		var input map[string]string
+		if json.NewDecoder(r.Body).Decode(&input) != nil || input["refresh_token"] != oldRefresh || !exchanges.CompareAndSwap(0, 1) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"code":0,"data":%s}`, newPair)
+	})
+	remote := httptest.NewServer(mux)
+	defer remote.Close()
+	newWorker := func() *gin.Engine {
+		repo := repository.NewUpstreamMonitorRepository(h.db)
+		return r15Router(t, &service.UpMonAdminService{
+			Repo: repository.NewUpMonAdminRepositoryAdapter(repo, nil),
+			Ops:  repository.NewUpMonAdminOpsAdapter(repo, enc),
+			Refresh: &service.UpMonRefreshService{
+				Store: repository.NewUpMonRefreshStore(repo, nil, enc),
+				Lease: repository.NewUpMonRepoLease(repo),
+			},
+		})
+	}
+	worker := newWorker()
+	call := func(method, path string, body any) map[string]any {
+		t.Helper()
+		code, payload, raw := r15Do(t, worker, method, path, body)
+		for _, credential := range []string{oldAccess, oldRefresh, newAccess, newRefresh} {
+			require.False(t, strings.Contains(raw, credential), "response exposed a token")
+		}
+		require.Equal(t, http.StatusOK, code, raw)
+		return r15Data(t, payload, raw)
+	}
+	const root = "/api/v1/admin/upstream-monitor/channels"
+	created := call(http.MethodPost, root, map[string]any{
+		"name": "r16-token-rotation", "type": "sub2api", "site_url": remote.URL, "timezone": "UTC",
+		"monitor_enabled": true, "ignore_announcements": true, "credential": oldPair, "credential_mode": "token",
+	})
+	id := int64(created["ID"].(float64))
+	repo := repository.NewUpstreamMonitorRepository(h.db)
+	t.Cleanup(func() { _ = repo.DeleteChannel(ctx, id) })
+	path := fmt.Sprintf("%s/%d", root, id)
+	before, err := repo.GetChannelCredential(ctx, id)
+	require.NoError(t, err)
+	probe := call(http.MethodPost, path+"/test-login", nil)
+	require.Equal(t, false, probe["ok"])
+	require.Equal(t, "session_invalid", probe["kind"])
+	require.Equal(t, "upstream session_invalid (status 401)", probe["message"])
+	require.Zero(t, exchanges.Load())
+	unchanged, err := repo.GetChannelCredential(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, before.CipherText, unchanged.CipherText)
+	outcome := call(http.MethodPost, path+"/refresh", nil)
+	require.Equal(t, true, outcome["applied"])
+	require.Equal(t, "success", outcome["refresh_status"], outcome)
+	require.EqualValues(t, 1, exchanges.Load())
+	stored, err := repo.GetChannelCredential(ctx, id)
+	require.NoError(t, err)
+	plain, err := enc.Decrypt(stored.CipherText)
+	require.NoError(t, err)
+	require.JSONEq(t, newPair, plain)
+	require.Equal(t, created["Revision"], call(http.MethodGet, path, nil)["Revision"])
+	worker = newWorker()
+	require.Equal(t, true, call(http.MethodPost, path+"/test-login", nil)["ok"])
+	require.Equal(t, "success", call(http.MethodPost, path+"/refresh", nil)["refresh_status"])
+	require.EqualValues(t, 1, exchanges.Load())
+}
+
 // Simulate an expired lease with two overlapping requests from one instance.
 func TestGC320R16LeaseTakeover(t *testing.T) {
 	h := mTestHarness(t)
@@ -254,7 +350,13 @@ func TestGC320R16LeaseTakeover(t *testing.T) {
 	ch, err := repo.CreateChannel(ctx, repository.UpmonChannelInput{Name: "lease", Type: "sub2api", SiteURL: remote.URL, MonitorEnabled: true})
 	require.NoError(t, err)
 	defer repo.DeleteChannel(context.Background(), ch.ID)
-	refresh := &service.UpMonRefreshService{Store: repository.NewUpMonRefreshStore(repo, nil, nil), Lease: repository.NewUpMonRepoLease(repo), Owner: "same-instance"}
+	enc, err := repository.NewAESEncryptor(&config.Config{Totp: config.TotpConfig{EncryptionKey: strings.Repeat("12", 32)}})
+	require.NoError(t, err)
+	_, err = repository.NewUpMonAdminOpsAdapter(repo, enc).StoreCredential(ctx, ch.ID, "token", "r16-lease-fixture")
+	require.NoError(t, err)
+	ch, err = repo.GetChannel(ctx, ch.ID)
+	require.NoError(t, err)
+	refresh := &service.UpMonRefreshService{Store: repository.NewUpMonRefreshStore(repo, nil, enc), Lease: repository.NewUpMonRepoLease(repo), Owner: "same-instance"}
 	done := make(chan *service.UpMonRefreshResult, 2)
 	run := func() { result, _, _ := refresh.RefreshChannel(ctx, uint(ch.ID)); done <- result }
 	start := func() string {
@@ -293,16 +395,6 @@ func TestGC320R16LeaseTakeover(t *testing.T) {
 	require.Nil(t, stored.LastCheckedAt)
 }
 
-// List and acquire can be separated by a complete refresh on another instance.
-type staleChannelList struct {
-	service.UpMonRefreshStore
-	initial []service.UpMonRefreshChannel
-}
-
-func (s staleChannelList) ListMonitorEnabledForRefresh(context.Context) ([]service.UpMonRefreshChannel, error) {
-	return s.initial, nil
-}
-
 func TestGC320K07LeaseReadBeforeAcquire(t *testing.T) {
 	h := mTestHarness(t)
 	ctx := context.Background()
@@ -323,17 +415,18 @@ func TestGC320K07LeaseReadBeforeAcquire(t *testing.T) {
 	require.NoError(t, err)
 	id = ch.ID
 	defer repo.DeleteChannel(ctx, id)
-	store := repository.NewUpMonRefreshStore(repo, nil, nil)
-	initial, err := store.ListMonitorEnabledForRefresh(ctx)
+	enc, err := repository.NewAESEncryptor(&config.Config{Totp: config.TotpConfig{EncryptionKey: strings.Repeat("12", 32)}})
 	require.NoError(t, err)
-	refresh := &service.UpMonRefreshService{Store: staleChannelList{store, initial}, Lease: repository.NewUpMonRepoLease(repo)}
+	_, err = repository.NewUpMonAdminOpsAdapter(repo, enc).StoreCredential(ctx, ch.ID, "token", "r16-expiring-fixture")
+	require.NoError(t, err)
+	store := repository.NewUpMonRefreshStore(repo, nil, enc)
+	refresh := &service.UpMonRefreshService{Store: store, Lease: repository.NewUpMonRepoLease(repo)}
 	for i := 0; i < 2; i++ {
 		res, _, err := refresh.RefreshChannel(ctx, uint(id))
 		require.NoError(t, err)
-		require.True(t, res.Applied, "attempt %d read before acquisition", i+1)
+		require.True(t, res.Applied, "attempt %d acquires the newest generation", i+1)
 	}
 	expire.Store(true)
-	refresh.Store = store
 	res, _, err := refresh.RefreshChannel(ctx, uint(id))
 	require.NoError(t, err)
 	require.False(t, res.Applied, "expired lease without a successor")

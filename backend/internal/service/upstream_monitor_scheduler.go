@@ -7,6 +7,17 @@ import (
 	"time"
 )
 
+// UpMonDefaultRefreshIntervalSeconds is the per-channel default. The scheduler
+// polls for due channels at its own, shorter interval.
+const UpMonDefaultRefreshIntervalSeconds = 300
+
+func UpMonEffectiveRefreshIntervalSeconds(configured *int) int {
+	if configured != nil && *configured > 0 {
+		return *configured
+	}
+	return UpMonDefaultRefreshIntervalSeconds
+}
+
 // UpMonScheduler 周期刷新到期渠道（K07）。手动/全量/周期共用同一个
 // UpMonRefreshService.refreshAll，因此共享同一套租约、代次比较与有界并发。
 type UpMonScheduler struct {
@@ -27,7 +38,7 @@ func (s *UpMonScheduler) interval() time.Duration {
 	if s != nil && s.Interval > 0 {
 		return s.Interval
 	}
-	return 5 * time.Minute
+	return time.Second
 }
 
 // Start 启动周期循环；重复调用无副作用。
@@ -51,7 +62,14 @@ func (s *UpMonScheduler) Start(parent context.Context) {
 }
 
 func (s *UpMonScheduler) loop(ctx context.Context, done chan struct{}) {
-	defer close(done)
+	defer func() {
+		s.mu.Lock()
+		s.running = false
+		s.cancel = nil
+		s.done = nil
+		close(done)
+		s.mu.Unlock()
+	}()
 	if delay := s.InitialDelay; delay > 0 {
 		timer := time.NewTimer(delay)
 		select {
@@ -63,6 +81,7 @@ func (s *UpMonScheduler) loop(ctx context.Context, done chan struct{}) {
 	}
 	ticker := time.NewTicker(s.interval())
 	defer ticker.Stop()
+	lockDown := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -71,11 +90,20 @@ func (s *UpMonScheduler) loop(ctx context.Context, done chan struct{}) {
 			if ctx.Err() != nil {
 				return
 			}
-			acquired, lockErr := claimScheduledWindow(ctx, s.locks, "upmon:refresh", s.Refresh.owner(), tick, s.interval())
+			lockCtx, cancel := context.WithTimeout(ctx, time.Second)
+			acquired, lockErr := claimScheduledWindow(lockCtx, s.locks, "upmon:refresh", s.Refresh.owner(), tick, s.interval())
+			cancel()
 			if lockErr != nil {
-				slog.Warn("upstream_monitor_scheduler_lock_failed", "err", lockErr)
+				// The database still serializes each channel and re-checks when it
+				// is due after acquisition, including when Redis is unavailable.
+				if !lockDown {
+					slog.Warn("upstream_monitor_scheduler_lock_failed")
+				}
+				lockDown = true
+			} else {
+				lockDown = false
 			}
-			if !acquired {
+			if !acquired && lockErr == nil {
 				continue
 			}
 			results, err := s.Refresh.refreshAll(ctx, true)
@@ -105,9 +133,6 @@ func (s *UpMonScheduler) Stop() {
 	}
 	cancel := s.cancel
 	done := s.done
-	s.running = false
-	s.cancel = nil
-	s.done = nil
 	s.mu.Unlock()
 
 	if cancel != nil {

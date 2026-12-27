@@ -1,5 +1,6 @@
 import { beforeEach, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
+import { ref } from 'vue'
 import type { Account } from '@/types'
 import EditAccountModal from '../EditAccountModal.vue'
 import UpstreamBillingRateCell from '../UpstreamBillingRateCell.vue'
@@ -21,7 +22,7 @@ vi.mock('@/api/admin', () => ({
 }))
 vi.mock('vue-i18n', async () => ({
   ...(await vi.importActual<typeof import('vue-i18n')>('vue-i18n')),
-  useI18n: () => ({ t: (k: string) => k })
+  useI18n: () => ({ t: (k: string) => k, locale: ref('zh') })
 }))
 const binding = {
   binding_id: 1,
@@ -86,7 +87,7 @@ const mail = {
   delivery_status: { undelivered: 0, pending: 0, dead: 2, sent: 1, last_error: '' }
 }
 beforeEach(() => {
-  vi.clearAllMocks()
+  vi.resetAllMocks()
   update.mockResolvedValue(account)
   put.mockResolvedValue({ data: mail })
   get.mockImplementation(async (p: string) => ({

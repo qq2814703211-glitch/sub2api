@@ -1,16 +1,21 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -47,17 +52,99 @@ type UpMonChannelConfig struct {
 	Now func() time.Time
 }
 
-// A supplied access token is validated by the account endpoint. Never send it
-// to the password login endpoint or exchange it for a persistent session.
+// Login validates a provided credential. Only the refresh worker can rotate it
+// because a successful rotation must be saved even when data reads later fail.
 func (c *UpMonChannelConfig) checkToken(ctx context.Context, conn UpMonConnector) (*UpMonSession, error) {
-	session := &UpMonSession{AccessToken: strings.TrimSpace(c.Password)}
-	if c.Type == UpMonTypeNewAPI {
-		session.UserID = c.Username
+	session, err := c.providedTokenSession()
+	if err != nil {
+		return nil, err
 	}
 	if err := conn.CheckAuth(ctx, c, session); err != nil {
 		return nil, err
 	}
 	return session, nil
+}
+
+func (c *UpMonChannelConfig) providedTokenSession() (*UpMonSession, error) {
+	raw := strings.TrimSpace(c.Password)
+	if strings.HasPrefix(raw, "{") {
+		return upMonParseTokenCredential(c.Type, raw)
+	}
+	// Existing GloryCode credentials store the access token directly. For
+	// NewAPI these credentials may carry the user ID in the username field.
+	if !upMonValidAccessToken(raw) {
+		return nil, newUpMonError(UpMonErrLoginFailed, 0, "missing or invalid access token")
+	}
+	session := &UpMonSession{AccessToken: raw}
+	if c.Type == UpMonTypeNewAPI {
+		session.UserID = strings.TrimSpace(c.Username)
+		if strings.IndexFunc(session.UserID, unicode.IsControl) >= 0 {
+			return nil, newUpMonError(UpMonErrLoginFailed, 0, "invalid NewAPI user ID")
+		}
+	}
+	return session, nil
+}
+
+// ValidateUpMonTokenCredential validates the structured token stored by
+// UpstreamOps. Its error messages contain neither input nor decoder errors.
+func ValidateUpMonTokenCredential(channelType UpMonChannelType, credential string) error {
+	_, err := upMonParseTokenCredential(channelType, credential)
+	return err
+}
+
+func upMonParseTokenCredential(channelType UpMonChannelType, credential string) (*UpMonSession, error) {
+	var raw struct {
+		AccessToken  string          `json:"access_token"`
+		RefreshToken string          `json:"refresh_token"`
+		Cookie       string          `json:"cookie"`
+		UserID       json.RawMessage `json:"user_id"`
+	}
+	if !strings.HasPrefix(strings.TrimSpace(credential), "{") || json.Unmarshal([]byte(credential), &raw) != nil {
+		return nil, newUpMonError(UpMonErrLoginFailed, 0, "invalid token credential JSON")
+	}
+	session := &UpMonSession{
+		AccessToken:  strings.TrimSpace(raw.AccessToken),
+		RefreshToken: strings.TrimSpace(raw.RefreshToken),
+		Cookie:       strings.TrimSpace(raw.Cookie),
+	}
+	switch channelType {
+	case UpMonTypeNewAPI:
+		if (session.AccessToken == "") == (session.Cookie == "") || session.RefreshToken != "" {
+			return nil, newUpMonError(UpMonErrLoginFailed, 0, "NewAPI requires one access token or cookie and a user ID")
+		}
+		session.UserID = upMonUserID(raw.UserID)
+		if session.UserID == "" {
+			return nil, newUpMonError(UpMonErrLoginFailed, 0, "invalid NewAPI user ID")
+		}
+		if strings.IndexFunc(session.Cookie, unicode.IsControl) >= 0 || (session.AccessToken != "" && !upMonValidAccessToken(session.AccessToken)) {
+			return nil, newUpMonError(UpMonErrLoginFailed, 0, "invalid NewAPI access token or cookie")
+		}
+	case UpMonTypeSub2API:
+		if !upMonValidAccessToken(session.AccessToken) || session.Cookie != "" || (session.RefreshToken != "" && !upMonValidAccessToken(session.RefreshToken)) {
+			return nil, newUpMonError(UpMonErrLoginFailed, 0, "invalid Sub2API access or refresh token")
+		}
+	default:
+		return nil, newUpMonError(UpMonErrLoginFailed, 0, "unsupported token credential type")
+	}
+	return session, nil
+}
+
+func upMonValidAccessToken(value string) bool {
+	return value != "" && strings.IndexFunc(value, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune("{}[]\"", r)
+	}) < 0
+}
+
+func upMonUserID(raw json.RawMessage) string {
+	var value string
+	if json.Unmarshal(raw, &value) != nil {
+		value = string(raw)
+	}
+	id, err := strconv.ParseUint(strings.TrimSpace(value), 10, 63)
+	if err != nil || id == 0 {
+		return ""
+	}
+	return strconv.FormatUint(id, 10)
 }
 
 func (c *UpMonChannelConfig) now() time.Time {
@@ -71,7 +158,184 @@ func (c *UpMonChannelConfig) siteURL() string {
 	if c == nil {
 		return ""
 	}
-	return strings.TrimRight(strings.TrimSpace(c.SiteURL), "/")
+	site := strings.TrimRight(strings.TrimSpace(c.SiteURL), "/")
+	u, err := url.Parse(site)
+	if err != nil || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return ""
+	}
+	return site
+}
+
+const (
+	upMonDefaultHTTPTimeout = 30 * time.Second
+	upMonDefaultUA          = "GloryCode-UpstreamMonitor/0.3.20"
+	upMonMaxResponseBytes   = 4 * 1024 * 1024
+)
+
+var upMonDefaultHTTPClient = &http.Client{Timeout: upMonDefaultHTTPTimeout}
+
+func upMonHTTPClient(cfg *UpMonChannelConfig) *http.Client {
+	if cfg != nil && cfg.HTTPClient != nil {
+		return cfg.HTTPClient
+	}
+	return upMonDefaultHTTPClient
+}
+
+type upMonHTTPResponse struct {
+	Status  int
+	Body    []byte
+	Cookies []*http.Cookie
+}
+
+func upMonDoRequest(ctx context.Context, client *http.Client, method, target string, headers map[string]string, body any) (*upMonHTTPResponse, *UpMonError) {
+	if err := ctx.Err(); err != nil {
+		return nil, upMonTransportError(ctx, "", err)
+	}
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return nil, newUpMonError(UpMonErrInvalidResponse, 0, "cannot encode upstream request")
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, reader)
+	if err != nil || req.URL.Host == "" || req.URL.User != nil || (req.URL.Scheme != "https" && req.URL.Scheme != "http") {
+		return nil, newUpMonError(UpMonErrUnavailable, 0, "invalid upstream URL")
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", upMonDefaultUA)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range headers {
+		if v != "" {
+			req.Header.Set(k, v)
+		}
+	}
+	// Keep authorization headers and bodies at the configured origin, even
+	// when a provider responds with a body-preserving redirect.
+	safeClient := *client
+	safeClient.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if next.URL.Scheme != req.URL.Scheme || !strings.EqualFold(next.URL.Host, req.URL.Host) || next.URL.User != nil {
+			return http.ErrUseLastResponse
+		}
+		if client.CheckRedirect != nil {
+			return client.CheckRedirect(next, via)
+		}
+		if len(via) >= 10 {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}
+	resp, err := safeClient.Do(req)
+	if err != nil {
+		return nil, upMonTransportError(ctx, "", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, newUpMonError(UpMonErrUnavailable, resp.StatusCode, "upstream redirect was not followed")
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, upMonMaxResponseBytes+1))
+	if err != nil {
+		return nil, upMonTransportError(ctx, "read response: ", err)
+	}
+	if len(raw) > upMonMaxResponseBytes {
+		if resp.StatusCode < 400 {
+			return nil, newUpMonError(UpMonErrInvalidResponse, resp.StatusCode, "upstream response exceeds size limit")
+		}
+		raw = raw[:upMonMaxResponseBytes]
+	}
+	return &upMonHTTPResponse{Status: resp.StatusCode, Body: raw, Cookies: resp.Cookies()}, nil
+}
+
+type upMonReadsKey struct{}
+
+type upMonReadKey struct {
+	client *http.Client
+	target string
+	auth   string
+	userID string
+	cookie string
+}
+
+type upMonRead struct {
+	done chan struct{}
+	data []byte
+	err  *UpMonError
+}
+
+type upMonReads struct {
+	mu      sync.Mutex
+	entries map[upMonReadKey]*upMonRead
+}
+
+// withUpMonReads shares successful repeated GETs within one refresh attempt.
+func withUpMonReads(ctx context.Context) context.Context {
+	return context.WithValue(ctx, upMonReadsKey{}, &upMonReads{entries: make(map[upMonReadKey]*upMonRead)})
+}
+
+func upMonReadOnce(ctx context.Context, client *http.Client, target string, session *UpMonSession, fetch func() ([]byte, *UpMonError)) ([]byte, *UpMonError) {
+	if err := ctx.Err(); err != nil {
+		return nil, upMonTransportError(ctx, "", err)
+	}
+	reads, ok := ctx.Value(upMonReadsKey{}).(*upMonReads)
+	if !ok {
+		return fetch()
+	}
+	key := newUpMonReadKey(client, target, session)
+	reads.mu.Lock()
+	if existing, ok := reads.entries[key]; ok {
+		reads.mu.Unlock()
+		select {
+		case <-existing.done:
+			return existing.data, existing.err
+		case <-ctx.Done():
+			return nil, upMonTransportError(ctx, "", ctx.Err())
+		}
+	}
+	entry := &upMonRead{done: make(chan struct{})}
+	reads.entries[key] = entry
+	reads.mu.Unlock()
+	entry.data, entry.err = fetch()
+	reads.mu.Lock()
+	if entry.err != nil {
+		delete(reads.entries, key)
+	}
+	close(entry.done)
+	reads.mu.Unlock()
+	return entry.data, entry.err
+}
+
+func newUpMonReadKey(client *http.Client, target string, session *UpMonSession) upMonReadKey {
+	key := upMonReadKey{client: client, target: target}
+	if session != nil {
+		key.auth = session.AccessToken
+		key.userID = session.UserID
+		key.cookie = session.Cookie
+	}
+	return key
+}
+
+func upMonObservedRead(ctx context.Context, key upMonReadKey) []byte {
+	reads, ok := ctx.Value(upMonReadsKey{}).(*upMonReads)
+	if !ok {
+		return nil
+	}
+	reads.mu.Lock()
+	entry := reads.entries[key]
+	reads.mu.Unlock()
+	if entry == nil {
+		return nil
+	}
+	select {
+	case <-entry.done:
+		if entry.err == nil {
+			return entry.data
+		}
+	default:
+	}
+	return nil
 }
 
 const (
@@ -119,6 +383,7 @@ const (
 	UpMonErrTwoFactorRequired UpMonErrorKind = "two_factor_required"
 	UpMonErrCaptchaRequired   UpMonErrorKind = "captcha_required"
 	UpMonErrSessionInvalid    UpMonErrorKind = "session_invalid"
+	UpMonErrSessionLimit      UpMonErrorKind = "session_limit"
 	UpMonErrForbidden         UpMonErrorKind = "forbidden"
 	UpMonErrNotFound          UpMonErrorKind = "not_found"
 	UpMonErrRateLimited       UpMonErrorKind = "rate_limited"
@@ -170,7 +435,7 @@ func UpMonErrorOf(err error) *UpMonError {
 	if errors.As(err, &e) && e != nil {
 		return e
 	}
-	return &UpMonError{Kind: UpMonErrUnknown, Message: upMonSanitizeMessage(err.Error())}
+	return &UpMonError{Kind: UpMonErrUnknown}
 }
 
 // Persist only stable status information. A provider may echo the submitted
@@ -181,8 +446,12 @@ func upMonPublicError(err error) string {
 		return ""
 	}
 	safe := &UpMonError{Kind: e.Kind, Status: e.Status}
-	if e.Kind == UpMonErrNetwork && strings.Contains(e.Message, context.DeadlineExceeded.Error()) {
-		safe.Message = context.DeadlineExceeded.Error()
+	if e.Kind == UpMonErrNetwork {
+		if strings.Contains(e.Message, context.DeadlineExceeded.Error()) {
+			safe.Message = context.DeadlineExceeded.Error()
+		} else if strings.Contains(e.Message, context.Canceled.Error()) {
+			safe.Message = context.Canceled.Error()
+		}
 	}
 	return safe.Error()
 }
@@ -204,18 +473,17 @@ func UpMonIsLoginFailure(err error) bool {
 		kind == UpMonErrCaptchaRequired || kind == UpMonErrSessionInvalid
 }
 
-// upMonTransportError 归类传输层错误：ctx 取消/超时归 network 并保留原文，
-// 其余一律 network —— 绝不把网络/取消错误写成登录失败或上游 5xx。
 func upMonTransportError(ctx context.Context, prefix string, err error) *UpMonError {
 	if ctx != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return newUpMonError(UpMonErrNetwork, 0, prefix+"request canceled: "+ctxErr.Error())
 		}
 	}
-	if err == nil {
-		return newUpMonError(UpMonErrNetwork, 0, prefix+"unknown transport error")
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return newUpMonError(UpMonErrNetwork, 0, prefix+context.DeadlineExceeded.Error())
 	}
-	return newUpMonError(UpMonErrNetwork, 0, prefix+err.Error())
+	return newUpMonError(UpMonErrNetwork, 0, prefix+"upstream request failed")
 }
 
 const upMonMaxErrorSummaryRunes = 300
@@ -232,8 +500,8 @@ func upMonSanitizeMessage(msg string) string {
 	return string(runes[:upMonMaxErrorSummaryRunes]) + "…"
 }
 
-// UpMonSummarizeHTTPErrorBody 从错误响应体提取一段可读原因（不超过 300 rune），
-// 绝不包含请求凭据。
+// UpMonSummarizeHTTPErrorBody extracts bounded text for error classification.
+// Callers only expose the resulting classification, since the text is untrusted.
 func UpMonSummarizeHTTPErrorBody(body []byte) string {
 	text := strings.TrimSpace(string(body))
 	if text == "" {
@@ -279,42 +547,80 @@ func upMonHTMLTagText(text, tag string) string {
 	return strings.TrimSpace(text[contentStart : contentStart+end])
 }
 
-// upMonIsAuthText 判断错误文案是否明确属于凭据/鉴权（密码、账号、令牌、会话、登录被拒）。
-// 只在登录/刷新端点上使用，用于把「明确鉴权文案」与普通 4xx 区分开。
-func upMonIsAuthText(msg string) bool {
-	lower := strings.ToLower(msg)
-	if lower == "" {
-		return false
+func upMonAuthStageStatusError(status int, body []byte, authKind UpMonErrorKind) *UpMonError {
+	var env struct {
+		Reason     string          `json:"reason"`
+		Code       json.RawMessage `json:"code"`
+		MessageKey string          `json:"message_key"`
 	}
-	for _, token := range []string{
-		"password", "credential", "unauthorized", "invalid token", "refresh token",
-		"session", "login", "forbidden", "not logged in",
-		"密码", "账号", "登录", "凭证", "令牌", "无权", "未授权",
-	} {
-		if strings.Contains(lower, token) {
-			return true
+	_ = json.Unmarshal(body, &env)
+	code := env.Reason
+	if code == "" {
+		_ = json.Unmarshal(env.Code, &code)
+	}
+	if status < 400 {
+		var businessStatus int
+		if json.Unmarshal(env.Code, &businessStatus) != nil {
+			businessStatus, _ = strconv.Atoi(code)
+		}
+		if businessStatus >= 400 && businessStatus <= 599 {
+			status = businessStatus
 		}
 	}
-	return false
+	return upMonClassifyFailure(status, code, UpMonSummarizeHTTPErrorBody(body)+" "+env.MessageKey, authKind)
 }
 
-// upMonAuthStageStatusError 是登录/刷新端点的 HTTP 状态归类：
-// 429 限流、5xx 上游故障原样保留，绝不改写成登录失败或鉴权失效；
-// 仅 401/403 或响应体含明确凭据/令牌/鉴权文案时才归 authKind。
-func upMonAuthStageStatusError(status int, body []byte, authKind UpMonErrorKind) *UpMonError {
-	msg := UpMonSummarizeHTTPErrorBody(body)
+// Upstreams sometimes report a business error with HTTP 200. Classify the
+// envelope using stable codes and recognizable text, discarding remote text
+// after classification because it can contain supplied credentials.
+func upMonClassifyFailure(status int, code, message string, authKind UpMonErrorKind) *UpMonError {
+	kind := upMonStatusKind(status)
+	if kind == UpMonErrRateLimited || kind == UpMonErrUpstream5xx {
+		return newUpMonError(kind, status, "")
+	}
+	code = strings.ToUpper(strings.TrimSpace(code))
+	msg := strings.ToLower(message)
+	contains := func(parts ...string) bool {
+		for _, part := range parts {
+			if strings.Contains(msg, part) {
+				return true
+			}
+		}
+		return false
+	}
 	switch {
-	case status == http.StatusTooManyRequests:
-		return newUpMonError(UpMonErrRateLimited, status, msg)
-	case status >= 500:
-		return newUpMonError(UpMonErrUpstream5xx, status, msg)
-	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		return newUpMonError(authKind, status, msg)
+	case code == "AUTH_SESSION_LIMIT":
+		kind = UpMonErrSessionLimit
+	case code == "AUTH_SESSION_ISSUANCE_LIMIT" || (kind == UpMonErrUnknown && contains("too many requests", "rate limit", "请求过于频繁", "操作过于频繁", "请求频繁", "访问过于频繁")):
+		kind = UpMonErrRateLimited
+	case code == "AUTH_INTERNAL_ERROR" || (kind == UpMonErrUnknown && contains("server error", "internal error", "数据库错误", "database error", "服务不可用", "upstream busy")):
+		kind = UpMonErrUpstream5xx
+	case code == "AUTH_REFRESH_RACE":
+		kind = UpMonErrUnavailable
+	case code == "AUTH_SESSION_MISMATCH" || code == "AUTH_SESSION_REQUIRED" || code == "AUTH_ORIGIN_FORBIDDEN" || strings.HasSuffix(code, "_DENIED") || strings.HasSuffix(code, "_FORBIDDEN"):
+		kind = UpMonErrForbidden
+	case authKind == UpMonErrLoginFailed && (strings.Contains(code, "2FA") || contains("2fa", "two-factor", "两步", "二次验证", "双重验证")):
+		kind = UpMonErrTwoFactorRequired
+	case authKind == UpMonErrLoginFailed && (strings.Contains(code, "CAPTCHA") || strings.Contains(code, "TURNSTILE") || strings.Contains(code, "GEETEST") || strings.Contains(code, "ALTCHA") || contains("turnstile", "captcha", "geetest", "altcha", "极验", "人机校验", "人机验证", "验证码")):
+		kind = UpMonErrCaptchaRequired
+	case contains("time range cannot exceed", "时间范围不能超过", "时间范围不能超出"):
+		kind = UpMonErrOutOfRange
+	case status == http.StatusForbidden && authKind == UpMonErrLoginFailed:
+		kind = UpMonErrLoginFailed
+	case kind == UpMonErrNotFound || (kind == UpMonErrUnknown && contains("token not found", "令牌不存在")):
+		kind = UpMonErrNotFound
+	case status == http.StatusUnauthorized || code == "INVALID_CREDENTIALS" || code == "AUTH_UNAUTHORIZED" || strings.HasSuffix(code, "_TOKEN_EXPIRED") || strings.HasSuffix(code, "_TOKEN_INVALID") || code == "REFRESH_TOKEN_REUSED" || code == "AUTH_SESSION_REVOKED" || code == "ACCESS_TOKEN_LEGACY_RETIRED" || contains("invalid credentials", "password is incorrect", "invalid email or password", "invalid access token", "invalid refresh token", "token has expired", "token expired", "not logged in", "未登录", "密码错误", "密码不正确", "令牌无效", "令牌已过期"):
+		if authKind == UpMonErrLoginFailed {
+			kind = UpMonErrLoginFailed
+		} else {
+			kind = UpMonErrSessionInvalid
+		}
+	case kind == UpMonErrUnknown && contains("forbidden", "insufficient privileges", "required permission", "无权", "权限不足"):
+		kind = UpMonErrForbidden
+	case kind == UpMonErrUnknown && contains("unauthorized", "未授权"):
+		kind = UpMonErrSessionInvalid
 	}
-	if upMonIsAuthText(msg) {
-		return newUpMonError(authKind, status, msg)
-	}
-	return newUpMonError(UpMonErrUnknown, status, msg)
+	return newUpMonError(kind, status, "")
 }
 
 func upMonStatusKind(status int) UpMonErrorKind {
@@ -334,16 +640,13 @@ func upMonStatusKind(status int) UpMonErrorKind {
 	}
 }
 
-func upMonHTTPStatusError(status int, body []byte) *UpMonError {
-	return newUpMonError(upMonStatusKind(status), status, UpMonSummarizeHTTPErrorBody(body))
-}
-
 // UpMonBalanceResult 余额分项。Balance 为 nil 表示该项暂无可用数值（Reason 给原因），
 // 0 是真实余额，两者严格区分。
 type UpMonBalanceResult struct {
 	Balance   *float64
 	Currency  string
 	SampledAt time.Time
+	Kind      UpMonErrorKind
 	Reason    string
 }
 
@@ -351,9 +654,55 @@ type UpMonBalanceResult struct {
 type UpMonCostResult struct {
 	TodayCost   *float64
 	TotalCost   *float64
+	TodayKind   UpMonErrorKind
+	TotalKind   UpMonErrorKind
 	TodayReason string
 	TotalReason string
 	Currency    string
+}
+
+func upMonReadAmount(raw json.RawMessage, field string) (*float64, *UpMonError) {
+	var amount *float64
+	if len(raw) != 0 {
+		if err := json.Unmarshal(raw, &amount); err != nil {
+			return nil, newUpMonError(UpMonErrInvalidResponse, 0, field+" is not a number")
+		}
+	}
+	if amount == nil {
+		return nil, newUpMonError(UpMonErrMissingField, 0, "missing "+field+" field")
+	}
+	return amount, nil
+}
+
+func upMonReadAmounts(data []byte) (map[string]json.RawMessage, *UpMonError) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil || fields == nil {
+		return nil, newUpMonError(UpMonErrInvalidResponse, 0, "upstream data is not an object")
+	}
+	return fields, nil
+}
+
+func (r *UpMonCostResult) setToday(amount *float64, err *UpMonError) {
+	r.TodayCost = amount
+	if err != nil {
+		r.TodayKind = err.Kind
+		r.TodayReason = err.Error()
+	}
+}
+
+func (r *UpMonCostResult) setTotal(amount *float64, err *UpMonError) {
+	r.TotalCost = amount
+	if err != nil {
+		r.TotalKind = err.Kind
+		r.TotalReason = err.Error()
+	}
+}
+
+func upMonFiniteAmount(amount float64) (*float64, *UpMonError) {
+	if math.IsInf(amount, 0) || math.IsNaN(amount) {
+		return nil, newUpMonError(UpMonErrInvalidResponse, 0, "amount conversion is out of range")
+	}
+	return &amount, nil
 }
 
 // UpMonOverrideState 描述个人覆盖（/groups/rates）本次读取的可信度。
@@ -488,88 +837,174 @@ type upMonKeyReader interface {
 	listKeyReferences(context.Context, *UpMonChannelConfig, *UpMonSession) ([]UpMonKeyReference, error)
 }
 
-// Use upstream-ops ListAPIKeys pagination, keeping only the fields needed to
-// identify a key for binding. An incomplete page set cannot prove a removal.
+type upMonRemoteKey struct {
+	ID      int64
+	Name    string
+	Key     string
+	GroupID int64 `json:"group_id"`
+	Group   json.RawMessage
+	Status  json.RawMessage
+}
+
+type upMonKeyPage struct {
+	Items []upMonRemoteKey
+	Total *int
+	Page  int
+}
+
 func readUpMonKeyReferences(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) ([]UpMonKeyReference, error) {
-	client := upMonHTTPClient(cfg)
-	items := []UpMonKeyReference{}
+	items, err := readUpMonKeyList(ctx, cfg, session)
+	if err != nil {
+		return nil, err
+	}
+	refs := make([]UpMonKeyReference, 0, len(items))
+	for _, item := range items {
+		refs = append(refs, item.reference(cfg.Type))
+	}
+	return refs, nil
+}
+
+// Current APIs return a 1-based page and total. Older NewAPI returns a bare
+// array whose page number can start at zero. Probe p=0 only for that format;
+// array-only forks that reject page zero keep their p=1 results.
+func readUpMonKeyList(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) ([]upMonRemoteKey, error) {
+	data, err := readUpMonKeyPage(ctx, cfg, session, 1)
+	if err != nil {
+		return nil, err
+	}
+	page := 1
+	if data.Total == nil {
+		first, firstErr := readUpMonKeyPage(ctx, cfg, session, 0)
+		switch {
+		case firstErr == nil && first.Total != nil:
+			return nil, newUpMonError(UpMonErrInvalidResponse, 0, "inconsistent key pagination format")
+		case firstErr == nil && len(first.Items) != 0:
+			page, data = 0, first
+		case firstErr != nil && firstErr.Status != http.StatusBadRequest && firstErr.Status != http.StatusNotFound && firstErr.Status != http.StatusUnprocessableEntity:
+			return nil, firstErr
+		}
+	}
+	items := []upMonRemoteKey{}
 	seen := map[int64]bool{}
-	for page := 1; page <= upMonNewAPIMaxTokenPages; page++ {
-		params := url.Values{}
-		params.Set("page_size", strconv.Itoa(upMonNewAPITokenPageSize))
-		var raw []byte
-		var err *UpMonError
-		if cfg.Type == UpMonTypeNewAPI {
-			params.Set("p", strconv.Itoa(page))
-			params.Set("size", strconv.Itoa(upMonNewAPITokenPageSize))
-			raw, err = upMonNewAPIGetJSON(ctx, client, cfg.siteURL(), "/api/token/?"+params.Encode(), session)
-		} else {
-			params.Set("page", strconv.Itoa(page))
-			params.Set("sort_by", "created_at")
-			params.Set("sort_order", "desc")
-			raw, err = upMonSub2Get(ctx, client, cfg.siteURL(), "/api/v1/keys?"+params.Encode(), session)
+	total := data.Total
+	for count := 0; count < upMonMaxKeyPages; count++ {
+		if (total == nil) != (data.Total == nil) || (total != nil && (*data.Total != *total || (data.Page != 0 && data.Page != page))) {
+			break
 		}
-		if err != nil {
-			return nil, err
-		}
-		var data struct {
-			Items []struct {
-				ID      int64
-				Name    string
-				Key     string
-				GroupID int64 `json:"group_id"`
-				Group   json.RawMessage
-				Status  json.RawMessage
-			}
-			Total *int
-		}
-		// NewAPI also serves classic bare-array pages (gc320-ref-kiss,
-		// decodeNewAPITokenListData). A null or malformed payload is not a list.
-		if json.Unmarshal(raw, &data) != nil && cfg.Type == UpMonTypeNewAPI {
-			if json.Unmarshal(raw, &data.Items) != nil {
-				return nil, newUpMonError(UpMonErrInvalidResponse, 0, "invalid key list")
-			}
-		}
-		if data.Items == nil || (data.Total == nil && cfg.Type != UpMonTypeNewAPI) {
-			return nil, newUpMonError(UpMonErrInvalidResponse, 0, "incomplete key list")
+		if len(data.Items) > upMonKeyPageSize {
+			break
 		}
 		for _, item := range data.Items {
 			if item.ID <= 0 || seen[item.ID] {
-				return nil, newUpMonError(UpMonErrInvalidResponse, 0, "invalid key identity")
+				return nil, newUpMonError(UpMonErrInvalidResponse, 0, "invalid or repeated key identity")
 			}
 			seen[item.ID] = true
-			status := "removed"
-			if string(item.Status) == "1" || string(item.Status) == "\"active\"" {
-				status = "active"
-			}
-			mask := fmt.Sprintf("*** (#%d)", item.ID)
-			if key := []rune(strings.TrimSpace(item.Key)); len(key) > 12 {
-				mask = "***" + string(key[len(key)-4:])
-			}
-			groupKey := ""
-			if cfg.Type == UpMonTypeSub2API && item.GroupID > 0 {
-				groupKey = fmt.Sprintf("rid:%d", item.GroupID)
-			}
-			var group string
-			if cfg.Type == UpMonTypeNewAPI && json.Unmarshal(item.Group, &group) == nil && strings.TrimSpace(group) != "" {
-				groupKey = "name:" + strings.TrimSpace(group)
-			}
-			items = append(items, UpMonKeyReference{ID: item.ID, GroupKey: groupKey, Name: item.Name, MaskedRef: mask, Status: status})
+			items = append(items, item)
 		}
-		if data.Total == nil {
-			if len(data.Items) < upMonNewAPITokenPageSize {
+		if total == nil {
+			// A server can cap key pages below the requested page size. A
+			// short page alone cannot prove that the remaining keys are gone.
+			if len(data.Items) == 0 {
 				return items, nil
 			}
-			continue
+		} else {
+			if len(items) == *total {
+				return items, nil
+			}
+			if len(data.Items) == 0 || len(items) > *total {
+				break
+			}
 		}
-		if len(items) == *data.Total {
-			return items, nil
-		}
-		if len(data.Items) == 0 || len(items) > *data.Total {
-			break
+		if count+1 < upMonMaxKeyPages {
+			page++
+			data, err = readUpMonKeyPage(ctx, cfg, session, page)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	return nil, newUpMonError(UpMonErrInvalidResponse, 0, "incomplete key list")
+}
+
+const (
+	upMonMaxKeyPages = 50
+	upMonKeyPageSize = 100
+)
+
+func readUpMonKeyPage(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession, page int) (*upMonKeyPage, *UpMonError) {
+	params := url.Values{"page_size": {strconv.Itoa(upMonKeyPageSize)}}
+	client, site := upMonHTTPClient(cfg), cfg.siteURL()
+	var raw []byte
+	var err *UpMonError
+	if cfg.Type == UpMonTypeNewAPI {
+		params.Set("p", strconv.Itoa(page))
+		params.Set("size", strconv.Itoa(upMonKeyPageSize))
+		raw, err = upMonNewAPIGetJSON(ctx, client, site, "/api/token/?"+params.Encode(), session)
+	} else {
+		params.Set("page", strconv.Itoa(page))
+		params.Set("sort_by", "created_at")
+		params.Set("sort_order", "desc")
+		raw, err = upMonSub2Get(ctx, client, site, "/api/v1/keys?"+params.Encode(), session)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var data upMonKeyPage
+	if raw = bytes.TrimSpace(raw); len(raw) > 0 && raw[0] == '[' && cfg.Type == UpMonTypeNewAPI {
+		if json.Unmarshal(raw, &data.Items) == nil {
+			return &data, nil
+		}
+	} else if json.Unmarshal(raw, &data) == nil && data.Items != nil && data.Total != nil && *data.Total >= 0 {
+		return &data, nil
+	}
+	return nil, newUpMonError(UpMonErrInvalidResponse, 0, "invalid key list page")
+}
+
+func (item upMonRemoteKey) reference(channelType UpMonChannelType) UpMonKeyReference {
+	status := "removed"
+	if raw := string(item.Status); raw == "1" || raw == "\"1\"" || raw == "\"active\"" {
+		status = "active"
+	}
+	mask := fmt.Sprintf("*** (#%d)", item.ID)
+	if key := []rune(strings.TrimSpace(item.Key)); len(key) > 12 {
+		mask = "***" + string(key[len(key)-4:])
+	}
+	groupKey := ""
+	if channelType == UpMonTypeSub2API && item.GroupID > 0 {
+		groupKey = fmt.Sprintf("rid:%d", item.GroupID)
+	}
+	var group string
+	if channelType == UpMonTypeNewAPI && json.Unmarshal(item.Group, &group) == nil && strings.TrimSpace(group) != "" {
+		groupKey = "name:" + strings.TrimSpace(group)
+	}
+	return UpMonKeyReference{ID: item.ID, GroupKey: groupKey, Name: item.Name, MaskedRef: mask, Status: status}
+}
+
+func inheritUpMonKeyGroups(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession, refs []UpMonKeyReference) {
+	if cfg.Type != UpMonTypeNewAPI || len(refs) == 0 {
+		return
+	}
+	group := upMonObservedNewAPIAccountGroup(ctx, cfg, session)
+	if group == "" {
+		return
+	}
+	for i := range refs {
+		if refs[i].GroupKey == "" {
+			refs[i].GroupKey = "name:" + group
+		}
+	}
+}
+
+func upMonObservedNewAPIAccountGroup(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) string {
+	key := newUpMonReadKey(upMonHTTPClient(cfg), cfg.siteURL()+"/api/user/self", session)
+	var account struct {
+		ID    json.RawMessage `json:"id"`
+		Group string          `json:"group"`
+	}
+	if json.Unmarshal(upMonObservedRead(ctx, key), &account) != nil || upMonUserID(account.ID) == "" {
+		return ""
+	}
+	return strings.TrimSpace(account.Group)
 }
 
 // UpMonKeyDebit 某个远端 Key 在明确口径下的实扣金额（actual_cost）。

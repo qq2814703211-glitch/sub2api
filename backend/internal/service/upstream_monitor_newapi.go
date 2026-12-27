@@ -1,10 +1,8 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -24,94 +22,23 @@ type upMonNewAPIConnector struct{}
 
 func (c *upMonNewAPIConnector) Type() UpMonChannelType { return UpMonTypeNewAPI }
 
-const (
-	upMonNewAPIRefreshCookieName   = "new_api_refresh"
-	upMonNewAPIDefaultQuotaPerUnit = 500000.0
-	upMonNewAPIMaxTokenPages       = 50
-	upMonNewAPITokenPageSize       = 100
-)
+const upMonNewAPIRefreshCookieName = "new_api_refresh"
 
-type upMonNewAPIEnvelope struct {
-	Success bool            `json:"success"`
-	Message string          `json:"message"`
-	Code    string          `json:"code"`
-	Data    json.RawMessage `json:"data"`
-}
-
-type upMonNewAPIRawResponse struct {
-	Status  int
-	Body    []byte
-	Cookies []*http.Cookie
-	Header  http.Header
-}
-
-func upMonNewAPIDo(ctx context.Context, httpClient *http.Client, method, rawURL string, headers map[string]string, body any) (*upMonNewAPIRawResponse, *UpMonError) {
-	if err := upMonCtxErr(ctx); err != nil {
-		return nil, err
+func upMonNewAPIDecode(resp *upMonHTTPResponse, authKind UpMonErrorKind) ([]byte, *UpMonError) {
+	if resp.Status >= 400 {
+		return nil, upMonAuthStageStatusError(resp.Status, resp.Body, authKind)
 	}
-	var reader io.Reader
-	if body != nil {
-		raw, err := json.Marshal(body)
-		if err != nil {
-			return nil, newUpMonError(UpMonErrUnknown, 0, "encode request: "+err.Error())
-		}
-		reader = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, rawURL, reader)
-	if err != nil {
-		return nil, newUpMonError(UpMonErrUnknown, 0, "build request: "+err.Error())
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", upMonDefaultUA)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	for k, v := range headers {
-		if v != "" {
-			req.Header.Set(k, v)
-		}
-	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, upMonTransportError(ctx, "", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, upMonMaxResponseBytes))
-	if readErr != nil {
-		return nil, upMonTransportError(ctx, "read response: ", readErr)
-	}
-	return &upMonNewAPIRawResponse{Status: resp.StatusCode, Body: raw, Cookies: resp.Cookies(), Header: resp.Header}, nil
-}
-
-// upMonNewAPIMessage 解析 NewAPI 错误壳 {success:false, message, code}。
-func upMonNewAPIMessage(body []byte) (message string, code string) {
 	var env struct {
-		Success bool   `json:"success"`
-		Message string `json:"message"`
-		Code    string `json:"code"`
+		Success *bool           `json:"success"`
+		Data    json.RawMessage `json:"data"`
 	}
-	if err := json.Unmarshal(body, &env); err == nil {
-		return strings.TrimSpace(env.Message), strings.TrimSpace(env.Code)
+	if err := json.Unmarshal(resp.Body, &env); err != nil || env.Success == nil {
+		return nil, newUpMonError(UpMonErrInvalidResponse, resp.Status, "invalid NewAPI response envelope")
 	}
-	return UpMonSummarizeHTTPErrorBody(body), ""
-}
-
-func upMonNewAPIClassify(status int, body []byte) *UpMonError {
-	msg, code := upMonNewAPIMessage(body)
-	lower := strings.ToLower(msg)
-	if strings.Contains(lower, "time range cannot exceed") {
-		return newUpMonError(UpMonErrOutOfRange, status, msg)
+	if !*env.Success {
+		return nil, upMonAuthStageStatusError(resp.Status, resp.Body, authKind)
 	}
-	if status == http.StatusUnauthorized {
-		if strings.Contains(code, "ACCESS_TOKEN") || strings.Contains(lower, "token") || strings.Contains(lower, "session") {
-			return newUpMonError(UpMonErrSessionInvalid, status, msg)
-		}
-		return newUpMonError(UpMonErrSessionInvalid, status, msg)
-	}
-	if status >= 400 {
-		return upMonHTTPStatusError(status, body)
-	}
-	return newUpMonError(UpMonErrUnknown, status, msg)
+	return env.Data, nil
 }
 
 func upMonNewAPIAuthHeaders(session *UpMonSession) map[string]string {
@@ -132,35 +59,18 @@ func upMonNewAPIAuthHeaders(session *UpMonSession) map[string]string {
 
 // upMonNewAPIGetJSON 返回 data 字段；HTTP 非 2xx 或 success=false 转为 UpMonError。
 func upMonNewAPIGetJSON(ctx context.Context, httpClient *http.Client, site, path string, session *UpMonSession) ([]byte, *UpMonError) {
-	raw, err := upMonNewAPIDo(ctx, httpClient, http.MethodGet, site+path, upMonNewAPIAuthHeaders(session), nil)
-	if err != nil {
-		return nil, err
-	}
-	if raw.Status >= 400 {
-		return nil, upMonNewAPIClassify(raw.Status, raw.Body)
-	}
-	var env upMonNewAPIEnvelope
-	if err := json.Unmarshal(raw.Body, &env); err != nil {
-		return nil, newUpMonError(UpMonErrInvalidResponse, raw.Status, "newapi response is not a JSON envelope: "+err.Error())
-	}
-	if !env.Success {
-		msg := env.Message
-		if msg == "" {
-			msg = "newapi returned success=false"
+	target := site + path
+	fetch := func() ([]byte, *UpMonError) {
+		resp, err := upMonDoRequest(ctx, httpClient, http.MethodGet, target, upMonNewAPIAuthHeaders(session), nil)
+		if err != nil {
+			return nil, err
 		}
-		lower := strings.ToLower(msg)
-		if strings.Contains(lower, "time range cannot exceed") {
-			return nil, newUpMonError(UpMonErrOutOfRange, raw.Status, msg)
-		}
-		if strings.Contains(lower, "无权") || strings.Contains(lower, "forbidden") || strings.Contains(lower, "permission") {
-			return nil, newUpMonError(UpMonErrForbidden, raw.Status, msg)
-		}
-		if strings.Contains(lower, "未登录") || strings.Contains(lower, "unauthorized") || strings.Contains(lower, "session") || strings.Contains(lower, "过期") || strings.Contains(lower, "token") {
-			return nil, newUpMonError(UpMonErrSessionInvalid, raw.Status, msg)
-		}
-		return nil, newUpMonError(UpMonErrUnknown, raw.Status, msg)
+		return upMonNewAPIDecode(resp, "")
 	}
-	return env.Data, nil
+	if path == "/api/user/self" || path == "/api/status" || strings.HasPrefix(path, "/api/token/") {
+		return upMonReadOnce(ctx, httpClient, target, session, fetch)
+	}
+	return fetch()
 }
 
 func upMonNewAPIPickCookie(cookies []*http.Cookie, name string) string {
@@ -193,6 +103,9 @@ func (c *upMonNewAPIConnector) Login(ctx context.Context, cfg *UpMonChannelConfi
 	if cfg.CredentialMode == "token" {
 		return cfg.checkToken(ctx, c)
 	}
+	if strings.TrimSpace(cfg.Password) == "" || (strings.TrimSpace(cfg.Username) == "" && cfg.LoginExtraParams["username"] == nil) {
+		return nil, newUpMonError(UpMonErrLoginFailed, 0, "missing NewAPI login credential")
+	}
 	site := cfg.siteURL()
 	origin := upMonNewAPIOrigin(site)
 	body := map[string]any{
@@ -209,41 +122,17 @@ func (c *upMonNewAPIConnector) Login(ctx context.Context, cfg *UpMonChannelConfi
 		target += "?" + q.Encode()
 	}
 	headers := map[string]string{"Origin": origin, "Referer": origin + "/"}
-	raw, err := upMonNewAPIDo(ctx, upMonHTTPClient(cfg), http.MethodPost, target, headers, body)
+	raw, err := upMonDoRequest(ctx, upMonHTTPClient(cfg), http.MethodPost, target, headers, body)
 	if err != nil {
 		return nil, err
 	}
-	if raw.Status >= 400 {
-		// 429 限流、5xx 上游故障原样保留（不得冒充登录失败）；
-		// 仅 401/403 或响应体含明确凭据/令牌/登录文案才归 login_failed。
-		return nil, upMonAuthStageStatusError(raw.Status, raw.Body, UpMonErrLoginFailed)
-	}
-	var env upMonNewAPIEnvelope
-	if err := json.Unmarshal(raw.Body, &env); err != nil {
-		return nil, newUpMonError(UpMonErrInvalidResponse, raw.Status, "newapi login decode: "+err.Error())
-	}
-	if !env.Success {
-		lower := strings.ToLower(env.Message)
-		// 上游以 HTTP 200 返回业务失败时，先识别限流/上游故障文案，避免误判成凭据错误。
-		if strings.Contains(lower, "too many requests") || strings.Contains(lower, "rate limit") ||
-			strings.Contains(lower, "频繁") || strings.Contains(lower, "稍后重试") {
-			return nil, newUpMonError(UpMonErrRateLimited, raw.Status, env.Message)
-		}
-		if strings.Contains(lower, "server error") || strings.Contains(lower, "internal error") ||
-			strings.Contains(lower, "服务不可用") || strings.Contains(lower, "upstream busy") {
-			return nil, newUpMonError(UpMonErrUpstream5xx, raw.Status, env.Message)
-		}
-		// 只按「验证码/captcha/turnstile」判验证码；裸「验证」会误伤 "2FA 验证" 等普通提示。
-		if strings.Contains(lower, "turnstile") || strings.Contains(lower, "captcha") || strings.Contains(lower, "验证码") {
-			return nil, newUpMonError(UpMonErrCaptchaRequired, raw.Status, env.Message)
-		}
-		if strings.Contains(lower, "2fa") || strings.Contains(lower, "two-factor") || strings.Contains(lower, "两步") || strings.Contains(lower, "二次验证") {
-			return nil, newUpMonError(UpMonErrTwoFactorRequired, raw.Status, env.Message)
-		}
-		return nil, newUpMonError(UpMonErrLoginFailed, raw.Status, env.Message)
+	payload, err := upMonNewAPIDecode(raw, UpMonErrLoginFailed)
+	if err != nil {
+		return nil, err
 	}
 	var data struct {
 		Require2FA      bool   `json:"require_2fa"`
+		RequireVerify   bool   `json:"require_verification"`
 		ID              int64  `json:"id"`
 		AccessToken     string `json:"access_token"`
 		AccessExpiresAt int64  `json:"access_expires_at"`
@@ -251,14 +140,16 @@ func (c *upMonNewAPIConnector) Login(ctx context.Context, cfg *UpMonChannelConfi
 			ID int64 `json:"id"`
 		} `json:"user"`
 	}
-	_ = json.Unmarshal(env.Data, &data)
-	if data.Require2FA {
+	if err := json.Unmarshal(payload, &data); err != nil {
+		return nil, newUpMonError(UpMonErrInvalidResponse, raw.Status, "invalid NewAPI login data")
+	}
+	if data.Require2FA || data.RequireVerify {
 		return nil, newUpMonError(UpMonErrTwoFactorRequired, 0, "newapi account requires 2FA")
 	}
 	now := cfg.now()
 	if token := strings.TrimSpace(data.AccessToken); token != "" {
-		if data.User.ID == 0 {
-			return nil, newUpMonError(UpMonErrLoginFailed, 0, "newapi login: missing user id")
+		if data.User.ID <= 0 || !upMonValidAccessToken(token) {
+			return nil, newUpMonError(UpMonErrInvalidResponse, raw.Status, "invalid NewAPI login token or user ID")
 		}
 		expires := now.Add(14 * time.Minute)
 		if data.AccessExpiresAt > 0 {
@@ -273,10 +164,10 @@ func (c *upMonNewAPIConnector) Login(ctx context.Context, cfg *UpMonChannelConfi
 	}
 	cookie := upMonNewAPIJoinCookies(raw.Cookies)
 	if cookie == "" {
-		return nil, newUpMonError(UpMonErrLoginFailed, 0, "newapi login: no session cookie returned")
+		return nil, newUpMonError(UpMonErrInvalidResponse, raw.Status, "NewAPI login did not return a session cookie")
 	}
-	if data.ID == 0 {
-		return nil, newUpMonError(UpMonErrLoginFailed, 0, "newapi login: missing user id")
+	if data.ID <= 0 {
+		return nil, newUpMonError(UpMonErrInvalidResponse, raw.Status, "NewAPI login did not return a user ID")
 	}
 	return &UpMonSession{
 		UserID:    strconv.FormatInt(data.ID, 10),
@@ -299,30 +190,13 @@ func (c *upMonNewAPIConnector) RefreshSession(ctx context.Context, cfg *UpMonCha
 	if strings.TrimSpace(session.UserID) != "" {
 		headers["New-Api-User"] = session.UserID
 	}
-	raw, err := upMonNewAPIDo(ctx, upMonHTTPClient(cfg), http.MethodPost, site+"/api/user/auth/refresh", headers, nil)
+	raw, err := upMonDoRequest(ctx, upMonHTTPClient(cfg), http.MethodPost, site+"/api/user/auth/refresh", headers, nil)
 	if err != nil {
 		return nil, err
 	}
-	if raw.Status >= 400 {
-		// 429/5xx 是上游限流/故障，不当作会话失效，也绝不因此多打一次密码登录；
-		// 仅 401/403 或明确鉴权文案才落 session_invalid。
-		return nil, upMonAuthStageStatusError(raw.Status, raw.Body, UpMonErrSessionInvalid)
-	}
-	var env upMonNewAPIEnvelope
-	if err := json.Unmarshal(raw.Body, &env); err != nil {
-		return nil, newUpMonError(UpMonErrInvalidResponse, raw.Status, "newapi refresh decode: "+err.Error())
-	}
-	if !env.Success {
-		lower := strings.ToLower(env.Message)
-		if strings.Contains(lower, "too many requests") || strings.Contains(lower, "rate limit") ||
-			strings.Contains(lower, "频繁") || strings.Contains(lower, "稍后重试") {
-			return nil, newUpMonError(UpMonErrRateLimited, raw.Status, env.Message)
-		}
-		if strings.Contains(lower, "server error") || strings.Contains(lower, "internal error") ||
-			strings.Contains(lower, "服务不可用") || strings.Contains(lower, "upstream busy") {
-			return nil, newUpMonError(UpMonErrUpstream5xx, raw.Status, env.Message)
-		}
-		return nil, newUpMonError(UpMonErrSessionInvalid, raw.Status, env.Message)
+	payload, err := upMonNewAPIDecode(raw, UpMonErrSessionInvalid)
+	if err != nil {
+		return nil, err
 	}
 	var data struct {
 		AccessToken     string `json:"access_token"`
@@ -331,11 +205,11 @@ func (c *upMonNewAPIConnector) RefreshSession(ctx context.Context, cfg *UpMonCha
 			ID int64 `json:"id"`
 		} `json:"user"`
 	}
-	if err := json.Unmarshal(env.Data, &data); err != nil {
-		return nil, newUpMonError(UpMonErrInvalidResponse, 0, "newapi refresh data decode: "+err.Error())
+	if err := json.Unmarshal(payload, &data); err != nil {
+		return nil, newUpMonError(UpMonErrInvalidResponse, raw.Status, "invalid NewAPI refresh data")
 	}
-	if strings.TrimSpace(data.AccessToken) == "" || data.User.ID == 0 {
-		return nil, newUpMonError(UpMonErrSessionInvalid, 0, "newapi refresh: missing access_token or user id")
+	if !upMonValidAccessToken(strings.TrimSpace(data.AccessToken)) || data.User.ID <= 0 {
+		return nil, newUpMonError(UpMonErrInvalidResponse, raw.Status, "invalid NewAPI refresh token or user ID")
 	}
 	now := cfg.now()
 	expires := now.Add(14 * time.Minute)
@@ -357,16 +231,25 @@ func (c *upMonNewAPIConnector) CheckAuth(ctx context.Context, cfg *UpMonChannelC
 	if session == nil || (strings.TrimSpace(session.AccessToken) == "" && strings.TrimSpace(session.Cookie) == "") {
 		return newUpMonError(UpMonErrSessionInvalid, 0, "missing newapi credential")
 	}
-	if _, err := upMonNewAPIGetJSON(ctx, upMonHTTPClient(cfg), cfg.siteURL(), "/api/user/self", session); err != nil {
+	data, err := upMonNewAPIGetJSON(ctx, upMonHTTPClient(cfg), cfg.siteURL(), "/api/user/self", session)
+	if err != nil {
 		return err
+	}
+	var account struct {
+		ID json.RawMessage `json:"id"`
+	}
+	if json.Unmarshal(data, &account) != nil {
+		return newUpMonError(UpMonErrInvalidResponse, 0, "invalid NewAPI account data")
+	}
+	if upMonUserID(account.ID) == "" {
+		return newUpMonError(UpMonErrInvalidResponse, 0, "NewAPI account data has no user ID")
 	}
 	return nil
 }
 
 type upMonNewAPIStatus struct {
-	QuotaPerUnit       float64 `json:"quota_per_unit"`
-	QuotaPerUnitHasVal bool    `json:"-"`
-	Price              float64 `json:"price"`
+	QuotaPerUnit float64
+	Price        float64
 }
 
 func upMonNewAPIFetchStatus(ctx context.Context, httpClient *http.Client, site string) (*upMonNewAPIStatus, *UpMonError) {
@@ -374,22 +257,18 @@ func upMonNewAPIFetchStatus(ctx context.Context, httpClient *http.Client, site s
 	if err != nil {
 		return nil, err
 	}
-	var status upMonNewAPIStatus
-	if err := json.Unmarshal(data, &status); err != nil {
-		return nil, newUpMonError(UpMonErrInvalidResponse, 0, "newapi status decode: "+err.Error())
+	fields, parseErr := upMonReadAmounts(data)
+	if parseErr != nil {
+		return nil, parseErr
 	}
-	// 记录是否真的有换算依据；缺失时不猜美元，由调用方标原单位 quota。
-	status.QuotaPerUnitHasVal = status.QuotaPerUnit > 0
-	return &status, nil
-}
-
-// upMonNewAPIQuotaPerUnit 返回可用于换算的 quota_per_unit；缺换算依据时返回 0
-// （严禁把默认 500000 当成上游声明的换算依据）。
-func upMonNewAPIQuotaPerUnit(s *upMonNewAPIStatus) float64 {
-	if s == nil || !s.QuotaPerUnitHasVal {
-		return 0
+	status := &upMonNewAPIStatus{}
+	if v, err := upMonReadAmount(fields["quota_per_unit"], "quota_per_unit"); err == nil {
+		status.QuotaPerUnit = *v
 	}
-	return s.QuotaPerUnit
+	if v, err := upMonReadAmount(fields["price"], "price"); err == nil {
+		status.Price = *v
+	}
+	return status, nil
 }
 
 // upMonNewAPIMultiplier 与 upstream-ops newAPIRechargeMultiplier 同口径：
@@ -405,11 +284,19 @@ func upMonNewAPIMultiplier(cfg *UpMonChannelConfig, price float64) *float64 {
 	return &m
 }
 
-func upMonNewAPIQuotaToUSD(quota, quotaPerUnit float64) float64 {
-	if quotaPerUnit <= 0 {
-		return quota
+func (s *upMonNewAPIStatus) currency() string {
+	if s.QuotaPerUnit <= 0 {
+		return "quota"
 	}
-	return quota / quotaPerUnit
+	return "USD"
+}
+
+func (s *upMonNewAPIStatus) convert(quota float64, cfg *UpMonChannelConfig) (*float64, *UpMonError) {
+	if s.QuotaPerUnit <= 0 {
+		return &quota, nil
+	}
+	amount := UpMonApplyRechargeMultiplier(quota/s.QuotaPerUnit, upMonNewAPIMultiplier(cfg, s.Price), cfg.RechargeMultiplierMode)
+	return upMonFiniteAmount(amount)
 }
 
 func (c *upMonNewAPIConnector) GetBalance(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) (*UpMonBalanceResult, error) {
@@ -423,29 +310,13 @@ func (c *upMonNewAPIConnector) GetBalance(ctx context.Context, cfg *UpMonChannel
 	if selfErr != nil {
 		return nil, selfErr
 	}
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return &UpMonBalanceResult{Reason: "newapi self decode: " + err.Error()}, nil
-	}
-	quotaVal, ok := raw["quota"]
-	if !ok || string(bytes.TrimSpace(quotaVal)) == "null" {
-		return &UpMonBalanceResult{Reason: "newapi self missing quota field", Currency: "USD"}, nil
-	}
-	var quota float64
-	if err := json.Unmarshal(quotaVal, &quota); err != nil {
-		return &UpMonBalanceResult{Reason: "newapi self quota is not a number", Currency: "USD"}, nil
-	}
-	balance := upMonNewAPIQuotaToUSD(quota, upMonNewAPIQuotaPerUnit(status))
-	multiplier := upMonNewAPIMultiplier(cfg, status.Price)
-	balance = UpMonApplyRechargeMultiplier(balance, multiplier, cfg.RechargeMultiplierMode)
-	res := &UpMonBalanceResult{
-		Balance:   &balance,
-		Currency:  "USD",
-		SampledAt: cfg.now(),
-	}
-	// 缺换算依据时标注原单位，不猜美元。
-	if status.QuotaPerUnit <= 0 {
-		res.Currency = "quota"
+	res := &UpMonBalanceResult{Currency: status.currency()}
+	res.Balance, err = status.readAmount(data, "quota", cfg)
+	if err != nil {
+		res.Kind = err.Kind
+		res.Reason = err.Error()
+	} else {
+		res.SampledAt = cfg.now()
 	}
 	return res, nil
 }
@@ -464,44 +335,35 @@ func (c *upMonNewAPIConnector) GetCosts(ctx context.Context, cfg *UpMonChannelCo
 	end := now.Unix()
 
 	quotaToday, statErr := c.selfStatQuota(ctx, httpClient, site, session, 0, start, end, "")
-	res := &UpMonCostResult{Currency: "USD"}
-	// 缺换算依据时标原单位 quota，不猜美元；单位转换后仍是同一口径。
-	if upMonNewAPIQuotaPerUnit(status) <= 0 {
-		res.Currency = "quota"
-	}
-	multiplier := upMonNewAPIMultiplier(cfg, status.Price)
+	res := &UpMonCostResult{Currency: status.currency()}
 	if statErr != nil {
-		res.TodayReason = statErr.Error()
+		res.setToday(nil, statErr)
 	} else {
-		v := upMonNewAPIQuotaToUSD(quotaToday, upMonNewAPIQuotaPerUnit(status))
-		v = UpMonApplyRechargeMultiplier(v, multiplier, cfg.RechargeMultiplierMode)
-		res.TodayCost = &v
+		res.setToday(status.convert(quotaToday, cfg))
 	}
 
 	data, selfErr := upMonNewAPIGetJSON(ctx, httpClient, site, "/api/user/self", session)
 	if selfErr != nil {
-		res.TotalReason = selfErr.Error()
+		if UpMonIsLoginFailure(selfErr) && UpMonIsLoginFailure(statErr) {
+			return nil, selfErr
+		}
+		res.setTotal(nil, selfErr)
 		return res, nil
 	}
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		res.TotalReason = "newapi self decode: " + err.Error()
-		return res, nil
-	}
-	usedVal, ok := raw["used_quota"]
-	if !ok || string(bytes.TrimSpace(usedVal)) == "null" {
-		res.TotalReason = "newapi self missing used_quota field"
-		return res, nil
-	}
-	var used float64
-	if err := json.Unmarshal(usedVal, &used); err != nil {
-		res.TotalReason = "newapi self used_quota is not a number"
-		return res, nil
-	}
-	total := upMonNewAPIQuotaToUSD(used, upMonNewAPIQuotaPerUnit(status))
-	total = UpMonApplyRechargeMultiplier(total, multiplier, cfg.RechargeMultiplierMode)
-	res.TotalCost = &total
+	res.setTotal(status.readAmount(data, "used_quota", cfg))
 	return res, nil
+}
+
+func (s *upMonNewAPIStatus) readAmount(data []byte, field string, cfg *UpMonChannelConfig) (*float64, *UpMonError) {
+	fields, err := upMonReadAmounts(data)
+	if err != nil {
+		return nil, err
+	}
+	amount, err := upMonReadAmount(fields[field], field)
+	if err != nil {
+		return nil, err
+	}
+	return s.convert(*amount, cfg)
 }
 
 // selfStatQuota 调 GET /api/log/self/stat?type=&token_name=&start_timestamp=&end_timestamp=&group=
@@ -519,19 +381,15 @@ func (c *upMonNewAPIConnector) selfStatQuota(ctx context.Context, httpClient *ht
 	if err != nil {
 		return 0, err
 	}
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return 0, newUpMonError(UpMonErrInvalidResponse, 0, "newapi log stat decode: "+err.Error())
+	fields, err := upMonReadAmounts(data)
+	if err != nil {
+		return 0, err
 	}
-	val, ok := raw["quota"]
-	if !ok || string(bytes.TrimSpace(val)) == "null" {
-		return 0, newUpMonError(UpMonErrMissingField, 0, "newapi log stat missing quota field")
+	quota, err := upMonReadAmount(fields["quota"], "quota")
+	if err != nil {
+		return 0, err
 	}
-	var quota float64
-	if err := json.Unmarshal(val, &quota); err != nil {
-		return 0, newUpMonError(UpMonErrInvalidResponse, 0, "newapi log stat quota is not a number")
-	}
-	return quota, nil
+	return *quota, nil
 }
 
 // GetGroupRates 读取 /api/user/self/groups：map[groupName]{ratio, desc}。
@@ -564,7 +422,7 @@ func (c *upMonNewAPIConnector) GetGroupRates(ctx context.Context, cfg *UpMonChan
 				Name:        name,
 				Description: v.Desc,
 				RateSource:  UpMonRateSourceRatioInvalid,
-				Reason:      "newapi group ratio is not numeric: " + strings.TrimSpace(string(v.Ratio)),
+				Reason:      "newapi group ratio is not numeric",
 			})
 			continue
 		}
@@ -687,17 +545,6 @@ func (c *upMonNewAPIConnector) GetSubscriptionUsage(ctx context.Context, cfg *Up
 }
 
 // upMonNewAPIToken 是 NewAPI /api/token 返回的脱敏 token 项（buildMaskedTokenResponse）。
-type upMonNewAPIToken struct {
-	ID             int64  `json:"id"`
-	Name           string `json:"name"`
-	Status         int    `json:"status"`
-	Group          string `json:"group"`
-	AutoGroups     any    `json:"auto_groups"`
-	RemainQuota    int64  `json:"remain_quota"`
-	UnlimitedQuota bool   `json:"unlimited_quota"`
-	UsedQuota      int64  `json:"used_quota"`
-}
-
 func upMonNewAPITokenNameByID(ctx context.Context, httpClient *http.Client, site string, session *UpMonSession, tokenID int64) (string, *UpMonError) {
 	data, err := upMonNewAPIGetJSON(ctx, httpClient, site, "/api/token/"+strconv.FormatInt(tokenID, 10), session)
 	if err != nil {
@@ -706,15 +553,20 @@ func upMonNewAPITokenNameByID(ctx context.Context, httpClient *http.Client, site
 		}
 		return "", err
 	}
-	var tok upMonNewAPIToken
-	if err := json.Unmarshal(data, &tok); err != nil {
-		return "", newUpMonError(UpMonErrInvalidResponse, 0, "newapi token decode: "+err.Error())
+	var tok struct {
+		ID   int64  `json:"id"`
+		Name string `json:"name"`
 	}
-	name := strings.TrimSpace(tok.Name)
-	if name == "" {
+	if err := json.Unmarshal(data, &tok); err != nil {
+		return "", newUpMonError(UpMonErrInvalidResponse, 0, "invalid NewAPI key data")
+	}
+	if tok.ID != tokenID {
+		return "", newUpMonError(UpMonErrInvalidResponse, 0, "NewAPI key ID does not match the requested key")
+	}
+	if strings.TrimSpace(tok.Name) == "" {
 		return "", newUpMonError(UpMonErrMissingField, 0, "newapi token has empty name")
 	}
-	return name, nil
+	return tok.Name, nil
 }
 
 // upMonNewAPITokenNameUnique 检查 token 名称在该账号下是否唯一。
@@ -728,7 +580,7 @@ func upMonNewAPITokenNameUnique(ctx context.Context, httpClient *http.Client, si
 	}
 	found := false
 	for _, ref := range refs {
-		if strings.TrimSpace(ref.Name) != name {
+		if ref.Name != name {
 			continue
 		}
 		if ref.ID != tokenID {
@@ -814,12 +666,14 @@ func (c *upMonNewAPIConnector) GetKeyDebit(ctx context.Context, cfg *UpMonChanne
 		out.Reason = "newapi status unavailable for quota unit conversion: " + statusErr.Error()
 		return out, nil
 	}
-	amount := upMonNewAPIQuotaToUSD(quota, upMonNewAPIQuotaPerUnit(status))
-	multiplier := upMonNewAPIMultiplier(cfg, status.Price)
-	amount = UpMonApplyRechargeMultiplier(amount, multiplier, cfg.RechargeMultiplierMode)
-	out.Amount = &amount
-	if upMonNewAPIQuotaPerUnit(status) <= 0 {
-		out.Currency = "quota"
+	out.Currency = status.currency()
+	amount, amountErr := status.convert(quota, cfg)
+	if amountErr != nil {
+		out.Reason = amountErr.Error()
+		return out, nil
+	}
+	out.Amount = amount
+	if out.Currency == "quota" {
 		out.Note = strings.TrimSpace(out.Note + " 缺 quota_per_unit 换算依据，金额以原单位 quota 表示")
 	}
 	return out, nil
@@ -845,6 +699,7 @@ func (c *upMonNewAPIConnector) GetKeysRolling30d(ctx context.Context, cfg *UpMon
 	if len(ids) == 0 {
 		return nil, newUpMonError(UpMonErrMissingField, 0, "remote key ids are empty")
 	}
+	ctx = withUpMonReads(ctx)
 	now := cfg.now()
 	loc := upMonLocation(timezone)
 	inLoc := now.In(loc)
@@ -878,5 +733,9 @@ func upMonLocation(name string) *time.Location {
 var _ UpMonConnector = (*upMonNewAPIConnector)(nil)
 
 func (c *upMonNewAPIConnector) listKeyReferences(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) ([]UpMonKeyReference, error) {
-	return readUpMonKeyReferences(ctx, cfg, session)
+	refs, err := readUpMonKeyReferences(ctx, cfg, session)
+	if err == nil {
+		inheritUpMonKeyGroups(ctx, cfg, session, refs)
+	}
+	return refs, err
 }

@@ -1,13 +1,10 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -20,136 +17,65 @@ type upMonSub2APIConnector struct{}
 
 func (c *upMonSub2APIConnector) Type() UpMonChannelType { return UpMonTypeSub2API }
 
-const (
-	upMonDefaultHTTPTimeout = 30 * time.Second
-	upMonDefaultUA          = "GloryCode-UpstreamMonitor/0.3.20"
-	upMonMaxResponseBytes   = 4 * 1024 * 1024
-)
-
-func upMonHTTPClient(cfg *UpMonChannelConfig) *http.Client {
-	if cfg != nil && cfg.HTTPClient != nil {
-		return cfg.HTTPClient
-	}
-	return &http.Client{Timeout: upMonDefaultHTTPTimeout}
-}
-
 // upMonSub2Envelope 是 Sub2API 统一响应壳 {code, message, reason, metadata, data}，code 0 = 成功。
 type upMonSub2Envelope struct {
-	Code    int             `json:"code"`
+	Code    *int            `json:"code"`
 	Message string          `json:"message"`
 	Reason  string          `json:"reason"`
 	Data    json.RawMessage `json:"data"`
 }
 
-func upMonSub2DecodeEnvelope(body []byte) (*upMonSub2Envelope, *UpMonError) {
-	var env upMonSub2Envelope
-	if err := json.Unmarshal(body, &env); err != nil {
-		return nil, newUpMonError(UpMonErrInvalidResponse, 0, "sub2api response is not a JSON envelope: "+err.Error())
+func upMonSub2DecodeEnvelope(body []byte, status int, authKind UpMonErrorKind) (*upMonSub2Envelope, *UpMonError) {
+	if status >= 400 {
+		return nil, upMonAuthStageStatusError(status, body, authKind)
 	}
-	if env.Code != 0 {
-		msg := env.Message
-		if msg == "" {
-			msg = env.Reason
+	var env upMonSub2Envelope
+	if err := json.Unmarshal(body, &env); err != nil || env.Code == nil {
+		return nil, newUpMonError(UpMonErrInvalidResponse, status, "invalid Sub2API response envelope")
+	}
+	if *env.Code != 0 {
+		if *env.Code >= 400 && *env.Code <= 599 {
+			status = *env.Code
 		}
-		if msg == "" {
-			msg = "upstream code " + strconv.Itoa(env.Code)
-		}
-		kind := UpMonErrUnknown
-		switch {
-		case env.Code == http.StatusUnauthorized:
-			kind = UpMonErrSessionInvalid
-		case env.Code == http.StatusForbidden:
-			kind = UpMonErrForbidden
-		case env.Code == http.StatusNotFound:
-			kind = UpMonErrNotFound
-		case env.Code == http.StatusTooManyRequests:
-			kind = UpMonErrRateLimited
-		case env.Code >= 500:
-			kind = UpMonErrUpstream5xx
-		}
-		return nil, newUpMonError(kind, 0, msg)
+		return nil, upMonClassifyFailure(status, env.Reason, env.Message, authKind)
 	}
 	return &env, nil
 }
 
-// upMonDoJSON 执行一次 HTTP 请求并按需解析响应壳。返回 data 字段（JSON）。
-// ctx 下发到 http.NewRequestWithContext，取消/超时立即中断在途请求。
-// 日志/错误中绝不拼接请求头或密码。
-func upMonDoJSON(ctx context.Context, httpClient *http.Client, method, rawURL string, headers map[string]string, body any) ([]byte, *UpMonError) {
-	if err := upMonCtxErr(ctx); err != nil {
-		return nil, err
-	}
-	var reader io.Reader
-	if body != nil {
-		raw, err := json.Marshal(body)
-		if err != nil {
-			return nil, newUpMonError(UpMonErrUnknown, 0, "encode request: "+err.Error())
-		}
-		reader = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, rawURL, reader)
-	if err != nil {
-		return nil, newUpMonError(UpMonErrUnknown, 0, "build request: "+err.Error())
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", upMonDefaultUA)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	for k, v := range headers {
-		if v != "" {
-			req.Header.Set(k, v)
-		}
-	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, upMonTransportError(ctx, "", err)
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, upMonMaxResponseBytes))
-		_ = resp.Body.Close()
-	}()
-	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, upMonMaxResponseBytes))
-	if readErr != nil {
-		return nil, upMonTransportError(ctx, "read response: ", readErr)
-	}
-	if resp.StatusCode >= 400 {
-		// 非 2xx：以 HTTP 状态归类，文案取上游 message/error 字段（可读但不含凭据）。
-		return nil, upMonHTTPStatusError(resp.StatusCode, raw)
-	}
-	return raw, nil
-}
-
-// upMonCtxErr 在发请求前先查 ctx，已取消立即返回 network 类错误（不发请求）。
-func upMonCtxErr(ctx context.Context) *UpMonError {
-	if ctx == nil {
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return newUpMonError(UpMonErrNetwork, 0, "request canceled before send: "+err.Error())
+func upMonSub2AuthHeaders(session *UpMonSession) map[string]string {
+	if session != nil && strings.TrimSpace(session.AccessToken) != "" {
+		return map[string]string{"Authorization": "Bearer " + session.AccessToken}
 	}
 	return nil
 }
 
 func upMonSub2Get(ctx context.Context, httpClient *http.Client, site, path string, session *UpMonSession) ([]byte, *UpMonError) {
-	headers := map[string]string{}
-	if session != nil && strings.TrimSpace(session.AccessToken) != "" {
-		headers["Authorization"] = "Bearer " + session.AccessToken
+	target := site + path
+	fetch := func() ([]byte, *UpMonError) {
+		resp, err := upMonDoRequest(ctx, httpClient, http.MethodGet, target, upMonSub2AuthHeaders(session), nil)
+		if err != nil {
+			return nil, err
+		}
+		env, err := upMonSub2DecodeEnvelope(resp.Body, resp.Status, "")
+		if err != nil {
+			return nil, err
+		}
+		return env.Data, nil
 	}
-	raw, err := upMonDoJSON(ctx, httpClient, http.MethodGet, site+path, headers, nil)
-	if err != nil {
-		return nil, err
+	switch path {
+	case "/api/v1/auth/me", "/api/v1/payment/checkout-info":
+		return upMonReadOnce(ctx, httpClient, target, session, fetch)
+	default:
+		return fetch()
 	}
-	env, envErr := upMonSub2DecodeEnvelope(raw)
-	if envErr != nil {
-		return nil, envErr
-	}
-	return env.Data, nil
 }
 
 func (c *upMonSub2APIConnector) Login(ctx context.Context, cfg *UpMonChannelConfig) (*UpMonSession, error) {
 	if cfg.CredentialMode == "token" {
 		return cfg.checkToken(ctx, c)
+	}
+	if strings.TrimSpace(cfg.Password) == "" || (strings.TrimSpace(cfg.Username) == "" && cfg.LoginExtraParams["email"] == nil) {
+		return nil, newUpMonError(UpMonErrLoginFailed, 0, "missing Sub2API login credential")
 	}
 	site := cfg.siteURL()
 	body := map[string]any{
@@ -162,34 +88,13 @@ func (c *upMonSub2APIConnector) Login(ctx context.Context, cfg *UpMonChannelConf
 	if cfg.TurnstileToken != "" {
 		body["turnstile_token"] = cfg.TurnstileToken
 	}
-	httpClient := upMonHTTPClient(cfg)
-	raw, err := upMonDoJSON(ctx, httpClient, http.MethodPost, site+"/api/v1/auth/login", nil, body)
+	resp, err := upMonDoRequest(ctx, upMonHTTPClient(cfg), http.MethodPost, site+"/api/v1/auth/login", nil, body)
 	if err != nil {
-		// 429/5xx/network 原样保留；仅 401/403 或明确凭据文案归 login_failed。
-		switch err.Kind {
-		case UpMonErrNetwork, UpMonErrRateLimited, UpMonErrUpstream5xx:
-			return nil, err
-		}
-		if err.Status >= 400 || err.Kind == UpMonErrUnknown {
-			return nil, upMonAuthStageStatusError(err.Status, []byte(err.Message), UpMonErrLoginFailed)
-		}
 		return nil, err
 	}
-	env, envErr := upMonSub2DecodeEnvelope(raw)
-	if envErr != nil {
-		// 2xx 但业务壳 code!=0：按壳里真实类别归类，限流/5xx 不得改写成登录失败。
-		switch envErr.Kind {
-		case UpMonErrRateLimited, UpMonErrUpstream5xx, UpMonErrNetwork, UpMonErrInvalidResponse:
-			return nil, envErr
-		}
-		lower := strings.ToLower(envErr.Message)
-		if strings.Contains(lower, "turnstile") || strings.Contains(lower, "captcha") || strings.Contains(lower, "验证码") {
-			return nil, newUpMonError(UpMonErrCaptchaRequired, 0, envErr.Message)
-		}
-		if strings.Contains(lower, "2fa") || strings.Contains(lower, "two-factor") || strings.Contains(lower, "两步") {
-			return nil, newUpMonError(UpMonErrTwoFactorRequired, 0, envErr.Message)
-		}
-		return nil, newUpMonError(UpMonErrLoginFailed, 0, envErr.Message)
+	env, err := upMonSub2DecodeEnvelope(resp.Body, resp.Status, UpMonErrLoginFailed)
+	if err != nil {
+		return nil, err
 	}
 	var data struct {
 		Requires2FA  bool   `json:"requires_2fa"`
@@ -198,13 +103,13 @@ func (c *upMonSub2APIConnector) Login(ctx context.Context, cfg *UpMonChannelConf
 		ExpiresIn    int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(env.Data, &data); err != nil {
-		return nil, newUpMonError(UpMonErrInvalidResponse, 0, "sub2api login data decode: "+err.Error())
+		return nil, newUpMonError(UpMonErrInvalidResponse, 0, "invalid Sub2API login data")
 	}
 	if data.Requires2FA {
 		return nil, newUpMonError(UpMonErrTwoFactorRequired, 0, "sub2api account requires 2FA")
 	}
-	if strings.TrimSpace(data.AccessToken) == "" {
-		return nil, newUpMonError(UpMonErrLoginFailed, 0, "sub2api login returned empty access_token")
+	if !upMonValidAccessToken(strings.TrimSpace(data.AccessToken)) {
+		return nil, newUpMonError(UpMonErrInvalidResponse, 0, "Sub2API login returned an invalid access token")
 	}
 	now := cfg.now()
 	expires := now.Add(time.Duration(data.ExpiresIn) * time.Second)
@@ -212,30 +117,25 @@ func (c *upMonSub2APIConnector) Login(ctx context.Context, cfg *UpMonChannelConf
 		expires = now.Add(time.Hour)
 	}
 	return &UpMonSession{
-		AccessToken:  data.AccessToken,
-		RefreshToken: data.RefreshToken,
+		AccessToken:  strings.TrimSpace(data.AccessToken),
+		RefreshToken: strings.TrimSpace(data.RefreshToken),
 		ExpiresAt:    expires,
 	}, nil
 }
 
 func (c *upMonSub2APIConnector) RefreshSession(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) (*UpMonSession, error) {
-	if session == nil || strings.TrimSpace(session.RefreshToken) == "" {
+	if session == nil || !upMonValidAccessToken(strings.TrimSpace(session.RefreshToken)) {
 		return nil, newUpMonError(UpMonErrSessionInvalid, 0, "sub2api refresh: missing refresh_token")
 	}
-	httpClient := upMonHTTPClient(cfg)
-	raw, err := upMonDoJSON(ctx, httpClient, http.MethodPost, cfg.siteURL()+"/api/v1/auth/refresh", nil, map[string]any{
-		"refresh_token": session.RefreshToken,
+	resp, err := upMonDoRequest(ctx, upMonHTTPClient(cfg), http.MethodPost, cfg.siteURL()+"/api/v1/auth/refresh", nil, map[string]string{
+		"refresh_token": strings.TrimSpace(session.RefreshToken),
 	})
 	if err != nil {
-		if err.Kind == UpMonErrSessionInvalid || err.Kind == UpMonErrForbidden {
-			return nil, newUpMonError(UpMonErrSessionInvalid, err.Status, err.Message)
-		}
 		return nil, err
 	}
-	env, envErr := upMonSub2DecodeEnvelope(raw)
-	if envErr != nil {
-		// 2xx 但响应体不可解析：是上游响应异常，不是会话失效。
-		return nil, newUpMonError(UpMonErrInvalidResponse, 0, "sub2api refresh envelope: "+envErr.Message)
+	env, err := upMonSub2DecodeEnvelope(resp.Body, resp.Status, UpMonErrSessionInvalid)
+	if err != nil {
+		return nil, err
 	}
 	var data struct {
 		AccessToken  string `json:"access_token"`
@@ -243,10 +143,12 @@ func (c *upMonSub2APIConnector) RefreshSession(ctx context.Context, cfg *UpMonCh
 		ExpiresIn    int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(env.Data, &data); err != nil {
-		return nil, newUpMonError(UpMonErrInvalidResponse, 0, "sub2api refresh data decode: "+err.Error())
+		return nil, newUpMonError(UpMonErrInvalidResponse, 0, "invalid Sub2API refresh data")
 	}
-	if strings.TrimSpace(data.AccessToken) == "" {
-		return nil, newUpMonError(UpMonErrSessionInvalid, 0, "sub2api refresh returned empty access_token")
+	accessToken := strings.TrimSpace(data.AccessToken)
+	refreshToken := strings.TrimSpace(data.RefreshToken)
+	if !upMonValidAccessToken(accessToken) || (refreshToken != "" && !upMonValidAccessToken(refreshToken)) {
+		return nil, newUpMonError(UpMonErrInvalidResponse, 0, "Sub2API refresh returned invalid tokens")
 	}
 	now := cfg.now()
 	expires := now.Add(time.Duration(data.ExpiresIn) * time.Second)
@@ -254,9 +156,9 @@ func (c *upMonSub2APIConnector) RefreshSession(ctx context.Context, cfg *UpMonCh
 		expires = now.Add(time.Hour)
 	}
 	refreshed := *session
-	refreshed.AccessToken = data.AccessToken
-	if data.RefreshToken != "" {
-		refreshed.RefreshToken = data.RefreshToken
+	refreshed.AccessToken = accessToken
+	if refreshToken != "" {
+		refreshed.RefreshToken = refreshToken
 	}
 	refreshed.ExpiresAt = expires
 	return &refreshed, nil
@@ -266,7 +168,7 @@ func (c *upMonSub2APIConnector) CheckAuth(ctx context.Context, cfg *UpMonChannel
 	if session == nil || strings.TrimSpace(session.AccessToken) == "" {
 		return newUpMonError(UpMonErrSessionInvalid, 0, "missing sub2api access_token")
 	}
-	if _, err := upMonSub2Get(ctx, upMonHTTPClient(cfg), cfg.siteURL(), "/api/v1/auth/me", session); err != nil {
+	if _, err := c.fetchMe(ctx, cfg, session); err != nil {
 		return err
 	}
 	return nil
@@ -274,11 +176,9 @@ func (c *upMonSub2APIConnector) CheckAuth(ctx context.Context, cfg *UpMonChannel
 
 // upMonSub2Me 对应 GET /api/v1/auth/me 的 data（response.Success 直接输出 dto.User + run_mode）。
 type upMonSub2Me struct {
-	ID      int64   `json:"id"`
-	Email   string  `json:"email"`
-	Role    string  `json:"role"`
-	Status  string  `json:"status"`
-	Balance float64 `json:"balance"`
+	ID      int64           `json:"id"`
+	Email   string          `json:"email"`
+	Balance json.RawMessage `json:"balance"`
 }
 
 func (c *upMonSub2APIConnector) fetchMe(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) (*upMonSub2Me, *UpMonError) {
@@ -288,7 +188,7 @@ func (c *upMonSub2APIConnector) fetchMe(ctx context.Context, cfg *UpMonChannelCo
 	}
 	var me upMonSub2Me
 	if err := json.Unmarshal(data, &me); err != nil {
-		return nil, newUpMonError(UpMonErrInvalidResponse, 0, "sub2api me decode: "+err.Error())
+		return nil, newUpMonError(UpMonErrInvalidResponse, 0, "invalid Sub2API account data")
 	}
 	// 缺字段判定：用户体必须至少带 id 或 email，否则不是合法的 /auth/me 载荷。
 	if me.ID == 0 && strings.TrimSpace(me.Email) == "" {
@@ -319,77 +219,79 @@ func (c *upMonSub2APIConnector) GetBalance(ctx context.Context, cfg *UpMonChanne
 	if err != nil {
 		return nil, err
 	}
-	multiplier := c.rechargeMultiplier(ctx, cfg, session)
-	balance := UpMonApplyRechargeMultiplier(me.Balance, multiplier, cfg.RechargeMultiplierMode)
-	res := &UpMonBalanceResult{
-		Balance:   &balance,
-		Currency:  "USD",
-		SampledAt: cfg.now(),
+	result := &UpMonBalanceResult{Currency: "USD"}
+	balance, err := upMonReadAmount(me.Balance, "balance")
+	if err == nil {
+		multiplier := c.rechargeMultiplier(ctx, cfg, session)
+		result.Balance, err = upMonFiniteAmount(UpMonApplyRechargeMultiplier(*balance, multiplier, cfg.RechargeMultiplierMode))
 	}
-	return res, nil
+	if err != nil {
+		result.Kind = err.Kind
+		result.Reason = err.Error()
+	} else {
+		result.SampledAt = cfg.now()
+	}
+	return result, nil
 }
 
 func (c *upMonSub2APIConnector) GetCosts(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) (*UpMonCostResult, error) {
-	data, err := upMonSub2Get(ctx, upMonHTTPClient(cfg), cfg.siteURL(), "/api/v1/usage/dashboard/stats", session)
-	if err != nil {
-		return nil, err
+	client, site := upMonHTTPClient(cfg), cfg.siteURL()
+	data, dashboardErr := upMonSub2Get(ctx, client, site, "/api/v1/usage/dashboard/stats", session)
+	if dashboardErr != nil && (cfg.BusinessDay == "" || UpMonIsLoginFailure(dashboardErr)) {
+		return nil, dashboardErr
 	}
-	// 字段存在性单独核：缺 today_actual_cost / total_actual_cost 键时不得当成 0。
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, newUpMonError(UpMonErrInvalidResponse, 0, "sub2api dashboard stats decode: "+err.Error())
+	var dashboard map[string]json.RawMessage
+	if dashboardErr == nil {
+		dashboard, dashboardErr = upMonReadAmounts(data)
+		if dashboardErr != nil && cfg.BusinessDay == "" {
+			return nil, dashboardErr
+		}
 	}
 	res := &UpMonCostResult{Currency: "USD"}
-	multiplier := c.rechargeMultiplier(ctx, cfg, session)
-
-	readNum := func(key string) (*float64, string) {
-		value, ok := raw[key]
-		if !ok || string(bytes.TrimSpace(value)) == "null" {
-			return nil, "sub2api dashboard stats missing field: " + key
-		}
-		var v float64
-		if err := json.Unmarshal(value, &v); err != nil {
-			return nil, "sub2api dashboard stats field " + key + " is not a number"
-		}
-		converted := UpMonApplyRechargeMultiplier(v, multiplier, cfg.RechargeMultiplierMode)
-		return &converted, ""
+	if dashboardErr == nil {
+		res.setTotal(upMonReadAmount(dashboard["total_actual_cost"], "total_actual_cost"))
+	} else {
+		res.setTotal(nil, dashboardErr)
 	}
-	res.TotalCost, res.TotalReason = readNum("total_actual_cost")
 	if cfg.BusinessDay == "" {
-		res.TodayCost, res.TodayReason = readNum("today_actual_cost")
-		return res, nil
-	}
-	// The dashboard's today follows the provider's timezone. Only a bounded
-	// response can be recorded as spending on the channel's business day.
-	q := url.Values{"start_date": {cfg.BusinessDay}, "end_date": {cfg.BusinessDay}, "timezone": {cfg.Timezone}}
-	daily, dayErr := upMonSub2Get(ctx, upMonHTTPClient(cfg), cfg.siteURL(), "/api/v1/usage/stats?"+q.Encode(), session)
-	if dayErr != nil {
-		if UpMonIsLoginFailure(dayErr) {
+		res.setToday(upMonReadAmount(dashboard["today_actual_cost"], "today_actual_cost"))
+	} else {
+		// Only a bounded response can be recorded against the channel's day.
+		q := url.Values{"start_date": {cfg.BusinessDay}, "end_date": {cfg.BusinessDay}, "timezone": {cfg.Timezone}}
+		daily, dayErr := upMonSub2Get(ctx, client, site, "/api/v1/usage/stats?"+q.Encode(), session)
+		if dayErr != nil && UpMonIsLoginFailure(dayErr) && res.TotalCost == nil {
 			return nil, dayErr
 		}
-		res.TodayReason = upMonPublicError(dayErr)
-		return res, nil
+		var fields map[string]json.RawMessage
+		if dayErr == nil {
+			fields, dayErr = upMonReadAmounts(daily)
+		}
+		if dayErr == nil {
+			res.setToday(upMonReadAmount(fields["total_actual_cost"], "total_actual_cost"))
+		} else {
+			res.setToday(nil, dayErr)
+		}
 	}
-	var day struct {
-		Total *float64 `json:"total_actual_cost"`
+	if res.TodayCost != nil || res.TotalCost != nil {
+		multiplier := c.rechargeMultiplier(ctx, cfg, session)
+		if res.TodayCost != nil {
+			res.setToday(upMonFiniteAmount(UpMonApplyRechargeMultiplier(*res.TodayCost, multiplier, cfg.RechargeMultiplierMode)))
+		}
+		if res.TotalCost != nil {
+			res.setTotal(upMonFiniteAmount(UpMonApplyRechargeMultiplier(*res.TotalCost, multiplier, cfg.RechargeMultiplierMode)))
+		}
 	}
-	if json.Unmarshal(daily, &day) != nil || day.Total == nil {
-		res.TodayReason = "sub2api daily usage stats missing total_actual_cost"
-		return res, nil
-	}
-	amount := UpMonApplyRechargeMultiplier(*day.Total, multiplier, cfg.RechargeMultiplierMode)
-	res.TodayCost = &amount
 	return res, nil
 }
 
 // upMonSub2AvailableGroup 对应 GET /api/v1/groups/available 的 dto.Group 子集。
 type upMonSub2AvailableGroup struct {
-	ID             int64   `json:"id"`
-	Name           string  `json:"name"`
-	Description    string  `json:"description"`
-	Platform       string  `json:"platform"`
-	RateMultiplier float64 `json:"rate_multiplier"`
-	Status         string  `json:"status"`
+	ID             int64    `json:"id"`
+	Name           string   `json:"name"`
+	Description    string   `json:"description"`
+	Platform       string   `json:"platform"`
+	RateMultiplier *float64 `json:"rate_multiplier"`
+	Status         string   `json:"status"`
 }
 
 // GetGroupRates 读取 /groups/available 与 /groups/rates 个人覆盖。
@@ -410,17 +312,17 @@ func (c *upMonSub2APIConnector) GetGroupRates(ctx context.Context, cfg *UpMonCha
 	overrides := map[int64]float64{}
 	ratesRaw, ratesErr := upMonSub2Get(ctx, httpClient, cfg.siteURL(), "/api/v1/groups/rates", session)
 	if ratesErr == nil {
-		var rawOverrides map[string]float64
-		if err := json.Unmarshal(ratesRaw, &rawOverrides); err != nil {
-			ratesErr = newUpMonError(UpMonErrInvalidResponse, 0, "sub2api groups rates decode: "+err.Error())
+		var rawOverrides map[string]*float64
+		if err := json.Unmarshal(ratesRaw, &rawOverrides); err != nil || rawOverrides == nil {
+			ratesErr = newUpMonError(UpMonErrInvalidResponse, 0, "invalid Sub2API personal group rates")
 		} else {
 			for k, v := range rawOverrides {
 				id, parseErr := strconv.ParseInt(strings.TrimSpace(k), 10, 64)
-				if parseErr != nil {
-					// 无法映射到分组 ID 的键不能盲用；记下原因但不清空其它可信项。
-					continue
+				if parseErr != nil || id <= 0 || v == nil || *v < 0 {
+					ratesErr = newUpMonError(UpMonErrInvalidResponse, 0, "invalid Sub2API personal group rate")
+					break
 				}
-				overrides[id] = v
+				overrides[id] = *v
 			}
 		}
 	}
@@ -447,13 +349,13 @@ func (c *upMonSub2APIConnector) GetGroupRates(ctx context.Context, cfg *UpMonCha
 
 	groups := make([]UpMonGroupRate, 0, len(available))
 	for _, g := range available {
-		base := g.RateMultiplier
-		basePtr := &base
 		item := UpMonGroupRate{
 			RemoteGroupID: g.ID,
 			Name:          g.Name,
 			Description:   g.Description,
-			BaseRate:      basePtr,
+		}
+		if g.RateMultiplier != nil && *g.RateMultiplier >= 0 {
+			item.BaseRate = g.RateMultiplier
 		}
 		switch result.OverrideState {
 		case UpMonOverrideFresh, UpMonOverrideRetainedAfterFailure:
@@ -469,18 +371,20 @@ func (c *upMonSub2APIConnector) GetGroupRates(ctx context.Context, cfg *UpMonCha
 					item.RateSource = UpMonRateSourcePersonalOverride
 				}
 			} else {
-				eff := g.RateMultiplier
-				item.EffectiveRate = &eff
+				item.EffectiveRate = item.BaseRate
 				item.RateSource = UpMonRateSourceBaseDefault
 			}
 		case UpMonOverrideFreshEmpty:
-			eff := g.RateMultiplier
-			item.EffectiveRate = &eff
+			item.EffectiveRate = item.BaseRate
 			item.RateSource = UpMonRateSourceBaseDefault
 		default:
 			// 无可信覆盖且无历史：不得把基准倍率冒充为已核实生效倍率。
 			item.RateSource = UpMonRateSourceBaseOverrideUnknown
 			item.Reason = "个人覆盖接口失败且无历史可信值: " + result.OverrideError
+		}
+		if item.RateSource == UpMonRateSourceBaseDefault && item.EffectiveRate == nil {
+			item.RateSource = UpMonRateSourceRatioInvalid
+			item.Reason = "Sub2API base group rate is missing or invalid"
 		}
 		groups = append(groups, item)
 	}
@@ -746,22 +650,16 @@ func (c *upMonSub2APIConnector) GetKeyDebit(ctx context.Context, cfg *UpMonChann
 		}
 		return out, nil
 	}
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		out.Reason = "sub2api usage stats decode: " + err.Error()
+	fields, err := upMonReadAmounts(data)
+	if err != nil {
+		out.Reason = err.Error()
 		return out, nil
 	}
-	value, ok := raw["total_actual_cost"]
-	if !ok || string(bytes.TrimSpace(value)) == "null" {
-		out.Reason = "sub2api usage stats missing total_actual_cost"
+	out.Amount, err = upMonReadAmount(fields["total_actual_cost"], "total_actual_cost")
+	if err != nil {
+		out.Reason = err.Error()
 		return out, nil
 	}
-	var total float64
-	if err := json.Unmarshal(value, &total); err != nil {
-		out.Reason = "sub2api usage stats total_actual_cost is not a number"
-		return out, nil
-	}
-	out.Amount = &total
 	return out, nil
 }
 
@@ -839,26 +737,21 @@ func (c *upMonSub2APIConnector) GetKeysRolling30d(ctx context.Context, cfg *UpMo
 	if len(ids) > 100 {
 		return nil, newUpMonError(UpMonErrOutOfRange, 0, "sub2api batch api-keys-usage accepts at most 100 key ids")
 	}
-	headers := map[string]string{}
-	if session != nil && strings.TrimSpace(session.AccessToken) != "" {
-		headers["Authorization"] = "Bearer " + session.AccessToken
-	}
-	raw, err := upMonDoJSON(ctx, upMonHTTPClient(cfg), http.MethodPost, cfg.siteURL()+"/api/v1/usage/dashboard/api-keys-usage", headers, map[string]any{"api_key_ids": ids})
+	resp, err := upMonDoRequest(ctx, upMonHTTPClient(cfg), http.MethodPost, cfg.siteURL()+"/api/v1/usage/dashboard/api-keys-usage", upMonSub2AuthHeaders(session), map[string]any{"api_key_ids": ids})
 	if err != nil {
-		if err.Kind == UpMonErrForbidden {
-			return nil, newUpMonError(UpMonErrForbidden, err.Status, "batch usage rejected or keys not owned by monitoring account: "+err.Message)
-		}
 		return nil, err
 	}
-	env, envErr := upMonSub2DecodeEnvelope(raw)
+	env, envErr := upMonSub2DecodeEnvelope(resp.Body, resp.Status, "")
 	if envErr != nil {
+		if envErr.Kind == UpMonErrForbidden {
+			return nil, newUpMonError(UpMonErrForbidden, envErr.Status, "batch usage rejected or keys not owned by monitoring account")
+		}
 		return nil, envErr
 	}
 	var payload struct {
 		Stats map[string]struct {
-			APIKeyID        int64   `json:"api_key_id"`
-			TodayActualCost float64 `json:"today_actual_cost"`
-			TotalActualCost float64 `json:"total_actual_cost"`
+			APIKeyID        int64           `json:"api_key_id"`
+			TotalActualCost json.RawMessage `json:"total_actual_cost"`
 		} `json:"stats"`
 	}
 	if err := json.Unmarshal(env.Data, &payload); err != nil {
@@ -884,15 +777,21 @@ func (c *upMonSub2APIConnector) GetKeysRolling30d(ctx context.Context, cfg *UpMo
 			out = append(out, item)
 			continue
 		}
-		total := stat.TotalActualCost
-		item.Amount = &total
+		if stat.APIKeyID != 0 && stat.APIKeyID != id {
+			item.Reason = "Sub2API batch stats returned another key ID"
+		} else {
+			amount, err := upMonReadAmount(stat.TotalActualCost, "total_actual_cost")
+			item.Amount = amount
+			if err != nil {
+				item.Reason = err.Error()
+			}
+		}
 		out = append(out, item)
 	}
 	return out, nil
 }
 
 var _ UpMonConnector = (*upMonSub2APIConnector)(nil)
-var _ = fmt.Sprintf
 
 func (c *upMonSub2APIConnector) listKeyReferences(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) ([]UpMonKeyReference, error) {
 	return readUpMonKeyReferences(ctx, cfg, session)

@@ -25,11 +25,10 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
-
-	"github.com/lib/pq"
 	"strings"
 	"time"
 
+	"github.com/lib/pq"
 	"github.com/shopspring/decimal"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
@@ -65,10 +64,9 @@ type UpMonRefreshStore struct {
 	// is typed as the exported interface so callers outside this package can
 	// construct the store from NewAccountRepository(...); the cache push is
 	// performed through accountSyncer (implemented by *accountRepository).
-	accounts service.AccountRepository
-	// decrypt opens the credential ciphertext stored by PutChannelCredential.
-	decrypt service.SecretEncryptor
-	now     func() time.Time
+	accounts  service.AccountRepository
+	encryptor service.SecretEncryptor
+	now       func() time.Time
 }
 
 // accountSchedulerSnapshotSyncer is the unexported cache sync hook on
@@ -85,7 +83,7 @@ type accountSchedulerSnapshotSyncer interface {
 // concrete type is *accountRepository the post-commit push rewrites the cached
 // scheduler snapshot for every bound account whose rate changed.
 func NewUpMonRefreshStore(repo *UpstreamMonitorRepository, accounts service.AccountRepository, encryptor service.SecretEncryptor) *UpMonRefreshStore {
-	return &UpMonRefreshStore{repo: repo, accounts: accounts, decrypt: encryptor, now: time.Now}
+	return &UpMonRefreshStore{repo: repo, accounts: accounts, encryptor: encryptor, now: time.Now}
 }
 
 func (s *UpMonRefreshStore) nowTime() time.Time {
@@ -95,9 +93,8 @@ func (s *UpMonRefreshStore) nowTime() time.Time {
 	return time.Now().UTC()
 }
 
-// ListMonitorEnabledForRefresh returns every channel (enabled flag carried, not
-// filtered) with its decrypted login config, the last trusted personal
-// override reconstructed from stored groups, and the current generation.
+// The lists contain only candidate IDs. Each channel's current configuration
+// is read independently after the refresh service acquires its lease.
 func (s *UpMonRefreshStore) ListMonitorEnabledForRefresh(ctx context.Context) ([]service.UpMonRefreshChannel, error) {
 	return s.listForRefresh(ctx, false)
 }
@@ -106,64 +103,85 @@ func (s *UpMonRefreshStore) ListDueForRefresh(ctx context.Context) ([]service.Up
 	return s.listForRefresh(ctx, true)
 }
 
+const upmonDueForRefresh = `NOT (` + upmonAutoRefreshPaused + `) AND (last_checked_at IS NULL OR
+	last_checked_at + COALESCE(NULLIF(GREATEST(refresh_interval_seconds, 0), 0), $1) * INTERVAL '1 second' <= NOW())`
+
 func (s *UpMonRefreshStore) listForRefresh(ctx context.Context, dueOnly bool) ([]service.UpMonRefreshChannel, error) {
-	channels, err := s.repo.listChannels(ctx, dueOnly)
-	if err != nil || len(channels) == 0 {
-		return nil, err
+	query := `SELECT id FROM upmon_channels WHERE monitor_enabled`
+	var args []any
+	if dueOnly {
+		query += ` AND ` + upmonDueForRefresh
+		args = append(args, service.UpMonDefaultRefreshIntervalSeconds)
 	}
-	// A shared key is queried once per channel and natural day.
-	rows, err := s.repo.db.QueryContext(ctx, `SELECT DISTINCT k.channel_id, k.remote_key_id
-  FROM upmon_remote_keys k
-  JOIN upmon_bindings b ON b.remote_key_id=k.id AND b.channel_id=k.channel_id
-  WHERE b.ended_at IS NULL AND k.status='active'`)
+	rows, err := s.repo.db.QueryContext(ctx, query+` ORDER BY sort_order DESC, id ASC`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	bound := map[int64][]int64{}
+	var out []service.UpMonRefreshChannel
 	for rows.Next() {
-		var channel int64
+		var candidate service.UpMonRefreshChannel
+		if err := rows.Scan(&candidate.Config.ID); err != nil {
+			return nil, err
+		}
+		candidate.Enabled = true
+		out = append(out, candidate)
+	}
+	return out, rows.Err()
+}
+
+func (s *UpMonRefreshStore) LoadRefreshChannel(ctx context.Context, channelID uint, dueOnly bool) (*service.UpMonRefreshChannel, error) {
+	query := `SELECT ` + upmonChannelColumns + ` FROM upmon_channels WHERE id=$2 AND monitor_enabled AND (NOT $3::boolean OR (` + upmonDueForRefresh + `))`
+	ch, err := scanUpmonChannel(s.repo.db.QueryRowContext(ctx, query, service.UpMonDefaultRefreshIntervalSeconds, channelID, dueOnly))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	cfg, state, err := s.channelConfig(ctx, ch)
+	if err != nil {
+		return nil, err
+	}
+	override, err := s.loadOverrideSnapshot(ctx, ch)
+	if err != nil {
+		return nil, err
+	}
+	// A shared key is queried once per channel and natural day.
+	rows, err := s.repo.db.QueryContext(ctx, `SELECT DISTINCT k.remote_key_id
+		FROM upmon_remote_keys k
+		JOIN upmon_bindings b ON b.remote_key_id=k.id AND b.channel_id=k.channel_id
+		WHERE k.channel_id=$1 AND b.ended_at IS NULL AND k.status='active'`, channelID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var bound []int64
+	for rows.Next() {
 		var remote string
-		if err := rows.Scan(&channel, &remote); err != nil {
+		if err := rows.Scan(&remote); err != nil {
 			return nil, err
 		}
 		if id, err := strconv.ParseInt(remote, 10, 64); err == nil && id > 0 {
-			bound[channel] = append(bound[channel], id)
+			bound = append(bound, id)
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	out := make([]service.UpMonRefreshChannel, 0, len(channels))
-	for i := range channels {
-		ch := channels[i]
-		cfg, cfgErr := s.channelConfig(ctx, &ch)
-		if cfgErr != nil {
-			return nil, cfgErr
-		}
-		gen, genErr := s.repo.CurrentRefreshGeneration(ctx, ch.ID)
-		if genErr != nil {
-			return nil, genErr
-		}
-		override, ovErr := s.loadOverrideSnapshot(ctx, &ch)
-		if ovErr != nil {
-			return nil, ovErr
-		}
-		out = append(out, service.UpMonRefreshChannel{
-			Config:              *cfg,
-			BoundRemoteIDs:      bound[ch.ID],
-			IgnoreAnnouncements: ch.IgnoreAnnouncements,
-			SubscriptionEnabled: ch.SubscriptionEnabled,
-			Override:            override,
-			Generation:          gen,
-			ChannelRevision:     ch.Revision,
-			Enabled:             ch.MonitorEnabled,
-		})
-	}
-	return out, nil
+	return &service.UpMonRefreshChannel{
+		Config:              *cfg,
+		CredentialState:     state,
+		BoundRemoteIDs:      bound,
+		IgnoreAnnouncements: ch.IgnoreAnnouncements,
+		SubscriptionEnabled: ch.SubscriptionEnabled,
+		Override:            override,
+		ChannelRevision:     ch.Revision,
+		Enabled:             ch.MonitorEnabled,
+	}, nil
 }
 
-func (s *UpMonRefreshStore) channelConfig(ctx context.Context, ch *UpmonChannel) (*service.UpMonChannelConfig, error) {
+func (s *UpMonRefreshStore) channelConfig(ctx context.Context, ch *UpmonChannel) (*service.UpMonChannelConfig, string, error) {
 	cfg := &service.UpMonChannelConfig{
 		ID:                     uint(ch.ID),
 		Type:                   service.UpMonChannelType(ch.Type),
@@ -189,23 +207,107 @@ func (s *UpMonRefreshStore) channelConfig(ctx context.Context, ch *UpmonChannel)
 	cred, err := s.repo.GetChannelCredential(ctx, ch.ID)
 	if err != nil {
 		if errors.Is(err, ErrUpmonNotFound) {
-			return cfg, nil
+			return cfg, "missing", nil
 		}
-		return nil, err
+		return nil, "", err
 	}
-	if cred == nil || cred.State != "wrapped" || strings.TrimSpace(cred.CipherText) == "" {
-		return cfg, nil
+	if cred.State != "wrapped" {
+		return cfg, cred.State, nil
 	}
-	if s.decrypt == nil {
-		return cfg, nil
+	if s.encryptor == nil {
+		return cfg, "needs_reauth", nil
 	}
-	plain, decErr := s.decrypt.Decrypt(cred.CipherText)
-	if decErr != nil {
-		return cfg, nil
+	plain, decErr := s.encryptor.Decrypt(cred.CipherText)
+	if decErr != nil || strings.TrimSpace(plain) == "" {
+		return cfg, "needs_reauth", nil
 	}
 	cfg.CredentialMode = cred.CredentialMode
 	cfg.Password = plain
-	return cfg, nil
+	return cfg, cred.State, nil
+}
+
+// RotateRefreshCredential serializes with administrative credential edits and
+// imports. The exchange can invalidate the old token, so its replacement is
+// committed separately from optional observations and survives request cancellation.
+func (s *UpMonRefreshStore) RotateRefreshCredential(ctx context.Context, channel *service.UpMonRefreshChannel, owner string, rotate func(context.Context) (*service.UpMonSession, error)) (*service.UpMonSession, error) {
+	const exchangeTimeout = 8 * time.Second
+	const transactionTimeout = 12 * time.Second
+	unavailable := service.UpMonAdminError(service.UpMonAdminErrUnavailable, "refresh credential unavailable")
+	superseded := service.UpMonAdminError(service.UpMonAdminErrRevisionConflict, "refresh credential changed")
+	if s.encryptor == nil || channel.ChannelRevision <= 0 || channel.Generation <= 0 || owner == "" {
+		return nil, unavailable
+	}
+	id := channel.Config.ID
+	txCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), transactionTimeout)
+	defer cancel()
+	tx, err := upmonBeginTx(txCtx, s.repo.db)
+	if err != nil {
+		return nil, unavailable
+	}
+	defer func() { _ = tx.Rollback() }()
+	var current bool
+	err = tx.QueryRowContext(txCtx, `SELECT generation=$2 AND lease_owner=$3 AND COALESCE(lease_until > clock_timestamp() + $4 * interval '1 second', FALSE)
+		FROM upmon_refresh_leases WHERE channel_id=$1 FOR UPDATE`, id, channel.Generation, owner, transactionTimeout.Seconds()).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !current) {
+		return nil, superseded
+	}
+	if err != nil {
+		return nil, unavailable
+	}
+	err = tx.QueryRowContext(txCtx, `SELECT monitor_enabled AND revision=$2 AND type='sub2api' AND credential_mode='token'
+		FROM upmon_channels WHERE id=$1 FOR UPDATE`, id, channel.ChannelRevision).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !current) {
+		return nil, superseded
+	}
+	if err != nil {
+		return nil, unavailable
+	}
+	var cipher string
+	err = tx.QueryRowContext(txCtx, `SELECT cipher_text FROM upmon_credentials
+		WHERE channel_id=$1 AND credential_mode='token' AND state='wrapped' FOR UPDATE`, id).Scan(&cipher)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, superseded
+	}
+	if err != nil {
+		return nil, unavailable
+	}
+	plain, err := s.encryptor.Decrypt(cipher)
+	if err != nil || plain != channel.Config.Password {
+		return nil, superseded
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	exchangeCtx, cancelExchange := context.WithTimeout(txCtx, exchangeTimeout)
+	session, err := rotate(exchangeCtx)
+	cancelExchange()
+	if err != nil {
+		return nil, err
+	}
+	if session == nil || strings.TrimSpace(session.AccessToken) == "" || strings.TrimSpace(session.RefreshToken) == "" {
+		return nil, &service.UpMonError{Kind: service.UpMonErrInvalidResponse}
+	}
+	// The official token pair is stored under the existing wrapped credential.
+	// Source provenance and channel configuration revision stay intact.
+	rotated, err := json.Marshal(map[string]string{
+		"access_token":  session.AccessToken,
+		"refresh_token": session.RefreshToken,
+	})
+	if err != nil {
+		return nil, unavailable
+	}
+	cipher, err = s.encryptor.Encrypt(string(rotated))
+	if err != nil {
+		return nil, unavailable
+	}
+	_, err = tx.ExecContext(txCtx, `UPDATE upmon_credentials SET cipher_text=$2, wrapped_at=NOW(), updated_at=NOW() WHERE channel_id=$1`, id, cipher)
+	if err != nil {
+		return nil, unavailable
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, unavailable
+	}
+	return session, nil
 }
 
 // loadOverrideSnapshot rebuilds the last trusted personal-override map from the
@@ -345,45 +447,48 @@ func (s *UpMonRefreshStore) PersistRefresh(ctx context.Context, result *service.
 		}
 	}
 
-	// 2) Groups observed in this refresh. Only a complete, successful group
-	// list may mark a previously known group as disappeared.
+	// A successful group catalog remains useful when only the personal
+	// overrides fail. It cannot move any effective rate or retire a group.
 	var syncGroups []int64
-	if result.Rates != nil && result.RatesError == "" && result.Rates.Groups != nil {
+	if result.Rates != nil && result.Rates.Groups != nil {
+		trustedRates := result.RatesError == ""
 		// Keep connector-owned snapshots immutable when attaching the previous rate.
 		result.Rates.Groups = append([]service.UpMonGroupRate{}, result.Rates.Groups...)
 		seenKeys := make([]string, 0, len(result.Rates.Groups))
 		for i := range result.Rates.Groups {
 			gr := &result.Rates.Groups[i]
-			observed, upsertErr := applyObservedGroupTx(ctx, tx, channelID, gr, attempted)
+			observed, upsertErr := applyObservedGroupTx(ctx, tx, channelID, gr, attempted, trustedRates)
 			if upsertErr != nil {
 				return false, storedGen, upsertErr
 			}
 			seenKeys = append(seenKeys, observed)
 		}
-		// Which pinned, active groups should push their rate to bound accounts?
-		rows, qErr := tx.QueryContext(ctx, `
+		if trustedRates {
+			// Which pinned, active groups should push their rate to bound accounts?
+			rows, qErr := tx.QueryContext(ctx, `
 			SELECT id FROM upmon_groups
 			WHERE channel_id = $1 AND stable_key = ANY($2) AND pinned = TRUE AND status = 'active'
 			ORDER BY id ASC
 		`, channelID, pqTextArray(seenKeys))
-		if qErr != nil {
-			return false, storedGen, qErr
-		}
-		for rows.Next() {
-			var gid int64
-			if scanErr := rows.Scan(&gid); scanErr != nil {
-				_ = rows.Close()
-				return false, storedGen, scanErr
+			if qErr != nil {
+				return false, storedGen, qErr
 			}
-			syncGroups = append(syncGroups, gid)
-		}
-		if err := rows.Err(); err != nil {
+			for rows.Next() {
+				var gid int64
+				if scanErr := rows.Scan(&gid); scanErr != nil {
+					_ = rows.Close()
+					return false, storedGen, scanErr
+				}
+				syncGroups = append(syncGroups, gid)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return false, storedGen, err
+			}
 			_ = rows.Close()
-			return false, storedGen, err
-		}
-		_ = rows.Close()
-		if _, err := txRepo.MarkStaleGroups(ctx, channelID, seenKeys, attempted); err != nil {
-			return false, storedGen, err
+			if _, err := txRepo.MarkStaleGroups(ctx, channelID, seenKeys, attempted); err != nil {
+				return false, storedGen, err
+			}
 		}
 	}
 
@@ -405,6 +510,9 @@ func (s *UpMonRefreshStore) PersistRefresh(ctx context.Context, result *service.
 	lastError := refreshErrorMessage(result)
 	if lastError != "" {
 		lastResult = "error"
+	}
+	if result.BlocksAutomaticRefresh() && result.ChannelRevision > 0 {
+		lastResult = "blocked:" + strconv.FormatInt(result.ChannelRevision, 10)
 	}
 	var committed int64
 	err = tx.QueryRowContext(ctx, `UPDATE upmon_refresh_leases SET
@@ -437,6 +545,12 @@ func refreshErrorMessage(result *service.UpMonRefreshResult) string {
 	if result.CostsError != "" {
 		parts = append(parts, "costs: "+result.CostsError)
 	}
+	if result.TodayCostError != "" {
+		parts = append(parts, "today_cost: "+result.TodayCostError)
+	}
+	if result.TotalCostError != "" {
+		parts = append(parts, "total_cost: "+result.TotalCostError)
+	}
 	if result.RatesError != "" {
 		parts = append(parts, "rates: "+result.RatesError)
 	}
@@ -446,7 +560,10 @@ func refreshErrorMessage(result *service.UpMonRefreshResult) string {
 	if result.SubscriptionsError != "" {
 		parts = append(parts, "subscriptions: "+result.SubscriptionsError)
 	}
-	return upmonTruncate(strings.Join(parts, "; "))
+	if result.TimedOut {
+		parts = append(parts, "refresh: upstream network: context deadline exceeded")
+	}
+	return strings.Join(parts, "; ")
 }
 
 func upmonTruncate(s string) string {
@@ -591,7 +708,7 @@ func (r *UpstreamMonitorRepository) recordKeyObservations(ctx context.Context, c
 // when the operator pinned the group locally, which sets local_modified_at);
 // name/description only move while the row has no local edit. Pin state is
 // never touched here.
-func applyObservedGroupTx(ctx context.Context, tx *sql.Tx, channelID int64, gr *service.UpMonGroupRate, observedAt time.Time) (string, error) {
+func applyObservedGroupTx(ctx context.Context, tx *sql.Tx, channelID int64, gr *service.UpMonGroupRate, observedAt time.Time, trusted bool) (string, error) {
 	var remoteID *int64
 	if gr.RemoteGroupID != 0 {
 		id := gr.RemoteGroupID
@@ -610,6 +727,12 @@ func applyObservedGroupTx(ctx context.Context, tx *sql.Tx, channelID int64, gr *
 	// only see the new rate in the database, so carry both values on the result.
 	gr.PreviousEffectiveRate = nil
 	gr.ChangeDedupKey = ""
+	var rateObservedAt any = observedAt
+	if !trusted {
+		effective = nil
+		rateObservedAt = nil
+		rateSource = service.UpMonRateSourceBaseOverrideUnknown
+	}
 	if effective != nil {
 		var groupID, revision int64
 		var previous *decimal.Decimal
@@ -634,7 +757,7 @@ func applyObservedGroupTx(ctx context.Context, tx *sql.Tx, channelID int64, gr *
 	if _, err := tx.ExecContext(ctx, `INSERT INTO upmon_groups
 		(channel_id, remote_group_id, stable_key, name, description, pinned, pinned_source, raw_ratio,
 		 effective_base_ratio, rate_source, rate_observed_at, first_seen_at, last_seen_at, status, status_reason)
-		VALUES ($1,$2,$3,$4,$5,FALSE,$6,$7,$8,$9,$10,$10,$10,'active','')
+		VALUES ($1,$2,$3,$4,$5,FALSE,$6,$7,$8,$9,$10,$11,$11,'active','')
 		ON CONFLICT (channel_id, stable_key) DO UPDATE SET
 			name = CASE WHEN upmon_groups.local_modified_at IS NULL THEN EXCLUDED.name ELSE upmon_groups.name END,
 			description = CASE WHEN upmon_groups.local_modified_at IS NULL THEN EXCLUDED.description ELSE upmon_groups.description END,
@@ -644,13 +767,13 @@ func applyObservedGroupTx(ctx context.Context, tx *sql.Tx, channelID int64, gr *
 			effective_base_ratio = CASE
 				WHEN EXCLUDED.effective_base_ratio IS NULL THEN upmon_groups.effective_base_ratio
 				ELSE EXCLUDED.effective_base_ratio END,
-			rate_source = EXCLUDED.rate_source,
+			rate_source = CASE WHEN $12 THEN EXCLUDED.rate_source ELSE upmon_groups.rate_source END,
 			rate_observed_at = GREATEST(COALESCE(upmon_groups.rate_observed_at, EXCLUDED.rate_observed_at), EXCLUDED.rate_observed_at),
 			last_seen_at = EXCLUDED.last_seen_at,
 			revision = upmon_groups.revision + 1,
 			updated_at = NOW()`,
 		channelID, remoteID, stableKey, name, description, UpmonPinnedSourceNone,
-		nullableDecimal(rawRatio), nullableDecimal(effective), rateSource, observedAt); err != nil {
+		nullableDecimal(rawRatio), nullableDecimal(effective), rateSource, rateObservedAt, observedAt, trusted); err != nil {
 		return "", err
 	}
 	return stableKey, nil
@@ -695,11 +818,12 @@ func recordRefreshObservationTx(ctx context.Context, tx *sql.Tx, channelID, gene
 		return nil
 	}
 
-	obsCurrency := currency
-	if result.Balance != nil && result.Balance.Currency != "" {
-		obsCurrency = result.Balance.Currency
-	} else if result.Costs != nil && result.Costs.Currency != "" {
-		obsCurrency = result.Costs.Currency
+	balanceCurrency, costCurrency := currency, currency
+	if balanceOK && result.Balance.Currency != "" {
+		balanceCurrency = result.Balance.Currency
+	}
+	if costsOK && result.Costs.Currency != "" {
+		costCurrency = result.Costs.Currency
 	}
 
 	if balanceOK {
@@ -713,7 +837,7 @@ func recordRefreshObservationTx(ctx context.Context, tx *sql.Tx, channelID, gene
 			VALUES ($1,$2,'balance',$3,$4,$5,$6,'upstream_refresh')
 			ON CONFLICT (sample_key) DO NOTHING`,
 			channelID, fmt.Sprintf("upstream_refresh:balance:%d:%d", channelID, generation), sampledAt,
-			nullableDecimal(&bal), obsCurrency, generation); err != nil {
+			nullableDecimal(&bal), balanceCurrency, generation); err != nil {
 			return err
 		}
 	}
@@ -733,7 +857,7 @@ func recordRefreshObservationTx(ctx context.Context, tx *sql.Tx, channelID, gene
 			VALUES ($1,$2,'cost',$3,$4,$5,$6,$7,'upstream_refresh')
 			ON CONFLICT (sample_key) DO NOTHING`,
 			channelID, fmt.Sprintf("upstream_refresh:cost:%d:%d", channelID, generation), attempted,
-			nullableDecimal(todayCost), nullableDecimal(totalCost), obsCurrency, generation); err != nil {
+			nullableDecimal(todayCost), nullableDecimal(totalCost), costCurrency, generation); err != nil {
 			return err
 		}
 	}
@@ -746,24 +870,38 @@ func recordRefreshObservationTx(ctx context.Context, tx *sql.Tx, channelID, gene
 	observedThrough := attempted
 	nullReason := ""
 	if todayCost == nil {
-		nullReason = "no cost snapshot for the day; closing balance only"
+		nullReason = service.UpMonMoneyNoData
+	}
+	// This row's currency belongs to daily spending. A balance-only refresh
+	// or a lifetime total cannot relabel a retained daily amount.
+	dailyCurrency := costCurrency
+	if todayCost == nil && totalCost == nil {
+		dailyCurrency = ""
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO upmon_daily
 		(channel_id, scope, remote_key_id, business_day, timezone, currency, latest_value, final_value,
 		 cumulative_value, closing_balance, completeness, null_reason, observed_through, source)
 		VALUES ($1,'channel',NULL,$2::date,$3,$4,$5,$6,$7,$8,'partial',$9,$10,'upstream_refresh')
 		ON CONFLICT (channel_id, business_day, timezone) WHERE scope = 'channel' DO UPDATE SET
-			currency = CASE WHEN EXCLUDED.currency <> '' THEN EXCLUDED.currency ELSE upmon_daily.currency END,
+			currency = CASE
+				WHEN EXCLUDED.latest_value IS NOT NULL OR (upmon_daily.latest_value IS NULL AND upmon_daily.final_value IS NULL AND EXCLUDED.cumulative_value IS NOT NULL)
+				THEN EXCLUDED.currency ELSE upmon_daily.currency END,
 			latest_value = COALESCE(EXCLUDED.latest_value, upmon_daily.latest_value),
 			final_value = COALESCE(EXCLUDED.final_value, upmon_daily.final_value),
-			cumulative_value = COALESCE(EXCLUDED.cumulative_value, upmon_daily.cumulative_value),
+			cumulative_value = CASE
+				WHEN EXCLUDED.latest_value IS NOT NULL AND EXCLUDED.currency IS DISTINCT FROM upmon_daily.currency THEN EXCLUDED.cumulative_value
+				WHEN upmon_daily.latest_value IS NULL AND upmon_daily.final_value IS NULL OR EXCLUDED.currency = upmon_daily.currency
+				THEN COALESCE(EXCLUDED.cumulative_value, upmon_daily.cumulative_value) ELSE upmon_daily.cumulative_value END,
 			closing_balance = COALESCE(EXCLUDED.closing_balance, upmon_daily.closing_balance),
-			null_reason = CASE WHEN EXCLUDED.null_reason <> '' THEN EXCLUDED.null_reason ELSE upmon_daily.null_reason END,
+			null_reason = CASE
+				WHEN EXCLUDED.latest_value IS NOT NULL THEN ''
+				WHEN upmon_daily.latest_value IS NULL AND upmon_daily.final_value IS NULL THEN EXCLUDED.null_reason
+				ELSE upmon_daily.null_reason END,
 			observed_through = GREATEST(COALESCE(upmon_daily.observed_through, EXCLUDED.observed_through), EXCLUDED.observed_through),
 			revision = upmon_daily.revision + 1,
 			updated_at = NOW()
 		WHERE upmon_daily.observed_through IS NULL OR EXCLUDED.observed_through >= upmon_daily.observed_through`,
-		channelID, businessDay, bizTZ, obsCurrency,
+		channelID, businessDay, bizTZ, dailyCurrency,
 		nullableDecimal(todayCost), nullableDecimal(todayCost), nullableDecimal(totalCost),
 		nullableDecimal(closing), nullReason, observedThrough); err != nil {
 		return err

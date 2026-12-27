@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +20,7 @@ type UpMonRefreshChannel struct {
 	IgnoreAnnouncements bool
 	SubscriptionEnabled bool
 	Config              UpMonChannelConfig
+	CredentialState     string
 	Session             *UpMonSession
 	Override            *UpMonOverrideSnapshot
 	Generation          int64
@@ -34,7 +37,14 @@ type UpMonRefreshChannel struct {
 type UpMonRefreshStore interface {
 	ListMonitorEnabledForRefresh(ctx context.Context) ([]UpMonRefreshChannel, error)
 	ListDueForRefresh(ctx context.Context) ([]UpMonRefreshChannel, error)
+	LoadRefreshChannel(ctx context.Context, channelID uint, dueOnly bool) (*UpMonRefreshChannel, error)
 	PersistRefresh(ctx context.Context, result *UpMonRefreshResult, expectedGeneration int64) (applied bool, storedGeneration int64, err error)
+}
+
+// UpMonCredentialRotator keeps the configuration and lease current while an
+// explicitly supplied token is exchanged and its replacement is stored.
+type UpMonCredentialRotator interface {
+	RotateRefreshCredential(ctx context.Context, channel *UpMonRefreshChannel, owner string, rotate func(context.Context) (*UpMonSession, error)) (*UpMonSession, error)
 }
 
 // UpMonLease 是单渠道刷新租约的最小接口（跨实例互斥由 up-store 提供 DB 实现，
@@ -98,20 +108,22 @@ type UpMonRefreshResult struct {
 	SessionStageFailed bool
 	SessionErrorKind   UpMonErrorKind
 	SessionError       string
-	// SessionRefreshed 表示本次通过 refresh_token 续期成功（需落库新会话）。
+	// SessionRefreshed marks a newly authenticated password-mode session.
 	SessionRefreshed bool
-	// Session 是更新后的会话（仅当会话阶段成功且发生变化时非 nil）。
-	Session *UpMonSession
-	// LoginFailed 聚合“登录阶段或刷新中鉴权失效”，供 N03 统一触发 login_failed 事件。
+	// Session may be reused for password-mode polling in this process.
+	Session *UpMonSession `json:"-"`
+	// LoginFailed 表示登录失败或账号接口确认会话失效，供通知使用。
 	LoginFailed bool
 
 	Balance      *UpMonBalanceResult
 	BalanceError string
 	BalanceKind  UpMonErrorKind
 
-	Costs      *UpMonCostResult
-	CostsError string
-	CostsKind  UpMonErrorKind
+	Costs          *UpMonCostResult
+	CostsError     string
+	CostsKind      UpMonErrorKind
+	TodayCostError string
+	TotalCostError string
 
 	Rates                *UpMonGroupRatesResult
 	RatesError           string
@@ -133,6 +145,7 @@ type UpMonRefreshResult struct {
 	Merged           bool
 	StoredGeneration int64
 	PersistError     string
+	TimedOut         bool
 	// Canceled 表示本轮 ctx 已取消：分项结果不完整、未写库，
 	// 调用方不得把它当成一次有效刷新快照。
 	Canceled bool
@@ -143,16 +156,13 @@ func (r *UpMonRefreshResult) HasAnySuccess() bool {
 	if r == nil {
 		return false
 	}
-	if r.Balance != nil && r.Balance.Balance != nil {
+	if r.Balance != nil && r.Balance.Balance != nil && r.BalanceError == "" {
 		return true
 	}
-	if r.Costs != nil && (r.Costs.TodayCost != nil || r.Costs.TotalCost != nil) {
+	if r.Costs != nil && r.CostsError == "" && (r.Costs.TodayCost != nil || r.Costs.TotalCost != nil) {
 		return true
 	}
-	if r.Rates != nil && len(r.Rates.Groups) > 0 {
-		return true
-	}
-	if r.RatesError == "" && r.RatesKind == "" && r.Rates != nil {
+	if r.RatesError == "" && r.RatesKind == "" && r.Rates != nil && r.Rates.Groups != nil {
 		return true
 	}
 	if r.AnnouncementsError == "" && r.AnnouncementsKind == "" && r.Announcements != nil {
@@ -162,6 +172,19 @@ func (r *UpMonRefreshResult) HasAnySuccess() bool {
 		return true
 	}
 	return false
+}
+
+// BlocksAutomaticRefresh marks errors that require an operator to intervene.
+// Retrying a password cannot satisfy the provider's login challenge.
+func (r *UpMonRefreshResult) BlocksAutomaticRefresh() bool {
+	if !r.SessionStageFailed {
+		return false
+	}
+	switch r.SessionErrorKind {
+	case UpMonErrCaptchaRequired, UpMonErrTwoFactorRequired, UpMonErrSessionLimit:
+		return true
+	}
+	return r.SessionError == "upstream credential_missing" || r.SessionError == "upstream credential_needs_reauth"
 }
 
 // UpMonRefreshService 统一承担手动单渠道、手动全量与周期刷新（K06/K07）。
@@ -184,6 +207,15 @@ type UpMonRefreshService struct {
 	// periodic cycle) must go through it so notification is emitted exactly
 	// once per adopted result and never for canceled/superseded ones.
 	Results *UpMonRefreshResultsHook
+
+	sessionMu sync.Mutex
+	sessions  map[uint]upMonCachedSession
+}
+
+type upMonCachedSession struct {
+	revision int64
+	session  UpMonSession
+	until    time.Time
 }
 
 func (s *UpMonRefreshService) now() time.Time {
@@ -223,41 +255,22 @@ func (s *UpMonRefreshService) lease() UpMonLease {
 
 var defaultUpMonLease = NewUpMonMemoryLease()
 
-// RefreshChannel 刷新单个渠道；若租约已被另一刷新持有则返回 (nil, false, nil)，
-// 表示“已有刷新合并”，绝不并发写同一渠道。
+// RefreshChannel refreshes one eligible channel. An existing lease produces
+// a merged outcome as the competing refresh already owns the channel.
 func (s *UpMonRefreshService) RefreshChannel(ctx context.Context, channelID uint) (*UpMonRefreshResult, bool, error) {
 	if s == nil || s.Store == nil {
 		return nil, false, newUpMonError(UpMonErrUnavailable, 0, "refresh service store is not configured")
 	}
-	// 重新读取渠道状态（不复用调用方传入的快照）。
-	channels, err := s.Store.ListMonitorEnabledForRefresh(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	var target *UpMonRefreshChannel
-	for i := range channels {
-		if channels[i].Config.ID == channelID {
-			c := channels[i]
-			target = &c
-			break
-		}
-	}
-	if target == nil {
-		return nil, false, newUpMonError(UpMonErrNotFound, 0, "channel not found or monitor disabled")
-	}
-	if !target.Enabled {
-		return nil, false, nil
-	}
-
-	return s.refreshChannelState(ctx, target)
+	return s.refreshChannelState(ctx, channelID, false)
 }
 
 func (s *UpMonRefreshService) refreshWithLease(ctx context.Context, target *UpMonRefreshChannel, owner string) (*UpMonRefreshResult, bool, error) {
-	defer func() {
-		_ = s.lease().Release(context.WithoutCancel(ctx), target.Config.ID, owner)
-	}()
-	result := s.collect(ctx, target)
-	result.LeaseOwner = owner
+	// Leave time in the lease for recording the attempt, even if an upstream
+	// request or the bound-key batch reaches its deadline.
+	collectCtx, cancel := context.WithTimeout(ctx, s.leaseTTL()*3/4)
+	result := s.collect(collectCtx, target, owner)
+	result.TimedOut = ctx.Err() == nil && collectCtx.Err() == context.DeadlineExceeded
+	cancel()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		// 已取消的轮次不写库、也不作为一次有效刷新上报：
 		// 避免把半取消的分项当成新快照覆盖上次可信值。
@@ -269,6 +282,9 @@ func (s *UpMonRefreshService) refreshWithLease(ctx context.Context, target *UpMo
 	result.Applied, result.StoredGeneration, _ = s.persist(ctx, result, target.Generation)
 	if result.Applied {
 		result.Generation = result.StoredGeneration
+		s.rememberSession(target, result)
+	} else if result.PersistError == "" {
+		result.PersistError = "refresh result superseded"
 	}
 	// Post-commit notification: exactly one attachment point shared by the
 	// manual single-channel, manual cycle and periodic cycle paths.
@@ -322,7 +338,9 @@ func (s *UpMonRefreshService) refreshAll(ctx context.Context, dueOnly bool) ([]*
 	if dueOnly {
 		list = s.Store.ListDueForRefresh
 	}
-	channels, err := list(ctx)
+	listCtx, cancel := context.WithTimeout(ctx, s.leaseTTL()/4)
+	channels, err := list(listCtx)
+	cancel()
 	if err != nil {
 		return nil, err
 	}
@@ -349,24 +367,20 @@ loop:
 			wg.Done()
 			break loop
 		}
-		go func(idx int, ch UpMonRefreshChannel) {
+		go func(idx int, channelID uint) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			if ctx.Err() != nil {
 				return
 			}
-			chCopy := ch
-			res, ok, err := s.refreshChannelState(ctx, &chCopy)
-			if err != nil {
-				slog.Warn("upstream_monitor_refresh_channel_failed",
-					"channel_id", ch.Config.ID, "err", upMonSanitizeMessage(err.Error()))
-				results[idx] = &UpMonRefreshResult{ChannelID: ch.Config.ID, PersistError: "refresh lease unavailable"}
-			} else if ok {
+			res, _, err := s.refreshChannelState(ctx, channelID, dueOnly)
+			if err != nil && ctx.Err() == nil {
+				slog.Warn("upstream_monitor_refresh_channel_failed", "channel_id", channelID, "err", upMonPublicError(err))
+				results[idx] = &UpMonRefreshResult{ChannelID: channelID, PersistError: "refresh state unavailable"}
+			} else if res != nil && !res.Canceled {
 				results[idx] = res
-			} else if res == nil && ctx.Err() == nil {
-				results[idx] = &UpMonRefreshResult{ChannelID: ch.Config.ID, Merged: true}
 			}
-		}(i, ch)
+		}(i, ch.Config.ID)
 	}
 	wg.Wait()
 	out := make([]*UpMonRefreshResult, 0, len(results))
@@ -381,38 +395,51 @@ loop:
 	return out, nil
 }
 
-// refreshChannelState 对已读取的渠道状态加租约并执行采集。
-// 返回 (result, merged, err)：merged=false 表示这次没有产生新的有效快照
-// （租约被他人持有而合并，或本轮被取消 —— 后者 result 非 nil 且 Canceled=true）。
-func (s *UpMonRefreshService) refreshChannelState(ctx context.Context, target *UpMonRefreshChannel) (*UpMonRefreshResult, bool, error) {
+// Load the current channel after acquisition. The due list can predate a
+// refresh or a configuration update committed on another replica.
+func (s *UpMonRefreshService) refreshChannelState(ctx context.Context, channelID uint, dueOnly bool) (*UpMonRefreshResult, bool, error) {
 	// A slow request may outlive its lease. Its release must never clear a
 	// newer lease acquired by the same process.
 	owner := s.owner() + ":" + uuid.NewString()
-	generation, acquired, err := s.lease().Acquire(ctx, target.Config.ID, owner, s.leaseTTL())
+	leaseCtx, cancel := context.WithTimeout(ctx, s.leaseTTL())
+	defer cancel()
+	generation, acquired, err := s.lease().Acquire(leaseCtx, channelID, owner, s.leaseTTL())
 	if err != nil {
 		return nil, false, err
 	}
 	if !acquired {
-		// 已有刷新在跑：合并，不重复触发。
-		return nil, false, nil
+		return &UpMonRefreshResult{ChannelID: channelID, Merged: true}, false, nil
+	}
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if err := s.lease().Release(releaseCtx, channelID, owner); err != nil {
+			slog.Warn("upstream_monitor_refresh_release_failed", "channel_id", channelID)
+		}
+	}()
+	target, err := s.Store.LoadRefreshChannel(leaseCtx, channelID, dueOnly)
+	if err != nil || target == nil || !target.Enabled {
+		return nil, false, err
 	}
 	if generation > 0 {
 		target.Generation = generation
 	}
-	return s.refreshWithLease(ctx, target, owner)
+	return s.refreshWithLease(leaseCtx, target, owner)
 }
 
 // collect 执行一次完整的分项采集：会话阶段 → 并发分项独立采集。
-func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshChannel) *UpMonRefreshResult {
+func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshChannel, owner string) *UpMonRefreshResult {
+	ctx = withUpMonReads(ctx)
 	cfg := target.Config
 	result := &UpMonRefreshResult{
 		ChannelID:       cfg.ID,
 		ChannelType:     string(cfg.Type),
+		LeaseOwner:      owner,
 		Generation:      target.Generation,
 		ChannelRevision: target.ChannelRevision,
 		AttemptedAt:     s.now(),
 	}
-	if strings.TrimSpace(cfg.Timezone) == "" {
+	if _, err := time.LoadLocation(cfg.Timezone); cfg.Timezone == "" || err != nil {
 		cfg.Timezone = "UTC"
 	}
 	cfg.BusinessDay = result.AttemptedAt.In(upMonLocation(cfg.Timezone)).Format("2006-01-02")
@@ -425,16 +452,31 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 		return result
 	}
 
-	session, sessionErr := s.ensureSession(ctx, conn, &cfg, target.Session)
+	prior := target.Session
+	if prior == nil && cfg.CredentialMode != "token" {
+		prior = s.cachedSession(target, result.AttemptedAt)
+	}
+	session, sessionErr := s.ensureSession(ctx, conn, &cfg, prior)
+	if sessionErr != nil && cfg.Type == UpMonTypeSub2API && cfg.CredentialMode == "token" {
+		session, sessionErr = s.rotateCredential(ctx, conn, &cfg, target, owner, sessionErr)
+	}
 	if sessionErr != nil {
 		result.SessionStageFailed = true
 		result.LoginFailed = UpMonIsLoginFailure(sessionErr)
 		result.SessionErrorKind = UpMonErrorKindOf(sessionErr)
 		result.SessionError = upMonPublicError(sessionErr)
+		if result.LoginFailed && cfg.Password == "" {
+			switch target.CredentialState {
+			case "missing":
+				result.SessionError = "upstream credential_missing"
+			case "needs_reauth":
+				result.SessionError = "upstream credential_needs_reauth"
+			}
+		}
 		return result
 	}
-	if session != nil && target.Session != nil && (session.AccessToken != target.Session.AccessToken || session.RefreshToken != target.Session.RefreshToken || session.Cookie != target.Session.Cookie || session.UserID != target.Session.UserID) {
-		result.SessionRefreshed = true
+	if cfg.CredentialMode != "token" {
+		result.SessionRefreshed = prior != session
 		result.Session = session
 	}
 
@@ -474,6 +516,17 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 				result.BalanceKind = UpMonErrorKindOf(e)
 				return
 			}
+			if b == nil || !upMonValidAmount(b.Balance) {
+				kind := UpMonErrMissingField
+				var reason string
+				if b != nil {
+					kind = upMonAmountErrorKind(b.Balance, b.Kind)
+					reason = b.Reason
+				}
+				result.BalanceKind = kind
+				result.BalanceError = upMonAmountErrorMessage(kind, reason)
+				return
+			}
 			result.Balance = b
 		},
 		func() {
@@ -483,7 +536,25 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 				result.CostsKind = UpMonErrorKindOf(e)
 				return
 			}
-			result.Costs = c
+			if c == nil {
+				result.CostsKind = UpMonErrMissingField
+				result.CostsError = upMonPublicError(&UpMonError{Kind: UpMonErrMissingField})
+				return
+			}
+			copy := *c
+			if !upMonValidAmount(copy.TodayCost) {
+				copy.TodayKind = upMonAmountErrorKind(copy.TodayCost, copy.TodayKind)
+				result.TodayCostError = upMonAmountErrorMessage(copy.TodayKind, copy.TodayReason)
+				copy.TodayReason = result.TodayCostError
+				copy.TodayCost = nil
+			}
+			if !upMonValidAmount(copy.TotalCost) {
+				copy.TotalKind = upMonAmountErrorKind(copy.TotalCost, copy.TotalKind)
+				result.TotalCostError = upMonAmountErrorMessage(copy.TotalKind, copy.TotalReason)
+				copy.TotalReason = result.TotalCostError
+				copy.TotalCost = nil
+			}
+			result.Costs = &copy
 		},
 		func() {
 			r, e := conn.GetGroupRates(ctx, &cfg, session, target.Override)
@@ -492,6 +563,11 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 				result.RatesKind = UpMonErrorKindOf(e)
 				// 失败时不得覆盖上次可信覆盖：保留状态由存储层沿用 target.Override。
 				result.RatesOverrideTrusted = false
+				return
+			}
+			if r == nil {
+				result.RatesKind = UpMonErrMissingField
+				result.RatesError = upMonPublicError(&UpMonError{Kind: UpMonErrMissingField})
 				return
 			}
 			result.Rates = r
@@ -510,6 +586,9 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 				result.RatesKind = r.OverrideKind
 				if result.RatesKind == "" {
 					result.RatesKind = UpMonErrUnknown
+				}
+				if result.RatesError == "" {
+					result.RatesError = upMonPublicError(&UpMonError{Kind: result.RatesKind})
 				}
 			}
 		},
@@ -562,40 +641,128 @@ compLoop:
 		}(fn)
 	}
 	wg.Wait()
-	for _, kind := range []UpMonErrorKind{result.BalanceKind, result.CostsKind, result.RatesKind, result.AnnouncementsKind, result.SubscriptionsKind} {
+	kinds := []UpMonErrorKind{result.BalanceKind, result.CostsKind, result.RatesKind, result.AnnouncementsKind, result.SubscriptionsKind}
+	if result.Costs != nil {
+		kinds = append(kinds, result.Costs.TodayKind, result.Costs.TotalKind)
+	}
+	for _, kind := range kinds {
 		if UpMonIsLoginFailure(&UpMonError{Kind: kind}) {
-			result.LoginFailed = true
-			result.SessionErrorKind = kind
-			result.SessionError = string(kind)
+			// The account endpoint determines whether a single read's 401 is
+			// also a session failure. A successful account read is cached.
+			if err := conn.CheckAuth(ctx, &cfg, session); UpMonIsLoginFailure(err) {
+				result.LoginFailed = true
+				result.SessionErrorKind = UpMonErrorKindOf(err)
+				result.SessionError = upMonPublicError(err)
+			}
 			break
 		}
 	}
+	inheritUpMonKeyGroups(ctx, &cfg, session, result.KeyReferences)
 	return result
+}
+
+func upMonValidAmount(amount *float64) bool {
+	return amount != nil && !math.IsNaN(*amount) && !math.IsInf(*amount, 0)
+}
+
+func upMonAmountErrorKind(amount *float64, kind UpMonErrorKind) UpMonErrorKind {
+	if kind != "" {
+		return kind
+	}
+	if amount == nil {
+		return UpMonErrMissingField
+	}
+	return UpMonErrInvalidResponse
+}
+
+func upMonAmountErrorMessage(kind UpMonErrorKind, reason string) string {
+	safe := upMonDisplayRefreshError(reason)
+	if strings.HasPrefix(safe, "upstream "+string(kind)) {
+		return safe
+	}
+	return upMonPublicError(&UpMonError{Kind: kind})
+}
+
+func (s *UpMonRefreshService) cachedSession(target *UpMonRefreshChannel, now time.Time) *UpMonSession {
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	for id, cached := range s.sessions {
+		if !cached.until.After(now) {
+			delete(s.sessions, id)
+		}
+	}
+	cached, ok := s.sessions[target.Config.ID]
+	if !ok || cached.revision != target.ChannelRevision {
+		return nil
+	}
+	return &cached.session
+}
+
+func (s *UpMonRefreshService) rememberSession(target *UpMonRefreshChannel, result *UpMonRefreshResult) {
+	if target.Config.CredentialMode == "token" {
+		return
+	}
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	if result.LoginFailed {
+		delete(s.sessions, target.Config.ID)
+		return
+	}
+	if result.Session == nil || !result.SessionRefreshed {
+		return
+	}
+	if s.sessions == nil {
+		s.sessions = make(map[uint]upMonCachedSession)
+	}
+	s.sessions[target.Config.ID] = upMonCachedSession{
+		revision: target.ChannelRevision,
+		session:  *result.Session,
+		until:    result.AttemptedAt.Add(24 * time.Hour),
+	}
+}
+
+func (s *UpMonRefreshService) rotateCredential(ctx context.Context, conn UpMonConnector, cfg *UpMonChannelConfig, target *UpMonRefreshChannel, owner string, authErr error) (*UpMonSession, error) {
+	if UpMonErrorKindOf(authErr) != UpMonErrSessionInvalid || UpMonErrorOf(authErr).Status != http.StatusUnauthorized {
+		return nil, authErr
+	}
+	provided, err := cfg.providedTokenSession()
+	if err != nil || provided.RefreshToken == "" {
+		return nil, authErr
+	}
+	rotator, ok := s.Store.(UpMonCredentialRotator)
+	if !ok {
+		return nil, authErr
+	}
+	return rotator.RotateRefreshCredential(ctx, target, owner, func(rotateCtx context.Context) (*UpMonSession, error) {
+		return conn.RefreshSession(rotateCtx, cfg, provided)
+	})
 }
 
 // ensureSession 检查给定会话；过期则刷新；刷新鉴权失效或缺失会话时回退密码登录。
 // 所有失败均带 UpMonErrorKind；登录/2FA/验证码/会话失效统一可被 UpMonIsLoginFailure 识别。
 func (s *UpMonRefreshService) ensureSession(ctx context.Context, conn UpMonConnector, cfg *UpMonChannelConfig, existing *UpMonSession) (*UpMonSession, error) {
+	if cfg.CredentialMode == "token" {
+		return s.login(ctx, conn, cfg)
+	}
 	now := cfg.now()
 	if existing != nil && strings.TrimSpace(existing.AccessToken) != "" {
-		if existing.ExpiresAt.After(now) {
+		if existing.ExpiresAt.IsZero() || existing.ExpiresAt.After(now) {
 			// 先校验一次，发现失效再刷新/登录。
-			if err := conn.CheckAuth(ctx, cfg, existing); err == nil {
-				return existing, nil
-			} else if !UpMonIsLoginFailure(err) && UpMonErrorKindOf(err) != UpMonErrNetwork && UpMonErrorKindOf(err) != UpMonErrRateLimited && UpMonErrorKindOf(err) != UpMonErrUpstream5xx {
-				// 非鉴权类错误（如 404 端点）不在会话阶段处理，交由分项各自报错。
-				return existing, nil
+			if err := conn.CheckAuth(ctx, cfg, existing); UpMonIsLoginFailure(err) {
+				return s.refreshOrLogin(ctx, conn, cfg, existing)
 			}
-			return s.refreshOrLogin(ctx, conn, cfg, existing)
+			// A probe failure may affect one endpoint only. The reads keep
+			// their own error classifications without a second password login.
+			return existing, nil
 		}
 		// 已过期仍可尝试 refresh_token
 		if strings.TrimSpace(existing.RefreshToken) != "" {
 			return s.refreshOrLogin(ctx, conn, cfg, existing)
 		}
 	}
-	if existing != nil && strings.TrimSpace(existing.AccessToken) == "" && strings.TrimSpace(existing.Cookie) != "" && existing.ExpiresAt.After(now) {
+	if existing != nil && strings.TrimSpace(existing.Cookie) != "" && (existing.ExpiresAt.IsZero() || existing.ExpiresAt.After(now)) {
 		// 老版本 NewAPI Cookie 会话
-		if err := conn.CheckAuth(ctx, cfg, existing); err == nil {
+		if err := conn.CheckAuth(ctx, cfg, existing); !UpMonIsLoginFailure(err) {
 			return existing, nil
 		}
 	}
@@ -603,8 +770,14 @@ func (s *UpMonRefreshService) ensureSession(ctx context.Context, conn UpMonConne
 }
 
 func (s *UpMonRefreshService) refreshOrLogin(ctx context.Context, conn UpMonConnector, cfg *UpMonChannelConfig, existing *UpMonSession) (*UpMonSession, error) {
+	if strings.TrimSpace(existing.RefreshToken) == "" {
+		return s.login(ctx, conn, cfg)
+	}
 	refreshed, err := conn.RefreshSession(ctx, cfg, existing)
 	if err == nil {
+		if !upMonUsableSession(refreshed) {
+			return nil, newUpMonError(UpMonErrInvalidResponse, 0, "refresh returned empty session")
+		}
 		return refreshed, nil
 	}
 	kind := UpMonErrorKindOf(err)
@@ -624,16 +797,16 @@ func (s *UpMonRefreshService) refreshOrLogin(ctx context.Context, conn UpMonConn
 func (s *UpMonRefreshService) login(ctx context.Context, conn UpMonConnector, cfg *UpMonChannelConfig) (*UpMonSession, error) {
 	session, err := conn.Login(ctx, cfg)
 	if err != nil {
-		kind := UpMonErrorKindOf(err)
-		if !UpMonIsLoginFailure(err) && kind != UpMonErrNetwork && kind != UpMonErrRateLimited && kind != UpMonErrUpstream5xx {
-			return nil, newUpMonError(UpMonErrLoginFailed, UpMonErrorOf(err).Status, err.Error())
-		}
 		return nil, err
 	}
-	if session == nil || strings.TrimSpace(session.AccessToken) == "" && strings.TrimSpace(session.Cookie) == "" {
-		return nil, newUpMonError(UpMonErrLoginFailed, 0, "login returned empty session")
+	if !upMonUsableSession(session) {
+		return nil, newUpMonError(UpMonErrInvalidResponse, 0, "login returned empty session")
 	}
 	return session, nil
+}
+
+func upMonUsableSession(session *UpMonSession) bool {
+	return session != nil && (strings.TrimSpace(session.AccessToken) != "" || strings.TrimSpace(session.Cookie) != "")
 }
 
 // UpMonRefreshResultJSON 输出脱敏 JSON（不含会话凭据），用于日志与交接回读。

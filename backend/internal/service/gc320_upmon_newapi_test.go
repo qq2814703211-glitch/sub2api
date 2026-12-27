@@ -257,13 +257,13 @@ func TestGC320K04NewAPIKeyFilteredDebit(t *testing.T) {
 		groups:       map[string]any{"default": map[string]any{"ratio": 1}},
 		statQuota:    upMonFloat(250000), // 0.5 USD
 		tokens: []map[string]any{
-			{"id": 501, "name": "key-a", "used_quota": 999999},
+			{"id": 501, "name": "key-a ", "used_quota": 999999},
 			{"id": 502, "name": "key-b", "used_quota": 0},
 			{"id": 503, "name": "dup", "used_quota": 1},
 			{"id": 504, "name": "dup", "used_quota": 2},
 		},
 		tokenByID: map[string]map[string]any{
-			"501": {"id": 501, "name": "key-a", "used_quota": 999999},
+			"501": {"id": 501, "name": "key-a ", "used_quota": 999999},
 			"502": {"id": 502, "name": "key-b", "used_quota": 0},
 			"503": {"id": 503, "name": "dup", "used_quota": 1},
 			"504": {"id": 504, "name": "dup", "used_quota": 2},
@@ -284,7 +284,7 @@ func TestGC320K04NewAPIKeyFilteredDebit(t *testing.T) {
 	require.Equal(t, 0.5, *debit.Amount)
 	require.False(t, debit.Cumulative)
 	require.Contains(t, debit.WindowLabel, "2026-12-01..2026-12-24")
-	require.Contains(t, state.statLastQuery, "token_name=key-a")
+	require.Contains(t, state.statLastQuery, "token_name=key-a+")
 	require.NotContains(t, state.statLastQuery, "api_key_id")
 
 	// 真实零：stat quota = 0 → 非 nil 的 0
@@ -433,11 +433,23 @@ func TestGC320K06NewAPILoginFailures(t *testing.T) {
 func TestGC320R16NewAPIKeyListCompatibility(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		if r.URL.Path != "/api/token/" || q.Get("p") != "1" || q.Get("size") != "100" || q.Get("page_size") != "100" {
+		if r.URL.Path != "/api/token/" || q.Get("size") != "100" || q.Get("page_size") != "100" {
 			w.WriteHeader(400)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": []map[string]any{{"id": 42, "key": "sk-sensitive-5678", "status": 1, "name": "shared"}, {"id": 45, "key": "x", "status": 2, "name": "inactive"}}})
+		var data []map[string]any
+		switch q.Get("p") {
+		case "0":
+			data = []map[string]any{{"id": 42, "key": "sk-sensitive-5678", "status": 1, "name": "shared"}}
+		case "1":
+			data = []map[string]any{{"id": 45, "key": "x", "status": 2, "name": "inactive"}}
+		case "2":
+			data = []map[string]any{}
+		default:
+			w.WriteHeader(400)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": data})
 	}))
 	defer server.Close()
 	refs, err := readUpMonKeyReferences(context.Background(), gc320KNewAPICfg(server), &UpMonSession{AccessToken: "mock"})

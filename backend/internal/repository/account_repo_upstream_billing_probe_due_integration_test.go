@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -48,6 +49,46 @@ func TestListDueUpstreamBillingProbeAccountsHandlesInvalidCalendarDate(t *testin
 	require.Len(t, accounts, 2)
 	require.Equal(t, invalidID, accounts[0].ID)
 	require.Equal(t, dueID, accounts[1].ID)
+}
+
+func TestListDueUpstreamBillingProbeAccountsSkipsBindingBeforeLimit(t *testing.T) {
+	tx := testEntTx(t)
+	ctx := dbent.NewTxContext(context.Background(), tx)
+	repo := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
+	now := time.Date(2026, time.July, 14, 12, 0, 0, 0, time.UTC)
+	_, err := tx.ExecContext(ctx, `UPDATE accounts SET extra = extra - 'upstream_billing_probe_enabled'`)
+	require.NoError(t, err)
+	boundID := insertUpstreamBillingProbeAccount(ctx, t, tx, "probe-bound-first", "2026-07-14T11:58:00Z")
+	freeID := insertUpstreamBillingProbeAccount(ctx, t, tx, "probe-due-second", "2026-07-14T11:59:00Z")
+	var groupID int64
+	err = scanSingleRow(ctx, tx, `
+		WITH channel AS (
+			INSERT INTO upmon_channels (stable_key, type, name, site_url)
+			VALUES ('probe-scheduling:' || $1::bigint::text, 'sub2api', 'probe scheduling', 'https://probe.example.test') RETURNING id
+		)
+		INSERT INTO upmon_groups (channel_id, stable_key, name, pinned, effective_base_ratio)
+		SELECT id, 'name:primary', 'primary', true, 0.4 FROM channel RETURNING id
+	`, []any{boundID}, &groupID)
+	require.NoError(t, err)
+	account, err := repo.GetByID(ctx, boundID)
+	require.NoError(t, err)
+	require.NoError(t, repo.UpdateWithAccountBillingSettings(ctx, account, service.AccountBillingSettingsUpdate{
+		Binding: &service.UpstreamMonitorBindingUpdate{Target: &service.UpstreamMonitorBindingTarget{GroupID: groupID}},
+	}))
+	accounts, err := repo.ListDueUpstreamBillingProbeAccounts(ctx, now, 1)
+	require.NoError(t, err)
+	require.Len(t, accounts, 1)
+	require.Equal(t, freeID, accounts[0].ID)
+
+	account, err = repo.GetByID(ctx, boundID)
+	require.NoError(t, err)
+	require.NoError(t, repo.UpdateWithAccountBillingSettings(ctx, account, service.AccountBillingSettingsUpdate{
+		Binding: &service.UpstreamMonitorBindingUpdate{Unbind: true},
+	}))
+	accounts, err = repo.ListDueUpstreamBillingProbeAccounts(ctx, now, 1)
+	require.NoError(t, err)
+	require.Len(t, accounts, 1)
+	require.Equal(t, boundID, accounts[0].ID)
 }
 
 func insertUpstreamBillingProbeAccount(ctx context.Context, t *testing.T, tx sqlQueryer, name, nextProbeAt string) int64 {

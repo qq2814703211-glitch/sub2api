@@ -153,7 +153,7 @@ func TestGC320L06(t *testing.T) {
 	require.InDelta(t, 1.0, upmonReadAccountRate(t, account.ID), 1e-9, "unbind restores the manual value the operator configured")
 	_, _, bound := upmonReadActiveBinding(t, account.ID)
 	require.False(t, bound, "the binding interval must be closed")
-	require.Equal(t, 2, upmonCountBindings(t, account.ID), "history keeps both intervals")
+	require.Equal(t, 1, upmonCountBindings(t, account.ID), "saving the same target preserves its original interval")
 }
 
 // mustRatioText asserts the group's stored baseline text and returns it.

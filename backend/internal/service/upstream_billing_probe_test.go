@@ -1310,6 +1310,32 @@ func TestUpstreamBillingProbeScheduledRechecksAfterWaitingForSlot(t *testing.T) 
 	require.Zero(t, upstream.calls.Load())
 }
 
+func TestUpstreamBillingProbeScheduledSkipsBoundAccount(t *testing.T) {
+	account := &Account{
+		ID:                     48,
+		Platform:               PlatformOpenAI,
+		Type:                   AccountTypeAPIKey,
+		Status:                 StatusActive,
+		Concurrency:            1,
+		Credentials:            map[string]any{"api_key": "sk-test", "base_url": "https://upstream.example"},
+		Extra:                  map[string]any{UpstreamBillingProbeEnabledExtraKey: true},
+		UpstreamMonitorBinding: &UpstreamMonitorBindingState{BindingID: 1},
+	}
+	repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+	upstream := &upstreamBillingProbeHTTPStub{}
+	svc := newUpstreamBillingProbeTestService(repo, upstream, &upstreamBillingProbeSettingRepo{})
+
+	snapshot, err := svc.probeScheduledAccount(context.Background(), account.ID, 30)
+	require.NoError(t, err)
+	require.Nil(t, snapshot)
+	require.Zero(t, upstream.calls.Load())
+
+	account.UpstreamMonitorBinding = nil
+	_, err = svc.probeScheduledAccount(context.Background(), account.ID, 30)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), upstream.calls.Load())
+}
+
 func TestUpstreamBillingProbeLeaderLockCoversStaggeredInstancesInCadenceWindow(t *testing.T) {
 	account := func(id int64) *Account {
 		return &Account{

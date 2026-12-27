@@ -1,12 +1,59 @@
 import { useI18n } from 'vue-i18n'
-import type { Money } from '@/api/admin/upstreamMonitor'
+import type { Money, RefreshStatus, Summary } from '@/api/admin/upstreamMonitor'
+
+const issueKinds: Record<string, string> = {
+  login_failed: 'login_failed',
+  two_factor_required: 'twoFactorRequired',
+  captcha_required: 'captchaRequired',
+  session_invalid: 'sessionInvalid',
+  session_limit: 'sessionLimit',
+  credential_missing: 'credentialMissing',
+  credential_needs_reauth: 'credentialNeedsReauth',
+  forbidden: 'upstreamForbidden',
+  not_found: 'upstreamNotFound',
+  rate_limited: 'upstreamRateLimited',
+  timeout: 'upstreamTimeout',
+  network: 'networkFailed',
+  upstream_5xx: 'upstreamServerError',
+  invalid_response: 'upstreamInvalidResponse',
+  missing_field: 'upstreamMissingField',
+  out_of_range: 'upstreamOutOfRange',
+  unavailable: 'upstreamUnavailable',
+  unknown: 'refreshFailed'
+}
+const issueSections: Record<string, string> = {
+  balance: 'current',
+  costs: 'spend',
+  today_cost: 'today',
+  total_cost: 'totalSpend',
+  refresh: 'refresh',
+  rates: 'rates',
+  announcements: 'announcement',
+  subscriptions: 'subscriptions'
+}
+
+export const statusKeys = {
+  disabled: 'paused',
+  pending: 'firstCheckPending',
+  success: 'refreshed',
+  partial: 'partiallyRefreshed',
+  failed: 'refreshFailed'
+}
+
+export function checkStatus(item: Summary): RefreshStatus {
+  if (!item.monitor_enabled) return 'disabled'
+  return item.refresh_status ?? (item.last_error ? 'failed' : item.last_checked_at ? 'success' : 'pending')
+}
+
 export function useMonitorText() {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const label = (key: string, args: Record<string, string | number> = {}) =>
     t('admin.upstreamMonitor.' + key, args)
   const problem = (err: unknown) => {
     const e = err as { status?: number; message?: string }
-    return e?.status === 409 ? label('conflict') : e?.message || label('failed')
+    if (e?.status === 409) return label('conflict')
+    if (e?.status === 0) return label('readNetworkFailed')
+    return e?.message || label('failed')
   }
   function amount(value: string | null | undefined, currency: string) {
     if (value == null) return label('noData')
@@ -14,34 +61,54 @@ export function useMonitorText() {
     return `${currency} ${whole}.${fraction.padEnd(2, '0')}`.trim()
   }
   const money = (v: Money) => amount(v.value, v.currency)
-  const time = (iso?: string | null) => (iso ? new Date(iso).toLocaleString() : label('noData'))
-  // Connector messages can include URLs and internal transport data.
+  function time(iso?: string | null) {
+    if (!iso) return label('noData')
+    const date = new Date(iso)
+    return Number.isNaN(date.getTime())
+      ? label('noData')
+      : date.toLocaleString(locale.value, { dateStyle: 'medium', timeStyle: 'medium' })
+  }
+  function interval(seconds?: number | null) {
+    if (!seconds || seconds < 0) return label('defaultInterval')
+    if (seconds % 3600 === 0) return label('intervalHours', { count: seconds / 3600 })
+    if (seconds % 60 === 0) return label('intervalMinutes', { count: seconds / 60 })
+    return label('intervalSeconds', { count: seconds })
+  }
+  // Display known classifications only. Connector text may contain connection details.
   function refreshIssue(message: string) {
-    if (/login.failed|invalid password/i.test(message)) return label('login_failed')
-    if (/network|connection|timeout/i.test(message)) return label('networkFailed')
-    return label('refreshFailed')
+    return message.split(';').map((failure) => {
+      const [, section = '', kind = ''] = failure.trim().match(/^(?:(\w+):\s*)?(?:upstream\s+)?(\w+)\b/) ?? []
+      const key = Object.prototype.hasOwnProperty.call(issueKinds, kind) ? issueKinds[kind] : 'refreshFailed'
+      const issue = label(key === 'networkFailed' && /deadline exceeded|timeout/i.test(failure)
+        ? 'upstreamTimeout' : key)
+      return Object.prototype.hasOwnProperty.call(issueSections, section)
+        ? label('componentFailure', { component: label(issueSections[section]), issue })
+        : issue
+    }).join(label('issueSeparator'))
   }
-  return { t, label, money, amount, problem, time, refreshIssue }
+  return { t, label, money, amount, problem, time, interval, refreshIssue }
 }
-// Aggregate only observed balances, exactly in the precision of the returned decimals.
-export function totals(items: { balance: Money }[]) {
-  const byCurrency = new Map<string, string[]>()
-  for (const {
-    balance: { value, currency }
-  } of items) {
-    if (value !== null) {
-      const group = byCurrency.get(currency) ?? []
-      group.push(value)
-      byCurrency.set(currency, group)
-    }
+
+export function currentBalance(items: { balance: Money }[]) {
+  const known = items.map(({ balance }) => balance).filter(
+    (balance): balance is Money & { value: string } => balance.value != null && !!balance.currency
+  )
+  const currencies = new Set(known.map((balance) => balance.currency))
+  const currency = currencies.size === 1 ? known[0]?.currency : currencies.has('USD') ? 'USD' : ''
+  const values = known.filter((balance) => balance.currency === currency).map(({ value }) => value)
+  if (!values.length) return { value: null, currency, count: 0, mixed: currencies.size > 1 }
+
+  // Keep all decimal places returned by the API when summing balances.
+  const scale = Math.max(2, ...values.map((value) => value.split('.')[1]?.length ?? 0))
+  const sum = values.reduce((acc, value) => {
+    const [whole, fraction = ''] = value.split('.')
+    return acc + BigInt(whole + fraction.padEnd(scale, '0'))
+  }, 0n)
+  const digits = (sum < 0n ? -sum : sum).toString().padStart(scale + 1, '0')
+  return {
+    value: `${sum < 0n ? '-' : ''}${digits.slice(0, -scale)}.${digits.slice(-scale)}`,
+    currency,
+    count: values.length,
+    mixed: currencies.size > 1
   }
-  return Array.from(byCurrency, ([currency, values]) => {
-    const scale = Math.max(2, ...values.map((v) => v.split('.')[1]?.length ?? 0))
-    const sum = values.reduce((acc, v) => {
-      const [a, b = ''] = v.split('.')
-      return acc + BigInt(a + b.padEnd(scale, '0'))
-    }, 0n)
-    const digits = (sum < 0n ? -sum : sum).toString().padStart(scale + 1, '0')
-    return `${currency} ${sum < 0n ? '-' : ''}${digits.slice(0, -scale)}.${digits.slice(-scale)}`
-  })
 }

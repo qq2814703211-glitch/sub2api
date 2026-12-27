@@ -233,29 +233,32 @@ func (s *UpMonAdminService) saveChannel(ctx context.Context, credential UpMonAdm
 	if s == nil || s.Repo == nil {
 		return nil, UpMonAdminError(UpMonAdminErrUnavailable, "upstream monitor is not configured")
 	}
-	if credential.Credential == nil || strings.TrimSpace(*credential.Credential) == "" {
-		return write(s.Repo)
-	}
-	ops, err := s.opsRepo()
-	if err != nil {
-		return nil, err
-	}
 	var saved *UpMonAdminChannel
-	err = ops.WithChannelTransaction(ctx, func(repo UpMonAdminRepository, txOps UpMonAdminOpsRepository) error {
-		ch, err := write(repo)
-		if err != nil {
-			return err
+	var err error
+	if credential.Credential == nil || strings.TrimSpace(*credential.Credential) == "" {
+		saved, err = write(s.Repo)
+	} else {
+		ops, opsErr := s.opsRepo()
+		if opsErr != nil {
+			return nil, opsErr
 		}
-		txService := UpMonAdminService{Repo: repo, Ops: txOps}
-		if _, err := txService.UpdateChannelCredential(ctx, ch.ID, credential); err != nil {
+		err = ops.WithChannelTransaction(ctx, func(repo UpMonAdminRepository, txOps UpMonAdminOpsRepository) error {
+			ch, err := write(repo)
+			if err != nil {
+				return err
+			}
+			txService := UpMonAdminService{Repo: repo, Ops: txOps}
+			if _, err := txService.UpdateChannelCredential(ctx, ch.ID, credential); err != nil {
+				return err
+			}
+			saved, err = repo.GetChannel(ctx, ch.ID)
 			return err
-		}
-		saved, err = repo.GetChannel(ctx, ch.ID)
-		return err
-	})
+		})
+	}
 	if err != nil {
 		return nil, err
 	}
+	saved.refreshDetails(s.now())
 	return saved, nil
 }
 
@@ -343,7 +346,7 @@ func (s *UpMonAdminService) TestChannelLogin(ctx context.Context, channelID int6
 		if out.Kind == "" {
 			out.Kind = UpMonErrLoginFailed
 		}
-		out.Message = "upstream login failed: " + string(out.Kind)
+		out.Message = upMonPublicError(loginErr)
 		return out, nil
 	}
 	if session == nil || (strings.TrimSpace(session.AccessToken) == "" && strings.TrimSpace(session.Cookie) == "") {

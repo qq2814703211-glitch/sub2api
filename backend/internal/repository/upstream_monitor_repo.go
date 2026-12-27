@@ -122,6 +122,7 @@ type UpmonChannel struct {
 	LastError                  string
 	LastCheckedAt              *time.Time
 	LastSuccessAt              *time.Time
+	AutoRefreshPaused          bool
 	Revision                   int64
 	ImportFingerprint          string
 	ImportedAt                 *time.Time
@@ -653,12 +654,15 @@ func credentialRefFor(channelID int64, cipherText string, at time.Time) string {
 // Channels
 // ---------------------------------------------------------------------------
 
+const upmonAutoRefreshPaused = `EXISTS (SELECT 1 FROM upmon_refresh_leases lease
+	WHERE lease.channel_id=upmon_channels.id AND lease.last_result='blocked:' || upmon_channels.revision::text)`
+
 const upmonChannelColumns = `id, stable_key, source_system, COALESCE(source_id, ''), name, display_name, type, site_url, username,
 	credential_ref, credential_mode, login_extra_params, timezone, currency, sort_order, monitor_enabled,
 	refresh_interval_seconds, subscription_enabled, only_created_key_groups_enabled, ignore_announcements,
 	balance_threshold, recharge_multiplier, recharge_multiplier_mode, tags, notes,
 	last_balance, last_balance_at, last_today_cost, last_today_cost_at, last_total_cost, last_error,
-	last_checked_at, last_success_at, revision, import_fingerprint, imported_at, local_modified_at, created_at, updated_at`
+	last_checked_at, last_success_at, revision, import_fingerprint, imported_at, local_modified_at, created_at, updated_at, ` + upmonAutoRefreshPaused
 
 func scanUpmonChannel(sc interface{ Scan(dest ...any) error }) (*UpmonChannel, error) {
 	var c UpmonChannel
@@ -672,7 +676,7 @@ func scanUpmonChannel(sc interface{ Scan(dest ...any) error }) (*UpmonChannel, e
 		&refresh, &c.SubscriptionEnabled, &c.OnlyCreatedKeyGroupsEnable, &c.IgnoreAnnouncements,
 		&thresh, &mult, &c.RechargeMultiplierMode, &tagsRaw, &c.Notes,
 		&lastBal, &lastBalAt, &lastToday, &lastTodayAt, &lastTotal, &c.LastError,
-		&lastCheckedAt, &lastSuccessAt, &c.Revision, &c.ImportFingerprint, &importedAt, &localModifiedAt, &c.CreatedAt, &c.UpdatedAt,
+		&lastCheckedAt, &lastSuccessAt, &c.Revision, &c.ImportFingerprint, &importedAt, &localModifiedAt, &c.CreatedAt, &c.UpdatedAt, &c.AutoRefreshPaused,
 	)
 	if err != nil {
 		return nil, err
@@ -783,16 +787,7 @@ func (r *UpstreamMonitorRepository) GetChannelBySource(ctx context.Context, sour
 }
 
 func (r *UpstreamMonitorRepository) ListChannels(ctx context.Context) ([]UpmonChannel, error) {
-	return r.listChannels(ctx, false)
-}
-
-func (r *UpstreamMonitorRepository) listChannels(ctx context.Context, dueOnly bool) ([]UpmonChannel, error) {
-	query := `SELECT ` + upmonChannelColumns + ` FROM upmon_channels`
-	if dueOnly {
-		query += ` WHERE monitor_enabled AND (last_checked_at IS NULL OR
-             last_checked_at + COALESCE(refresh_interval_seconds,300) * INTERVAL '1 second' <= NOW())`
-	}
-	rows, err := r.db.QueryContext(ctx, query+` ORDER BY sort_order DESC, id ASC`)
+	rows, err := r.db.QueryContext(ctx, `SELECT `+upmonChannelColumns+` FROM upmon_channels ORDER BY sort_order DESC, id ASC`)
 	if err != nil {
 		return nil, err
 	}

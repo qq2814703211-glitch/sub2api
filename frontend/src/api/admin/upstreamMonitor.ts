@@ -7,6 +7,8 @@ export interface Money {
   coverage_start?: string
   coverage_end?: string
 }
+export type RefreshStatus = 'disabled' | 'pending' | 'success' | 'partial' | 'failed'
+
 export interface Summary {
   id: number
   name: string
@@ -18,6 +20,14 @@ export interface Summary {
   revision: number
   balance: Money
   today_spent: Money
+  refresh_interval_seconds?: number
+  next_refresh_at?: string | null
+  auto_refresh_paused?: boolean
+  last_checked_at?: string | null
+  last_success_at?: string | null
+  last_error?: string
+  refresh_status?: RefreshStatus
+  balance_observed_at?: string | null
 }
 // The CRUD handler returns Go field names; summary and analytics use JSON tags.
 export interface Detail {
@@ -31,6 +41,11 @@ export interface Detail {
   MonitorEnabled: boolean
   Revision: number
   RefreshIntervalSeconds: number | null
+  EffectiveRefreshIntervalSeconds?: number
+  NextRefreshAt?: string | null
+  AutoRefreshPaused?: boolean
+  RefreshStatus?: RefreshStatus
+  BalanceObservedAt?: string | null
   LastSuccessAt: string | null
   LastCheckedAt: string | null
   LastError: string
@@ -129,7 +144,13 @@ export interface Overview {
   series: { day: string; currency: string; amount: Money }[]
   selected_day: string
   selected_spend: { channel_id: number; channel_name: string; spent: Money }[]
-  current_balances: { channel_id: number; channel_name: string; balance: Money }[]
+  current_balances: {
+    channel_id: number
+    channel_name: string
+    balance: Money
+    balance_observed_at?: string | null
+  }[]
+  default_refresh_interval_seconds?: number
   as_of: string
   timezone: string
 }
@@ -203,7 +224,10 @@ export interface Outcome {
   canceled: boolean
   last_error?: string
   persist_error?: string
-  last_success_at?: string
+  last_success_at?: string | null
+  last_checked_at?: string | null
+  next_refresh_at?: string | null
+  refresh_status?: RefreshStatus
 }
 export interface Rule {
   id?: number
@@ -288,7 +312,7 @@ export const monitor = {
   pin: (id: number, pinned: boolean, revision: number) =>
     apiClient.patch(`${root}/groups/${id}`, { pinned, revision }),
   create: (body: ChannelEdit & { type: string; currency: string; timezone: string }) =>
-    apiClient.post(channels, body),
+    apiClient.post<Detail>(channels, body),
   patch: (id: number, revision: number, body: ChannelEdit) =>
     apiClient.patch(`${channels}/${id}`, { ...body, revision }),
   remove: (id: number) => apiClient.delete(`${channels}/${id}`),

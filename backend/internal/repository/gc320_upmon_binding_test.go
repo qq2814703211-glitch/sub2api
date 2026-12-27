@@ -277,6 +277,145 @@ func TestGC320L02(t *testing.T) {
 	require.InDelta(t, 0.4, upmonReadAccountRate(t, account.ID), 1e-9)
 }
 
+func TestUpmonBindingRestoresManualRate(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	repo := newAccountRepositoryWithSQL(client, integrationDB, nil)
+	upmon := NewUpstreamMonitorRepository(integrationDB)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	channel := upmonBindingTestChannel(t, upmon, suffix)
+	group := upmonBindingTestGroup(t, upmon, channel.ID, "primary", "0.4", true)
+	for _, rate := range []struct {
+		name  string
+		value float64
+	}{
+		{"zero", 0},
+		{"above-automatic-limit", 250.1234},
+		{"column-maximum", 999999.9999},
+	} {
+		t.Run(rate.name, func(t *testing.T) {
+			account := upmonBindingTestAccount(t, client, "bind-restore-"+rate.name+"-"+suffix, rate.value, nil)
+			loaded := upmonLoadAccountForEdit(t, repo, account.ID)
+			require.NoError(t, repo.UpdateWithAccountBillingSettings(ctx, loaded, service.AccountBillingSettingsUpdate{
+				Binding: &service.UpstreamMonitorBindingUpdate{Target: &service.UpstreamMonitorBindingTarget{
+					GroupID: group.ID, Revision: group.Revision,
+				}},
+			}))
+			loaded = upmonLoadAccountForEdit(t, repo, account.ID)
+			require.NotNil(t, loaded.UpstreamMonitorBinding)
+			require.NotNil(t, loaded.UpstreamMonitorBinding.PriorRate)
+			require.Equal(t, rate.value, *loaded.UpstreamMonitorBinding.PriorRate)
+			require.Equal(t, 0.4, upmonReadAccountRate(t, account.ID))
+			require.NoError(t, repo.UpdateWithAccountBillingSettings(ctx, loaded, service.AccountBillingSettingsUpdate{
+				Binding: &service.UpstreamMonitorBindingUpdate{Unbind: true},
+			}))
+			require.Equal(t, rate.value, upmonReadAccountRate(t, account.ID))
+			require.Nil(t, upmonLoadAccountForEdit(t, repo, account.ID).UpstreamMonitorBinding)
+		})
+	}
+}
+
+func TestUpmonBindingKeepsIntervalForSameTarget(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	repo := newAccountRepositoryWithSQL(client, integrationDB, nil)
+	upmon := NewUpstreamMonitorRepository(integrationDB)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	channel := upmonBindingTestChannel(t, upmon, suffix)
+	group := upmonBindingTestGroup(t, upmon, channel.ID, "primary", "0.4", true)
+	key, err := upmon.UpsertRemoteKey(ctx, UpmonRemoteKeyInput{
+		ChannelID: channel.ID, SourceKey: "remote:77", RemoteKeyID: "77", Name: "key", MaskedRef: "***7777",
+	})
+	require.NoError(t, err)
+	account := upmonBindingTestAccount(t, client, "bind-repeat-"+suffix, 1.2, nil)
+	bind := func(revision int64, keyRef string) error {
+		return repo.UpdateWithAccountBillingSettings(ctx, upmonLoadAccountForEdit(t, repo, account.ID), service.AccountBillingSettingsUpdate{
+			Binding: &service.UpstreamMonitorBindingUpdate{Target: &service.UpstreamMonitorBindingTarget{
+				GroupID: group.ID, Revision: revision, RemoteKeyRef: keyRef,
+			}},
+		})
+	}
+	require.NoError(t, bind(group.Revision, fmt.Sprintf("local:%d", key.ID)))
+	first, err := upmon.GetActiveBinding(ctx, account.ID)
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	require.NoError(t, bind(group.Revision, key.MaskedRef))
+	same, err := upmon.GetActiveBinding(ctx, account.ID)
+	require.NoError(t, err)
+	require.Equal(t, first, same)
+	require.Equal(t, 1, upmonCountBindings(t, account.ID))
+
+	_, err = integrationDB.ExecContext(ctx, `UPDATE upmon_groups SET effective_base_ratio=0.6, revision=revision+1 WHERE id=$1`, group.ID)
+	require.NoError(t, err)
+	require.ErrorIs(t, bind(group.Revision, key.MaskedRef), service.ErrUpstreamMonitorRevisionConflict)
+	require.NoError(t, bind(group.Revision+1, key.MaskedRef))
+	repriced, err := upmon.GetActiveBinding(ctx, account.ID)
+	require.NoError(t, err)
+	require.Equal(t, first.ID, repriced.ID)
+	require.Equal(t, first.Revision+1, repriced.Revision)
+	require.Equal(t, 0.6, upmonReadAccountRate(t, account.ID))
+	require.Equal(t, 1, upmonCountBindings(t, account.ID))
+
+	require.NoError(t, bind(group.Revision+1, ""))
+	withoutKey, err := upmon.GetActiveBinding(ctx, account.ID)
+	require.NoError(t, err)
+	require.NotEqual(t, first.ID, withoutKey.ID)
+	require.Nil(t, withoutKey.RemoteKeyID)
+	require.Equal(t, 2, upmonCountBindings(t, account.ID))
+}
+
+func TestUpmonBindingReadbackReportsRateAndKeyAnomalies(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	repo := newAccountRepositoryWithSQL(client, integrationDB, nil)
+	upmon := NewUpstreamMonitorRepository(integrationDB)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	channel := upmonBindingTestChannel(t, upmon, suffix)
+	group := upmonBindingTestGroup(t, upmon, channel.ID, "primary", "0.4", true)
+	key, err := upmon.UpsertRemoteKey(ctx, UpmonRemoteKeyInput{
+		ChannelID: channel.ID, SourceKey: "remote:90", RemoteKeyID: "90", Name: "key", MaskedRef: "***0090",
+	})
+	require.NoError(t, err)
+	account := upmonBindingTestAccount(t, client, "bind-anomaly-"+suffix, 1.2, nil)
+	loaded := upmonLoadAccountForEdit(t, repo, account.ID)
+	require.NoError(t, repo.UpdateWithAccountBillingSettings(ctx, loaded, service.AccountBillingSettingsUpdate{
+		Binding: &service.UpstreamMonitorBindingUpdate{Target: &service.UpstreamMonitorBindingTarget{
+			GroupID: group.ID, Revision: group.Revision, RemoteKeyRef: fmt.Sprintf("local:%d", key.ID),
+		}},
+	}))
+	assertAnomaly := func(want string) {
+		t.Helper()
+		states, err := upmon.ListActiveBindingStates(ctx, []int64{account.ID})
+		require.NoError(t, err)
+		state, ok := states[account.ID]
+		require.True(t, ok)
+		require.Equal(t, want, state.Anomaly)
+		require.NotNil(t, state.RateApplied)
+		require.Equal(t, 0.4, *state.RateApplied)
+		require.Equal(t, &state, upmonLoadAccountForEdit(t, repo, account.ID).UpstreamMonitorBinding)
+	}
+	assertAnomaly("")
+	for _, tc := range []struct {
+		ratio  *string
+		source string
+		want   string
+	}{
+		{nil, UpmonRateSourceImportSnapshot, service.UpMonBindingAnomalyRateMissing},
+		{new("100.0001"), UpmonRateSourceImportSnapshot, service.UpMonBindingAnomalyRateOutOfRange},
+		{new("NaN"), UpmonRateSourceImportSnapshot, service.UpMonBindingAnomalyRateOutOfRange},
+		{new("0.4"), service.UpMonRateSourceRatioInvalid, service.UpMonBindingAnomalyRateOutOfRange},
+		{new("0.4"), service.UpMonRateSourceBaseOverrideUnknown, service.UpMonBindingAnomalyRateMissing},
+		{new("0.4"), UpmonRateSourceImportSnapshot, ""},
+	} {
+		_, err = integrationDB.ExecContext(ctx, `UPDATE upmon_groups SET effective_base_ratio = $2::numeric, rate_source=$3 WHERE id=$1`, group.ID, tc.ratio, tc.source)
+		require.NoError(t, err)
+		assertAnomaly(tc.want)
+	}
+	_, err = integrationDB.ExecContext(ctx, `UPDATE upmon_remote_keys SET status='removed' WHERE id=$1`, key.ID)
+	require.NoError(t, err)
+	assertAnomaly(service.UpMonBindingAnomalyRemoteKeyMissing)
+}
+
 // ---------------------------------------------------------------------------
 // L04 · 原+探 — an old probe may not write the rate of a bound account;
 // unbound accounts keep the previous behaviour.
@@ -291,8 +430,12 @@ func TestGC320L04(t *testing.T) {
 
 	channel := upmonBindingTestChannel(t, upmon, suffix)
 	group := upmonBindingTestGroup(t, upmon, channel.ID, "primary", "0.4", true)
-	bound := upmonBindingTestAccount(t, client, "bind-l04-bound-"+suffix, 1.0, upmonBindingProbeExtra(true, true))
-	free := upmonBindingTestAccount(t, client, "bind-l04-free-"+suffix, 1.0, upmonBindingProbeExtra(true, true))
+	probeSettings := upmonBindingProbeExtra(true, true)
+	probeSettings[service.UpstreamBillingGroupSyncEnabledExtraKey] = true
+	bound := upmonBindingTestAccount(t, client, "bind-l04-bound-"+suffix, 1.0, probeSettings)
+	free := upmonBindingTestAccount(t, client, "bind-l04-free-"+suffix, 1.0, probeSettings)
+	loadedForProbe := upmonLoadAccountForEdit(t, repo, bound.ID)
+	attemptAt := time.Now().UTC()
 
 	loaded := upmonLoadAccountForEdit(t, repo, bound.ID)
 	require.NoError(t, repo.UpdateWithAccountBillingSettings(ctx, loaded, service.AccountBillingSettingsUpdate{
@@ -300,22 +443,92 @@ func TestGC320L04(t *testing.T) {
 	}))
 	require.InDelta(t, 0.4, upmonReadAccountRate(t, bound.ID), 1e-9)
 
-	// A probe that resolved before the rebind carries a stale rate. It may store
-	// its observation, but the binding remains the only writer of the account
-	// rate, so the stale value must not land.
-	stale := 0.9
+	// The old probe and group sync settings remain enabled while the binding
+	// owns the rate, declaration, and protection from probe-driven renames.
+	probeRate := 0.9
+	probeGroup := service.BillingGroupInfo{Name: "Probed group", Description: "Probed description"}
 	loadedBound := upmonLoadAccountForEdit(t, repo, bound.ID)
-	require.NoError(t, repo.UpdateUpstreamBillingProbeSnapshot(ctx, loadedBound,
-		&service.UpstreamBillingProbeSnapshot{Status: service.UpstreamBillingProbeStatusOK, LastAttemptAt: time.Now().UTC()},
-		&stale, service.BillingGroupInfo{}))
-	require.InDelta(t, 0.4, upmonReadAccountRate(t, bound.ID), 1e-9, "a bound account's rate is owned by the binding")
-	require.NotNil(t, upmonReadAccountExtra(t, bound.ID)[service.UpstreamBillingProbeExtraKey],
-		"the binding's declaration snapshot stays the only content")
+	for k, v := range probeSettings {
+		require.Equal(t, v, loadedBound.Extra[k])
+	}
+	boundExtra := upmonReadAccountExtra(t, bound.ID)
+	for _, attempt := range []struct {
+		account *service.Account
+		at      time.Time
+	}{
+		{loadedForProbe, attemptAt},
+		{loadedBound, time.Now().UTC()},
+	} {
+		require.NoError(t, repo.UpdateUpstreamBillingProbeSnapshot(ctx, attempt.account,
+			&service.UpstreamBillingProbeSnapshot{Status: service.UpstreamBillingProbeStatusOK, LastAttemptAt: attempt.at},
+			&probeRate, probeGroup))
+	}
+	stillBound := upmonLoadAccountForEdit(t, repo, bound.ID)
+	require.InDelta(t, 0.4, stillBound.BillingRateMultiplier(), 1e-9)
+	require.Equal(t, boundExtra, upmonReadAccountExtra(t, bound.ID))
+	require.Equal(t, bound.Name, stillBound.Name)
+	require.Equal(t, loadedBound.Notes, stillBound.Notes)
 
 	// Unbound accounts keep exactly the previous write-back behaviour.
 	loadedFree := upmonLoadAccountForEdit(t, repo, free.ID)
 	require.NoError(t, repo.UpdateUpstreamBillingProbeSnapshot(ctx, loadedFree,
 		&service.UpstreamBillingProbeSnapshot{Status: service.UpstreamBillingProbeStatusOK, LastAttemptAt: time.Now().UTC()},
-		&stale, service.BillingGroupInfo{}))
-	require.InDelta(t, 0.9, upmonReadAccountRate(t, free.ID), 1e-9, "unbound accounts keep the automatic write-back")
+		&probeRate, probeGroup))
+	updatedFree := upmonLoadAccountForEdit(t, repo, free.ID)
+	require.InDelta(t, 0.9, updatedFree.BillingRateMultiplier(), 1e-9)
+	require.Equal(t, probeGroup.Name, updatedFree.Name)
+	require.NotNil(t, updatedFree.Notes)
+	require.Equal(t, probeGroup.Description, *updatedFree.Notes)
+}
+
+func TestUpmonBindingProtectsAgainstConcurrentLegacyProbe(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := testEntClient(t)
+	repo := newAccountRepositoryWithSQL(client, integrationDB, nil)
+	upmon := NewUpstreamMonitorRepository(integrationDB)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	channel := upmonBindingTestChannel(t, upmon, suffix)
+	group := upmonBindingTestGroup(t, upmon, channel.ID, "missing verified rate", "0", true)
+	settings := upmonBindingProbeExtra(true, true)
+	settings[service.UpstreamBillingGroupSyncEnabledExtraKey] = true
+	account := upmonBindingTestAccount(t, client, "bind-race-"+suffix, 1.0, settings)
+	loaded := upmonLoadAccountForEdit(t, repo, account.ID)
+	probe := upmonLoadAccountForEdit(t, repo, account.ID)
+	attemptAt := time.Now().UTC()
+
+	tx, err := client.Tx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	var bindingPID int64
+	require.NoError(t, upmonQuerySingleRow(ctx, tx.Client(), "SELECT pg_backend_pid()").Scan(&bindingPID))
+	require.NoError(t, repo.UpdateWithAccountBillingSettings(dbent.NewTxContext(ctx, tx), loaded, service.AccountBillingSettingsUpdate{
+		Binding: &service.UpstreamMonitorBindingUpdate{Target: &service.UpstreamMonitorBindingTarget{GroupID: group.ID, Revision: group.Revision}},
+	}))
+	// The binding has no usable rate, so it leaves the declaration untouched.
+	// Hold its transaction open until the in-flight probe waits on the account.
+	done := make(chan error, 1)
+	go func() {
+		rate := 0.9
+		done <- repo.UpdateUpstreamBillingProbeSnapshot(ctx, probe, &service.UpstreamBillingProbeSnapshot{
+			Status: service.UpstreamBillingProbeStatusOK, LastAttemptAt: attemptAt,
+		}, &rate, service.BillingGroupInfo{Name: "stale probe name", Description: "stale probe description"})
+	}()
+	require.Eventually(t, func() bool {
+		var waiting bool
+		err := integrationDB.QueryRowContext(ctx, `
+			SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1::integer = ANY(pg_blocking_pids(pid)))
+		`, bindingPID).Scan(&waiting)
+		return err == nil && waiting
+	}, 5*time.Second, 10*time.Millisecond, "probe must meet the edit at the account lock")
+	require.NoError(t, tx.Commit())
+	require.NoError(t, <-done)
+
+	got := upmonLoadAccountForEdit(t, repo, account.ID)
+	require.NotNil(t, got.UpstreamMonitorBinding)
+	require.Equal(t, service.UpMonBindingAnomalyRateOutOfRange, got.UpstreamMonitorBinding.Anomaly)
+	require.Equal(t, 1.0, got.BillingRateMultiplier())
+	require.Equal(t, account.Name, got.Name)
+	require.Nil(t, got.Notes)
+	require.NotContains(t, got.Extra, service.UpstreamBillingProbeExtraKey)
 }

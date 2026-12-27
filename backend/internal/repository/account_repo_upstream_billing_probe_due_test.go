@@ -32,6 +32,7 @@ func TestAccountRepositoryListDueUpstreamBillingProbeAccountsBoundsQuery(t *test
 	require.NotContains(t, normalized, "platform")
 	require.Contains(t, normalized, "type = 'apikey'")
 	require.Contains(t, normalized, `extra @> '{"upstream_billing_probe_enabled": true}'::jsonb`)
+	require.Contains(t, normalized, "NOT EXISTS ( SELECT 1 FROM upmon_bindings b WHERE b.account_id = accounts.id AND b.ended_at IS NULL )")
 	require.Contains(t, normalized, "jsonb_path_query_first_tz")
 	require.Contains(t, normalized, `'(\.[0-9]{6})[0-9]+(Z|[+-][0-9]{2}:[0-9]{2})$'`)
 	require.Contains(t, normalized, "parsed AS MATERIALIZED")

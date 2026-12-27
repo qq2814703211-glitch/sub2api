@@ -3181,32 +3181,27 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 	rateMultiplier *float64,
 	group service.BillingGroupInfo,
 ) error {
-	// A binding is the single writer of both the account rate and its
-	// declaration snapshot. A stale probe (one that resolved before the bind
-	// or rebind) is a no-op rather than a write or a failure: its observation
-	// is superseded by the binding baseline, and refusing loudly would just
-	// retry a write that must never land.
 	client := clientFromContext(ctx, r.client)
-	active, err := lockUpmonActiveBinding(ctx, client, account.ID)
+	// Proxy edits lock the proxy before invalidating account snapshots.
+	proxyMatches, err := lockAndMatchProbeProxyIdentity(ctx, client, account)
 	if err != nil {
 		return err
 	}
-	if active != nil {
-		return nil
+	// Serialize with account edits before reading bindings, including a bind
+	// whose missing rate left the old snapshot unchanged. The binding read
+	// takes a fresh statement snapshot and does not lock rows held by the monitor.
+	if _, err := lockUpmonAccountRate(ctx, client, account.ID); err != nil {
+		if errors.Is(err, service.ErrAccountNotFound) {
+			return service.ErrUpstreamBillingProbeIdentityChanged
+		}
+		return err
 	}
-	// A bind -> unbind cycle that completed while this probe was in flight
-	// leaves no active binding and no changed extra bytes, so neither the
-	// active check nor the snapshot CAS below can see it. A binding interval
-	// that closed after this attempt started supersedes the result the same
-	// way an active one does: the observation is stale, not a new manual rate.
-	if !snapshot.LastAttemptAt.IsZero() {
-		superseded, supErr := upmonBindingClosedSince(ctx, client, account.ID, snapshot.LastAttemptAt)
-		if supErr != nil {
-			return supErr
-		}
-		if superseded {
-			return nil
-		}
+	superseded, err := upmonBindingSupersedesProbe(ctx, client, account.ID, snapshot.LastAttemptAt)
+	if err != nil || superseded {
+		return err
+	}
+	if !proxyMatches {
+		return service.ErrUpstreamBillingProbeIdentityChanged
 	}
 	payload, err := json.Marshal(map[string]any{service.UpstreamBillingProbeExtraKey: snapshot})
 	if err != nil {
@@ -3239,13 +3234,6 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 	expectedRateSyncEnabledJSON, err := json.Marshal(expectedRateSyncEnabled)
 	if err != nil {
 		return err
-	}
-	proxyMatches, err := lockAndMatchProbeProxyIdentity(ctx, client, account)
-	if err != nil {
-		return err
-	}
-	if !proxyMatches {
-		return service.ErrUpstreamBillingProbeIdentityChanged
 	}
 	var proxyID any
 	if account.ProxyID != nil {
@@ -4145,7 +4133,7 @@ func (r *accountRepository) FindByExtraField(ctx context.Context, key string, va
 }
 
 // ListDueUpstreamBillingProbeAccounts bounds result hydration and network work
-// to limit. PostgreSQL must still filter and order all enabled candidates;
+// to limit. Active bindings are excluded before candidate ordering and limits;
 // MATERIALIZED avoids repeating the defensive timestamp parse expression.
 // Go writes next_probe_at via RFC3339Nano (up to 9 fractional digits) while
 // jsonpath datetime() parses at most microseconds, so fractions beyond 6
@@ -4172,6 +4160,10 @@ func (r *accountRepository) ListDueUpstreamBillingProbeAccounts(ctx context.Cont
 				AND status = 'active'
 				AND type = 'apikey'
 				AND extra @> '{"upstream_billing_probe_enabled": true}'::jsonb
+				AND NOT EXISTS (
+					SELECT 1 FROM upmon_bindings b
+					WHERE b.account_id = accounts.id AND b.ended_at IS NULL
+				)
 		), parsed AS MATERIALIZED (
 			SELECT
 				id,

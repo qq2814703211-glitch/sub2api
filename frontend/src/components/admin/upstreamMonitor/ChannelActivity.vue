@@ -1,5 +1,5 @@
 <template>
-  <section class="space-y-3">
+  <section class="space-y-3 border-t border-gray-200 pt-3 dark:border-dark-700" :aria-label="label('connectionSettings')">
     <div class="flex flex-wrap items-center gap-2">
       <button
         type="button"
@@ -10,15 +10,16 @@
       >
         {{ label('testLogin') }}
       </button>
-      <button type="button" class="btn btn-secondary btn-sm" :disabled="busy" @click="clear">
+      <button type="button" class="btn btn-secondary btn-sm" :disabled="busy" @click="confirmClear = true">
         {{ label('clearLogin') }}
       </button>
-      <span v-if="status" role="status">{{ status }}</span>
+      <span v-if="status" role="status" class="text-gray-700 dark:text-gray-200">{{ status }}</span>
     </div>
-    <nav class="flex flex-wrap gap-4 border-b border-gray-500/20">
+    <div class="flex flex-wrap gap-2" role="group" :aria-label="label('channelActivity')">
       <button
         type="button"
         data-changes
+        class="btn btn-secondary btn-sm"
         :aria-pressed="section === 'changes'"
         @click="load('changes')"
       >
@@ -27,6 +28,7 @@
       <button
         type="button"
         data-announcements
+        class="btn btn-secondary btn-sm"
         :aria-pressed="section === 'news'"
         @click="load('news')"
       >
@@ -35,12 +37,13 @@
       <button
         v-if="detail.Type === 'sub2api' && detail.SubscriptionEnabled"
         type="button"
+        class="btn btn-secondary btn-sm"
         :aria-pressed="section === 'usage'"
         @click="load('usage')"
       >
         {{ label('subscriptions') }}
       </button>
-    </nav>
+    </div>
     <p v-if="loading" role="status">{{ t('common.loading') }}</p>
     <p v-else-if="error" role="alert">
       {{ error }}
@@ -91,6 +94,15 @@
         </button>
       </div>
     </template>
+    <ConfirmDialog
+      :show="confirmClear"
+      :title="label('clearLogin')"
+      :message="label('confirmLoginClear')"
+      :confirm-text="label('clearLogin')"
+      :loading="busy"
+      @confirm="clear"
+      @cancel="busy || (confirmClear = false)"
+    />
   </section>
 </template>
 <script setup lang="ts">
@@ -103,11 +115,13 @@ import {
   type Subscription
 } from '@/api/admin/upstreamMonitor'
 import { useMonitorText } from './presentation'
+import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 
 const { t, label, time, problem, refreshIssue } = useMonitorText()
 const props = defineProps<{ detail: Detail }>()
 const emit = defineEmits<{ changed: [] }>()
 const status = ref('')
+const confirmClear = ref(false)
 const busy = ref(false)
 const loading = ref(false)
 const error = ref('')
@@ -139,13 +153,18 @@ async function probe() {
   }
 }
 async function clear() {
-  if (!window.confirm(label('confirmLoginClear'))) return
+  if (busy.value) return
   busy.value = true
+  status.value = ''
   try {
     await monitor.clearLogin(props.detail.ID)
-    if (active) emit('changed')
+    if (!active) return
+    status.value = label('loginCleared')
+    confirmClear.value = false
+    emit('changed')
   } catch (e) {
     status.value = problem(e)
+    confirmClear.value = false
   } finally {
     busy.value = false
   }
@@ -193,12 +212,7 @@ async function load(next: Section, number = 1) {
 }
 </script>
 <style scoped>
-nav button {
-  padding-block: 0.5rem;
-  border-bottom: 2px solid transparent;
-}
-nav button[aria-pressed='true'] {
-  border-color: currentColor;
-  font-weight: 600;
+button[aria-pressed='true'] {
+  @apply border-primary-600 text-primary-700 dark:text-primary-300;
 }
 </style>

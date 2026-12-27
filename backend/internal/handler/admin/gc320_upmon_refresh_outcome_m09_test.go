@@ -152,6 +152,12 @@ func TestGC320M09RefreshOutcomeReportsLastSuccessTime(t *testing.T) {
 	require.NotEmpty(t, firstSuccess, "single refresh outcome must carry last_success_at: %v", data)
 	require.NotEmpty(t, data["last_checked_at"], "single refresh outcome must carry last_checked_at: %v", data)
 	require.Empty(t, data["last_error"], "a successful refresh has no last_error: %v", data)
+	require.Equal(t, "success", data["refresh_status"])
+	checkedAt, err := time.Parse(time.RFC3339Nano, data["last_checked_at"].(string))
+	require.NoError(t, err)
+	next, err := time.Parse(time.RFC3339Nano, data["next_refresh_at"].(string))
+	require.NoError(t, err)
+	require.Equal(t, 5*time.Minute, next.Sub(checkedAt))
 
 	// 2) A failing refresh (all components fail) keeps the previous value.
 	conn.fail = true
@@ -161,6 +167,7 @@ func TestGC320M09RefreshOutcomeReportsLastSuccessTime(t *testing.T) {
 	require.Equal(t, firstSuccess, data2["last_success_at"],
 		"a failed refresh must keep the previous last_success_at: %v", data2)
 	require.NotEmpty(t, data2["last_error"], "a failed refresh records its error: %v", data2)
+	require.Equal(t, "failed", data2["refresh_status"])
 
 	// 3) The all-channel cycle reports each channel's own last success time.
 	conn.fail = false

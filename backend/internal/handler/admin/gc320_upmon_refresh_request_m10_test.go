@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -306,7 +307,11 @@ func TestGC320M10RefreshReachesNextGatewayRequest(t *testing.T) {
 	require.InDelta(t, 98.0, oldBalance, 1e-6, "customer balance must drop by actual_cost only")
 
 	// --- real admin refresh: production connector + production PersistRefresh ---
-	store := repository.NewUpMonRefreshStore(upmon, accountsRepo, nil)
+	encryptor, err := repository.NewAESEncryptor(&config.Config{Totp: config.TotpConfig{EncryptionKey: strings.Repeat("12", 32)}})
+	require.NoError(t, err)
+	_, err = repository.NewUpMonAdminOpsAdapter(upmon, encryptor).StoreCredential(ctx, channelID, "password", "m10-fixture-password")
+	require.NoError(t, err)
+	store := repository.NewUpMonRefreshStore(upmon, accountsRepo, encryptor)
 	lease := repository.NewUpMonRepoLease(upmon)
 	connector, connErr := service.UpMonConnectorFor(service.UpMonTypeSub2API)
 	require.NoError(t, connErr)

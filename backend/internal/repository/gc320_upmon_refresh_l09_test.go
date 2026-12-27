@@ -18,6 +18,7 @@ package repository
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -32,6 +34,213 @@ type upmonRefreshTestCache struct {
 	service.SchedulerCache
 	mu       sync.Mutex
 	accounts map[int64]*service.Account
+}
+
+func TestGC320L09AutomaticPauseAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	repo := NewUpstreamMonitorRepository(integrationDB)
+	store := NewUpMonRefreshStore(repo, nil, nil)
+	lease := NewUpMonRepoLease(repo)
+	channel, err := repo.CreateChannel(ctx, UpmonChannelInput{Name: t.Name(), Type: "sub2api", SiteURL: "https://pause-" + fmt.Sprint(time.Now().UnixNano()) + ".example.invalid", MonitorEnabled: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = repo.DeleteChannel(ctx, channel.ID) })
+	id := uint(channel.ID)
+	loaded, err := store.LoadRefreshChannel(ctx, id, true)
+	require.NoError(t, err)
+	require.NotNil(t, loaded, "a fresh channel is due immediately")
+
+	const owner = "pause-test"
+	gen, acquired, err := lease.Acquire(ctx, id, owner, time.Minute)
+	require.NoError(t, err)
+	require.True(t, acquired)
+	applied, _, err := store.PersistRefresh(ctx, &service.UpMonRefreshResult{
+		ChannelID: id, ChannelRevision: channel.Revision, LeaseOwner: owner, AttemptedAt: time.Now().Add(-time.Hour),
+		SessionStageFailed: true, LoginFailed: true, SessionErrorKind: service.UpMonErrCaptchaRequired,
+		SessionError: "upstream captcha_required (status 400)",
+	}, gen)
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.NoError(t, lease.Release(ctx, id, owner))
+
+	due, err := store.ListDueForRefresh(ctx)
+	require.NoError(t, err)
+	for _, candidate := range due {
+		require.NotEqual(t, id, candidate.Config.ID)
+	}
+	loaded, err = store.LoadRefreshChannel(ctx, id, true)
+	require.NoError(t, err)
+	require.Nil(t, loaded, "stale due lists also respect the pause")
+	loaded, err = store.LoadRefreshChannel(ctx, id, false)
+	require.NoError(t, err)
+	require.NotNil(t, loaded, "manual refresh remains available")
+	admin := &service.UpMonAdminService{Repo: NewUpMonAdminRepositoryAdapter(repo, nil)}
+	detail, err := admin.GetChannel(ctx, channel.ID)
+	require.NoError(t, err)
+	require.True(t, detail.AutoRefreshPaused)
+	require.Nil(t, detail.NextRefreshAt)
+	require.Equal(t, "failed", detail.RefreshStatus)
+
+	name := "Reconfigured " + channel.Name
+	_, err = repo.UpdateChannel(ctx, channel.ID, channel.Revision, UpmonChannelPatch{Name: &name})
+	require.NoError(t, err)
+	loaded, err = store.LoadRefreshChannel(ctx, id, true)
+	require.NoError(t, err)
+	require.NotNil(t, loaded, "the new configuration can be refreshed automatically")
+	gen, acquired, err = lease.Acquire(ctx, id, owner, time.Minute)
+	require.NoError(t, err)
+	require.True(t, acquired)
+	applied, _, err = store.PersistRefresh(ctx, &service.UpMonRefreshResult{
+		ChannelID: id, ChannelRevision: loaded.ChannelRevision, LeaseOwner: owner, AttemptedAt: time.Now(),
+		Balance: &service.UpMonBalanceResult{Balance: new(float64), Currency: "USD"},
+	}, gen)
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.NoError(t, lease.Release(ctx, id, owner))
+	loaded, err = store.LoadRefreshChannel(ctx, id, true)
+	require.NoError(t, err)
+	require.Nil(t, loaded, "the last attempt is within the configured interval")
+}
+
+func TestGC320L09RotateCredentialMatchesLeaseAndConfiguration(t *testing.T) {
+	ctx := context.Background()
+	repo := NewUpstreamMonitorRepository(integrationDB)
+	encryptor, err := NewAESEncryptor(&config.Config{Totp: config.TotpConfig{EncryptionKey: strings.Repeat("12", 32)}})
+	require.NoError(t, err)
+	store := NewUpMonRefreshStore(repo, nil, encryptor)
+	lease := NewUpMonRepoLease(repo)
+	channel, err := repo.CreateChannel(ctx, UpmonChannelInput{Name: t.Name(), Type: "sub2api", SiteURL: "https://rotation-" + fmt.Sprint(time.Now().UnixNano()) + ".example.invalid", MonitorEnabled: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = repo.DeleteChannel(ctx, channel.ID) })
+	ops := NewUpMonAdminOpsAdapter(repo, encryptor)
+	const original = `{"access_token":"test-access-before","refresh_token":"test-refresh-before"}`
+	_, err = ops.StoreCredential(ctx, channel.ID, "token", original)
+	require.NoError(t, err)
+	id := uint(channel.ID)
+	const owner = "rotation-test"
+	gen, acquired, err := lease.Acquire(ctx, id, owner, time.Minute)
+	require.NoError(t, err)
+	require.True(t, acquired)
+	target, err := store.LoadRefreshChannel(ctx, id, false)
+	require.NoError(t, err)
+	require.NotNil(t, target)
+	target.Generation = gen
+
+	for _, check := range []struct {
+		name   string
+		change func(*service.UpMonRefreshChannel)
+	}{
+		{"lease fenced", func(ch *service.UpMonRefreshChannel) { ch.Generation++ }},
+		{"configuration edited", func(ch *service.UpMonRefreshChannel) { ch.ChannelRevision-- }},
+		{"credential replaced", func(ch *service.UpMonRefreshChannel) { ch.Config.Password = "previous-fixture" }},
+	} {
+		t.Run(check.name, func(t *testing.T) {
+			old := *target
+			check.change(&old)
+			_, err := store.RotateRefreshCredential(ctx, &old, owner, func(context.Context) (*service.UpMonSession, error) {
+				t.Fatal("a superseded attempt must not contact the provider")
+				return nil, nil
+			})
+			require.Error(t, err)
+		})
+	}
+
+	requestCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	updated, err := store.RotateRefreshCredential(requestCtx, target, owner, func(rotateCtx context.Context) (*service.UpMonSession, error) {
+		cancel()
+		require.NoError(t, rotateCtx.Err(), "the rotation can finish once the provider has invalidated the old credential")
+		return &service.UpMonSession{AccessToken: "test-access-after", RefreshToken: "test-refresh-after"}, nil
+	})
+	require.NoError(t, err)
+	require.NotNil(t, updated)
+	credential, err := repo.GetChannelCredential(ctx, channel.ID)
+	require.NoError(t, err)
+	plain, err := encryptor.Decrypt(credential.CipherText)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"access_token":"test-access-after","refresh_token":"test-refresh-after"}`, plain)
+	stored, err := repo.GetChannel(ctx, channel.ID)
+	require.NoError(t, err)
+	require.Equal(t, target.ChannelRevision, stored.Revision)
+	require.Nil(t, stored.LastCheckedAt, "credentials become durable before writing a refresh observation")
+	require.NoError(t, lease.Release(ctx, id, owner))
+}
+
+func TestGC320L09BalanceAndSpendKeepTheirObservedUnits(t *testing.T) {
+	ctx := context.Background()
+	repo := NewUpstreamMonitorRepository(integrationDB)
+	store := NewUpMonRefreshStore(repo, nil, nil)
+	lease := NewUpMonRepoLease(repo)
+	suffix := fmt.Sprint(time.Now().UnixNano())
+	channel, err := repo.CreateChannel(ctx, UpmonChannelInput{
+		Name: t.Name(), Type: "sub2api", Timezone: "UTC", SiteURL: "https://currency-" + suffix + ".example.invalid", MonitorEnabled: true,
+		SourceSystem: UpmonSourceUpstreamOps, SourceID: suffix,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = repo.DeleteChannel(ctx, channel.ID) })
+	adapter := NewUpMonAdminRepositoryAdapter(repo, nil)
+	dayAnchor := time.Now().UTC()
+	checked := time.Date(dayAnchor.Year(), dayAnchor.Month(), dayAnchor.Day(), 15, 0, 0, 0, time.UTC).AddDate(0, 0, -1)
+	legacy := decimal.NewFromFloat(4.25)
+	_, err = repo.RecordSample(ctx, UpmonSampleInput{ChannelID: channel.ID, Kind: "balance", SampleKey: "legacy-test:" + suffix,
+		SampledAt: checked.Add(-time.Hour), BalanceNormalized: &legacy, SourceTable: upmonSrcBalance})
+	require.NoError(t, err)
+	balances, err := adapter.ChannelBalances(ctx, []int64{channel.ID})
+	require.NoError(t, err)
+	require.Equal(t, "USD", balances[channel.ID].Currency)
+	require.True(t, legacy.Equal(*balances[channel.ID].Value))
+	admin := &service.UpMonAdminService{Repo: adapter, Now: func() time.Time { return checked.Add(time.Minute) }}
+	detail, err := admin.GetChannel(ctx, channel.ID)
+	require.NoError(t, err)
+	require.True(t, legacy.Equal(*detail.LastBalance))
+	require.Equal(t, checked.Add(-time.Hour), detail.BalanceObservedAt.UTC())
+
+	_, err = integrationDB.ExecContext(ctx, "UPDATE upmon_channels SET last_balance=0,last_balance_at=$2 WHERE id=$1", channel.ID, checked.Add(-time.Minute))
+	require.NoError(t, err)
+	balances, err = adapter.ChannelBalances(ctx, []int64{channel.ID})
+	require.NoError(t, err)
+	require.Equal(t, "USD", balances[channel.ID].Currency)
+	require.True(t, balances[channel.ID].Value.IsZero(), "the newer channel observation is a real zero")
+
+	persist := func(result *service.UpMonRefreshResult) {
+		t.Helper()
+		id := uint(channel.ID)
+		gen, acquired, err := lease.Acquire(ctx, id, "currency-test", time.Minute)
+		require.NoError(t, err)
+		require.True(t, acquired)
+		result.ChannelID, result.ChannelRevision, result.LeaseOwner = id, channel.Revision, "currency-test"
+		applied, _, err := store.PersistRefresh(ctx, result, gen)
+		require.NoError(t, err)
+		require.True(t, applied)
+		require.NoError(t, lease.Release(ctx, id, "currency-test"))
+	}
+	today, total, balance := 1.25, 10.0, 20.0
+	persist(&service.UpMonRefreshResult{
+		AttemptedAt: checked,
+		Balance:     &service.UpMonBalanceResult{Balance: &balance, Currency: "quota"},
+		Costs:       &service.UpMonCostResult{TodayCost: &today, TotalCost: &total, Currency: "USD"},
+	})
+	balance = 21.0
+	persist(&service.UpMonRefreshResult{
+		AttemptedAt:    checked.Add(time.Minute),
+		Balance:        &service.UpMonBalanceResult{Balance: &balance, Currency: "quota"},
+		TodayCostError: "upstream not_found (status 404)",
+	})
+	_, err = repo.RecordSample(ctx, UpmonSampleInput{ChannelID: channel.ID, Kind: "balance", SampleKey: "legacy-tie:" + suffix,
+		SampledAt: checked.Add(time.Minute), BalanceNormalized: &legacy, SourceTable: upmonSrcBalance})
+	require.NoError(t, err)
+	day := checked.Format("2006-01-02")
+	page, err := admin.ChannelPage(ctx, service.UpMonChannelQuery{Day: day, Search: t.Name()})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1)
+	item := page.Items[0]
+	require.Equal(t, "quota", item.Balance.Currency)
+	require.Equal(t, "21", item.Balance.Value.String())
+	require.Equal(t, "USD", item.TodaySpent.Currency)
+	require.Equal(t, "1.25", item.TodaySpent.Value.String())
+	require.Equal(t, checked.Add(time.Minute), item.BalanceObservedAt.UTC())
+	require.Equal(t, "today_cost: upstream not_found (status 404)", item.LastError)
+	require.Equal(t, "partial", item.RefreshStatus)
+	require.Equal(t, checked.Add(6*time.Minute), item.NextRefreshAt.UTC())
 }
 
 func (c *upmonRefreshTestCache) SetAccount(_ context.Context, account *service.Account) error {
@@ -75,7 +284,7 @@ func TestGC320L09ProductionRefreshPersistsSyncsAndInvalidates(t *testing.T) {
 	}))
 	require.InDelta(t, 0.50, upmonReadAccountRate(t, account.ID), 1e-9)
 
-	// The channel is listed for refresh with its current generation.
+	// The channel is listed as a refresh candidate.
 	before, err := store.ListMonitorEnabledForRefresh(ctx)
 	require.NoError(t, err)
 	var listed *service.UpMonRefreshChannel

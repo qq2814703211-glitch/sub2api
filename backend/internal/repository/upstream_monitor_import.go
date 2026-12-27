@@ -12,7 +12,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -28,9 +30,8 @@ import (
 //   - The source database is opened read-only (mode=ro + query_only); nothing
 //     is written to it.
 //   - Credentials are never printed or logged. Source password-mode ciphertext
-//     is re-wrapped with the host encryptor inside this process only; token
-//     mode blobs and auth_sessions (login sessions) are NOT migrated and are
-//     reported as needs_reauth / skipped.
+//     can be re-wrapped with the host encryptor inside this process. The standard
+//     import marks explicit tokens as needs_reauth and skips auth_sessions.
 //   - Unknown is NULL, never 0. No inner join drops channels that lack
 //     snapshots; missing snapshots produce no rows and explicit history gaps.
 //   - Dry-run performs zero writes to PostgreSQL.
@@ -118,6 +119,10 @@ func (s *upmonSource) scalarDecimal(ctx context.Context, query string, args ...a
 }
 
 func openUpstreamOpsReadOnly(path string) (*sql.DB, error) {
+	return openUpstreamOpsSQLite(path, false)
+}
+
+func openUpstreamOpsSQLite(path string, immutable bool) (*sql.DB, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("upmon import: source path is required")
 	}
@@ -128,8 +133,15 @@ func openUpstreamOpsReadOnly(path string) (*sql.DB, error) {
 	if st.IsDir() {
 		return nil, errors.New("upmon import: source is a directory")
 	}
-	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)", path)
-	db, err := sql.Open("sqlite", dsn)
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("upmon import: resolve source path: %w", err)
+	}
+	dsn := url.URL{Scheme: "file", Path: absolute, RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"}
+	if immutable {
+		dsn.RawQuery += "&immutable=1"
+	}
+	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return nil, fmt.Errorf("upmon import: open source: %w", err)
 	}
@@ -683,33 +695,38 @@ func (rs *importRunState) fullScan(table string) bool {
 // channels
 // ---------------------------------------------------------------------------
 
-func (rs *importRunState) processChannels(ctx context.Context) error {
-	rows, err := rs.src.db.QueryContext(ctx, `SELECT id, name, type, site_url, username, sort_order, password_cipher,
+const upmonSourceChannelColumns = `id, name, type, site_url, username, sort_order, password_cipher,
 		credential_mode, login_extra_params, turnstile_enabled, ignore_announcements, subscription_enabled,
 		proxy_enabled, captcha_config_id, balance_threshold, recharge_multiplier, recharge_multiplier_mode,
 		monitor_enabled, only_created_key_groups_enabled, tags, notes, last_balance, last_balance_at,
-		today_cost, today_cost_at, total_cost, last_error, created_at, updated_at
-		FROM channels ORDER BY id ASC`)
+		today_cost, today_cost_at, total_cost, last_error, created_at, updated_at`
+
+func scanSourceChannel(scan func(...any) error) (sourceChannelRow, error) {
+	var r sourceChannelRow
+	var ts, ie sql.NullInt64
+	var loginExtra sql.NullString
+	err := scan(&r.id, &r.name, &r.typ, &r.siteURL, &r.username, &r.sortOrder, &r.passwordCipher,
+		&r.credentialMode, &loginExtra, &ts, &ie, &r.subscriptionEnabled, &r.proxyEnabled, &r.captchaConfigID,
+		&r.balanceThreshold, &r.rechargeMultiplier, &r.rechargeMultiplierMode, &r.monitorEnabled,
+		&r.onlyCreatedKeyGroupsEnable, &r.tags, &r.notes, &r.lastBalance, &r.lastBalanceAtRaw,
+		&r.todayCost, &r.todayCostAtRaw, &r.totalCost, &r.lastError, &r.createdAtRaw, &r.updatedAtRaw)
+	r.loginExtraParams = loginExtra.String
+	r.turnstileEnabled = sqliteBool(ts)
+	r.ignoreAnnouncements = sqliteBool(ie)
+	return r, err
+}
+
+func (rs *importRunState) processChannels(ctx context.Context) error {
+	rows, err := rs.src.db.QueryContext(ctx, `SELECT `+upmonSourceChannelColumns+` FROM channels ORDER BY id ASC`)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		var r sourceChannelRow
-		var ts, ie sql.NullInt64
-		var site sql.NullString
-		var loginExtra sql.NullString
-		if err := rows.Scan(&r.id, &r.name, &r.typ, &r.siteURL, &r.username, &r.sortOrder, &r.passwordCipher,
-			&r.credentialMode, &loginExtra, &ts, &ie, &r.subscriptionEnabled, &r.proxyEnabled, &r.captchaConfigID,
-			&r.balanceThreshold, &r.rechargeMultiplier, &r.rechargeMultiplierMode, &r.monitorEnabled,
-			&r.onlyCreatedKeyGroupsEnable, &r.tags, &r.notes, &r.lastBalance, &r.lastBalanceAtRaw,
-			&r.todayCost, &r.todayCostAtRaw, &r.totalCost, &r.lastError, &r.createdAtRaw, &r.updatedAtRaw); err != nil {
+		r, err := scanSourceChannel(rows.Scan)
+		if err != nil {
 			return err
 		}
-		_ = site
-		r.loginExtraParams = loginExtra.String
-		r.turnstileEnabled = sqliteBool(ts)
-		r.ignoreAnnouncements = sqliteBool(ie)
 		if rs.resumeFloor(upmonSrcChannels) > 0 && r.id <= rs.resumeFloor(upmonSrcChannels) {
 			// Already handled in an earlier (failed, same-fingerprint) batch. Its
 			// ledger entries live in that batch's upmon_import_map rows, so the
@@ -750,22 +767,14 @@ func (rs *importRunState) recordChannelMapping(ctx context.Context, r sourceChan
 	return nil
 }
 
-func (rs *importRunState) importOneChannel(ctx context.Context, r sourceChannelRow) error {
-	lastBalAt, err := parseSourceTime(r.lastBalanceAtRaw.String, rs.loc)
+func (r sourceChannelRow) importValues(loc *time.Location) (UpmonChannelInput, map[string]any, error) {
+	lastBalAt, err := parseSourceTime(r.lastBalanceAtRaw.String, loc)
 	if err != nil {
-		return err
+		return UpmonChannelInput{}, nil, err
 	}
-	lastCostAt, err := parseSourceTime(r.todayCostAtRaw.String, rs.loc)
+	lastCostAt, err := parseSourceTime(r.todayCostAtRaw.String, loc)
 	if err != nil {
-		return err
-	}
-	createdAt, err := parseSourceTime(r.createdAtRaw.String, rs.loc)
-	if err != nil {
-		return err
-	}
-	updatedAt, err := parseSourceTime(r.updatedAtRaw.String, rs.loc)
-	if err != nil {
-		return err
+		return UpmonChannelInput{}, nil, err
 	}
 	in := UpmonChannelInput{
 		StableKey:                  fmt.Sprintf("upstream_ops:%d", r.id),
@@ -808,6 +817,22 @@ func (rs *importRunState) importOneChannel(ctx context.Context, r sourceChannelR
 		"last_error":         r.lastError,
 		"last_checked_at":    maxTimePtr(lastBalAt, lastCostAt),
 		"last_success_at":    maxTimePtr(lastBalAt, lastCostAt),
+	}
+	return in, status, nil
+}
+
+func (rs *importRunState) importOneChannel(ctx context.Context, r sourceChannelRow) error {
+	in, status, err := r.importValues(rs.loc)
+	if err != nil {
+		return err
+	}
+	createdAt, err := parseSourceTime(r.createdAtRaw.String, rs.loc)
+	if err != nil {
+		return err
+	}
+	updatedAt, err := parseSourceTime(r.updatedAtRaw.String, rs.loc)
+	if err != nil {
+		return err
 	}
 
 	// Credential handling: hash the source cipher for traceability only; never
@@ -1064,9 +1089,9 @@ func decimalPtrString(d *decimal.Decimal) string {
 }
 
 // reconcileChannelCredential re-wraps password-mode source ciphertext in the host
-// encryptor. Token-mode blobs (session tokens) and auth_sessions are never
-// migrated: those channels are 'needs_reauth'. If no source secret/encryptor
-// is configured, the channel is marked needs_reauth without ciphertext.
+// encryptor. The standard import marks explicit tokens as needs_reauth and
+// leaves automatic login sessions out of the target. Without the source secret
+// or the host encryptor, password-mode channels also need reauthorization.
 func (rs *importRunState) reconcileChannelCredential(ctx context.Context, repo *UpstreamMonitorRepository, ch *UpmonChannel, r sourceChannelRow, cipherHash string) (string, string, error) {
 	var existing *UpmonCredential
 	if ch != nil {
@@ -1079,7 +1104,10 @@ func (rs *importRunState) reconcileChannelCredential(ctx context.Context, repo *
 	if existing != nil {
 		// The admin store records the hash of its host ciphertext. The import
 		// records the hash of the upstream ciphertext before re-wrapping it.
-		locallyWrapped := existing.State == "wrapped" && existing.SourceCipherSHA256 == sha256String(existing.CipherText)
+		// A recovered token retains source provenance and is now owned by the
+		// target. A different source snapshot cannot replace that credential.
+		locallyWrapped := existing.State == "wrapped" && (existing.SourceCipherSHA256 == sha256String(existing.CipherText) ||
+			(existing.CredentialMode == "token" && ch.LocalModifiedAt != nil && existing.SourceCipherSHA256 != cipherHash))
 		// Token clear stores a missing row with an empty hash, like a source
 		// row without a token. Preserve that ambiguous state after local edits.
 		locallyCleared := ch.LocalModifiedAt != nil && existing.CredentialMode == "token" &&

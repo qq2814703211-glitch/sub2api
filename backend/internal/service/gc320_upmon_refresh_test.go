@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -509,7 +510,7 @@ func TestGC320K02BalanceAndCostsRealRoundTrip(t *testing.T) {
 	costsMissing, err := conn.GetCosts(ctx, cfg, loginSession)
 	require.NoError(t, err)
 	require.Nil(t, costsMissing.TodayCost)
-	require.Contains(t, costsMissing.TodayReason, "missing field")
+	require.Equal(t, UpMonErrMissingField, costsMissing.TodayKind)
 	require.NotNil(t, costsMissing.TotalCost)
 	require.Equal(t, 2.5, *costsMissing.TotalCost)
 
@@ -666,6 +667,17 @@ func (s *gc320KStore) ListDueForRefresh(ctx context.Context) ([]UpMonRefreshChan
 	return s.ListMonitorEnabledForRefresh(ctx)
 }
 
+func (s *gc320KStore) LoadRefreshChannel(_ context.Context, channelID uint, _ bool) (*UpMonRefreshChannel, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, candidate := range s.channels {
+		if candidate.Config.ID == channelID {
+			return &candidate, nil
+		}
+	}
+	return nil, nil
+}
+
 func (s *gc320KStore) PersistRefresh(_ context.Context, result *UpMonRefreshResult, expectedGeneration int64) (bool, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -702,9 +714,6 @@ func (s *gc320KStore) PersistRefresh(_ context.Context, result *UpMonRefreshResu
 			ch.Override = result.Rates.TrustedOverride
 		}
 		// 失败（RatesOverrideTrusted=false）→ 保持 ch.Override 不动
-		if result.SessionRefreshed && result.Session != nil {
-			ch.Session = result.Session
-		}
 		_ = ch
 	}
 	s.persistResults = append(s.persistResults, result)
@@ -804,6 +813,57 @@ func TestGC320K06PartialMergeAndLoginFailure(t *testing.T) {
 	require.True(t, UpMonIsLoginFailure(&UpMonError{Kind: fifth.SessionErrorKind}))
 }
 
+func TestGC320K06NewAPIPartialAuthFailureKeepsSession(t *testing.T) {
+	state := &gc320KNewAPIServer{
+		quotaPerUnit: 500000,
+		statStatus:   http.StatusUnauthorized,
+		groups:       map[string]any{"inherited": map[string]any{"ratio": 0.5}},
+		tokens: []map[string]any{
+			{"id": 81, "name": "inherits", "group": "", "status": 1},
+			{"id": 82, "name": "explicit", "group": "original", "status": 1},
+		},
+	}
+	upstream := state.handler(t)
+	var loginHits, accountHits atomic.Int32
+	mux := http.NewServeMux()
+	mux.Handle("/", upstream)
+	mux.HandleFunc("/api/user/login", func(w http.ResponseWriter, r *http.Request) {
+		loginHits.Add(1)
+		upstream.ServeHTTP(w, r)
+	})
+	mux.HandleFunc("/api/user/self", func(w http.ResponseWriter, r *http.Request) {
+		accountHits.Add(1)
+		if r.Header.Get("Authorization") != "Bearer newapi-at" || r.Header.Get("New-Api-User") != "9" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true,"data":{"id":9,"quota":2500000,"used_quota":1000000,"group":"inherited"}}`))
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	cfg := gc320KNewAPICfg(server)
+	store := newGC320KStore(UpMonRefreshChannel{Config: *cfg, Enabled: true, ChannelRevision: 1, Generation: 1})
+	svc := &UpMonRefreshService{Store: store, Lease: NewUpMonMemoryLease(), ComponentConcurrency: 1}
+	for range 2 {
+		result, accepted, err := svc.RefreshChannel(context.Background(), cfg.ID)
+		require.NoError(t, err)
+		require.True(t, accepted)
+		require.True(t, result.Applied)
+		require.False(t, result.LoginFailed)
+		require.Empty(t, result.SessionError)
+		require.Equal(t, 5.0, *result.Balance.Balance)
+		require.Equal(t, 2.0, *result.Costs.TotalCost)
+		require.Nil(t, result.Costs.TodayCost)
+		require.Equal(t, UpMonErrSessionInvalid, result.Costs.TodayKind)
+		require.Equal(t, "upstream session_invalid (status 401)", result.TodayCostError)
+		require.Len(t, result.KeyReferences, 2)
+		require.Equal(t, "name:inherited", result.KeyReferences[0].GroupKey)
+		require.Equal(t, "name:original", result.KeyReferences[1].GroupKey)
+	}
+	require.EqualValues(t, 1, loginHits.Load())
+	require.EqualValues(t, 2, accountHits.Load(), "all account consumers share one read per refresh")
+}
+
 // K07：单渠道租约互斥、刷新合并；双实例同时触发只有一个生效写；
 // 旧结果晚到（代次不符）不回滚新值；停用后不产生新轮次。
 func TestGC320K07LeaseGenerationAndDisabled(t *testing.T) {
@@ -874,6 +934,16 @@ func TestGC320K07LeaseGenerationAndDisabled(t *testing.T) {
 }
 
 // K07 调度器：周期/手动共用刷新器，Stop 后无新轮次。
+type gc320UnavailableLeaderLock struct{}
+
+func (gc320UnavailableLeaderLock) TryAcquireLeaderLock(context.Context, string, string, time.Duration) (bool, error) {
+	return false, errors.New("fixture Redis unavailable")
+}
+
+func (gc320UnavailableLeaderLock) ReleaseLeaderLock(context.Context, string, string) error {
+	return nil
+}
+
 func TestGC320K07SchedulerPeriodicAndStop(t *testing.T) {
 	state := &gc320KSub2Server{
 		meAnswer:        true,
@@ -892,6 +962,7 @@ func TestGC320K07SchedulerPeriodicAndStop(t *testing.T) {
 	sched := &UpMonScheduler{
 		Refresh:  refresh,
 		Interval: 30 * time.Millisecond,
+		locks:    gc320UnavailableLeaderLock{},
 		OnCycle: func(_ context.Context, _ []*UpMonRefreshResult) {
 			cycles.Add(1)
 			select {
@@ -1014,7 +1085,7 @@ func TestGC320K01ErrorSummaryRedactionAndLimit(t *testing.T) {
 	require.LessOrEqual(t, len([]rune(got)), upMonMaxErrorSummaryRunes+1)
 	require.True(t, strings.HasSuffix(got, "…"))
 	// 登录请求体确实发给上游，但错误文本里不包含密码
-	e := upMonHTTPStatusError(401, []byte(`{"message":"invalid credentials"}`))
+	e := upMonAuthStageStatusError(http.StatusUnauthorized, []byte(`{"message":"invalid credentials"}`), "")
 	require.Equal(t, UpMonErrSessionInvalid, e.Kind)
 	require.NotContains(t, e.Error(), "test-password-not-secret")
 }

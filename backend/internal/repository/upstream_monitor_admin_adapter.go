@@ -170,24 +170,35 @@ func (a *UpMonAdminRepositoryAdapter) ChannelDailyStats(ctx context.Context, cha
 	}, nil
 }
 
-// ChannelBalances returns, for each channel, its latest valid balance
-// observation (upmon_samples kind='balance'), independent of the chart window.
-// The channel row's last_balance is the same figure after a refresh; samples
-// keep the pre-refresh history when the column is empty. A channel without a
-// valid balance is absent from the map (unknown), never 0.
+// ChannelBalances compares the latest sample with the channel's last_balance.
+// UpstreamOps may update last_balance without appending a sample. Prefer an
+// observation with an explicit currency when their timestamps match.
 func (a *UpMonAdminRepositoryAdapter) ChannelBalances(ctx context.Context, channelIDs []int64) (map[int64]service.UpMonChannelBalanceValue, error) {
 	out := map[int64]service.UpMonChannelBalanceValue{}
 	if len(channelIDs) == 0 {
 		return out, nil
 	}
 	rows, err := a.Upmon.db.QueryContext(ctx, `
-		SELECT DISTINCT ON (channel_id) channel_id, balance_normalized, normalized_currency, sampled_at
-		FROM upmon_samples
-		WHERE channel_id = ANY($1::bigint[])
-		  AND kind = 'balance'
-		  AND balance_normalized IS NOT NULL
-		ORDER BY channel_id ASC, sampled_at DESC, id DESC
-	`, pqInt64Array(channelIDs))
+		SELECT channel.id,
+		       CASE WHEN snapshot.latest THEN sample.balance_normalized ELSE channel.last_balance END,
+		       CASE WHEN snapshot.latest THEN COALESCE(NULLIF(sample.normalized_currency, ''),
+		                 CASE WHEN channel.source_system=$2 AND sample.source_table=$3 THEN 'USD' END, channel.currency)
+		            ELSE COALESCE(NULLIF(channel.currency, ''), CASE WHEN channel.source_system=$2 THEN 'USD' ELSE '' END) END,
+		       CASE WHEN snapshot.latest THEN sample.sampled_at ELSE channel.last_balance_at END
+		FROM upmon_channels channel
+		LEFT JOIN LATERAL (
+			SELECT balance_normalized, normalized_currency, sampled_at, source_table
+			FROM upmon_samples
+			WHERE channel_id=channel.id AND kind='balance' AND balance_normalized IS NOT NULL
+			ORDER BY sampled_at DESC, (normalized_currency <> '') DESC, id DESC LIMIT 1
+		) sample ON TRUE
+		CROSS JOIN LATERAL (
+			SELECT sample.sampled_at IS NOT NULL AND
+			       (channel.last_balance IS NULL OR channel.last_balance_at IS NULL OR sample.sampled_at > channel.last_balance_at OR
+			        (sample.sampled_at = channel.last_balance_at AND (sample.normalized_currency <> '' OR channel.currency = ''))) AS latest
+		) snapshot
+		WHERE channel.id=ANY($1::bigint[]) AND (channel.last_balance IS NOT NULL OR sample.balance_normalized IS NOT NULL)
+	`, pqInt64Array(channelIDs), UpmonSourceUpstreamOps, upmonSrcBalance)
 	if err != nil {
 		return nil, err
 	}
@@ -204,39 +215,7 @@ func (a *UpMonAdminRepositoryAdapter) ChannelBalances(ctx context.Context, chann
 		}
 		out[channelID] = service.UpMonChannelBalanceValue{Value: value, Currency: currency, SampledAt: sampledAt}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	// Channels whose last_balance was set by a refresh without a sample row
-	// still report that stored balance.
-	missing := make([]int64, 0, len(channelIDs))
-	for _, id := range channelIDs {
-		if _, ok := out[id]; !ok {
-			missing = append(missing, id)
-		}
-	}
-	if len(missing) > 0 {
-		chRows, chErr := a.Upmon.db.QueryContext(ctx, `
-			SELECT id, last_balance, currency, last_balance_at
-			FROM upmon_channels
-			WHERE id = ANY($1::bigint[]) AND last_balance IS NOT NULL
-		`, pqInt64Array(missing))
-		if chErr == nil {
-			defer func() { _ = chRows.Close() }()
-			for chRows.Next() {
-				var (
-					channelID int64
-					value     *decimal.Decimal
-					currency  string
-					sampledAt *time.Time
-				)
-				if scanErr := chRows.Scan(&channelID, &value, &currency, &sampledAt); scanErr == nil {
-					out[channelID] = service.UpMonChannelBalanceValue{Value: value, Currency: currency, SampledAt: sampledAt}
-				}
-			}
-		}
-	}
-	return out, nil
+	return out, rows.Err()
 }
 
 func (a *UpMonAdminRepositoryAdapter) RemoteKeyDailyStats(ctx context.Context, channelID, remoteKeyID int64, timezoneName, day string) (*decimal.Decimal, string, error) {
@@ -648,6 +627,8 @@ func upMonAdminChannelFromRow(ch UpmonChannel) service.UpMonAdminChannel {
 		LastCheckedAt:              ch.LastCheckedAt,
 		LastSuccessAt:              ch.LastSuccessAt,
 		LastError:                  ch.LastError,
+		AutoRefreshPaused:          ch.AutoRefreshPaused,
+		BalanceObservedAt:          ch.LastBalanceAt,
 		OnlyCreatedKeyGroupsEnable: ch.OnlyCreatedKeyGroupsEnable,
 		SubscriptionEnabled:        ch.SubscriptionEnabled,
 		BalanceThreshold:           ch.BalanceThreshold,
@@ -747,7 +728,9 @@ func (a *UpMonAdminRepositoryAdapter) ChannelsDailyStats(ctx context.Context, ch
 		return nil, errUpmonRangeOrdered
 	}
 	rows, err := a.Upmon.db.QueryContext(ctx, `
-		SELECT channel_id, to_char(business_day, 'YYYY-MM-DD'), currency, final_value, latest_value, null_reason
+		SELECT channel_id, to_char(business_day, 'YYYY-MM-DD'),
+		       CASE WHEN currency='' AND source='upstream_ops_snapshots' THEN 'USD' ELSE currency END,
+		       final_value, latest_value, null_reason
 		FROM upmon_daily
 		WHERE channel_id = ANY($1::bigint[])
 		  AND timezone = $2
@@ -780,12 +763,14 @@ func (a *UpMonAdminRepositoryAdapter) ChannelsDailyStats(ctx context.Context, ch
 				FromDay:       fromDay,
 				ToDay:         toDay,
 				SpentByDay:    map[string]*decimal.Decimal{},
+				CurrencyByDay: map[string]string{},
 				NullReasonBy:  map[string]string{},
 				CoverageStart: from,
 				CoverageEnd:   to.AddDate(0, 0, 1),
 			}
 			out[channelID] = entry
 		}
+		entry.CurrencyByDay[businessDay] = currency
 		value := finalValue
 		if value == nil {
 			value = latestValue
