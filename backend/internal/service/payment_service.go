@@ -23,6 +23,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/payment/provider"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/usdt"
 )
 
 // --- Order Status Constants ---
@@ -169,18 +170,19 @@ const (
 )
 
 type PaymentManualReview struct {
-	OrderID          int64     `json:"order_id"`
-	OutTradeNo       string    `json:"out_trade_no"`
-	UserID           int64     `json:"user_id"`
-	Amount           float64   `json:"amount"`
-	PayAmount        float64   `json:"pay_amount"`
-	Currency         string    `json:"currency"`
-	RequestedNetwork string    `json:"requested_network"`
-	TradeNo          string    `json:"trade_no"`
-	Status           string    `json:"status"`
-	Detail           string    `json:"detail"`
-	CreatedAt        time.Time `json:"created_at"`
-	Operator         string    `json:"operator"`
+	OrderID            int64     `json:"order_id"`
+	OutTradeNo         string    `json:"out_trade_no"`
+	UserID             int64     `json:"user_id"`
+	Amount             float64   `json:"amount"`
+	PayAmount          float64   `json:"pay_amount"`
+	Currency           string    `json:"currency"`
+	RequestedNetwork   string    `json:"requested_network"`
+	NetworkDisplayName string    `json:"network_display_name,omitempty"`
+	TradeNo            string    `json:"trade_no"`
+	Status             string    `json:"status"`
+	Detail             string    `json:"detail"`
+	CreatedAt          time.Time `json:"created_at"`
+	Operator           string    `json:"operator"`
 }
 
 type PaymentManualReviewPage struct {
@@ -483,19 +485,22 @@ func (s *PaymentService) ListPaymentManualReviews(ctx context.Context, page, pag
 		if getErr != nil {
 			continue
 		}
+		requestedNetwork := manualReviewRequestedNetwork(o)
+		network, _ := usdt.Resolve(requestedNetwork)
 		items = append(items, PaymentManualReview{
-			OrderID:          o.ID,
-			OutTradeNo:       o.OutTradeNo,
-			UserID:           o.UserID,
-			Amount:           o.Amount,
-			PayAmount:        o.PayAmount,
-			Currency:         PaymentOrderCurrency(o),
-			RequestedNetwork: manualReviewRequestedNetwork(o),
-			TradeNo:          manualReviewTradeNo(log.Detail),
-			Status:           o.Status,
-			Detail:           log.Detail,
-			CreatedAt:        log.CreatedAt,
-			Operator:         log.Operator,
+			OrderID:            o.ID,
+			OutTradeNo:         o.OutTradeNo,
+			UserID:             o.UserID,
+			Amount:             o.Amount,
+			PayAmount:          o.PayAmount,
+			Currency:           PaymentOrderCurrency(o),
+			RequestedNetwork:   requestedNetwork,
+			NetworkDisplayName: network.DisplayName,
+			TradeNo:            manualReviewTradeNo(log.Detail),
+			Status:             o.Status,
+			Detail:             log.Detail,
+			CreatedAt:          log.CreatedAt,
+			Operator:           log.Operator,
 		})
 	}
 	total := len(items)

@@ -71,7 +71,8 @@ const evidence = (status: string, id = 42): NativeUsdtOrderEvidence => ({
 })
 const review: PaymentManualReview = {
   order_id: 42, out_trade_no: 'fixture-42', user_id: 7, status: 'PENDING', amount: 105, pay_amount: 70,
-  currency: 'CNY', requested_network: 'tron', trade_no: finalHash, detail: 'out_of_window', operator: 'fixture', created_at: '2026-12-27T00:00:00Z',
+  currency: 'CNY', requested_network: 'binance', network_display_name: 'BSC', trade_no: finalHash,
+  detail: 'out_of_window', operator: 'fixture', created_at: '2026-12-27T00:00:00Z',
 }
 
 enableAutoUnmount(afterEach)
@@ -204,6 +205,7 @@ describe('W03 official admin evidence and review', () => {
     delete completed.native_usdt
     const receiveAddress = '0x1234567890abcdef1234567890abcdef12345678'
     const contract = '0x1111111111111111111111111111111111111111'
+    const mint = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB'
     const chain = 'evm:56'
     const paidEvidence = evidence('PAID')
     const bscEvidence = {
@@ -211,8 +213,16 @@ describe('W03 official admin evidence and review', () => {
       chain_identity: chain, receive_address: receiveAddress,
       events: [{ ...paidEvidence.events[0], asset_contract: contract }],
     }
+    const auditLog = {
+      id: 1, action: 'ORDER_PAID', operator: 'fixture', created_at: paid.created_at,
+      detail: JSON.stringify({
+        network: 'binance', chainIdentity: chain, asset_contract: contract, mint,
+        blockTransactionID: 'fixture-audit-transaction', eventIndex: 8, amountRaw: '10000100',
+        receive_address: receiveAddress, note: 'manual evidence retained',
+      }),
+    }
     mocks.listAdminOrders.mockResolvedValue({ data: { items: [paid], total: 1 } })
-    mocks.adminDetail.mockResolvedValueOnce({ data: { order: paid, auditLogs: [] } }).mockResolvedValueOnce({ data: { order: completed, auditLogs: [] } })
+    mocks.adminDetail.mockResolvedValueOnce({ data: { order: paid, auditLogs: [auditLog] } }).mockResolvedValueOnce({ data: { order: completed, auditLogs: [] } })
     mocks.evidence.mockResolvedValueOnce({ data: { ...bscEvidence, network_display_name: 'BSC' } })
       .mockResolvedValueOnce({ data: { ...bscEvidence, order_status: 'COMPLETED' } })
     mocks.retry.mockResolvedValue({})
@@ -226,24 +236,36 @@ describe('W03 official admin evidence and review', () => {
     expect(panel.text()).not.toContain(chain)
     expect(panel.text()).not.toContain(contract)
     expect(panel.findAll('dd').map(item => item.text())).toContain('BSC')
+    const detail = wrapper.get('dialog').text()
+    for (const raw of ['binance', chain, contract, mint]) expect(detail).not.toContain(raw)
+    expect(detail).toContain(JSON.stringify({
+      blockTransactionID: 'fixture-audit-transaction', eventIndex: 8, amountRaw: '10000100',
+      receive_address: receiveAddress, note: 'manual evidence retained',
+    }))
     await panel.get('[data-testid="native-usdt-retry"]').trigger('click')
     await flushPromises()
     expect(mocks.retry).toHaveBeenCalledTimes(1)
     expect(mocks.retry).toHaveBeenCalledWith(42)
     expect(mocks.evidence).toHaveBeenCalledTimes(2)
     expect(panel.text()).toContain('COMPLETED')
-    expect(panel.findAll('dd').map(item => item.text())).toContain('binance')
+    expect(panel.findAll('dd').map(item => item.text())).toContain('—')
+    expect(panel.text()).not.toContain('binance')
     expect(panel.text()).not.toContain(chain)
     expect(panel.find('[data-testid="native-usdt-retry"]').exists()).toBe(false)
   })
 
   it.each([true, false])('loads review evidence and refreshes its order after a decision (approved=%s)', async approve => {
-    mocks.manualReviews.mockResolvedValueOnce({ data: { items: [review], total: 1 } }).mockResolvedValueOnce({ data: { items: [], total: 0 } })
+    const queueItem = approve ? review : { ...review, network_display_name: undefined, requested_network: 'evm:56' }
+    mocks.manualReviews.mockResolvedValueOnce({ data: { items: [queueItem], total: 1 } }).mockResolvedValueOnce({ data: { items: [], total: 0 } })
     mocks.adminDetail.mockResolvedValueOnce({ data: { order: order('PENDING') } }).mockResolvedValueOnce({ data: { order: order(approve ? 'COMPLETED' : 'FAILED') } })
     mocks.evidence.mockResolvedValueOnce({ data: evidence('PENDING') }).mockResolvedValueOnce({ data: evidence(approve ? 'COMPLETED' : 'FAILED') })
     vi.spyOn(window, 'prompt').mockReturnValue('verified in local test')
     const wrapper = await openAdmin()
-    await wrapper.get('[data-testid="manual-review-item"]').findAll('button').find(button => button.text() === 'common.view')!.trigger('click')
+    const queueCard = wrapper.get('[data-testid="manual-review-item"]')
+    const amount = queueCard.findAll('span')[1]
+    expect(amount.text()).toBe(approve ? '70.00 CNY · BSC' : '70.00 CNY')
+    expect(queueCard.text()).not.toContain(queueItem.requested_network)
+    await queueCard.findAll('button').find(button => button.text() === 'common.view')!.trigger('click')
     await flushPromises()
     const panel = wrapper.get('[data-testid="native-usdt-evidence"]')
     await panel.get(approve ? '[data-testid="native-usdt-approve"]' : '[data-testid="native-usdt-reject"]').trigger('click')

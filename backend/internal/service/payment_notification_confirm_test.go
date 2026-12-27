@@ -520,6 +520,37 @@ func TestRecordPaymentManualReviewLeavesOrderPending(t *testing.T) {
 	require.Equal(t, 1, count)
 }
 
+func TestPaymentManualReviewNetworkDisplayName(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	svc := &PaymentService{entClient: client}
+	user, err := client.User.Create().SetEmail("review-network@example.test").SetPasswordHash("hash").Save(ctx)
+	require.NoError(t, err)
+	for _, tc := range []struct{ paymentType, key, displayName string }{
+		{payment.TypeNativeUsdt, "binance", "BSC"},
+		{payment.TypeEpusdt, "trc20", "TRON"},
+		{payment.TypeNativeUsdt, "evm:56", ""},
+		{payment.TypeEpusdt, "", ""},
+	} {
+		order, err := client.PaymentOrder.Create().
+			SetUserID(user.ID).SetUserEmail(user.Email).SetUserName(user.Username).
+			SetAmount(10).SetPayAmount(10).SetRechargeCode("PAY-REVIEW-" + tc.key).
+			SetOutTradeNo("review-" + tc.key).SetPaymentType(tc.paymentType).SetPaymentTradeNo("").
+			SetProviderSnapshot(map[string]any{"requested_network": tc.key}).
+			SetExpiresAt(time.Now().Add(time.Hour)).SetClientIP("127.0.0.1").SetSrcHost("checkout.example.test").Save(ctx)
+		require.NoError(t, err)
+		require.NoError(t, writePaymentAuditLogErr(ctx, client, order.ID, PaymentManualReviewAction, "admin", nil))
+	}
+	page, err := svc.ListPaymentManualReviews(ctx, 1, 10)
+	require.NoError(t, err)
+	require.Len(t, page.Items, 4)
+	labels := make(map[string]string, len(page.Items))
+	for _, review := range page.Items {
+		labels[review.RequestedNetwork] = review.NetworkDisplayName
+	}
+	require.Equal(t, map[string]string{"binance": "BSC", "trc20": "TRON", "evm:56": "", "": ""}, labels)
+}
+
 func ensureEpusdtPaymentClaimsTable(t *testing.T, ctx context.Context, client *dbent.Client) {
 	t.Helper()
 	_, err := client.ExecContext(ctx, `

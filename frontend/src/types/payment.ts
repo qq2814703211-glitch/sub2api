@@ -234,6 +234,7 @@ export interface PaymentManualReview {
   pay_amount: number
   currency: string
   requested_network: string
+  network_display_name?: string
   trade_no: string
   status: string
   detail: string

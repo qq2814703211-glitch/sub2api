@@ -29,7 +29,7 @@
           <div v-for="review in manualReviews" :key="review.order_id" class="rounded-lg border border-amber-100 p-3 dark:border-amber-900/40" data-testid="manual-review-item">
             <div class="flex flex-wrap items-center justify-between gap-2 text-sm">
               <span class="font-mono">#{{ review.order_id }} · {{ review.out_trade_no }}</span>
-              <span>{{ review.pay_amount.toFixed(2) }} {{ review.currency }} · {{ review.requested_network || '—' }}</span>
+              <span>{{ review.pay_amount.toFixed(2) }} {{ review.currency }}<template v-if="review.network_display_name"> · {{ review.network_display_name }}</template></span>
             </div>
             <div class="mt-1 text-xs text-gray-500">{{ t('payment.admin.manualReviewTrade') }}: {{ review.trade_no || '—' }}</div>
             <div class="mt-2 flex flex-wrap gap-2">
@@ -132,7 +132,7 @@
             <dl class="mt-3 grid gap-3 text-sm sm:grid-cols-2">
               <div>
                 <dt class="text-xs text-gray-500">{{ t('payment.nativeUsdt.network') }}</dt>
-                <dd>{{ nativeEvidence.network_display_name || nativeEvidence.network }}</dd>
+                <dd>{{ nativeEvidence.network_display_name || '—' }}</dd>
               </div>
               <div>
                 <dt class="text-xs text-gray-500">{{ t('payment.orders.status') }}</dt>
@@ -244,6 +244,25 @@ const manualReviews = ref<PaymentManualReview[]>([])
 const manualReviewsLoading = ref(false)
 const selectedReview = computed(() => manualReviews.value.find(review => review.order_id === selectedOrder.value?.id))
 const creditedAmountSymbol = currencySymbol('USD')
+const usdtAuditDisplayFields = new Set([
+  'network', 'networkkey', 'chainidentity', 'chainid', 'requestednetwork', 'settlednetwork', 'configurednetworks',
+  'assetcontract', 'contractaddress', 'mint', 'mintaddress',
+])
+
+function formatOrderAuditDetail(detail: string | null, paymentType: string | undefined): string | null {
+  if (!detail || (paymentType !== 'native_usdt' && paymentType !== 'epusdt')) return detail
+  try {
+    let changed = false
+    const formatted = JSON.stringify(JSON.parse(detail), (key: string, value: unknown) => {
+      if (!usdtAuditDisplayFields.has(key.replace(/_/g, '').toLowerCase())) return value
+      changed = true
+      return undefined
+    })
+    return changed ? formatted : detail
+  } catch {
+    return detail
+  }
+}
 
 function needsOfflineRefund(order: PaymentOrder): boolean {
   return ['native_usdt', 'epusdt'].includes(order.payment_type) &&
@@ -364,7 +383,10 @@ async function readOrderDetail(orderId: number, generation: number) {
     const res = await adminPaymentAPI.getOrder(orderId)
     if (generation !== detailGeneration) return
     if (res.data.order?.id === orderId) selectedOrder.value = res.data.order
-    orderAuditLogs.value = res.data.auditLogs ?? res.data.audit_logs ?? []
+    orderAuditLogs.value = (res.data.auditLogs ?? res.data.audit_logs ?? []).map(log => ({
+      ...log,
+      detail: formatOrderAuditDetail(log.detail, selectedOrder.value?.payment_type),
+    }))
   } catch (error: unknown) {
     if (generation === detailGeneration) appStore.showError(extractI18nErrorMessage(error, t, 'payment.errors', t('common.error')))
   }
