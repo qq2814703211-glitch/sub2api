@@ -216,6 +216,7 @@
         :sort-order="errorSortOrder"
         :rows="errorRows"
         :total="errorTotal"
+        :total-is-lower-bound="errorTotalIsLowerBound"
         :loading="errorLoading"
         :page="errorPage"
         :page-size="errorPageSize"
@@ -300,6 +301,7 @@ const errorPageSize = ref(20)
 const errorSortBy = ref('created_at')
 const errorSortOrder = ref<'asc' | 'desc'>('desc')
 const errorTotal = ref(0)
+const errorTotalIsLowerBound = ref(false)
 const errorFilter = ref<{ model: string | null; category: string; api_key_id: number | null; status_code: number | null }>({
   model: '',
   category: '',
@@ -898,6 +900,7 @@ const resetErrorRows = () => {
     errorLoading.value = false
     errorRows.value = []
     errorTotal.value = 0
+    errorTotalIsLowerBound.value = false
   }
 }
 
@@ -905,12 +908,14 @@ const loadErrors = async () => {
   const seq = ++errorReqSeq
   errorRows.value = []
   errorTotal.value = 0
+  errorTotalIsLowerBound.value = false
   errorLoading.value = true
   try {
     const resp = await usageAPI.listMyErrorRequests({
       timezone,
       page: errorPage.value,
       page_size: errorPageSize.value,
+      exact_total: false,
       start_date: startDate.value,
       end_date: endDate.value,
       model: (errorFilter.value.model ?? '').trim() || undefined,
@@ -923,10 +928,12 @@ const loadErrors = async () => {
     if (seq !== errorReqSeq) return
     errorRows.value = resp.items
     errorTotal.value = resp.total
+    errorTotalIsLowerBound.value = resp.total_is_lower_bound === true
   } catch {
     if (seq !== errorReqSeq) return
     errorRows.value = []
     errorTotal.value = 0
+    errorTotalIsLowerBound.value = false
     appStore.showError(t('usage.errors.failedToLoad'))
   } finally {
     if (seq === errorReqSeq) errorLoading.value = false

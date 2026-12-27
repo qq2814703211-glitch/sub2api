@@ -2383,6 +2383,7 @@ export interface UserErrorRequestDetail extends UserErrorRequest {
 export interface UserErrorListParams {
   page?: number
   page_size?: number
+  exact_total?: boolean
   start_date?: string
   end_date?: string
   timezone?: string

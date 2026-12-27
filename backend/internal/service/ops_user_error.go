@@ -32,10 +32,11 @@ type UserErrorRequest struct {
 
 // UserErrorRequestList 是用户错误请求分页结果。
 type UserErrorRequestList struct {
-	Items    []*UserErrorRequest `json:"items"`
-	Total    int                 `json:"total"`
-	Page     int                 `json:"page"`
-	PageSize int                 `json:"page_size"`
+	Items             []*UserErrorRequest `json:"items"`
+	Total             int                 `json:"total"`
+	Page              int                 `json:"page"`
+	PageSize          int                 `json:"page_size"`
+	TotalIsLowerBound bool                `json:"total_is_lower_bound,omitempty"`
 }
 
 // MapUserErrorCategory 把后端 error_phase + error_type 映射为用户侧粗分类码。

@@ -117,6 +117,7 @@
         :page="page"
         :page-size="pageSize"
         :total="total"
+        :total-is-lower-bound="totalIsLowerBound"
         @update:page="$emit('update:page', $event)"
         @update:pageSize="$emit('update:pageSize', $event)"
       />
@@ -149,6 +150,7 @@ import type { Column } from '@/components/common/types'
 const props = defineProps<{
   rows: UserErrorRequest[]
   total: number
+  totalIsLowerBound?: boolean
   loading: boolean
   page: number
   pageSize: number

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -190,10 +191,10 @@ func opsNullableInt16Pointer(v *int) any {
 	return int16(*v)
 }
 
-// opsErrorLogsOrderBy builds the ORDER BY clause from a whitelist, mirroring
-// usageLogOrderBy semantics. Unknown SortBy falls back to created_at; e.id is
-// always appended as tiebreaker for stable pagination.
-func opsErrorLogsOrderBy(filter *service.OpsErrorLogFilter) string {
+const opsStatusSortColumn = "COALESCE(e.upstream_status_code, e.status_code, 0)"
+
+// Only these SQL expressions and directions may enter an error list query.
+func opsErrorLogsSort(filter *service.OpsErrorLogFilter) (string, string) {
 	sortBy := ""
 	sortOrder := ""
 	if filter != nil {
@@ -209,7 +210,7 @@ func opsErrorLogsOrderBy(filter *service.OpsErrorLogFilter) string {
 		// 与展示列/过滤保持同义:列表展示 COALESCE(upstream_status_code, status_code, 0),
 		// status_code 过滤也用同一表达式,故排序必须一致——否则 recovered upstream 行
 		//（status_code<400 但展示上游 5xx）排序键与显示值/分页切分不符。
-		column = "COALESCE(e.upstream_status_code, e.status_code, 0)"
+		column = opsStatusSortColumn
 	default:
 		column = "e.created_at"
 	}
@@ -218,7 +219,7 @@ func opsErrorLogsOrderBy(filter *service.OpsErrorLogFilter) string {
 	if sortOrder == "asc" {
 		dir = "ASC"
 	}
-	return fmt.Sprintf("%s %s, e.id %s", column, dir, dir)
+	return column, dir
 }
 
 func (r *opsRepository) ListErrorLogs(ctx context.Context, filter *service.OpsErrorLogFilter) (*service.OpsErrorLogList, error) {
@@ -246,18 +247,30 @@ func listOpsErrorLogs(ctx context.Context, db sqlExecutor, filter *service.OpsEr
 	}
 
 	where, args := buildOpsErrorLogsWhere(filter)
+	page = min(page, math.MaxInt/pageSize)
 	offset := (page - 1) * pageSize
 	argsWithLimit := append(args, pageSize, offset)
-	pageSQL := "ORDER BY " + opsErrorLogsOrderBy(filter) + " LIMIT $" + itoa(len(args)+1) + " OFFSET $" + itoa(len(args)+2)
-	prefix, source, suffix := "", "ops_error_logs e", where+" "+pageSQL
+	column, direction := opsErrorLogsSort(filter)
+	orderBy := fmt.Sprintf("ORDER BY %s %s, e.id %s", column, direction, direction)
+	pageSQL := " LIMIT $" + itoa(len(args)+1) + " OFFSET $" + itoa(len(args)+2)
+	prefix, source, suffix := "", "ops_error_logs e", where+" "+orderBy+pageSQL
 	clientIPColumn := "host(e.client_ip)"
 	apiKeyJoin := "ak.id = e.api_key_id"
 	var total int
+	var lookahead int
 	if filter.UsageRequests {
 		// Count and page the same snapshot, then hydrate only the visible items.
-		prefix = usageErrorListCTE(where)
-		source = usageErrorPageSource(pageSQL)
-		suffix = "ORDER BY " + opsErrorLogsOrderBy(filter)
+		var bound string
+		if filter.AllowPartialTotal && offset+pageSize < math.MaxInt {
+			lookahead = offset + pageSize + 1
+			argsWithLimit = append(argsWithLimit, lookahead)
+			bound = " LIMIT $" + itoa(len(argsWithLimit))
+		}
+		idOrder := "ORDER BY id " + direction
+		keyOrder := "ORDER BY sort_value " + direction + ", id " + direction
+		prefix = usageErrorListCTE(where, column, keyOrder, idOrder, bound)
+		source = usageErrorPageSource(keyOrder + pageSQL)
+		suffix = orderBy
 		clientIPColumn = "e.client_ip"
 		apiKeyJoin += " AND ak.user_id = e.user_id"
 	} else if err := scanSingleRow(ctx, db, "SELECT COUNT(*) FROM "+source+" "+where, args, &total); err != nil {
@@ -435,10 +448,11 @@ LEFT JOIN api_keys ak ON ` + apiKeyJoin + `
 	}
 
 	return &service.OpsErrorLogList{
-		Errors:   out,
-		Total:    total,
-		Page:     page,
-		PageSize: pageSize,
+		Errors:            out,
+		Total:             total,
+		TotalIsLowerBound: lookahead > 0 && total == lookahead,
+		Page:              page,
+		PageSize:          pageSize,
 	}, nil
 }
 

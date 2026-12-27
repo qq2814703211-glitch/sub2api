@@ -1149,7 +1149,7 @@ export async function updateErrorResolved(errorId: number, resolved: boolean): P
 
 // New split endpoints
 export async function listRequestErrors(
-  params: OpsErrorListQueryParams & { request_scope?: OpsRequestScope }
+  params: OpsErrorListQueryParams & { request_scope?: OpsRequestScope; exact_total?: boolean }
 ): Promise<OpsErrorLogsResponse> {
   const { data } = await apiClient.get<OpsErrorLogsResponse>('/admin/ops/request-errors', { params })
   return data

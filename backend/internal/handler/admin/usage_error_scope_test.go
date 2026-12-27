@@ -15,12 +15,20 @@ import (
 
 type adminUsageErrorRepo struct {
 	service.OpsRepository
-	filter *service.OpsErrorLogFilter
+	filter           *service.OpsErrorLogFilter
+	returnLowerBound bool
 }
 
 func (r *adminUsageErrorRepo) ListErrorLogs(_ context.Context, filter *service.OpsErrorLogFilter) (*service.OpsErrorLogList, error) {
 	r.filter = filter
-	return &service.OpsErrorLogList{Errors: []*service.OpsErrorLog{}, Page: filter.Page, PageSize: filter.PageSize}, nil
+	list := &service.OpsErrorLogList{
+		Errors: []*service.OpsErrorLog{{ID: 11}}, Total: 9, Page: filter.Page, PageSize: filter.PageSize,
+	}
+	if filter.AllowPartialTotal && r.returnLowerBound {
+		list.Total = 3
+		list.TotalIsLowerBound = true
+	}
+	return list, nil
 }
 
 func (r *adminUsageErrorRepo) GetUsageRequestError(_ context.Context, id int64, _ *int64) (*service.OpsErrorLogDetail, error) {
@@ -50,6 +58,7 @@ func TestAdminUsageErrorScopeFromHTTP(t *testing.T) {
 	f := repo.filter
 	require.True(t, f.UsageRequests)
 	require.True(t, f.ExcludeCountTokens)
+	require.False(t, f.AllowPartialTotal)
 	require.EqualValues(t, 42, *f.UserID)
 	require.EqualValues(t, 7, *f.APIKeyID)
 	require.EqualValues(t, 11, *f.GroupID)
@@ -62,6 +71,42 @@ func TestAdminUsageErrorScopeFromHTTP(t *testing.T) {
 	require.Equal(t, "2026-11-29 05:00:00 +0000 UTC", f.EndTime.String())
 	require.Equal(t, http.StatusBadRequest, call(base+"?request_scope=usage&user_id=-1").Code)
 	require.Equal(t, http.StatusBadRequest, call(base+"?request_scope=usage&api_key_id=0").Code)
+	for _, tc := range []struct {
+		name         string
+		query        string
+		allowPartial bool
+		lower        bool
+	}{
+		{name: "usage default", query: "&request_scope=usage"},
+		{name: "usage partial", query: "&request_scope=usage&exact_total=false", allowPartial: true, lower: true},
+		{name: "usage partial with exact result", query: "&request_scope=usage&exact_total=false", allowPartial: true},
+		{name: "usage exact", query: "&request_scope=usage&exact_total=true"},
+		{name: "ordinary ops", query: "&exact_total=false"},
+		{name: "sla terminal", query: "&request_scope=sla_terminal&exact_total=invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo.returnLowerBound = tc.lower
+			rec := call(base + "?page=2&page_size=1" + tc.query)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, tc.allowPartial, repo.filter.AllowPartialTotal)
+			data := gjson.Get(rec.Body.String(), "data")
+			flag := data.Get("total_is_lower_bound")
+			require.Equal(t, tc.lower, flag.Exists())
+			require.Equal(t, tc.lower, flag.Bool())
+			total := int64(9)
+			if tc.lower {
+				total = 3
+			}
+			require.Equal(t, total, data.Get("total").Int())
+			require.Equal(t, total, data.Get("pages").Int())
+			require.EqualValues(t, 2, data.Get("page").Int())
+			require.EqualValues(t, 1, data.Get("page_size").Int())
+			require.EqualValues(t, 11, data.Get("items.0.id").Int())
+		})
+	}
+	f = repo.filter
+	require.Equal(t, http.StatusBadRequest, call(base+"?request_scope=usage&exact_total=invalid").Code)
+	require.Same(t, f, repo.filter)
 	rec := call(base + "/-11")
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.EqualValues(t, -11, gjson.Get(rec.Body.String(), "data.id").Int())

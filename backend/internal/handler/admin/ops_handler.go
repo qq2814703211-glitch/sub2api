@@ -248,6 +248,14 @@ func (h *OpsHandler) ListRequestErrors(c *gin.Context) {
 	case "usage":
 		filter.UsageRequests = true
 		filter.ExcludeCountTokens = true
+		if raw := strings.TrimSpace(c.Query("exact_total")); raw != "" {
+			exactTotal, err := strconv.ParseBool(raw)
+			if err != nil {
+				response.BadRequest(c, "Invalid exact_total value, use true or false")
+				return
+			}
+			filter.AllowPartialTotal = !exactTotal
+		}
 	case "sla_terminal":
 		filter.SLATerminalOnly = true
 		// The trend uses the SLA outcome, not the ordinary business flag.
@@ -354,7 +362,9 @@ func (h *OpsHandler) ListRequestErrors(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	response.Paginated(c, result.Errors, int64(result.Total), result.Page, result.PageSize)
+	data := response.NewPaginatedData(result.Errors, int64(result.Total), result.Page, result.PageSize)
+	data.TotalIsLowerBound = filter.UsageRequests && result.TotalIsLowerBound
+	response.Success(c, data)
 }
 
 // GetRequestError returns request error detail.

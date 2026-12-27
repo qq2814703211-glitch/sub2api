@@ -41,14 +41,33 @@ const usageErrorListColumns = `e.id, e.created_at, e.user_id, e.api_key_id, e.ac
   e.resolved, e.resolved_at, e.resolved_by_user_id, e.client_request_id, e.request_id, e.error_message,
   e.request_path, e.stream, e.inbound_endpoint, e.upstream_endpoint, e.user_agent, e.request_type`
 
-func usageErrorListCTE(where string) string {
-	// Materialize and sort only indices and sort keys. Loading large diagnostic
-	// fields and association data is limited to the requested page.
-	const sortColumns = "e.id, e.created_at, e.model, e.requested_model, e.status_code, e.upstream_status_code"
-	return `WITH usage_request_errors AS MATERIALIZED (
-    SELECT ` + sortColumns + ` FROM ops_error_logs e ` + where + " AND " + usageVisibleErrorSQL("e") + " AND " + usageCanonicalErrorSQL + `
-    UNION ALL
-    SELECT ` + sortColumns + ` FROM (` + usageLedgerErrorSelect + usageLedgerErrorWhere + ") e " + where + "\n)\n"
+func usageErrorListCTE(where, column, keyOrder, idOrder, bound string) string {
+	// Apply list filters before sorting, but check each request's identity
+	// against all Ops events, even those outside the selected window.
+	fields := "SELECT e.id, " + column + " AS sort_value, e.created_at, e.user_id, e.api_key_id, e.request_id"
+	ops := fields + ", e.request_type, e.client_request_id FROM ops_error_logs e " + where + " AND " + usageVisibleErrorSQL("e")
+	ledger := fields + " FROM (" + usageLedgerErrorSelect + " WHERE " + usageLedgerErrorSQL + ") e " + where
+	ledgerOrder := keyOrder
+	if column == opsStatusSortColumn {
+		// Ledger-only errors all have status zero. Ordering by their signed
+		// IDs alone avoids a second sort after the correlated lookup.
+		ledgerOrder = idOrder
+	}
+	if bound != "" {
+		// OFFSET 0 keeps the cheap candidate sort ahead of the indexed
+		// identity checks. Never limit raw rows before deduplication.
+		ops += " " + keyOrder + " OFFSET 0"
+		ledger += " " + ledgerOrder + " OFFSET 0"
+	}
+	ops = "SELECT id, sort_value FROM (" + ops + ") e WHERE " + usageCanonicalErrorSQL
+	ledger = "SELECT id, sort_value FROM (" + ledger + ") ul WHERE " + usageLedgerHasNoOpsErrorSQL
+	merged := ops + " UNION ALL " + ledger
+	if bound != "" {
+		// The first K rows from each source cover the first K merged rows.
+		// PostgreSQL can stop both time index scans as soon as it has K.
+		merged = "((" + ops + " " + keyOrder + bound + ") UNION ALL (" + ledger + " " + ledgerOrder + bound + ")) " + keyOrder + bound
+	}
+	return "WITH usage_request_errors AS MATERIALIZED (" + merged + ")\n"
 }
 
 func usageErrorPageSource(pageSQL string) string {

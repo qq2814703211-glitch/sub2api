@@ -13,6 +13,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 type usageErrorSettings struct {
@@ -26,13 +27,21 @@ func (s *usageErrorSettings) GetMultiple(_ context.Context, _ []string) (map[str
 
 type usageErrorHandlerRepo struct {
 	service.OpsRepository
-	filter *service.OpsErrorLogFilter
-	caller int64
+	filter           *service.OpsErrorLogFilter
+	caller           int64
+	returnLowerBound bool
 }
 
 func (r *usageErrorHandlerRepo) ListErrorLogs(_ context.Context, f *service.OpsErrorLogFilter) (*service.OpsErrorLogList, error) {
 	r.filter = f
-	return &service.OpsErrorLogList{Errors: []*service.OpsErrorLog{}, Page: f.Page, PageSize: f.PageSize}, nil
+	list := &service.OpsErrorLogList{
+		Errors: []*service.OpsErrorLog{{ID: -20, Type: "usage_incomplete"}}, Total: 12, Page: f.Page, PageSize: f.PageSize,
+	}
+	if f.AllowPartialTotal && r.returnLowerBound {
+		list.Total = 9
+		list.TotalIsLowerBound = true
+	}
+	return list, nil
 }
 
 func (r *usageErrorHandlerRepo) GetUsageRequestError(_ context.Context, id int64, userID *int64) (*service.OpsErrorLogDetail, error) {
@@ -73,7 +82,7 @@ func TestUserUsageErrorScopeRequiresVisibilityAndRedactsDetail(t *testing.T) {
 		router.ServeHTTP(rec, req)
 		return rec
 	}
-	list := "/usage/errors?api_key_id=11&category=usage_incomplete&status_code=0&page=8&user_id=99"
+	list := "/usage/errors?api_key_id=11&category=usage_incomplete&status_code=0&page=8&page_size=1&user_id=99"
 	detail := "/usage/errors/-20?user_id=99"
 	for _, path := range []string{list, detail} {
 		require.Equal(t, http.StatusUnauthorized, call(path, false).Code)
@@ -89,6 +98,41 @@ func TestUserUsageErrorScopeRequiresVisibilityAndRedactsDetail(t *testing.T) {
 	require.Equal(t, 8, repo.filter.Page)
 	require.Equal(t, []int{0}, repo.filter.StatusCodes)
 	require.Equal(t, []string{"usage_incomplete"}, repo.filter.ErrorTypesAny)
+	for _, tc := range []struct {
+		name         string
+		query        string
+		allowPartial bool
+		lower        bool
+	}{
+		{name: "default"},
+		{name: "partial", query: "&exact_total=%20false%20", allowPartial: true, lower: true},
+		{name: "partial with exact result", query: "&exact_total=false", allowPartial: true},
+		{name: "exact", query: "&exact_total=true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo.returnLowerBound = tc.lower
+			rec := call(list+tc.query, true)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.True(t, repo.filter.UsageRequests)
+			require.Equal(t, tc.allowPartial, repo.filter.AllowPartialTotal)
+			data := gjson.Get(rec.Body.String(), "data")
+			flag := data.Get("total_is_lower_bound")
+			require.Equal(t, tc.lower, flag.Exists())
+			require.Equal(t, tc.lower, flag.Bool())
+			total := int64(12)
+			if tc.lower {
+				total = 9
+			}
+			require.Equal(t, total, data.Get("total").Int())
+			require.Equal(t, total, data.Get("pages").Int())
+			require.EqualValues(t, 8, data.Get("page").Int())
+			require.EqualValues(t, 1, data.Get("page_size").Int())
+			require.EqualValues(t, -20, data.Get("items.0.id").Int())
+		})
+	}
+	f := repo.filter
+	require.Equal(t, http.StatusBadRequest, call(list+"&exact_total=invalid", true).Code)
+	require.Same(t, f, repo.filter)
 	res := call(detail, true)
 	require.Equal(t, http.StatusOK, res.Code)
 	require.EqualValues(t, 42, repo.caller)

@@ -156,6 +156,8 @@ type OpsErrorLogFilter struct {
 	// UsageRequests projects client-visible errors and incomplete usage for the Usage page.
 	UsageRequests bool
 	UsageCategory string
+	// AllowPartialTotal permits a lower-bound total for UsageRequests pagination.
+	AllowPartialTotal bool
 
 	// View controls error categorization for list endpoints.
 	// - errors: exclude business-limited rows; provider 429/529 remain by default
@@ -187,8 +189,9 @@ func (f *OpsErrorLogFilter) SetSort(sortBy, sortOrder string) {
 }
 
 type OpsErrorLogList struct {
-	Errors   []*OpsErrorLog `json:"errors"`
-	Total    int            `json:"total"`
-	Page     int            `json:"page"`
-	PageSize int            `json:"page_size"`
+	Errors            []*OpsErrorLog `json:"errors"`
+	Total             int            `json:"total"`
+	Page              int            `json:"page"`
+	PageSize          int            `json:"page_size"`
+	TotalIsLowerBound bool           `json:"total_is_lower_bound,omitempty"`
 }

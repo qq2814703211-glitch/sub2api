@@ -169,6 +169,7 @@
       <Pagination
         v-if="total > 0"
         :total="total"
+        :total-is-lower-bound="totalIsLowerBound"
         :page="page"
         :page-size="pageSize"
         @update:page="emit('update:page', $event)"
@@ -288,6 +289,7 @@ function getTypeBadge(log: OpsErrorLog): { label: string; className: string } {
 interface Props {
   rows: OpsErrorLog[]
   total: number
+  totalIsLowerBound?: boolean
   loading: boolean
   page: number
   pageSize: number

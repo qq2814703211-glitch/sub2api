@@ -703,15 +703,16 @@ describe('admin UsageView errors tab filter forwarding', () => {
     vi.useRealTimers()
   })
 
-  const mountErrorsView = async () => {
+  const mountErrorsView = async (stubErrorTable = true) => {
     const wrapper = mount(UsageView, {
       global: { stubs: {
         AppLayout: AppLayoutStub, UsageStatsCards: true, UsageFilters: UsageFiltersStub,
         UsageTable: true, UsageExportProgress: true, UsageCleanupDialog: true,
-        UserBalanceHistoryModal: true, AuditLogModal: true, Pagination: true, Select: true,
+        UserBalanceHistoryModal: true, AuditLogModal: true, Pagination: stubErrorTable, Select: true,
         DateRangePicker: true, Icon: true, TokenUsageTrend: true,
         ModelDistributionChart: true, GroupDistributionChart: true, EndpointDistributionChart: true,
-        UserTokenRanking: true, OpsErrorLogTable: true, OpsErrorDetailModal: true,
+        UserTokenRanking: true, OpsErrorLogTable: stubErrorTable, OpsErrorDetailModal: true,
+        IpGeoBatchToolbar: true,
       } },
     })
     vi.advanceTimersByTime(120)
@@ -753,6 +754,37 @@ describe('admin UsageView errors tab filter forwarding', () => {
       account_id: 7,
       group_id: 3,
     }))
+    wrapper.unmount()
+  })
+
+  it('uses the next local midnight and keeps error pagination open until the final page', async () => {
+    const row = { id: 1, created_at: '2026-03-08T00:00:00Z', status_code: 403 }
+    listRequestErrors
+      .mockResolvedValueOnce({ items: Array.from({ length: 20 }, (_, i) => ({ ...row, id: i + 1 })), total: 21, total_is_lower_bound: true })
+      .mockResolvedValueOnce({ items: [{ ...row, id: 21 }], total: 21 })
+    const wrapper = await mountErrorsView(false)
+    const vm = wrapper.vm as any
+    vm.filters.start_date = '2026-03-07'
+    vm.filters.end_date = '2026-03-08'
+    await wrapper.findAll('[data-testid="usage-detail-tab"]')[1].trigger('click')
+    await flushPromises()
+
+    const params = {
+      exact_total: false,
+      request_scope: 'usage',
+      start_time: new Date('2026-03-07T00:00:00').toISOString(),
+      end_time: new Date('2026-03-09T00:00:00').toISOString(),
+    }
+    expect(listRequestErrors).toHaveBeenLastCalledWith(expect.objectContaining({ ...params, page: 1 }))
+    expect(wrapper.text()).toContain('pagination.ofAtLeast')
+    const next = () => wrapper.get<HTMLButtonElement>('button[aria-label="pagination.next"]')
+    expect(next().element.disabled).toBe(false)
+    await next().trigger('click')
+    await flushPromises()
+
+    expect(listRequestErrors).toHaveBeenLastCalledWith(expect.objectContaining({ ...params, page: 2 }))
+    expect(wrapper.text()).not.toContain('pagination.ofAtLeast')
+    expect(next().element.disabled).toBe(true)
     wrapper.unmount()
   })
 

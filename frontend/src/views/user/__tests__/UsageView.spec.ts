@@ -151,19 +151,22 @@ const usageLog = {
   native_compaction_v2: false,
 }
 
-function mountUsageView(routeQuery = {}) {
+function mountUsageView(routeQuery = {}, stubErrorTable = true) {
   return mount(UsageView, {
     global: {
       provide: { [routeLocationKey as symbol]: { query: routeQuery } },
       stubs: {
         AppLayout: simpleStub,
-        Pagination: true,
+        Pagination: stubErrorTable,
         Select: true,
         DateRangePicker: true,
         Icon: true,
         UsageStatsCards: { name: 'UsageStatsCards', props: ['stats'], template: '<div />' },
         UsageTable: { ...chartStub, props: ['columns'] },
-        UserErrorRequestsTable: { name: 'UserErrorRequestsTable', props: ['rows', 'total', 'loading'], template: '<div />' },
+        UserErrorRequestsTable: stubErrorTable
+          ? { name: 'UserErrorRequestsTable', props: ['rows', 'total', 'loading'], template: '<div />' }
+          : false,
+        IpGeoBatchToolbar: true,
         ModelDistributionChart: chartStub,
         GroupDistributionChart: chartStub,
         EndpointDistributionChart: chartStub,
@@ -297,6 +300,27 @@ describe('user UsageView', () => {
     expect(wrapper.findComponent({ name: 'UserErrorRequestsTable' }).exists()).toBe(false)
     expect(wrapper.findComponent(UsageTable).exists()).toBe(true)
     expect(wrapper.text()).toContain('Export CSV')
+    wrapper.unmount()
+  })
+
+  it('requests a lookahead total and enables Next until the final error page', async () => {
+    const row = { id: 1, created_at: '2026-08-19T00:00:00Z', status_code: 403, category: 'invalid_request' }
+    listMyErrorRequests
+      .mockResolvedValueOnce({ items: Array.from({ length: 20 }, (_, i) => ({ ...row, id: i + 1 })), total: 21, total_is_lower_bound: true })
+      .mockResolvedValueOnce({ items: [{ ...row, id: 21 }], total: 21 })
+    const wrapper = mountUsageView({ tab: 'errors' }, false)
+    await flushPromises()
+
+    expect(listMyErrorRequests).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, exact_total: false }))
+    expect(wrapper.text()).toContain('pagination.ofAtLeast')
+    const next = () => wrapper.get<HTMLButtonElement>('button[aria-label="pagination.next"]')
+    expect(next().element.disabled).toBe(false)
+    await next().trigger('click')
+    await flushPromises()
+
+    expect(listMyErrorRequests).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2, exact_total: false }))
+    expect(wrapper.text()).not.toContain('pagination.ofAtLeast')
+    expect(next().element.disabled).toBe(true)
     wrapper.unmount()
   })
 

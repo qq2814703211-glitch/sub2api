@@ -150,6 +150,7 @@
           <OpsErrorLogTable
             flat
             :rows="errRows" :total="errTotal" :loading="errLoading"
+            :total-is-lower-bound="errTotalIsLowerBound"
             :page="errPage" :page-size="errPageSize"
             :visible-column-keys="errVisibleColumnKeys"
             user-clickable
@@ -549,6 +550,7 @@ const applyFilters = () => {
     errLoading.value = false
     errRows.value = []
     errTotal.value = 0
+    errTotalIsLowerBound.value = false
   }
 }
 const refreshData = () => {
@@ -847,14 +849,19 @@ const errLoading = ref(false)
 const errPage = ref(1)
 const errPageSize = ref(20)
 const errTotal = ref(0)
+const errTotalIsLowerBound = ref(false)
 const errSortBy = ref('created_at')
 const errSortOrder = ref<'asc' | 'desc'>('desc')
 const showErrorModal = ref(false)
 const selectedErrorId = ref<number | null>(null)
 
-// 注意：'YYYY-MM-DDT00:00:00' 无时区后缀，按本地时区解析后再转 UTC——与页面其它日期处理语义一致，刻意如此，勿改成 'T00:00:00Z'
-const toRFC3339 = (d: string | undefined, endOfDay = false): string | undefined =>
-  d ? new Date(d + (endOfDay ? 'T23:59:59.999' : 'T00:00:00')).toISOString() : undefined
+// The inclusive end date becomes an exclusive local midnight, including across DST changes.
+const localDateBoundary = (date: string | undefined, daysAfter: number): string | undefined => {
+  if (!date) return undefined
+  const boundary = new Date(`${date}T00:00:00`)
+  boundary.setDate(boundary.getDate() + daysAfter)
+  return boundary.toISOString()
+}
 
 const loadAdminErrors = async () => {
   const seq = ++errReqSeq
@@ -863,10 +870,11 @@ const loadAdminErrors = async () => {
     const resp = await listRequestErrors({
       page: errPage.value,
       page_size: errPageSize.value,
+      exact_total: false,
       view: 'all',
       request_scope: 'usage',
-      start_time: toRFC3339(filters.value.start_date),
-      end_time: toRFC3339(filters.value.end_date, true),
+      start_time: localDateBoundary(filters.value.start_date, 0),
+      end_time: localDateBoundary(filters.value.end_date, 1),
       user_id: filters.value.user_id ?? undefined,
       api_key_id: filters.value.api_key_id ?? undefined,
       account_id: filters.value.account_id ?? undefined,
@@ -881,10 +889,12 @@ const loadAdminErrors = async () => {
     if (seq !== errReqSeq) return
     errRows.value = resp.items
     errTotal.value = resp.total
+    errTotalIsLowerBound.value = resp.total_is_lower_bound === true
   } catch (error) {
     if (seq !== errReqSeq) return
     errRows.value = []
     errTotal.value = 0
+    errTotalIsLowerBound.value = false
     console.error('Failed to load admin errors:', error)
     appStore.showError(t('usage.errors.failedToLoad'))
   } finally {

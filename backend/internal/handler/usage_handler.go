@@ -318,6 +318,14 @@ func (h *UsageHandler) ListErrors(c *gin.Context) {
 	}
 
 	filter := &service.OpsErrorLogFilter{Page: page, PageSize: pageSize, UsageRequests: true}
+	if raw := strings.TrimSpace(c.Query("exact_total")); raw != "" {
+		exactTotal, err := strconv.ParseBool(raw)
+		if err != nil {
+			response.BadRequest(c, "Invalid exact_total value, use true or false")
+			return
+		}
+		filter.AllowPartialTotal = !exactTotal
+	}
 
 	// Date range (half-open [start, end)), reuse usage-list semantics.
 	userTZ := c.Query("timezone")
@@ -371,7 +379,9 @@ func (h *UsageHandler) ListErrors(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	response.Paginated(c, result.Items, int64(result.Total), result.Page, result.PageSize)
+	data := response.NewPaginatedData(result.Items, int64(result.Total), result.Page, result.PageSize)
+	data.TotalIsLowerBound = result.TotalIsLowerBound
+	response.Success(c, data)
 }
 
 // GetErrorDetail handles fetching one of the current user's failed-request details (redacted).

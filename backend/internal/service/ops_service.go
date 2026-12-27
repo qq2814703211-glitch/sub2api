@@ -759,10 +759,11 @@ func (s *OpsService) ListUserErrorRequests(ctx context.Context, userID int64, fi
 		}
 	}
 	return &UserErrorRequestList{
-		Items:    items,
-		Total:    list.Total,
-		Page:     list.Page,
-		PageSize: list.PageSize,
+		Items:             items,
+		Total:             list.Total,
+		Page:              list.Page,
+		PageSize:          list.PageSize,
+		TotalIsLowerBound: list.TotalIsLowerBound,
 	}, nil
 }
 

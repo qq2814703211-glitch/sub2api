@@ -198,4 +198,102 @@ func TestUsageHistorySeparatesRequestsBeforePaging(t *testing.T) {
 	old, err := getOpsErrorLogDetail(ctx, tx, "e.id = $1", oldRefusal)
 	require.NoError(t, err)
 	require.Equal(t, 502, old.StatusCode)
+
+	// The latest error wins even when it falls outside the list window or status filter.
+	addUsage(service.UsageLog{RequestID: "client:cross-window", BillingMode: &incomplete})
+	addOps(owner.ID, key.ID, "cross-in", "cross-window", "upstream", "upstream_error", 502, 502, 1, false, first)
+	addOps(owner.ID, key.ID, "cross-out", "cross-window", "upstream", "upstream_error", 403, 403, 1, false, end)
+	addUsage(service.UsageLog{RequestID: "client:outside-only-error", BillingMode: &incomplete})
+	addOps(owner.ID, key.ID, "outside-only-error", "outside-only-error", "upstream", "upstream_error", 403, 403, 1, false, end)
+	// Matching a different user must not suppress either the in-window Ops row or the ledger-only row.
+	boundaryError := addOps(owner.ID, key.ID, "boundary", "boundary", "upstream", "upstream_error", 500, 403, 1, false, start)
+	addOps(other.ID, key.ID, "boundary-other", "boundary", "upstream", "upstream_error", 403, 403, 1, false, end)
+	addOps(other.ID, key.ID, "partial-other", "partial", "upstream", "upstream_error", 403, 403, 1, false, end)
+
+	_, err = tx.ExecContext(ctx,
+		"UPDATE ops_error_logs SET model = 'z-provider', requested_model = 'a-requested' WHERE id = $1", boundaryError)
+	require.NoError(t, err)
+	_, err = tx.ExecContext(ctx,
+		"UPDATE ops_error_logs SET model = 'a-provider', requested_model = 'z-requested' WHERE id = $1", realRefusal)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name      string
+		sortBy    string
+		sortOrder string
+		status    []int
+		model     string
+		pageSize  int
+		want      []int64
+	}{
+		{
+			name: "date descending with a full last page", sortBy: "created_at", sortOrder: "desc", pageSize: 2,
+			want: []int64{newErrorWithReusedID, wsBridgeError, ws2, ws1, cyberError, localError, realRefusal, -partial, -unitFailed, boundaryError},
+		},
+		{
+			name: "status ascending with a short last page", sortBy: "status_code", sortOrder: "asc", pageSize: 3,
+			want: []int64{-unitFailed, -partial, cyberError, localError, realRefusal, newErrorWithReusedID, boundaryError, ws1, ws2, wsBridgeError},
+		},
+		{
+			name: "status filter uses upstream status", sortBy: "status_code", sortOrder: "desc", status: []int{403}, pageSize: 2,
+			want: []int64{boundaryError, newErrorWithReusedID, realRefusal},
+		},
+		{
+			name: "model ascending uses requested model", sortBy: "model", sortOrder: "asc", pageSize: 3,
+			want: []int64{boundaryError, -unitFailed, -partial, localError, cyberError, ws1, ws2, wsBridgeError, newErrorWithReusedID, realRefusal},
+		},
+		{
+			name: "model filter uses requested model", sortBy: "model", sortOrder: "desc", model: "a-requested", pageSize: 2,
+			want: []int64{boundaryError},
+		},
+		{
+			name: "empty filtered result", sortBy: "created_at", sortOrder: "desc", status: []int{403}, model: "z-provider", pageSize: 2,
+			want: []int64{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filter := service.OpsErrorLogFilter{
+				UserID: &owner.ID, APIKeyID: &key.ID, StartTime: &start, EndTime: &end,
+				UsageRequests: true, View: "all", SortBy: tc.sortBy, SortOrder: tc.sortOrder,
+				StatusCodes: tc.status, Model: tc.model, PageSize: tc.pageSize,
+			}
+			lastPage := max(1, (len(tc.want)+tc.pageSize-1)/tc.pageSize)
+			checkPage := func(page int) {
+				t.Helper()
+				filter.Page = page
+				filter.AllowPartialTotal = false
+				exact, err := listOpsErrorLogs(ctx, tx, &filter)
+				require.NoError(t, err, "exact page %d", page)
+				filter.AllowPartialTotal = true
+				partial, err := listOpsErrorLogs(ctx, tx, &filter)
+				require.NoError(t, err, "partial page %d", page)
+				require.Equal(t, page, partial.Page)
+				require.Equal(t, tc.pageSize, partial.PageSize)
+				require.Equal(t, exact.Errors, partial.Errors, "page %d", page)
+				require.Equal(t, len(tc.want), exact.Total, "exact page %d", page)
+				require.False(t, exact.TotalIsLowerBound, "exact page %d", page)
+
+				offset := (page - 1) * tc.pageSize
+				limit := offset + tc.pageSize
+				got := make([]int64, 0, len(partial.Errors))
+				for _, row := range partial.Errors {
+					got = append(got, row.ID)
+				}
+				require.Equal(t, tc.want[min(offset, len(tc.want)):min(limit, len(tc.want))], got, "page %d", page)
+				if limit < len(tc.want) {
+					require.True(t, partial.TotalIsLowerBound, "page %d", page)
+					require.Equal(t, limit+1, partial.Total, "page %d", page)
+				} else {
+					require.False(t, partial.TotalIsLowerBound, "page %d", page)
+					require.Equal(t, exact.Total, partial.Total, "page %d", page)
+				}
+			}
+			for page := 1; page <= lastPage+1; page++ {
+				checkPage(page)
+			}
+			// Return from the empty page to a populated page and then to its predecessor.
+			checkPage(lastPage)
+			checkPage(max(1, lastPage-1))
+		})
+	}
 }
