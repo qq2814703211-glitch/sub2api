@@ -53,23 +53,12 @@
     </p>
     <template v-else-if="section">
       <p v-if="cached" role="status">{{ label('cached') }}</p>
-      <p v-for="change in changes" :key="change.id" class="flex flex-wrap gap-2 tabular-nums">
-        <time>{{ time(change.changed_at) }}</time
-        ><b>{{ change.model_name }}</b>
-        <span
-          >{{ change.old_ratio ?? label('noData') }} →
-          {{ change.new_ratio ?? label('noData') }}</span
-        >
-        <span v-if="change.new_completion_ratio != null"
-          >{{ label('completion') }} {{ change.old_completion_ratio ?? label('noData') }} →
-          {{ change.new_completion_ratio }}</span
-        >
-      </p>
-      <div v-for="note in announcements" :key="note.id">
-        <time>{{ time(note.published_at || note.first_seen_at) }}</time>
-        <h4 class="font-semibold">{{ note.title }}</h4>
-        <p class="whitespace-pre-wrap">{{ note.content }}</p>
-      </div>
+      <RateChangeList v-if="changes.length" :changes="changes" :channel-name="detail.DisplayName || detail.Name" />
+      <ul v-if="announcements.length" class="space-y-2">
+        <li v-for="note in announcements" :key="note.id">
+          <AnnouncementCard :note="note" :channel-name="detail.DisplayName || detail.Name" heading="h4" />
+        </li>
+      </ul>
       <div v-for="item in subscriptions" :key="item.id">
         <h4 class="font-semibold">
           {{ item.group_name }} · {{ item.status }} · {{ label('expires') }}
@@ -82,7 +71,7 @@
         </p>
       </div>
       <p v-if="!announcements.length && !changes.length && !subscriptions.length">
-        {{ label('none') }}
+        {{ label(section === 'changes' ? 'activityRatesEmpty' : section === 'news' ? 'activityNewsEmpty' : 'none') }}
       </p>
       <div v-if="pages > 1" class="flex items-center gap-3">
         <button type="button" :disabled="page <= 1" @click="load(section, page - 1)">
@@ -114,8 +103,10 @@ import {
   type RateChange,
   type Subscription
 } from '@/api/admin/upstreamMonitor'
-import { useMonitorText } from './presentation'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import AnnouncementCard from './AnnouncementCard.vue'
+import RateChangeList from './RateChangeList.vue'
+import { hasGroupRateChange, useMonitorText } from './presentation'
 
 const { t, label, time, problem, refreshIssue } = useMonitorText()
 const props = defineProps<{ detail: Detail }>()
@@ -195,7 +186,7 @@ async function load(next: Section, number = 1) {
     } else if (next === 'changes') {
       const data = await monitor.changes(id, number)
       if (request !== sequence) return
-      changes.value = data.items ?? []
+      changes.value = (data.items ?? []).filter(hasGroupRateChange)
       pages.value = data.pages
     } else {
       const data = await monitor.announcements(id, number)

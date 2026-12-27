@@ -440,6 +440,8 @@ func RegisterUpstreamMonitorRoutes(admin *gin.RouterGroup, h *UpstreamMonitorHan
 	monitor := admin.Group("/upstream-monitor")
 	{
 		monitor.GET("/overview", h.Overview)
+		monitor.GET("/announcements", h.GlobalAnnouncements)
+		monitor.GET("/rate-changes", h.GlobalRateChanges)
 		monitor.GET("/channels", h.ListChannels)
 		monitor.POST("/channels", h.CreateChannel)
 		monitor.GET("/channels/:id", h.GetChannel)

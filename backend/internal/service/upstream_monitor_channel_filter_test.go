@@ -7,13 +7,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
 
 type upMonChannelFilterRepo struct {
 	UpMonAdminRepository
-	channels []UpMonAdminChannel
-	readIDs  []int64
+	channels   []UpMonAdminChannel
+	readIDs    []int64
+	groupReads [][]int64
+	balances   map[int64]UpMonChannelBalanceValue
+	groups     map[int64][]UpMonAdminGroup
 }
 
 func (r *upMonChannelFilterRepo) ListChannels(context.Context) ([]UpMonAdminChannel, error) {
@@ -26,7 +30,12 @@ func (r *upMonChannelFilterRepo) ChannelsDailyStats(context.Context, []int64, st
 
 func (r *upMonChannelFilterRepo) ChannelBalances(_ context.Context, ids []int64) (map[int64]UpMonChannelBalanceValue, error) {
 	r.readIDs = ids
-	return nil, nil
+	return r.balances, nil
+}
+
+func (r *upMonChannelFilterRepo) ListGroupsByChannels(_ context.Context, ids []int64) (map[int64][]UpMonAdminGroup, error) {
+	r.groupReads = append(r.groupReads, ids)
+	return r.groups, nil
 }
 
 func TestUpMonChannelPageFailureFilters(t *testing.T) {
@@ -60,6 +69,7 @@ func TestUpMonChannelPageFailureFilters(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			repo.readIDs = nil
+			repo.groupReads = nil
 			result, err := s.ChannelPage(context.Background(), tc.query)
 			require.NoError(t, err)
 			require.Equal(t, tc.total, result.Total)
@@ -67,6 +77,7 @@ func TestUpMonChannelPageFailureFilters(t *testing.T) {
 			ids := make([]int64, 0, len(result.Items))
 			for _, item := range result.Items {
 				ids = append(ids, item.ID)
+				require.Equal(t, []UpMonAdminGroup{}, item.Groups)
 				require.NotContains(t, item.LastError, "sensitive details")
 				if item.ID == 2 {
 					require.Equal(t, "partial", item.RefreshStatus)
@@ -75,6 +86,28 @@ func TestUpMonChannelPageFailureFilters(t *testing.T) {
 			}
 			require.Equal(t, tc.ids, ids)
 			require.ElementsMatch(t, tc.ids, repo.readIDs)
+			if len(tc.ids) == 0 {
+				require.Empty(t, repo.groupReads)
+			} else {
+				require.Equal(t, [][]int64{tc.ids}, repo.groupReads)
+			}
 		})
 	}
+}
+
+func TestUpMonChannelPageGroupsAfterAmountSort(t *testing.T) {
+	balance := decimal.NewFromInt(100)
+	repo := &upMonChannelFilterRepo{
+		channels: []UpMonAdminChannel{{ID: 1}, {ID: 2}, {ID: 3}},
+		balances: map[int64]UpMonChannelBalanceValue{3: {Value: &balance}},
+		groups:   map[int64][]UpMonAdminGroup{3: {{ID: 30, ChannelID: 3}}},
+	}
+	s := &UpMonAdminService{Repo: repo}
+	result, err := s.ChannelPage(context.Background(), UpMonChannelQuery{Sort: "balanceSort", Page: 1, PageSize: 1})
+	require.NoError(t, err)
+	require.Equal(t, []int64{1, 2, 3}, repo.readIDs)
+	require.Equal(t, [][]int64{{3}}, repo.groupReads)
+	require.Len(t, result.Items, 1)
+	require.Equal(t, int64(3), result.Items[0].ID)
+	require.Equal(t, repo.groups[3], result.Items[0].Groups)
 }

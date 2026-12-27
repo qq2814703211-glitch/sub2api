@@ -68,6 +68,8 @@ const usageLogsUpstreamRequestIDIndexMigration = "233_add_usage_log_upstream_req
 const usageLogsUpstreamRequestIDIndex = "idx_usage_logs_upstream_request_id"
 const usageLogsAPIKeyCostIndexMigration = "249_add_usage_logs_api_key_cost_index_notx.sql"
 const usageLogsAPIKeyCostIndex = "idx_usage_logs_api_key_created_cost"
+const usageLogsUpmonCostIndexMigration = "948_upmon_account_cost_cover_notx.sql"
+const usageLogsUpmonCostIndex = "idx_usage_logs_upmon_account_cost_cover"
 
 type migrationChecksumCompatibilityRule struct {
 	fileChecksum       string
@@ -317,6 +319,8 @@ func prepareNonTransactionalMigration(ctx context.Context, db migrationConnectio
 		return dropInvalidIndexIfPresent(ctx, db, usageLogsUpstreamRequestIDIndex)
 	case usageLogsAPIKeyCostIndexMigration:
 		return dropInvalidIndexIfPresent(ctx, db, usageLogsAPIKeyCostIndex)
+	case usageLogsUpmonCostIndexMigration:
+		return dropInvalidIndexIfPresent(ctx, db, usageLogsUpmonCostIndex)
 	default:
 		return nil
 	}

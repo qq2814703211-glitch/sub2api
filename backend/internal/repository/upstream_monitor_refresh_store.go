@@ -442,7 +442,7 @@ func (s *UpMonRefreshStore) PersistRefresh(ctx context.Context, result *service.
 		}
 	}
 	if len(result.Announcements) > 0 && result.AnnouncementsError == "" {
-		if _, err := NewUpMonAdminOpsAdapter(txRepo, nil).RecordAnnouncements(ctx, channelID, result.Announcements); err != nil {
+		if err := txRepo.recordObservedAnnouncements(ctx, channelID, result.Announcements, attempted); err != nil {
 			return false, storedGen, err
 		}
 	}
@@ -532,6 +532,46 @@ func (s *UpMonRefreshStore) PersistRefresh(ctx context.Context, result *service.
 		syncer.syncSchedulerAccountSnapshots(ctx, synced)
 	}
 	return true, committed, nil
+}
+
+func (r *UpstreamMonitorRepository) recordObservedAnnouncements(ctx context.Context, channelID int64, items []service.UpMonAnnouncement, observedAt time.Time) error {
+	for _, item := range items {
+		key := strings.TrimSpace(item.SourceKey)
+		if key == "" {
+			continue
+		}
+		occurredAt := observedAt
+		if item.PublishedAt != nil {
+			occurredAt = *item.PublishedAt
+		} else if item.SourceUpdatedAt != nil {
+			occurredAt = *item.SourceUpdatedAt
+		}
+		payload := map[string]any{
+			"source_key": key, "title": item.Title, "content": item.Content, "type": item.Type,
+			"published_at": timeAny(item.PublishedAt), "source_updated_at": timeAny(item.SourceUpdatedAt),
+		}
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		// Keep the event identity, original order, import provenance and mail metadata.
+		// A revision must be newer than the stored upstream version. Older
+		// notification rows with no content can also be filled in.
+		if _, err := r.db.ExecContext(ctx, `INSERT INTO upmon_events
+			(channel_id, dedup_key, event_type, source_key, occurred_at, summary, payload, source)
+			VALUES ($1, $2, 'announcement', $3, $4, $5, $6::jsonb, 'upstream_refresh')
+			ON CONFLICT (channel_id, dedup_key) DO UPDATE SET
+				source_key=EXCLUDED.source_key, summary=EXCLUDED.summary,
+				payload=upmon_events.payload || jsonb_strip_nulls(EXCLUDED.payload), updated_at=NOW()
+			WHERE upmon_events.event_type='announcement' AND (
+				upmon_events.payload->>'content' IS NULL OR
+				$7::timestamptz > COALESCE((upmon_events.payload->>'source_updated_at')::timestamptz,
+					(upmon_events.payload->>'published_at')::timestamptz, '-infinity'::timestamptz))`,
+			channelID, "announcement:"+key, key, occurredAt, item.Title, string(data), item.SourceUpdatedAt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func refreshErrorMessage(result *service.UpMonRefreshResult) string {

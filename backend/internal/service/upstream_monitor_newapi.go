@@ -447,8 +447,9 @@ func (c *upMonNewAPIConnector) GetAnnouncements(ctx context.Context, cfg *UpMonC
 	site := cfg.siteURL()
 	out := make([]UpMonAnnouncement, 0)
 	// /api/status 可匿名读取，携带 announcements 数组。
-	if data, err := upMonNewAPIGetJSON(ctx, httpClient, site, "/api/status", nil); err == nil {
-		var status struct {
+	data, statusErr := upMonNewAPIGetJSON(ctx, httpClient, site, "/api/status", nil)
+	if statusErr == nil {
+		var status *struct {
 			Announcements []struct {
 				ID          any    `json:"id"`
 				Title       string `json:"title"`
@@ -461,7 +462,7 @@ func (c *upMonNewAPIConnector) GetAnnouncements(ctx context.Context, cfg *UpMonC
 				UpdatedAt   string `json:"updated_at"`
 			} `json:"announcements"`
 		}
-		if err := json.Unmarshal(data, &status); err == nil {
+		if err := json.Unmarshal(data, &status); err == nil && status != nil {
 			for _, a := range status.Announcements {
 				title := strings.TrimSpace(a.Title)
 				content := strings.TrimSpace(a.Content)
@@ -492,13 +493,17 @@ func (c *upMonNewAPIConnector) GetAnnouncements(ctx context.Context, cfg *UpMonC
 					SourceUpdatedAt: upMonParseFlexibleTime(a.UpdatedAt),
 				})
 			}
+		} else {
+			statusErr = newUpMonError(UpMonErrInvalidResponse, 0, "invalid NewAPI announcement status data")
 		}
 	}
 	// /api/notice 返回纯文本公告。
-	if textData, err := upMonNewAPIGetJSON(ctx, httpClient, site, "/api/notice", nil); err == nil {
-		text := strings.TrimSpace(stringifyAny(json.RawMessage(textData)))
-		text = strings.Trim(text, "\"")
-		if text != "" {
+	noticeData, noticeErr := upMonNewAPIGetJSON(ctx, httpClient, site, "/api/notice", nil)
+	if noticeErr == nil && len(noticeData) > 0 {
+		var notice string
+		if err := json.Unmarshal(noticeData, &notice); err != nil {
+			noticeErr = newUpMonError(UpMonErrInvalidResponse, 0, "invalid NewAPI notice data")
+		} else if text := strings.Trim(strings.TrimSpace(notice), "\""); text != "" {
 			out = append(out, UpMonAnnouncement{
 				SourceKey: "newapi-notice-" + upMonHashAnnouncementKey("notice", text),
 				Title:     "公告",
@@ -506,7 +511,15 @@ func (c *upMonNewAPIConnector) GetAnnouncements(ctx context.Context, cfg *UpMonC
 			})
 		}
 	}
-	return out, nil
+	if statusErr == nil || noticeErr == nil {
+		return out, nil
+	}
+	for _, err := range []*UpMonError{statusErr, noticeErr} {
+		if !upMonAnnouncementEndpointAbsent(err) {
+			return nil, err
+		}
+	}
+	return nil, nil
 }
 
 func stringifyAny(v any) string {

@@ -598,12 +598,12 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 			}
 			a, e := conn.GetAnnouncements(ctx, &cfg, session)
 			if e != nil {
+				if upMonAnnouncementEndpointAbsent(UpMonErrorOf(e)) {
+					return
+				}
 				result.AnnouncementsError = upMonPublicError(e)
 				result.AnnouncementsKind = UpMonErrorKindOf(e)
 				return
-			}
-			if a == nil {
-				a = []UpMonAnnouncement{}
 			}
 			result.Announcements = a
 		},
@@ -659,6 +659,18 @@ compLoop:
 	}
 	inheritUpMonKeyGroups(ctx, &cfg, session, result.KeyReferences)
 	return result
+}
+
+func upMonAnnouncementEndpointAbsent(err *UpMonError) bool {
+	if err == nil {
+		return false
+	}
+	switch err.Status {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return true
+	default:
+		return false
+	}
 }
 
 func upMonValidAmount(amount *float64) bool {

@@ -385,3 +385,97 @@ func TestGC320R15AdminOpsHTTP(t *testing.T) {
 	require.NoError(t, h.db.QueryRowContext(ctx, `SELECT state FROM upmon_credentials WHERE channel_id=$1`, chID).Scan(&tokenState))
 	require.Equal(t, "missing", tokenState, "token-mode clear must persist state=missing")
 }
+
+func TestGC320R15GlobalEventsHTTP(t *testing.T) {
+	h := mTestHarness(t)
+	ctx := context.Background()
+	upmon := repository.NewUpstreamMonitorRepository(h.db)
+	svc := &service.UpMonAdminService{
+		Ops: repository.NewUpMonAdminOpsAdapter(upmon, nil),
+		ConnectorFor: func(service.UpMonChannelType) (service.UpMonConnector, error) {
+			t.Fatal("Global events must use local storage")
+			return nil, nil
+		},
+	}
+	router := r15Router(t, svc)
+	get := func(path string) map[string]any {
+		t.Helper()
+		code, payload, raw := r15Do(t, router, http.MethodGet, "/api/v1/admin/upstream-monitor/"+path, nil)
+		require.Equal(t, http.StatusOK, code, raw)
+		return r15Data(t, payload, raw)
+	}
+	rateBaseline := int(get("rate-changes")["total"].(float64))
+	announcementBaseline := int(get("announcements")["total"].(float64))
+	makeChannel := func(name string, enabled, ignoreAnnouncements, keyGroupsOnly bool) int64 {
+		t.Helper()
+		channel, err := upmon.CreateChannel(ctx, repository.UpmonChannelInput{
+			Name: name, Type: "newapi", SiteURL: "https://example.invalid", Username: name,
+			MonitorEnabled: enabled, IgnoreAnnouncements: ignoreAnnouncements, OnlyCreatedKeyGroupsEnable: keyGroupsOnly,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, upmon.DeleteChannel(ctx, channel.ID)) })
+		return channel.ID
+	}
+	alpha := makeChannel("Global events A", true, false, true)
+	beta := makeChannel("Global events B", true, false, false)
+	ignored := makeChannel("Global events announcements disabled", true, true, false)
+	paused := makeChannel("Global events paused", false, false, false)
+	_, err := h.db.Exec(`INSERT INTO upmon_groups (channel_id, remote_group_id, stable_key, name, pinned)
+		VALUES ($1, 42, 'rid:42', 'visible', FALSE), ($1, 43, 'rid:43', 'hidden', TRUE)`, alpha)
+	require.NoError(t, err)
+	_, err = h.db.Exec(`UPDATE upmon_channels SET key_group_keys=ARRAY['rid:42'] WHERE id=$1`, alpha)
+	require.NoError(t, err)
+
+	stamp := time.Date(2099, 12, 28, 1, 1, 0, 0, time.UTC)
+	insert := func(channel int64, key, kind, table, sourceKey string, payload map[string]any) int64 {
+		t.Helper()
+		id, inserted, insertErr := upmon.UpsertEvent(ctx, repository.UpmonEventInput{
+			ChannelID: channel, DedupKey: key, EventType: kind, SourceTable: table, SourceKey: sourceKey,
+			OccurredAt: stamp, Payload: payload,
+		})
+		require.NoError(t, insertErr)
+		require.True(t, inserted)
+		return id
+	}
+	rate := func(group string, oldRatio, newRatio float64) map[string]any {
+		return map[string]any{"model_name": group, "old_ratio": oldRatio, "new_ratio": newRatio,
+			"old_completion_ratio": 3, "new_completion_ratio": 4}
+	}
+	imported := insert(alpha, "imported", "rate_changed", "rate_change_logs", "channel:1:model:visible:at:2026-12-28", rate("visible", 0, 2))
+	refreshed := insert(beta, "refresh", "rate_changed", "", "name:refresh", rate("refresh", 1, 2))
+	insert(beta, "output-only", "rate_changed", "rate_change_logs", "", rate("output-only", 1, 1))
+	insert(alpha, "hidden", "rate_changed", "rate_change_logs", "", rate("hidden", 1, 2))
+	insert(paused, "paused", "rate_changed", "rate_change_logs", "", rate("paused", 1, 2))
+	announcement := map[string]any{"title": "Notice", "content": "Notice content"}
+	insert(alpha, "a", "announcement", "", "1", announcement)
+	latest := insert(beta, "b", "announcement", "", "1", announcement)
+	insert(ignored, "ignored", "announcement", "", "1", announcement)
+	insert(paused, "paused-a", "announcement", "", "1", announcement)
+
+	ratePage := get("rate-changes?page=1&page_size=1")
+	require.EqualValues(t, rateBaseline+2, ratePage["total"])
+	require.EqualValues(t, rateBaseline+2, ratePage["pages"])
+	row := ratePage["items"].([]any)[0].(map[string]any)
+	require.EqualValues(t, refreshed, row["id"])
+	require.EqualValues(t, beta, row["channel_id"])
+	require.Equal(t, "Global events B", row["channel_name"])
+	require.NotContains(t, row, "old_completion_ratio")
+	require.NotContains(t, row, "new_completion_ratio")
+	row = get("rate-changes?page=2&page_size=1")["items"].([]any)[0].(map[string]any)
+	require.EqualValues(t, imported, row["id"])
+	require.EqualValues(t, 0, row["old_ratio"])
+	require.Equal(t, "visible", row["model_name"])
+	require.Empty(t, get("rate-changes?page=9223372036854775807&page_size=100")["items"])
+
+	annPage := get("announcements?page=1&page_size=1&live=1")
+	require.EqualValues(t, announcementBaseline+2, annPage["total"])
+	require.EqualValues(t, 1, annPage["page"])
+	require.EqualValues(t, 1, annPage["page_size"])
+	require.EqualValues(t, announcementBaseline+2, annPage["pages"])
+	row = annPage["items"].([]any)[0].(map[string]any)
+	require.EqualValues(t, latest, row["id"])
+	require.EqualValues(t, beta, row["channel_id"])
+	require.Equal(t, "Global events B", row["channel_name"])
+	require.Equal(t, "Notice content", row["content"])
+	require.NotContains(t, annPage, "upstream_state")
+}

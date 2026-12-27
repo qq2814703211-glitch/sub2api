@@ -1,5 +1,9 @@
 import { useI18n } from 'vue-i18n'
-import type { Money, RefreshStatus, Summary } from '@/api/admin/upstreamMonitor'
+import type { Money, RateChange, RefreshStatus, Summary } from '@/api/admin/upstreamMonitor'
+
+export function hasGroupRateChange(change: RateChange) {
+  return (change.old_ratio ?? null) !== (change.new_ratio ?? null)
+}
 
 const issueKinds: Record<string, string> = {
   login_failed: 'login_failed',

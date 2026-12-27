@@ -387,6 +387,55 @@ func TestGC320K05NewAPIAnnouncements(t *testing.T) {
 	require.Empty(t, empty)
 }
 
+func TestGC320K05NewAPIAnnouncementAvailability(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		statusCode   int
+		statusData   string
+		noticeCode   int
+		noticeData   string
+		wantAbsent   bool
+		wantError    UpMonErrorKind
+		wantContents []string
+	}{
+		{name: "null notice", statusCode: 200, statusData: "{}", noticeCode: 200, noticeData: "null"},
+		{name: "invalid notice", statusCode: 404, noticeCode: 200, noticeData: `{"unexpected":true}`, wantError: UpMonErrInvalidResponse},
+		{name: "feature absent", statusCode: 404, noticeCode: 404, wantAbsent: true},
+		{name: "failed reads", statusCode: 503, noticeCode: 404, wantError: UpMonErrUpstream5xx},
+		{name: "notice only", statusCode: 404, noticeCode: 200, noticeData: `"upstream notice"`, wantContents: []string{"upstream notice"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				code, data := tc.statusCode, tc.statusData
+				if r.URL.Path == "/api/notice" {
+					code, data = tc.noticeCode, tc.noticeData
+				}
+				w.WriteHeader(code)
+				if code == http.StatusOK {
+					_, _ = w.Write([]byte(`{"success":true,"data":` + data + "}"))
+				}
+			}))
+			defer srv.Close()
+			items, err := (&upMonNewAPIConnector{}).GetAnnouncements(context.Background(), gc320KNewAPICfg(srv), nil)
+			if tc.wantError != "" {
+				require.Equal(t, tc.wantError, UpMonErrorKindOf(err))
+				require.Nil(t, items)
+				return
+			}
+			require.NoError(t, err)
+			if tc.wantAbsent {
+				require.Nil(t, items)
+				return
+			}
+			require.NotNil(t, items)
+			require.Len(t, items, len(tc.wantContents))
+			for i, content := range tc.wantContents {
+				require.Equal(t, content, items[i].Content)
+			}
+		})
+	}
+}
+
 // K06：NewAPI 登录失败/2FA/验证码分类清晰。
 func TestGC320K06NewAPILoginFailures(t *testing.T) {
 	state := &gc320KNewAPIServer{}

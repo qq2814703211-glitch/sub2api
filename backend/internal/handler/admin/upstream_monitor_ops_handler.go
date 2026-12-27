@@ -108,6 +108,28 @@ func upMonPageQuery(c *gin.Context) (page, pageSize int) {
 	return page, pageSize
 }
 
+// GlobalAnnouncements GET /api/v1/admin/upstream-monitor/announcements
+func (h *UpstreamMonitorHandler) GlobalAnnouncements(c *gin.Context) {
+	page, pageSize := upMonPageQuery(c)
+	out, err := h.service.GlobalAnnouncements(c.Request.Context(), page, pageSize)
+	if err != nil {
+		writeUpMonError(c, err)
+		return
+	}
+	response.Success(c, out)
+}
+
+// GlobalRateChanges GET /api/v1/admin/upstream-monitor/rate-changes
+func (h *UpstreamMonitorHandler) GlobalRateChanges(c *gin.Context) {
+	page, pageSize := upMonPageQuery(c)
+	out, err := h.service.GlobalRateChanges(c.Request.Context(), page, pageSize)
+	if err != nil {
+		writeUpMonError(c, err)
+		return
+	}
+	response.Success(c, out)
+}
+
 // ChannelAnnouncements GET /api/v1/admin/upstream-monitor/channels/:id/announcements?page=&page_size=&live=0|1
 func (h *UpstreamMonitorHandler) ChannelAnnouncements(c *gin.Context) {
 	channelID, ok := upMonPathID(c)

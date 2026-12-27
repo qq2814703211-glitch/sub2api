@@ -17,6 +17,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -99,6 +100,76 @@ func TestGC320L09AutomaticPauseAndRecovery(t *testing.T) {
 	loaded, err = store.LoadRefreshChannel(ctx, id, true)
 	require.NoError(t, err)
 	require.Nil(t, loaded, "the last attempt is within the configured interval")
+}
+
+func TestGC320L09RefreshActivityEvents(t *testing.T) {
+	ctx := context.Background()
+	repo := NewUpstreamMonitorRepository(integrationDB)
+	store := NewUpMonRefreshStore(repo, nil, nil)
+	lease := NewUpMonRepoLease(repo)
+	channel, err := repo.CreateChannel(ctx, UpmonChannelInput{Name: t.Name(), Type: "sub2api", SiteURL: "https://activity-" + fmt.Sprint(time.Now().UnixNano()) + ".example.invalid", MonitorEnabled: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = repo.DeleteChannel(ctx, channel.ID) })
+	published := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+	version := published.Add(30 * time.Minute)
+	rowID := int64(92)
+	importedID, _, err := repo.UpsertEvent(ctx, UpmonEventInput{
+		ChannelID: channel.ID, DedupKey: "announcement:7", EventType: "announcement", SourceKey: "7",
+		OccurredAt: published, Summary: "original", Source: upmonImportSourceSystem, SourceTable: "upstream_announcements", SourceRowID: &rowID,
+		Payload: map[string]any{"source_key": "7", "title": "original", "content": "original", "published_at": published, "link": "https://example.invalid", "delivery_status": "enqueued"},
+	})
+	require.NoError(t, err)
+
+	const owner = "activity-test"
+	for i, rate := range []float64{0.5, 0.75, 0.75, 0.5} {
+		gen, acquired, err := lease.Acquire(ctx, uint(channel.ID), owner, time.Minute)
+		require.NoError(t, err)
+		require.True(t, acquired)
+		result := &service.UpMonRefreshResult{
+			ChannelID: uint(channel.ID), ChannelRevision: channel.Revision, LeaseOwner: owner,
+			Rates:         &service.UpMonGroupRatesResult{Groups: []service.UpMonGroupRate{{Name: "Standard", BaseRate: &rate, EffectiveRate: &rate}}},
+			Announcements: []service.UpMonAnnouncement{{SourceKey: "8", Title: "new", Content: "new"}},
+		}
+		title, updated := "stale", &published
+		if i == 1 {
+			title, updated = "revised", &version
+		} else if i == 3 {
+			updated = nil
+		}
+		result.Announcements = append(result.Announcements, service.UpMonAnnouncement{SourceKey: "7", Title: title, Content: title, SourceUpdatedAt: updated})
+		applied, _, err := store.PersistRefresh(ctx, result, gen)
+		require.NoError(t, err)
+		require.True(t, applied)
+		require.NoError(t, lease.Release(ctx, uint(channel.ID), owner))
+	}
+	events, err := repo.ListEventsByChannel(ctx, channel.ID, 20)
+	require.NoError(t, err)
+	require.Len(t, events, 4)
+	var changes [][2]float64
+	for _, event := range events {
+		if event.ID == importedID {
+			require.True(t, published.Equal(event.OccurredAt))
+			require.Equal(t, upmonImportSourceSystem, event.Source)
+			require.Equal(t, &rowID, event.SourceRowID)
+			require.Equal(t, "revised", event.Summary)
+			require.JSONEq(t, fmt.Sprintf(`{"source_key":"7","title":"revised","content":"revised","type":"","published_at":%q,"source_updated_at":%q,"link":"https://example.invalid","delivery_status":"enqueued"}`, published.Format(time.RFC3339), version.Format(time.RFC3339)), string(event.Payload))
+		} else if event.EventType == "rate_changed" {
+			require.NotNil(t, event.GroupID)
+			require.Equal(t, "upstream_refresh", event.Source)
+			var rate struct {
+				ModelName string  `json:"model_name"`
+				OldRatio  float64 `json:"old_ratio"`
+				NewRatio  float64 `json:"new_ratio"`
+			}
+			require.NoError(t, json.Unmarshal(event.Payload, &rate))
+			require.Equal(t, "Standard", rate.ModelName)
+			changes = append(changes, [2]float64{rate.OldRatio, rate.NewRatio})
+		} else {
+			require.Equal(t, "announcement:8", event.DedupKey)
+			require.Equal(t, "new", event.Summary)
+		}
+	}
+	require.ElementsMatch(t, [][2]float64{{0.5, 0.75}, {0.75, 0.5}}, changes)
 }
 
 func TestGC320L09RotateCredentialMatchesLeaseAndConfiguration(t *testing.T) {

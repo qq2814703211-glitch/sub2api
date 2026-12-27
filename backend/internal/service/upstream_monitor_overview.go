@@ -295,6 +295,7 @@ type UpMonAdminRepository interface {
 	DeleteChannel(ctx context.Context, id int64) error
 
 	ListGroupsByChannel(ctx context.Context, channelID int64) ([]UpMonAdminGroup, error)
+	ListGroupsByChannels(ctx context.Context, channelIDs []int64) (map[int64][]UpMonAdminGroup, error)
 	ListRemoteKeysByChannel(ctx context.Context, channelID int64) ([]UpMonAdminRemoteKey, error)
 	GetGroup(ctx context.Context, id int64) (*UpMonAdminGroup, error)
 	SetGroupPinned(ctx context.Context, groupID int64, pinned bool, expectedRevision *int64) (*UpMonAdminGroup, error)
@@ -586,6 +587,8 @@ type UpMonChannelSummary struct {
 	RefreshFailureKinds    []string   `json:"refresh_failure_kinds"`
 	AutoRefreshPaused      bool       `json:"auto_refresh_paused"`
 	BalanceObservedAt      *time.Time `json:"balance_observed_at"`
+
+	Groups []UpMonAdminGroup `json:"groups"`
 }
 
 // UpMonChannelQuery keeps the channel cards independent of the chart. A zero
@@ -711,6 +714,20 @@ func (s *UpMonAdminService) ChannelPage(ctx context.Context, q UpMonChannelQuery
 			return a.Value != nil && (b.Value == nil || a.Value.GreaterThan(*b.Value))
 		})
 		items = items[start:end]
+	}
+	ids := make([]int64, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.ID)
+	}
+	groupsByChannel, err := s.Repo.ListGroupsByChannels(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range items {
+		items[i].Groups = groupsByChannel[items[i].ID]
+		if items[i].Groups == nil {
+			items[i].Groups = []UpMonAdminGroup{}
+		}
 	}
 	result.Items = items
 	return result, nil

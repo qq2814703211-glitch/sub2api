@@ -29,6 +29,7 @@ export interface Summary {
   refresh_status?: RefreshStatus
   refresh_failure_kinds?: string[]
   balance_observed_at?: string | null
+  groups?: ChannelGroup[]
 }
 // The CRUD handler returns Go field names; summary and analytics use JSON tags.
 export interface Detail {
@@ -71,8 +72,9 @@ export interface RemoteKey {
   masked_ref: string
   status: string
 }
-interface HistoryPage<T> {
+export interface HistoryPage<T> {
   items: T[]
+  total: number
   page: number
   pages: number
   upstream_state?: string
@@ -89,9 +91,11 @@ export interface RateChange {
   model_name: string
   old_ratio: number | null
   new_ratio: number | null
-  old_completion_ratio?: number
-  new_completion_ratio?: number
   changed_at: string
+}
+export interface ActivityChannel {
+  channel_id: number
+  channel_name: string
 }
 interface QuotaWindow {
   limit_usd: number
@@ -301,6 +305,16 @@ export const monitor = {
         `${channels}/${id}/clear-login-info`
       )
     ).data,
+  rateChanges: (page: number, pageSize: number) =>
+    get<HistoryPage<RateChange & ActivityChannel>>(root + '/rate-changes', {
+      page: String(page),
+      page_size: String(pageSize)
+    }),
+  news: (page: number, pageSize: number) =>
+    get<HistoryPage<Announcement & ActivityChannel>>(root + '/announcements', {
+      page: String(page),
+      page_size: String(pageSize)
+    }),
   changes: (id: number, page: number) =>
     get<HistoryPage<RateChange>>(`${channels}/${id}/rate-changes`, { page: String(page) }),
   announcements: (id: number, page: number) =>

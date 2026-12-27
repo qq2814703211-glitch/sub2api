@@ -285,3 +285,62 @@ func TestGC320M06ChannelPagination(t *testing.T) {
 	}
 	require.Empty(t, get(3))
 }
+
+func TestGC320MChannelSummaryGroups(t *testing.T) {
+	h := mTestHarness(t)
+	prefix := fmt.Sprintf("m-summary-groups-%d-", time.Now().UnixNano())
+	filtered := h.mCreateChannel(t, prefix+"a")
+	empty := h.mCreateChannel(t, prefix+"b")
+	unverified := h.mCreateChannel(t, prefix+"c")
+	t.Cleanup(func() {
+		_, err := h.db.Exec("DELETE FROM upmon_channels WHERE id IN ($1,$2,$3)", filtered, empty, unverified)
+		require.NoError(t, err)
+	})
+	_, err := h.db.Exec(`UPDATE upmon_channels
+		SET only_created_key_groups_enabled=TRUE,
+		    key_group_keys=CASE id WHEN $1 THEN ARRAY['name:standard','name:pinned','name:pinned'] WHEN $2 THEN ARRAY[]::text[] END
+		WHERE id IN ($1,$2,$3)`, filtered, empty, unverified)
+	require.NoError(t, err)
+	_, err = h.db.Exec(`INSERT INTO upmon_groups (channel_id, stable_key, name, effective_base_ratio, rate_source, pinned)
+		VALUES ($1,'name:standard','Standard',1.25,'verified',false),
+		       ($1,'name:hidden','Hidden',2,'verified',true),
+		       ($1,'name:pinned','Pinned',0,'verified',true),
+		       ($2,'name:unassigned','Unassigned',3,'verified',false),
+		       ($3,'name:legacy','Legacy',NULL,'',false)`, filtered, empty, unverified)
+	require.NoError(t, err)
+
+	const base = "/api/v1/admin/upstream-monitor/channels"
+	groupsByChannel := map[int64][]any{}
+	for page := 1; page <= 2; page++ {
+		path := fmt.Sprintf("%s?sort=name&search=%s&page_size=2&page=%d", base, prefix, page)
+		rec := h.mDo(t, http.MethodGet, path, nil)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		rows := mDecode(t, rec)["data"].(map[string]any)["items"].([]any)
+		for _, item := range rows {
+			row := item.(map[string]any)
+			groupsByChannel[int64(row["id"].(float64))] = row["groups"].([]any)
+		}
+	}
+	for _, tc := range []struct {
+		id    int64
+		names []string
+	}{
+		{filtered, []string{"Pinned", "Standard"}},
+		{empty, []string{}},
+		{unverified, []string{"Legacy"}},
+	} {
+		groups := groupsByChannel[tc.id]
+		require.NotNil(t, groups)
+		rec := h.mDo(t, http.MethodGet, fmt.Sprintf("%s/%d/groups", base, tc.id), nil)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Equal(t, mDecode(t, rec)["data"].(map[string]any)["items"], groups)
+		require.Len(t, groups, len(tc.names))
+		for i, name := range tc.names {
+			group := groups[i].(map[string]any)
+			require.Equal(t, name, group["name"])
+			require.EqualValues(t, tc.id, group["channel_id"])
+		}
+	}
+	require.Equal(t, "0", groupsByChannel[filtered][0].(map[string]any)["effective_base_ratio"])
+	require.Equal(t, "1.25", groupsByChannel[filtered][1].(map[string]any)["effective_base_ratio"])
+}

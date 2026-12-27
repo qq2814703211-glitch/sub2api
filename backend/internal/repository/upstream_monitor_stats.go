@@ -395,25 +395,42 @@ func scanWindowCosts(rows *sql.Rows) (map[int64]*decimal.Decimal, error) {
 	return out, rows.Err()
 }
 
+const upmonUsageLocalCost = `COALESCE(u.account_stats_cost, u.total_cost) * COALESCE(u.account_rate_multiplier, 1)`
+
 // BindingWindowCosts clips each window to the active binding. AccountTotal
-// includes earlier bindings and unbound history, without attributing them to a
-// remote key. All four windows use one PostgreSQL statement snapshot.
+// includes earlier bindings and unbound history. The correlated aggregate
+// reads each account once and shares a snapshot across all four windows.
+// The uncorrelated IN lets PostgreSQL hash unsettled request identities once.
 func (r *accountRepository) BindingWindowCosts(ctx context.Context, channelID int64, todayStart, todayEnd, dayStart, dayEnd, now time.Time) (map[int64]UpmonBindingWindowCost, error) {
 	rows, err := clientFromContext(ctx, r.client).QueryContext(ctx, `
-		SELECT b.id, w.period, `+upmonCostAggregate+`
+		SELECT b.id, cost.*
 		FROM upmon_bindings b
-		CROSS JOIN LATERAL (VALUES
-			('today', GREATEST(b.started_at, $2::timestamptz), LEAST($3::timestamptz, $6::timestamptz)),
-			('selected', GREATEST(b.started_at, $4::timestamptz), LEAST($5::timestamptz, $6::timestamptz)),
-			('binding', b.started_at, $6::timestamptz),
-			('account', '-infinity'::timestamptz, $6::timestamptz)
-		) w(period, first_at, until_at)
-		JOIN usage_logs u ON u.account_id = b.account_id
-			AND COALESCE(u.pricing_at, u.created_at) >= w.first_at
-			AND COALESCE(u.pricing_at, u.created_at) < w.until_at
+		JOIN accounts acc ON acc.id = b.account_id AND acc.deleted_at IS NULL
+		CROSS JOIN LATERAL (
+			SELECT SUM(`+upmonUsageLocalCost+`) FILTER (WHERE w.today) AS today,
+			       SUM(`+upmonUsageLocalCost+`) FILTER (WHERE w.selected) AS selected,
+			       SUM(`+upmonUsageLocalCost+`) FILTER (WHERE w.active) AS binding,
+			       SUM(`+upmonUsageLocalCost+`) AS account,
+			       COALESCE(BIT_OR(CASE WHEN (LEFT(u.request_id, 64), u.account_id, u.api_key_id) IN (
+			           SELECT e.request_id, e.account_id, e.api_key_id
+			           FROM ops_error_logs e
+			           WHERE e.error_type = 'account_stats_unsettled' AND NOT e.resolved
+			       ) THEN
+			           8 | CASE WHEN w.today THEN 1 ELSE 0 END
+			             | CASE WHEN w.selected THEN 2 ELSE 0 END
+			             | CASE WHEN w.active THEN 4 ELSE 0 END
+			           ELSE 0 END), 0) AS unsettled_windows
+			FROM usage_logs u
+			CROSS JOIN LATERAL (SELECT
+				COALESCE(u.pricing_at, u.created_at) >= GREATEST(b.started_at, $2::timestamptz)
+				  AND COALESCE(u.pricing_at, u.created_at) < $3::timestamptz AS today,
+				COALESCE(u.pricing_at, u.created_at) >= GREATEST(b.started_at, $4::timestamptz)
+				  AND COALESCE(u.pricing_at, u.created_at) < $5::timestamptz AS selected,
+				COALESCE(u.pricing_at, u.created_at) >= b.started_at AS active
+			) w
+			WHERE u.account_id = b.account_id AND COALESCE(u.pricing_at, u.created_at) < $6::timestamptz
+		) cost
 		WHERE b.channel_id = $1 AND b.ended_at IS NULL
-		  AND EXISTS (SELECT 1 FROM accounts acc WHERE acc.id=b.account_id AND acc.deleted_at IS NULL)
-		GROUP BY b.id, w.period
 	`, channelID, todayStart, todayEnd, dayStart, dayEnd, now)
 	if err != nil {
 		return nil, err
@@ -422,24 +439,17 @@ func (r *accountRepository) BindingWindowCosts(ctx context.Context, channelID in
 	out := map[int64]UpmonBindingWindowCost{}
 	for rows.Next() {
 		var id int64
-		var period string
-		var value decimal.NullDecimal
-		if err := rows.Scan(&id, &period, &value); err != nil {
+		var costs UpmonBindingWindowCost
+		var unsettled int
+		if err := rows.Scan(&id, &costs.Today, &costs.Selected, &costs.Total, &costs.AccountTotal, &unsettled); err != nil {
 			return nil, err
 		}
-		costs := out[id]
-		if !value.Valid {
-			costs.Unsettled = true
-		} else {
-			switch period {
-			case "today":
-				costs.Today = &value.Decimal
-			case "selected":
-				costs.Selected = &value.Decimal
-			case "binding":
-				costs.Total = &value.Decimal
-			case "account":
-				costs.AccountTotal = &value.Decimal
+		// The SQL sets one bit per window and evaluates the unsettled lookup
+		// only once per usage row, even when it falls in several windows.
+		costs.Unsettled = unsettled != 0
+		for i, value := range []**decimal.Decimal{&costs.Today, &costs.Selected, &costs.Total, &costs.AccountTotal} {
+			if unsettled&(1<<i) != 0 {
+				*value = nil
 			}
 		}
 		out[id] = costs

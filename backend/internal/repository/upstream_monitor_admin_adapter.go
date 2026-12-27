@@ -120,13 +120,24 @@ func (a *UpMonAdminRepositoryAdapter) DeleteChannel(ctx context.Context, id int6
 }
 
 func (a *UpMonAdminRepositoryAdapter) ListGroupsByChannel(ctx context.Context, channelID int64) ([]service.UpMonAdminGroup, error) {
-	groups, err := a.Upmon.listGroups(ctx, channelID, true)
+	groupsByChannel, err := a.ListGroupsByChannels(ctx, []int64{channelID})
+	return groupsByChannel[channelID], err
+}
+
+func (a *UpMonAdminRepositoryAdapter) ListGroupsByChannels(ctx context.Context, channelIDs []int64) (map[int64][]service.UpMonAdminGroup, error) {
+	out := make(map[int64][]service.UpMonAdminGroup, len(channelIDs))
+	if len(channelIDs) == 0 {
+		return out, nil
+	}
+	groups, err := a.Upmon.listVisibleGroups(ctx, channelIDs)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]service.UpMonAdminGroup, 0, len(groups))
+	for _, id := range channelIDs {
+		out[id] = []service.UpMonAdminGroup{}
+	}
 	for _, group := range groups {
-		out = append(out, upMonAdminGroupFromRow(group))
+		out[group.ChannelID] = append(out[group.ChannelID], upMonAdminGroupFromRow(group))
 	}
 	return out, nil
 }

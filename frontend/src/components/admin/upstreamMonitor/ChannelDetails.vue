@@ -226,11 +226,11 @@ import ChannelActivity from './ChannelActivity.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import { monitor, type Detail, type Summary, type ChannelGroup, type Bindings } from '@/api/admin/upstreamMonitor'
 
-const props = defineProps<{ item?: Summary; version: number; busy: boolean; actionError?: string }>()
-const emit = defineEmits<{ close: []; edit: [id: number]; toggle: [item: Summary]; remove: [item: Summary] }>()
-const { t, label, amount, money, time, interval, problem, refreshIssue } = useMonitorText()
 const sections = ['diagnostics', 'groups', 'bindings'] as const
 type Section = (typeof sections)[number]
+const props = defineProps<{ item?: Summary; version: number; busy: boolean; actionError?: string; initialSection?: Section }>()
+const emit = defineEmits<{ close: []; edit: [id: number]; toggle: [item: Summary]; remove: [item: Summary]; 'groups-changed': [] }>()
+const { t, label, amount, money, time, interval, problem, refreshIssue } = useMonitorText()
 const activeSection = ref<Section>('diagnostics')
 const detail = ref<Detail>()
 const groups = ref<ChannelGroup[]>([])
@@ -343,6 +343,7 @@ async function togglePin(g: ChannelGroup) {
   pinning.value = true
   try {
     await monitor.pin(g.group_id, !g.pinned, g.revision)
+    emit('groups-changed')
     if (props.item?.id === id) await loadGroups()
   } catch (e) {
     if (props.item?.id !== id) return
@@ -373,7 +374,10 @@ watch(() => props.item?.id, (id) => {
   loadedGroups.value = false
   groupsLoading.value = false
   groupError.value = ''
-  if (id) void load()
+  if (id) {
+    void load()
+    showSection(props.initialSection ?? 'diagnostics')
+  }
 })
 watch(() => props.version, () => {
   if (!props.item) return

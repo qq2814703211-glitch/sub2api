@@ -1144,16 +1144,19 @@ func (r *UpstreamMonitorRepository) GetGroup(ctx context.Context, id int64) (*Up
 }
 
 func (r *UpstreamMonitorRepository) ListGroupsByChannel(ctx context.Context, channelID int64) ([]UpmonGroup, error) {
-	return r.listGroups(ctx, channelID, false)
+	return r.queryGroups(ctx, `SELECT `+upmonGroupColumns+` FROM upmon_groups WHERE channel_id=$1 ORDER BY pinned DESC, id ASC`, channelID)
 }
 
-func (r *UpstreamMonitorRepository) listGroups(ctx context.Context, channelID int64, display bool) ([]UpmonGroup, error) {
-	query := `SELECT ` + upmonGroupColumns + ` FROM upmon_groups WHERE channel_id=$1`
-	if display {
-		query += ` AND EXISTS (SELECT 1 FROM upmon_channels c WHERE c.id=$1 AND
-           (NOT c.only_created_key_groups_enabled OR c.key_group_keys IS NULL OR upmon_groups.stable_key=ANY(c.key_group_keys)))`
-	}
-	rows, err := r.db.QueryContext(ctx, query+` ORDER BY pinned DESC, id ASC`, channelID)
+func (r *UpstreamMonitorRepository) listVisibleGroups(ctx context.Context, channelIDs []int64) ([]UpmonGroup, error) {
+	return r.queryGroups(ctx, `SELECT `+upmonGroupColumns+` FROM upmon_groups
+		WHERE channel_id=ANY($1::bigint[]) AND EXISTS (
+			SELECT 1 FROM upmon_channels c WHERE c.id=upmon_groups.channel_id AND
+			(NOT c.only_created_key_groups_enabled OR c.key_group_keys IS NULL OR upmon_groups.stable_key=ANY(c.key_group_keys)))
+		ORDER BY channel_id, pinned DESC, id ASC`, pqInt64Array(channelIDs))
+}
+
+func (r *UpstreamMonitorRepository) queryGroups(ctx context.Context, query string, arg any) ([]UpmonGroup, error) {
+	rows, err := r.db.QueryContext(ctx, query, arg)
 	if err != nil {
 		return nil, err
 	}

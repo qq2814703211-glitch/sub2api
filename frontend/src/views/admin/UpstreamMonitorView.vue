@@ -2,6 +2,7 @@
   <AppLayout>
     <div class="min-w-0 space-y-6">
       <BalanceOverview :version="version" @interval="scheduleReads" />
+      <MonitorActivity :version="version" />
       <section aria-labelledby="upmon-channels-title" class="min-w-0 space-y-4">
         <header class="flex flex-wrap items-center justify-between gap-3">
           <h2 id="upmon-channels-title" class="text-lg font-semibold text-gray-900 dark:text-white">
@@ -73,13 +74,20 @@
                   aria-haspopup="dialog"
                   data-channel-details
                   class="inline-flex min-h-11 items-center gap-1 font-semibold text-primary-700 hover:underline focus-visible:outline-primary-600 dark:text-primary-300 md:min-h-0 md:py-1"
-                  @click="selected = row"
+                  @click="openDetails(row)"
                 >
                   {{ row.display_name || row.name }}
                   <Icon name="chevronRight" size="xs" class="shrink-0" aria-hidden="true" />
                 </button>
                 <p v-if="row.site_url" class="text-xs text-gray-600 dark:text-gray-300">{{ row.site_url }}</p>
               </div>
+            </template>
+            <template #cell-groups="{ row }">
+              <ChannelGroups
+                :groups="row.groups"
+                :channel-name="row.display_name || row.name"
+                @manage="openDetails(row, 'groups')"
+              />
             </template>
             <template #cell-balance="{ row }">
               <span class="font-semibold tabular-nums text-gray-900 dark:text-gray-100">{{ money(row.balance) }}</span>
@@ -144,6 +152,7 @@
       </section>
       <ChannelDetails
         :item="selected"
+        :initial-section="initialDetailSection"
         :version="detailVersion"
         :busy="busy"
         :action-error="operationError && label('operationErrorAt', { issue: operationError, time: time(operationFailedAt) })"
@@ -151,6 +160,7 @@
         @edit="openForm($event)"
         @toggle="toggle"
         @remove="removing = $event"
+        @groups-changed="list"
       />
       <ChannelForm :show="editing" :id="editId" @close="editing = false" @saved="onSaved" />
       <ConfirmDialog
@@ -174,8 +184,10 @@ import AppLayout from '@/components/layout/AppLayout.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
 import BalanceOverview from '@/components/admin/upstreamMonitor/BalanceOverview.vue'
+import MonitorActivity from '@/components/admin/upstreamMonitor/MonitorActivity.vue'
 import ChannelDetails from '@/components/admin/upstreamMonitor/ChannelDetails.vue'
 import ChannelForm from '@/components/admin/upstreamMonitor/ChannelForm.vue'
+import ChannelGroups from '@/components/admin/upstreamMonitor/ChannelGroups.vue'
 import { channelFailureKinds, checkStatus, refreshFailureKinds, statusKeys, useMonitorText } from '@/components/admin/upstreamMonitor/presentation'
 import { monitor, type Summary } from '@/api/admin/upstreamMonitor'
 
@@ -194,15 +206,17 @@ const checkTone = {
   failed: 'text-red-700 dark:text-red-300'
 }
 const columns = computed(() => [
-  { key: 'name', label: label('channel') },
-  { key: 'balance', label: label('current') },
-  { key: 'today_spent', label: label('today') },
-  { key: 'refresh_status', label: label('checked') },
-  { key: 'next_refresh_at', label: label('nextRefresh') },
-  { key: 'actions', label: label('actions') }
+  { key: 'name', label: label('channel'), class: 'channel-name' },
+  { key: 'groups', label: label('groupRates'), class: 'channel-groups' },
+  { key: 'balance', label: label('current'), class: 'channel-balance' },
+  { key: 'today_spent', label: label('today'), class: 'channel-spend' },
+  { key: 'refresh_status', label: label('checked'), class: 'channel-status' },
+  { key: 'next_refresh_at', label: label('nextRefresh'), class: 'channel-next-check' },
+  { key: 'actions', label: label('actions'), class: 'channel-actions' }
 ])
 const items = ref<Summary[]>([])
 const selected = ref<Summary>()
+const initialDetailSection = ref<'diagnostics' | 'groups'>('diagnostics')
 const removing = ref<Summary>()
 const editing = ref(false)
 const editId = ref<number>()
@@ -418,6 +432,10 @@ function openForm(id?: number) {
   editId.value = id
   editing.value = true
 }
+function openDetails(item: Summary, initialSection: 'diagnostics' | 'groups' = 'diagnostics') {
+  initialDetailSection.value = initialSection
+  selected.value = item
+}
 function toggle(item: Summary) {
   return perform(() => monitor.patch(item.id, item.revision, { monitor_enabled: !item.monitor_enabled }))
 }
@@ -446,12 +464,24 @@ function remove() {
     overflow-wrap: anywhere;
   }
 
-  .channel-table :deep(th:nth-child(1)) { width: 20%; }
-  .channel-table :deep(th:nth-child(2)) { width: 15%; }
-  .channel-table :deep(th:nth-child(3)) { width: 12%; }
-  .channel-table :deep(th:nth-child(4)) { width: 22%; }
-  .channel-table :deep(th:nth-child(5)) { width: 16%; }
-  .channel-table :deep(th:nth-child(6)) { width: 15%; }
+  .channel-table :deep(td) { vertical-align: top; }
+  .channel-table :deep(th.channel-name) { width: 15%; }
+  .channel-table :deep(th.channel-groups) { width: 28%; }
+  .channel-table :deep(th.channel-balance) { width: 11%; }
+  .channel-table :deep(th.channel-spend) { width: 9%; }
+  .channel-table :deep(th.channel-status) { width: 15%; }
+  .channel-table :deep(th.channel-next-check) { width: 12%; }
+  .channel-table :deep(th.channel-actions) { width: 10%; }
+  .channel-table :deep(.channel-actions .btn) {
+    min-width: 0;
+    max-width: 100%;
+    padding-inline: 0.375rem;
+    white-space: normal;
+  }
+}
+
+@media (min-width: 768px) and (max-width: 1023px) {
+  .channel-table :deep(:is(th, td)) { padding-inline: 0.5rem; }
 }
 
 @media (max-width: 767px) {
@@ -478,6 +508,17 @@ function remove() {
     @apply text-gray-700 dark:text-gray-200;
     flex-shrink: 0;
     max-width: 40%;
+  }
+
+  .channel-table :deep([data-field='groups']) {
+    display: block;
+    border-block: 1px solid;
+    @apply border-gray-200 py-2 dark:border-dark-700;
+  }
+
+  .channel-table :deep([data-field='groups'] > div) {
+    margin-top: 0.25rem;
+    text-align: left;
   }
 }
 </style>

@@ -89,6 +89,7 @@ type UpMonAdminClearLoginResult struct {
 type UpMonAdminAnnouncement struct {
 	ID              int64      `json:"id"`
 	ChannelID       int64      `json:"channel_id"`
+	ChannelName     *string    `json:"channel_name,omitempty"`
 	SourceKey       string     `json:"source_key"`
 	Title           string     `json:"title,omitempty"`
 	Content         string     `json:"content"`
@@ -115,6 +116,7 @@ type UpMonAdminAnnouncementPage struct {
 type UpMonAdminRateChange struct {
 	ID                 int64     `json:"id"`
 	ChannelID          int64     `json:"channel_id"`
+	ChannelName        *string   `json:"channel_name,omitempty"`
 	ModelName          string    `json:"model_name"`
 	OldRatio           *float64  `json:"old_ratio"`
 	NewRatio           *float64  `json:"new_ratio"`
@@ -178,6 +180,8 @@ type UpMonAdminOpsRepository interface {
 	RecordAnnouncements(ctx context.Context, channelID int64, items []UpMonAnnouncement) (int, error)
 	ListAnnouncementEvents(ctx context.Context, channelID int64, page, pageSize int) ([]UpMonAdminAnnouncement, int, error)
 	ListRateChangeEvents(ctx context.Context, channelID int64, page, pageSize int) ([]UpMonAdminRateChange, int, error)
+	ListGlobalAnnouncementEvents(ctx context.Context, page, pageSize int) ([]UpMonAdminAnnouncement, int, error)
+	ListGlobalRateChangeEvents(ctx context.Context, page, pageSize int) ([]UpMonAdminRateChange, int, error)
 }
 
 func upMonPageNorm(page, pageSize int) (int, int, int) {
@@ -452,6 +456,38 @@ func (s *UpMonAdminService) ChannelAnnouncements(ctx context.Context, channelID 
 	result.Total = total
 	result.Pages = upMonPages(total, pageSize)
 	return result, nil
+}
+
+// GlobalAnnouncements lists locally stored announcements across monitored channels.
+func (s *UpMonAdminService) GlobalAnnouncements(ctx context.Context, page, pageSize int) (*UpMonAdminAnnouncementPage, error) {
+	repo, err := s.opsRepo()
+	if err != nil {
+		return nil, err
+	}
+	page, pageSize, _ = upMonPageNorm(page, pageSize)
+	rows, total, err := repo.ListGlobalAnnouncementEvents(ctx, page, pageSize)
+	if err != nil {
+		return nil, err
+	}
+	return &UpMonAdminAnnouncementPage{
+		Items: rows, Total: total, Page: page, PageSize: pageSize, Pages: upMonPages(total, pageSize),
+	}, nil
+}
+
+// GlobalRateChanges lists locally stored group ratio changes across monitored channels.
+func (s *UpMonAdminService) GlobalRateChanges(ctx context.Context, page, pageSize int) (*UpMonAdminRateChangePage, error) {
+	repo, err := s.opsRepo()
+	if err != nil {
+		return nil, err
+	}
+	page, pageSize, _ = upMonPageNorm(page, pageSize)
+	rows, total, err := repo.ListGlobalRateChangeEvents(ctx, page, pageSize)
+	if err != nil {
+		return nil, err
+	}
+	return &UpMonAdminRateChangePage{
+		Items: rows, Total: total, Page: page, PageSize: pageSize, Pages: upMonPages(total, pageSize),
+	}, nil
 }
 
 // ChannelRateChanges GET /channels/:id/rate-changes?page=&page_size=
