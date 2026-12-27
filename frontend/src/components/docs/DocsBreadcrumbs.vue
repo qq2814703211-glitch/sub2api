@@ -7,6 +7,8 @@ const { t } = useI18n()
 
 <template>
   <nav class="crumbs" :aria-label="t('docs.title')">
-    <RouterLink to="/docs">{{ t('docs.title') }}</RouterLink> / {{ page.group }}
+    <RouterLink to="/docs">{{ t('docs.title') }}</RouterLink>
+    <span aria-hidden="true">/</span>
+    <span>{{ page.group }}</span>
   </nav>
 </template>

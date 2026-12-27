@@ -198,3 +198,43 @@ it('TD03 取消账单操作恢复键盘焦点到原按钮', async () => {
     page.unmount()
   }
 })
+
+it('窄屏团队列表保留余额、团队状态和工作台入口', async () => {
+  const matchMedia = window.matchMedia
+  vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({ ...matchMedia(query), matches: false }))
+  get()
+  const page = await visit('/teams')
+  try {
+    const row = page.get('.table-cards')
+    expect(row.text()).toContain('北辰')
+    expect(row.text()).toContain('$5.00')
+    expect(row.text()).toContain('正常')
+    expect(row.text()).toContain('进入工作台')
+  } finally {
+    page.unmount()
+  }
+})
+
+it('管理员可以从表格打开调账对话框并提交负数', async () => {
+  get()
+  const post = vi.spyOn(apiClient, 'post').mockResolvedValue({ data: {} })
+  const page = await visit('/admin/teams')
+  try {
+    await page.findAll('button').find((button) => button.text() === '调账')!.trigger('click')
+    const dialog = page.get('[role="dialog"]')
+    const input = dialog.get('input[type="number"]')
+    await input.setValue('-2.75')
+    const submit = dialog.get('button[type="submit"]')
+    expect(submit.element.form).toBe(dialog.get('form').element)
+    await submit.trigger('click')
+    await flushPromises()
+    expect(post).toHaveBeenCalledWith('/admin/teams/42/balance', {
+      amount: -2.75,
+      note: '',
+      ref_id: expect.any(String),
+    })
+    expect(page.find('[role="dialog"]').exists()).toBe(false)
+  } finally {
+    page.unmount()
+  }
+})

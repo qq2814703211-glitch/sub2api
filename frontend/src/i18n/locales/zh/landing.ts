@@ -113,7 +113,7 @@ export default {
     sections: {
       hero: {
         title: 'ALL IN ONE',
-        badge: '多模型 AI API 服务 · 稳定调用、统一计费、记录可查',
+        badge: '我们不仅生产Tokens 更是智能的传递者',
         integration: '从账号开通到正式调用，快速接入现有产品与工作流',
         assurance: '稳定、商业化、可控地使用多模型能力'
       },

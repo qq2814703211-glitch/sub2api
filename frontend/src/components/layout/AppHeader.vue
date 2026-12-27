@@ -29,57 +29,56 @@
         <AnnouncementBell v-if="user" />
 
         <Teleport defer to="#console-resources" :disabled="!docked">
-        <a
-          v-if="docUrl"
-          :href="docUrl" :title="t('nav.docs')" :aria-label="t('nav.docs')"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="hidden items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium text-gray-600 transition-colors hover:bg-gray-100 hover:text-gray-900 dark:text-dark-400 dark:hover:bg-dark-800 dark:hover:text-white sm:flex"
-        >
-          <Icon name="book" size="sm" />
-          <span class="hidden sm:inline">{{ t('nav.docs') }}</span>
-        </a>
+          <a
+            v-if="docUrl"
+            :href="docUrl" :title="t('nav.docs')" :aria-label="t('nav.docs')"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="hidden items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium text-gray-600 transition-colors hover:bg-gray-100 hover:text-gray-900 dark:text-dark-400 dark:hover:bg-dark-800 dark:hover:text-white sm:flex"
+          >
+            <Icon name="book" size="sm" />
+            <span class="hidden sm:inline">{{ t('nav.docs') }}</span>
+          </a>
 
-        <!-- Model Plaza Entry (icon only below sm) -->
-        <router-link
-          v-if="user && modelPlazaEnabled"
-          :to="{ path: '/model-plaza', query: { embedded: '1' } }"
-          :title="t('nav.modelPlaza')"
-          :aria-label="t('nav.modelPlaza')"
-          :aria-current="isModelPlaza ? 'page' : undefined"
-          data-test="header-model-plaza-entry"
-          :class="[
-            'flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors',
-            isModelPlaza
-              ? 'bg-primary-50 text-primary-700 dark:bg-primary-950/40 dark:text-primary-400'
-              : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-dark-400 dark:hover:bg-dark-800 dark:hover:text-white'
-          ]"
-        >
-          <Icon name="grid" size="sm" />
-          <span class="hidden sm:inline">{{ t('nav.modelPlaza') }}</span>
-        </router-link>
+          <!-- Model Plaza Entry -->
+          <router-link
+            v-if="user && modelPlazaEnabled"
+            :to="{ path: '/model-plaza', query: { embedded: '1' } }"
+            :title="t('nav.modelPlaza')"
+            :aria-label="t('nav.modelPlaza')"
+            :aria-current="isModelPlaza ? 'page' : undefined"
+            data-test="header-model-plaza-entry"
+            :class="[
+              'flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors',
+              isModelPlaza
+                ? 'bg-primary-50 text-primary-700 dark:bg-primary-950/40 dark:text-primary-400'
+                : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-dark-400 dark:hover:bg-dark-800 dark:hover:text-white'
+            ]"
+          >
+            <Icon name="grid" size="sm" />
+            <span class="hidden sm:inline">{{ t('nav.modelPlaza') }}</span>
+          </router-link>
 
+          <!-- Creative Plaza Entry -->
+          <router-link
+            v-if="user"
+            to="/creative-plaza"
+            :title="t('nav.creativePlaza')"
+            :aria-label="t('nav.creativePlaza')"
+            :aria-current="isCreativePlaza ? 'page' : undefined"
+            data-test="header-creative-entry"
+            :class="[
+              'flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors',
+              isCreativePlaza
+                ? 'bg-primary-50 text-primary-700 dark:bg-primary-950/40 dark:text-primary-400'
+                : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-dark-400 dark:hover:bg-dark-800 dark:hover:text-white'
+            ]"
+            @click="handleCreativePlazaClick"
+          >
+            <Icon name="sparkles" size="sm" />
+            <span class="hidden sm:inline">{{ t('nav.creativePlaza') }}</span>
+          </router-link>
         </Teleport>
-
-        <!-- Creative Plaza Entry (icon only below sm; stays visible with active state on Creative Plaza) -->
-        <router-link
-          v-if="user"
-          to="/creative-plaza"
-          :title="t('nav.creativePlaza')"
-          :aria-label="t('nav.creativePlaza')"
-          :aria-current="isCreativePlaza ? 'page' : undefined"
-          data-test="header-creative-entry"
-          :class="[
-            'flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors',
-            isCreativePlaza
-              ? 'bg-primary-50 text-primary-700 dark:bg-primary-950/40 dark:text-primary-400'
-              : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-dark-400 dark:hover:bg-dark-800 dark:hover:text-white'
-          ]"
-          @click="handleCreativePlazaClick"
-        >
-          <Icon name="sparkles" size="sm" />
-          <span class="hidden sm:inline">{{ t('nav.creativePlaza') }}</span>
-        </router-link>
 
         <!-- Language Switcher -->
         <LocaleSwitcher />
@@ -300,6 +299,7 @@ const docUrl = computed(() => sanitizeUrl(appStore.docUrl))
 const isCreativePlaza = computed(() => route.name === 'CreativePlaza')
 const isModelPlaza = computed(() => route.name === 'ModelPlaza')
 function handleCreativePlazaClick() {
+  appStore.setMobileOpen(false)
   if (isCreativePlaza.value && typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('sub2api:creative-plaza-home'))
   }

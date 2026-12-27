@@ -49,7 +49,9 @@ export function useTeam() {
     )
   }
   const quota = (n?: number) => (n ? money(n) : tr('unlimited'))
-  return { tr, label, problem, quota }
+  const columns = (keys: string[]) => keys.map((key) => ({ key, label: tr(key) }))
+  const resultCount = (count: number) => t('teams.resultCount', { count })
+  return { tr, label, problem, quota, columns, resultCount }
 }
 
 // Never reuse a snapshot across account, team or privilege changes.

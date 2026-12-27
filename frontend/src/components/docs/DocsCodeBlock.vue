@@ -12,13 +12,14 @@ const current = computed(() => names.value.includes(language.value) ? language.v
 
 <template>
   <div class="snippet">
-    <div class="row spread">
-      <span v-if="names.length === 1">{{ current }}</span>
-      <div v-else class="row docs-tabs">
-        <button v-for="name in names" :key="name" :data-lang="name" :aria-pressed="name === current" @click="select(name)">{{ name }}</button>
+    <div class="row spread docs-snippet-bar">
+      <span v-if="names.length === 1" class="docs-snippet-label">{{ current }}</span>
+      <div v-else class="tabs docs-tabs">
+        <button v-for="name in names" :key="name" type="button" class="tab" :class="{ 'tab-active': name === current }"
+          :data-lang="name" :aria-pressed="name === current" @click="select(name)">{{ name }}</button>
       </div>
       <DocsCopy class="copy" :text="examples[current]" />
     </div>
-    <pre tabindex="0"><code>{{ examples[current] }}</code></pre>
+    <pre class="code-block" tabindex="0"><code>{{ examples[current] }}</code></pre>
   </div>
 </template>

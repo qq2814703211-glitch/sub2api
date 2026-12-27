@@ -35,7 +35,7 @@ async function copy() {
 </script>
 
 <template>
-  <button type="button" :data-copied="copied || undefined" aria-live="polite"
+  <button type="button" class="btn btn-ghost" :class="{ 'btn-icon': link }" :data-copied="copied || undefined" aria-live="polite"
     :aria-label="copied ? t('docs.copied') : label || (!$slots.default ? t('docs.copy') : undefined)"
     :title="t(copied ? 'docs.copied' : 'docs.copy')" @click="copy">
     <slot />

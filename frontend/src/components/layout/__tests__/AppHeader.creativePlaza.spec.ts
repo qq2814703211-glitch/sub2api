@@ -1,9 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { mount, flushPromises } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { enableAutoUnmount, mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { createI18n } from 'vue-i18n'
-import AppHeader from '../AppHeader.vue'
+import AppLayout from '../AppLayout.vue'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 
@@ -24,10 +24,20 @@ vi.mock('@/components/icons/Icon.vue', () => ({
   },
 }))
 
+vi.mock('@/composables/useBatchImageAccess', () => ({
+  useBatchImageAccess: () => ({ canUseBatchImage: { value: false }, refreshBatchImageAccess: vi.fn() }),
+}))
+vi.mock('@/composables/useOnboardingTour', () => ({ useOnboardingTour: () => ({ replayTour: vi.fn() }) }))
+vi.mock('@/stores/ticketNotifications', () => ({
+  useTicketNotificationsStore: () => ({ start: vi.fn(), stop: vi.fn() }),
+}))
+
 function createTestI18n(locale: 'zh' | 'en' = 'zh') {
   return createI18n({
     legacy: false,
     locale,
+    missingWarn: false,
+    fallbackWarn: false,
     messages: {
       zh: {
         common: {
@@ -69,7 +79,7 @@ function createTestI18n(locale: 'zh' | 'en' = 'zh') {
   })
 }
 
-async function mountHeaderAt(path: string, locale: 'zh' | 'en' = 'zh') {
+async function mountConsoleAt(path: string, locale: 'zh' | 'en' = 'zh') {
   const pinia = createPinia()
   setActivePinia(pinia)
   const appStore = useAppStore()
@@ -117,6 +127,7 @@ async function mountHeaderAt(path: string, locale: 'zh' | 'en' = 'zh') {
         name: 'Login',
         component: { template: '<div />' },
       },
+      { path: '/:pathMatch(.*)*', component: { template: '<div />' } },
     ],
   })
 
@@ -124,82 +135,102 @@ async function mountHeaderAt(path: string, locale: 'zh' | 'en' = 'zh') {
   await router.isReady()
 
   const i18n = createTestI18n(locale)
-  const wrapper = mount(AppHeader, {
+  const wrapper = mount(AppLayout, {
+    attachTo: document.body,
     global: {
       plugins: [pinia, router, i18n],
+      stubs: { VersionBadge: true },
     },
   })
   await flushPromises()
-  return { wrapper, router, i18n }
+  return { wrapper, router, appStore, authStore }
 }
 
-function countExactLeafText(root: Element, expected: string): number {
-  return Array.from(root.querySelectorAll('*')).filter(
-    (el) => el.children.length === 0 && (el.textContent || '').trim() === expected,
-  ).length
-}
+const creativeLink = '[data-test="header-creative-entry"]'
+const modelLink = '[data-test="header-model-plaza-entry"]'
+const resources = '.sidebar-footer #console-resources'
 
-describe('AppHeader Creative Plaza top-bar navigation', () => {
+enableAutoUnmount(afterEach)
+
+describe('Console Creative Plaza navigation', () => {
   beforeEach(() => {
     localStorage.clear()
   })
+  afterEach(() => vi.unstubAllGlobals())
 
   it.each(['/creative-plaza', '/image-studio', '/imagegen'])(
-    'keeps the top-bar Creative Plaza button visible with active state on %s',
+    'marks the docked Creative Plaza link active on %s',
     async (path) => {
-      const { wrapper } = await mountHeaderAt(path, 'zh')
-      const entry = wrapper.find('[data-test="header-creative-entry"]')
-      expect(entry.exists()).toBe(true)
+      const { wrapper } = await mountConsoleAt(path)
+      const entry = wrapper.get(resources).get(creativeLink)
       expect(entry.attributes('href')).toBe('/creative-plaza')
       expect(entry.attributes('aria-current')).toBe('page')
       expect(entry.classes()).toContain('text-primary-700')
-      expect(wrapper.find('h1').text().trim()).toBe('创意广场')
-      wrapper.unmount()
+      expect(wrapper.get('h1').text()).toBe('创意广场')
     },
   )
 
-  it('keeps the top-bar Creative Plaza button visible and active when host locale is en', async () => {
-    const { wrapper } = await mountHeaderAt('/creative-plaza', 'en')
-    const entry = wrapper.find('[data-test="header-creative-entry"]')
-    expect(entry.exists()).toBe(true)
+  it('uses the English accessible name on the collapsed rail', async () => {
+    vi.stubGlobal('innerWidth', 1440)
+    const { wrapper, appStore } = await mountConsoleAt('/creative-plaza', 'en')
+    appStore.setSidebarCollapsed(true)
+    await flushPromises()
+    expect(wrapper.get('aside').classes()).toContain('rail-compact')
+    const entry = wrapper.get(resources).get(creativeLink)
+    expect(entry.attributes('aria-label')).toBe('Creative Plaza')
+    expect(entry.attributes('title')).toBe('Creative Plaza')
     expect(entry.attributes('aria-current')).toBe('page')
-    expect(entry.text()).toContain('Creative Plaza')
-    expect(wrapper.find('h1').text().trim()).toBe('Creative Plaza')
-    wrapper.unmount()
+    expect(wrapper.get('h1').text()).toBe('Creative Plaza')
   })
 
-  it('dispatches sub2api:creative-plaza-home when clicking the active Creative Plaza entry', async () => {
-    const { wrapper } = await mountHeaderAt('/creative-plaza', 'zh')
+  it('returns to the creative home and closes the mobile drawer when the active link is clicked', async () => {
+    vi.stubGlobal('innerWidth', 390)
+    const { wrapper, appStore } = await mountConsoleAt('/creative-plaza')
+    appStore.setSidebarCollapsed(true)
+    appStore.setMobileOpen(true)
+    await flushPromises()
+    expect(wrapper.get('aside').classes()).not.toContain('rail-compact')
+    expect(wrapper.get('aside').attributes('aria-modal')).toBe('true')
     const handler = vi.fn()
     window.addEventListener('sub2api:creative-plaza-home', handler)
     try {
-      await wrapper.find('[data-test="header-creative-entry"]').trigger('click')
-      expect(handler).toHaveBeenCalledTimes(1)
+      await wrapper.get(resources).get(creativeLink).trigger('click')
+      expect(handler).toHaveBeenCalledOnce()
+      expect(appStore.mobileOpen).toBe(false)
+      expect(wrapper.get('aside').attributes('inert')).toBeDefined()
     } finally {
       window.removeEventListener('sub2api:creative-plaza-home', handler)
-      wrapper.unmount()
     }
   })
 
-  it('keeps the top-bar Creative Plaza entry non-active on non-Creative Plaza routes', async () => {
-    const { wrapper } = await mountHeaderAt('/dashboard', 'zh')
-    const entry = wrapper.find('[data-test="header-creative-entry"]')
-    expect(entry.exists()).toBe(true)
-    expect(entry.attributes('href')).toBe('/creative-plaza')
-    expect(entry.attributes('aria-current')).toBeUndefined()
-    expect(entry.classes()).not.toContain('text-primary-700')
-    expect(countExactLeafText(wrapper.find('header').element, '创意广场')).toBe(1)
-    wrapper.unmount()
+  it('puts one Creative Plaza link next to Model Plaza in sidebar resources and navigates to it', async () => {
+    const { wrapper, router } = await mountConsoleAt('/model-plaza?embedded=1')
+    const dock = wrapper.get(resources)
+    const modelEntry = dock.get(modelLink)
+    const creativeEntry = dock.get(creativeLink)
+    expect(modelEntry.attributes('aria-current')).toBe('page')
+    expect(modelEntry.attributes('href')).toBe('/model-plaza?embedded=1')
+    expect(modelEntry.element.nextElementSibling).toBe(creativeEntry.element)
+    expect(creativeEntry.attributes('aria-current')).toBeUndefined()
+    expect(wrapper.findAll('a[href="/creative-plaza"]')).toHaveLength(1)
+    expect(wrapper.get('header').find(creativeLink).exists()).toBe(false)
+    await creativeEntry.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/creative-plaza')
+    expect(creativeEntry.attributes('aria-current')).toBe('page')
   })
 
-  it('highlights Model Plaza entry consistently when on /model-plaza', async () => {
-    const { wrapper } = await mountHeaderAt('/model-plaza', 'zh')
-    const modelEntry = wrapper.find('[data-test="header-model-plaza-entry"]')
-    const creativeEntry = wrapper.find('[data-test="header-creative-entry"]')
-    expect(modelEntry.exists()).toBe(true)
-    expect(modelEntry.attributes('aria-current')).toBe('page')
-    expect(creativeEntry.exists()).toBe(true)
-    expect(creativeEntry.attributes('aria-current')).toBeUndefined()
-    wrapper.unmount()
+  it('keeps the links subject to their respective feature and sign-in requirements', async () => {
+    const { wrapper, appStore, authStore } = await mountConsoleAt('/dashboard')
+    const dock = wrapper.get(resources)
+    appStore.cachedPublicSettings = { model_plaza_enabled: false } as never
+    await flushPromises()
+    expect(dock.find(modelLink).exists()).toBe(false)
+    expect(dock.find(creativeLink).exists()).toBe(true)
+    authStore.user = null
+    appStore.cachedPublicSettings = { model_plaza_enabled: true } as never
+    await flushPromises()
+    expect(dock.find(modelLink).exists()).toBe(false)
+    expect(dock.find(creativeLink).exists()).toBe(false)
   })
 })

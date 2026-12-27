@@ -18,6 +18,7 @@ import AgentSetupGuide from '@/components/docs/AgentSetupGuide.vue'
 import DocsIndex from '@/components/docs/DocsIndex.vue'
 import DocsBreadcrumbs from '@/components/docs/DocsBreadcrumbs.vue'
 import DocsMobileToc from '@/components/docs/DocsMobileToc.vue'
+import DocsSectionNav from '@/components/docs/DocsSectionNav.vue'
 
 const app = useAppStore()
 const auth = useAuthStore()
@@ -55,6 +56,10 @@ const sections = computed(() => page.value.sections.map(part => ({ ...part, endp
 const index = computed(() => pages.value.indexOf(page.value))
 const active = ref('')
 const article = ref<HTMLElement>()
+function skipToArticle() {
+  article.value?.focus({ preventScroll: true })
+  article.value?.scrollIntoView?.({ block: 'start', behavior: 'instant' })
+}
 function syncSection() {
   const sections = toc.value.flatMap(({ id }) => article.value?.querySelector<HTMLElement>(`[id="${id}"]`) ?? [])
   const bottom = window.scrollY > 0 && window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2
@@ -94,32 +99,45 @@ function visible(path: string) {
 </script>
 
 <template>
-  <div class="docs-center">
-    <header>
-      <div class="row frame">
+  <div class="docs-center font-sans" :data-docs-theme="dark ? 'dark' : 'light'">
+    <a class="docs-skip btn btn-primary" href="#docs-article" @click.prevent="skipToArticle">{{ t('docs.skip') }}</a>
+    <header class="docs-header">
+      <div class="row frame docs-header-row">
         <DocsMobileToc>
-          <nav class="section-nav" :aria-label="t('docs.sections')">
-            <RouterLink v-for="part in toc" :key="part.id" :to="anchor(part.id)">{{ part.title }}</RouterLink>
-          </nav>
+          <RouterLink class="sidebar-link docs-home-link" to="/home">{{ t('docs.home') }}</RouterLink>
           <DocsIndex :current="page" :pages="pages" />
+          <DocsSectionNav labeled :items="toc" :active="active" :anchor="anchor" />
         </DocsMobileToc>
-        <RouterLink to="/home" class="row brand" :aria-label="app.siteName">
-          <img :src="app.siteLogo || '/logo.svg'" alt="" width="30" height="30"><span>{{ app.siteName }}</span>
+        <RouterLink to="/home" class="row docs-brand" :aria-label="app.siteName">
+          <img :src="app.siteLogo || '/logo.svg'" alt="" width="36" height="36"><span>{{ app.siteName }}</span>
         </RouterLink>
-        <RouterLink class="guide-link" :to="docLink('agent-setup')">{{ t('docs.setup') }}</RouterLink>
-        <div class="spacer" />
-        <DocsSearchModal :pages="pages" :urls="urls" />
-        <button class="theme-switch" :aria-label="t('docs.theme')" :aria-pressed="dark" @click="toggleTheme"><Icon :name="dark ? 'sun' : 'moon'" size="sm" /></button>
-        <button @click="setLocale(locale === 'zh' ? 'en' : 'zh')">{{ t('docs.language') }}</button>
-        <RouterLink class="primary" :to="auth.isAuthenticated ? '/keys' : '/login'">{{ t(auth.isAuthenticated ? 'docs.keys' : 'docs.signin') }}</RouterLink>
+        <RouterLink class="btn btn-ghost docs-guide-link" :to="docLink('agent-setup')">
+          <Icon name="book" size="sm" />{{ t('docs.setup') }}
+        </RouterLink>
+        <div class="row docs-tools">
+          <DocsSearchModal :pages="pages" :urls="urls" />
+          <button type="button" class="btn btn-ghost btn-icon theme-switch" :aria-label="t('docs.theme')" :title="t('docs.theme')" :aria-pressed="dark" @click="toggleTheme">
+            <Icon :name="dark ? 'sun' : 'moon'" size="sm" />
+          </button>
+          <button type="button" class="btn btn-ghost docs-language" @click="setLocale(locale === 'zh' ? 'en' : 'zh')">{{ t('docs.language') }}</button>
+          <RouterLink class="btn btn-primary docs-account" :to="auth.isAuthenticated ? '/keys' : '/login'">
+            {{ t(auth.isAuthenticated ? 'docs.keys' : 'docs.signin') }}
+          </RouterLink>
+        </div>
       </div>
     </header>
-    <main class="frame">
+    <main class="frame docs-layout">
       <DocsIndex class="rail" :current="page" :pages="pages" />
-      <article ref="article">
-        <DocsBreadcrumbs :page="page" />
-        <h1>{{ page.title }}</h1>
-        <section v-for="part in sections" :id="part.id" :key="part.id">
+      <article id="docs-article" ref="article" tabindex="-1">
+        <div class="docs-title">
+          <DocsBreadcrumbs :page="page" />
+          <h1>{{ page.title }}</h1>
+        </div>
+        <details v-if="toc.length > 1" class="docs-inline-toc">
+          <summary>{{ t('docs.sections') }}</summary>
+          <DocsSectionNav :items="toc" :active="active" :anchor="anchor" />
+        </details>
+        <section v-for="part in sections" :id="part.id" :key="part.id" class="docs-section">
           <h2><RouterLink :to="anchor(part.id)">{{ part.title }}</RouterLink>
             <DocsCopy link :label="`${t('docs.link')} · ${part.title}`" :text="sectionUrl(part.id)" />
           </h2>
@@ -140,19 +158,16 @@ function visible(path: string) {
           <DocsCodeBlock v-if="part.examples" :examples="part.examples" />
           <div v-if="part.links" class="row actions">
             <template v-for="(label, path) in part.links" :key="path">
-              <RouterLink v-if="visible(path)" :to="path">{{ label }} <Icon name="arrowRight" size="sm" /></RouterLink>
+              <RouterLink v-if="visible(path)" class="btn btn-secondary" :to="path">{{ label }} <Icon name="arrowRight" size="sm" /></RouterLink>
             </template>
           </div>
         </section>
-        <footer class="row spread">
+        <footer class="docs-pagination">
           <RouterLink v-if="index" rel="prev" :to="docLink(pages[index-1].id)"><small>← {{ t('docs.back') }}</small>{{ pages[index-1].title }}</RouterLink>
           <RouterLink v-if="pages[index+1]" rel="next" :to="docLink(pages[index+1].id)"><small>{{ t('docs.next') }} →</small>{{ pages[index+1].title }}</RouterLink>
         </footer>
       </article>
-      <nav class="section-nav rail" :aria-label="t('docs.sections')">
-        <h3>{{ t('docs.sections') }}</h3>
-        <RouterLink v-for="part in toc" :key="part.id" :to="anchor(part.id)" :class="{ selected: active === part.id }">{{ part.title }}</RouterLink>
-      </nav>
+      <DocsSectionNav class="rail" labeled :items="toc" :active="active" :anchor="anchor" />
     </main>
   </div>
 </template>

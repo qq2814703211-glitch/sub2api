@@ -19,13 +19,14 @@ function toggle(group: string) {
 
 <template>
   <nav :aria-label="t('docs.toc')" class="index">
-    <div v-for="{group, entries} in groups" :key="group">
-      <h3><button class="spread" :aria-expanded="!closed.has(group)" @click="toggle(group)">
+    <div v-for="{group, entries} in groups" :key="group" class="docs-index-group">
+      <button type="button" class="btn btn-ghost docs-index-toggle" :aria-expanded="!closed.has(group)" @click="toggle(group)">
         {{ group }} <Icon name="chevronDown" size="sm" />
-      </button></h3>
+      </button>
       <div v-show="!closed.has(group)">
         <RouterLink v-for="item in entries" :key="item.id" :to="docLink(item.id)"
-          :aria-current="current.id === item.id ? 'page' : undefined" :class="{ selected: current.id === item.id }">{{ item.title }}</RouterLink>
+          class="sidebar-link" :aria-current="current.id === item.id ? 'page' : undefined"
+          :class="{ 'sidebar-link-active': current.id === item.id }">{{ item.title }}</RouterLink>
       </div>
     </div>
   </nav>

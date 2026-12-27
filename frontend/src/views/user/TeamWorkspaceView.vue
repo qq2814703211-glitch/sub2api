@@ -2,6 +2,9 @@
 import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import AppLayout from '@/components/layout/AppLayout.vue'
+import StatusBadge from '@/components/common/StatusBadge.vue'
+import Select from '@/components/common/Select.vue'
+import Icon from '@/components/icons/Icon.vue'
 import { teams } from '@/api/teamCollaboration'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
@@ -52,8 +55,11 @@ const tab = computed(() => tabs.value.find((x) => route.query.tab === x) ?? 'ove
 function select(key: string) {
   void router.replace({ query: { ...route.query, tab: key } })
 }
-function change(event: Event) {
-  void router.push(`/teams/${(event.target as HTMLSelectElement).value}`)
+const teamOptions = computed(() =>
+  data.value?.mine.map((item) => ({ value: item.id, label: item.name + ' · #' + item.id })) ?? [],
+)
+function change(value: string | number | boolean | null) {
+  if (typeof value === 'number') void router.push('/teams/' + value)
 }
 function revoke() {
   clear()
@@ -97,62 +103,63 @@ onBeforeUnmount(() => {
 })
 </script>
 <template>
-  <AppLayout
-    ><div class="tc stack">
-      <div class="line spread">
-        <RouterLink class="btn btn-secondary" to="/teams">← {{ tr('back') }}</RouterLink>
-        <div class="line">
-          <select
-            v-if="data && data.mine.length > 1"
-            class="input !w-auto"
+  <AppLayout>
+    <div class="team-ui min-w-0 space-y-5">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <RouterLink class="btn btn-secondary" to="/teams">
+          <Icon name="arrowLeft" size="md" aria-hidden="true" />{{ tr('back') }}
+        </RouterLink>
+        <div class="flex max-w-full items-center gap-2">
+          <Select
+            v-if="teamOptions.length > 1"
+            class="min-w-0 sm:w-56"
             :aria-label="tr('switch')"
-            :value="id"
-            @change="change"
-          >
-            <option v-for="item in data.mine" :key="item.id" :value="item.id">
-              {{ item.name }} · #{{ item.id }}
-            </option>
-          </select>
+            :options="teamOptions"
+            :model-value="id"
+            @update:model-value="change"
+          />
           <button
-            class="btn btn-secondary"
+            type="button"
+            class="btn btn-secondary btn-icon shrink-0"
             data-testid="team-refresh"
+            :aria-label="tr('refresh')"
+            :title="tr('refresh')"
             :disabled="loading"
             @click="reload"
           >
-            {{ tr('refresh') }}
+            <Icon name="refresh" size="md" aria-hidden="true" />
           </button>
         </div>
       </div>
       <TeamState v-if="!team" :error="error" @retry="reload" />
-      <template v-else
-        ><div>
-          <div class="line">
-            <h2>{{ team.name }}</h2>
-            <span class="chip">{{ label(team.my_role) }}</span
-            ><span class="chip" :class="{ good: team.status === 'active' }">{{
-              label(team.status)
-            }}</span>
+      <template v-else>
+        <header class="team-surface space-y-2">
+          <div class="flex flex-wrap items-center gap-2 sm:gap-3">
+            <h2 class="page-title min-w-0">{{ team.name }}</h2>
+            <span class="badge badge-gray">{{ label(team.my_role) }}</span>
+            <StatusBadge :status="team.status" :label="label(team.status)" />
           </div>
-          <p class="quiet mt-1">{{ team.description }}</p>
-        </div>
-        <p v-if="team.status !== 'active'" class="panel warn">{{ tr('paused') }}</p>
-        <nav class="panel line !p-2" :aria-label="tr('workspace')">
+          <p v-if="team.description" class="max-w-prose text-sm text-gray-600 dark:text-gray-400">{{ team.description }}</p>
+        </header>
+        <p v-if="team.status !== 'active'" role="status" class="flex items-start gap-2 rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+          <Icon name="exclamationCircle" size="md" class="shrink-0" aria-hidden="true" />{{ tr('paused') }}
+        </p>
+        <nav class="tabs w-fit max-w-full flex-wrap" :aria-label="tr('workspace')">
           <button
             v-for="key in tabs"
             :key="key"
-            class="nav-item"
+            type="button"
+            class="tab"
+            :class="{ 'tab-active': key === tab }"
             :aria-current="key === tab ? 'page' : undefined"
             @click="select(key)"
-          >
-            {{ tr(key) }}
-          </button>
+          >{{ tr(key) }}</button>
         </nav>
         <div :key="`${auth.user?.id}:${id}:${team.my_role}`">
           <TeamOverview
             v-if="tab === 'overview'"
             :team="team"
             :manager="manager"
-            @select="select"
             @denied="revoke"
           />
           <TeamDirectory v-else-if="tab === 'directory'" :id="id" @denied="revoke" />
@@ -179,7 +186,9 @@ onBeforeUnmount(() => {
             :manager="manager"
             @saved="saved"
             @denied="revoke"
-          /></div
-      ></template></div
-  ></AppLayout>
+          />
+        </div>
+      </template>
+    </div>
+  </AppLayout>
 </template>

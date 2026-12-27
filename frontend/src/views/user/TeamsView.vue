@@ -2,7 +2,12 @@
 import { ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import AppLayout from '@/components/layout/AppLayout.vue'
-import BaseDialog from '@/components/common/BaseDialog.vue'
+import TablePageLayout from '@/components/layout/TablePageLayout.vue'
+import DataTable from '@/components/common/DataTable.vue'
+import EmptyState from '@/components/common/EmptyState.vue'
+import StatusBadge from '@/components/common/StatusBadge.vue'
+import Icon from '@/components/icons/Icon.vue'
+import TeamDialog from '@/components/teams/TeamDialog.vue'
 import TeamFields from '@/components/teams/TeamFields.vue'
 import TeamState from '@/components/teams/TeamState.vue'
 import { money, when, useTeam, useSnapshot, useAction } from '@/components/teams/useTeam'
@@ -10,7 +15,7 @@ import { teams, type Settings, type Invite } from '@/api/teamCollaboration'
 import { useAuthStore } from '@/stores/auth'
 const router = useRouter(),
   auth = useAuthStore()
-const { tr, label, quota } = useTeam()
+const { tr, label, quota, columns } = useTeam()
 const {
   value: data,
   reload,
@@ -27,6 +32,9 @@ watch(
   () => (draft.value = undefined),
   { flush: 'sync' },
 )
+function teamPath(id: number) {
+  return '/teams/' + id
+}
 function create() {
   draft.value = {
     name: '',
@@ -49,99 +57,102 @@ function save() {
       }),
     (created) => {
       draft.value = undefined
-      void router.push(`/teams/${created.id}`)
+      void router.push(teamPath(created.id))
     },
   )
 }
 function reply(inv: Invite, action: 'accept' | 'decline') {
   run(
     () => teams.respond(inv.id, action),
-    () => (action === 'accept' ? router.push(`/teams/${inv.team_id}`) : reload()),
+    () => (action === 'accept' ? router.push(teamPath(inv.team_id)) : reload()),
     reload,
   )
 }
 </script>
+
 <template>
-  <AppLayout
-    ><div class="tc stack">
-      <div class="line spread">
-        <h2>
-          {{ tr('title') }} <span v-if="data?.mine.length" class="chip">{{ data.mine.length }}</span>
-        </h2>
-        <div class="line">
-          <button class="btn btn-secondary" :disabled="loading || busy" @click="reload">
-            {{ tr('refresh') }}
-          </button>
-          <button v-if="data?.mine.length" class="btn btn-primary" @click="create">
-            {{ tr('create') }}
-          </button>
-        </div>
-      </div>
-      <TeamState v-if="!data" :error="error" @retry="reload" />
-      <template v-else>
-        <section v-if="data.inbox.length" class="panel stack">
-          <h3>{{ tr('inbox') }}</h3>
-          <div v-for="inv in data.inbox" :key="inv.id" class="line spread">
-            <div>
-              <strong>{{ inv.team_name }}</strong> · {{ label(inv.role) }}
-              <small
-                >{{ tr('inviter') }} · {{ inv.inviter_name || '—' }} · {{ tr('expires') }}
-                {{ when(inv.expires_at) }}</small
-              >
+  <AppLayout>
+    <div class="team-ui min-w-0 space-y-6">
+      <section v-if="data?.inbox.length" class="card" aria-labelledby="team-inbox-heading">
+        <h2 id="team-inbox-heading" class="card-header text-lg font-semibold">{{ tr('inbox') }}</h2>
+        <ul class="divide-y dark:divide-dark-800">
+          <li v-for="inv in data.inbox" :key="inv.id" class="team-surface flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5">
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <strong>{{ inv.team_name }}</strong>
+                <span class="badge badge-gray">{{ label(inv.role) }}</span>
+              </div>
+              <p class="mt-1 text-sm text-gray-600 dark:text-gray-400">
+                <span v-if="inv.inviter_name">{{ tr('inviter') }} {{ inv.inviter_name }} · </span>{{ tr('expires') }} {{ when(inv.expires_at) }}
+              </p>
             </div>
-            <div class="line">
-              <button class="btn btn-secondary" :disabled="busy" @click="reply(inv, 'decline')">
-                {{ tr('decline') }}</button
-              ><button class="btn btn-primary" :disabled="busy" @click="reply(inv, 'accept')">
-                {{ tr('accept') }}
+            <div class="flex flex-wrap gap-2">
+              <button type="button" class="btn btn-secondary btn-sm" :disabled="busy" @click="reply(inv, 'decline')">{{ tr('decline') }}</button>
+              <button type="button" class="btn btn-primary btn-sm" :disabled="busy" @click="reply(inv, 'accept')">{{ tr('accept') }}</button>
+            </div>
+          </li>
+        </ul>
+      </section>
+      <TablePageLayout class="!h-auto">
+        <template #filters>
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <h2 class="text-lg font-semibold">{{ tr('myTeams') }}</h2>
+            <div class="flex flex-wrap gap-2">
+              <button type="button" class="btn btn-secondary btn-icon" :aria-label="tr('refresh')" :title="tr('refresh')" :disabled="loading || busy" @click="reload">
+                <Icon name="refresh" size="md" aria-hidden="true" />
+              </button>
+              <button v-if="data?.mine.length" type="button" class="btn btn-primary" @click="create">
+                <Icon name="plus" size="md" aria-hidden="true" />{{ tr('create') }}
               </button>
             </div>
           </div>
-        </section>
-        <section v-if="!data.mine.length" class="panel blank">
-          <h3>{{ tr('empty') }}</h3>
-          <p class="quiet">{{ tr('emptyHint') }}</p>
-          <button class="btn btn-primary" @click="create">{{ tr('create') }}</button>
-        </section>
-        <div v-else class="grid gap-4 md:grid-cols-2 2xl:grid-cols-3">
-          <article v-for="item in data.mine" :key="item.id" class="panel stack">
-            <div class="line spread">
-              <h3>{{ item.name }}</h3>
-              <div class="line">
-                <span class="chip">{{ label(item.my_role) }}</span
-                ><span class="chip" :class="{ good: item.status === 'active' }">{{
-                  label(item.status)
-                }}</span>
+        </template>
+        <template #table>
+          <TeamState v-if="!data" :error="error" @retry="reload" />
+          <DataTable
+            v-else-if="data.mine.length"
+            class="team-table"
+            :columns="columns(['name', 'role', 'status', 'count', 'resources', 'actions'])"
+            :data="data.mine"
+            row-key="id"
+          >
+            <template #cell-name="{ row }">
+              <div class="team-cell-text">
+                <RouterLink class="font-semibold text-primary-800 hover:underline dark:text-primary-300" :to="teamPath(row.id)">{{ row.name }}</RouterLink>
+                <span v-if="row.description" class="team-cell-detail line-clamp-2">{{ row.description }}</span>
               </div>
-            </div>
-            <p v-if="item.description" class="quiet line-clamp-2">{{ item.description }}</p>
-            <div class="line spread mt-auto">
-              <div>
-                {{ tr('count') }}<strong class="figure">{{ item.member_count }}</strong>
+            </template>
+            <template #cell-role="{ row }"><span class="badge badge-gray">{{ label(row.my_role) }}</span></template>
+            <template #cell-status="{ row }"><StatusBadge :status="row.status" :label="label(row.status)" class="justify-end md:justify-start" /></template>
+            <template #cell-count="{ row }"><span class="tabular-nums">{{ row.member_count }}</span></template>
+            <template #cell-resources="{ row }">
+              <div class="team-cell-text tabular-nums">
+                <span v-if="row.balance != null">{{ tr('balance') }} <strong>{{ money(row.balance) }}</strong></span>
+                <template v-else>
+                  <span>{{ tr('personal') }} <strong>{{ quota(row.my_quota_limit) }}</strong></span>
+                  <span class="team-cell-detail">{{ tr('spent') }} {{ money(row.my_quota_used) }}</span>
+                </template>
+                <span class="team-cell-detail">{{ tr(row.allow_member_key_creation ? 'allow' : 'restricted') }}</span>
               </div>
-              <div v-if="item.balance != null">
-                {{ tr('balance') }}<strong class="figure">{{ money(item.balance) }}</strong>
-              </div>
-              <div v-else>
-                {{ tr('personal') }}<strong class="figure">{{ quota(item.my_quota_limit) }}</strong
-                ><small>{{ tr('spent') }} · {{ money(item.my_quota_used) }}</small>
-              </div>
-            </div>
-            <small>{{ tr(item.allow_member_key_creation ? 'allow' : 'restricted') }}</small>
-            <RouterLink class="btn btn-secondary" :to="`/teams/${item.id}`">{{ tr('open') }}</RouterLink>
-          </article>
-        </div>
-      </template>
-      <BaseDialog :show="!!draft" :title="tr('create')" @close="!busy && (draft = undefined)"
-        ><form v-if="draft" class="tc stack" @submit.prevent="save">
-          <TeamFields v-model="draft" owner />
-          <div class="line justify-end">
-            <button type="button" class="btn btn-secondary" :disabled="busy" @click="draft = undefined">
-              {{ tr('cancel') }}</button
-            ><button class="btn btn-primary" :disabled="busy || !draft.name">{{ tr('create') }}</button>
-          </div>
-        </form></BaseDialog
+            </template>
+            <template #cell-actions="{ row }">
+              <RouterLink class="btn btn-secondary btn-sm" :to="teamPath(row.id)">{{ tr('open') }}<Icon name="chevronRight" size="sm" aria-hidden="true" /></RouterLink>
+            </template>
+          </DataTable>
+          <EmptyState v-else :title="tr('empty')" :description="tr('emptyHint')" :action-text="tr('create')" @action="create" />
+        </template>
+      </TablePageLayout>
+      <TeamDialog
+        v-if="draft"
+        :title="tr('create')"
+        :submit="tr('create')"
+        :busy="busy"
+        :disabled="!draft.name"
+        @close="draft = undefined"
+        @confirm="save"
       >
-    </div></AppLayout
-  >
+        <TeamFields v-model="draft" owner />
+      </TeamDialog>
+    </div>
+  </AppLayout>
 </template>

@@ -33,17 +33,18 @@ function save() {
 <template>
   <TeamDialog
     :title="tr(action === 'balance' ? 'adjust' : action)"
+    :submit="tr(action === 'balance' ? 'adjust' : action)"
     :busy="busy"
     :disabled="!amount"
     @close="emit('close')"
     @confirm="save"
   >
-    <div class="line spread">
+    <div class="team-surface flex flex-wrap items-center justify-between gap-3">
       <strong>{{ team.name }}</strong
       ><span>{{ tr('balance') }} · {{ money(team.balance) }}</span>
     </div>
-    <p v-if="action === 'balance'" class="quiet">{{ tr('adjustHint') }}</p>
-    <label
+    <p v-if="action === 'balance'" class="text-sm text-gray-600 dark:text-gray-400">{{ tr('adjustHint') }}</p>
+    <label class="input-label min-w-0 space-y-1"
       >{{ tr('amount')
       }}<input
         v-model.number="amount"
@@ -55,7 +56,7 @@ function save() {
         max="1000000000"
         required
     /></label>
-    <label
+    <label class="input-label min-w-0 space-y-1"
       >{{ tr('note')
       }}<input v-model.trim="note" :disabled="busy" maxlength="200" class="input" /></label
   ></TeamDialog>

@@ -65,14 +65,16 @@ function target(agent: string, protocol?: string) {
 <template>
   <div class="setup">
     <div class="row choices" :aria-label="t('docs.device')">
-      <RouterLink v-for="device in ['desktop','mobile']" :key="device" :class="{ selected: mobile === (device === 'mobile') }"
+      <RouterLink v-for="device in ['desktop','mobile']" :key="device" class="btn btn-secondary" :class="{ selected: mobile === (device === 'mobile') }"
+        :aria-current="mobile === (device === 'mobile') ? 'true' : undefined"
         :to="target(device === 'mobile' ? 'chatbox' : 'claude-code')">{{ t('docs.' + device) }}</RouterLink>
     </div>
     <div v-if="!mobile" class="row choices" :aria-label="t('docs.filter')">
-      <button v-for="(name, id) in filters" :key="id" :aria-pressed="id === filter" @click="filter = id">{{ name }}</button>
+      <button v-for="(name, id) in filters" :key="id" type="button" class="btn btn-ghost" :aria-pressed="id === filter" @click="filter = id">{{ name }}</button>
     </div>
     <div :id="mobile ? 'mobile-apps' : undefined" class="row choices clients" :class="{ phones: mobile }" :aria-label="t('docs.client')">
-      <RouterLink v-for="item in filtered" :key="item.id" :to="target(item.id)" :class="{ selected: item.id === client.id }">
+      <RouterLink v-for="item in filtered" :key="item.id" :to="target(item.id)" class="btn btn-secondary"
+        :aria-current="item.id === client.id ? 'true' : undefined" :class="{ selected: item.id === client.id }">
         {{ item.name }} <small v-if="item.platforms">{{ item.platforms }}</small>
       </RouterLink>
     </div>
@@ -83,7 +85,8 @@ function target(agent: string, protocol?: string) {
     <h3>{{ client.name }}</h3>
     <p>{{ client.steps }}</p>
     <div class="row choices" :aria-label="t('docs.protocol')">
-      <RouterLink v-for="m in client.modes" :key="m" :to="target(client.id, m)" :class="{ selected: mode === m }">{{ protocols[m].name }}</RouterLink>
+      <RouterLink v-for="m in client.modes" :key="m" :to="target(client.id, m)" class="btn btn-secondary"
+        :aria-current="mode === m ? 'true' : undefined" :class="{ selected: mode === m }">{{ protocols[m].name }}</RouterLink>
     </div>
     <div class="endpoint">
       <strong>Base URL</strong>
@@ -92,26 +95,28 @@ function target(agent: string, protocol?: string) {
     </div>
     <p v-if="client.id === 'cc-switch'">{{ l('OpenAI 选 Codex（HTTP 或 WebSocket），Grok 选 Grok Build。组合分组按目标选择 Claude、Codex 或 Gemini。Antigravity 分组的 Claude 和 Gemini 要在根地址后加 /antigravity。导入后核对模型 ID。', 'Choose Codex (HTTP or WebSocket) for OpenAI and Grok Build for Grok. For composite groups choose Claude, Codex or Gemini. Append /antigravity to the root for Claude and Gemini in Antigravity groups. Check the imported model ID.') }}</p>
     <p>{{ l('API Key 填本人的推理密钥。Model ID 以该密钥查出的列表为准，不要使用控制台登录令牌。', 'Use your inference key as API Key and choose a Model ID from its list. Do not paste your console session token.') }}</p>
-    <RouterLink class="primary" to="/keys">{{ t('docs.keys') }}</RouterLink>
+    <RouterLink class="btn btn-primary" to="/keys">{{ t('docs.keys') }}</RouterLink>
     <div :id="mobile ? 'mobile-quickstart' : 'site-ccswitch-workflow'" class="walkthrough">
       <div class="row spread"><strong>{{ t('docs.demo') }}</strong>{{ step + 1 }} / {{ steps.length }}</div>
       <p aria-live="polite">{{ steps[step] }}</p>
       <div class="row spread">
-        <button :disabled="step === 0" @click="step--">← {{ l('上一步', 'Back') }}</button>
-        <button class="primary" @click="step = (step + 1) % steps.length">{{ step === steps.length - 1 ? t('docs.reset') : l('下一步', 'Next') }} →</button>
+        <button type="button" class="btn btn-secondary" :disabled="step === 0" @click="step--">← {{ l('上一步', 'Back') }}</button>
+        <button type="button" class="btn btn-primary" @click="step = (step + 1) % steps.length">{{ step === steps.length - 1 ? t('docs.reset') : l('下一步', 'Next') }} →</button>
       </div>
     </div>
-    <label v-if="choices.length">{{ t('docs.model') }}
-      <select v-model="model">
+    <div v-if="choices.length" class="docs-model">
+      <label for="docs-model-id">{{ t('docs.model') }}</label>
+      <select id="docs-model-id" v-model="model" class="input">
         <option value="">{{ l('使用环境变量 MODEL_ID', 'Use MODEL_ID') }}</option>
         <optgroup v-for="group in choices" :key="group.id" :label="group.name">
           <option v-for="name in group.models" :key="name" :value="name">{{ name }}</option>
         </optgroup>
       </select>
       <DocsCopy v-if="model" :text="model" />
-    </label>
+    </div>
     <div v-if="!mobile" class="row choices" :aria-label="t('docs.shell')">
-      <RouterLink v-for="(name, id) in shells" :key="id" :class="{ selected: os === id }"
+      <RouterLink v-for="(name, id) in shells" :key="id" class="btn btn-secondary" :class="{ selected: os === id }"
+        :aria-current="os === id ? 'true' : undefined"
         :to="{ path: '/docs', query: { page: 'agent-setup', agent: client.id, os: id, protocol: mode }, hash: snippets.length ? '#commands' : '#verify' }">{{ name }}</RouterLink>
     </div>
     <div id="verify">
@@ -138,7 +143,7 @@ function target(agent: string, protocol?: string) {
     <details :id="mobile ? 'mobile-faq' : 'troubleshooting'">
       <summary>{{ l('连不上或找不到模型？', 'Connection or model not found?') }}</summary>
       <p>{{ l('核对最终地址与上方 POST 路径，排除重复版本号。检查旧环境变量、分组和额度。保存后重启客户端。', 'Compare the final URL with the POST path above. Remove duplicate versions, check stale variables, group and quota, then restart the client.') }}</p>
-      <RouterLink class="primary" to="/docs?page=streaming#stream-errors">{{ l('按状态码排查', 'Troubleshoot by status') }}</RouterLink>
+      <RouterLink class="btn btn-secondary" to="/docs?page=streaming#stream-errors">{{ l('按状态码排查', 'Troubleshoot by status') }}</RouterLink>
     </details>
   </div>
 </template>

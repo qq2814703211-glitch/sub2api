@@ -4,6 +4,7 @@ export default {
   keys: 'Manage keys',
   setup: 'Client setup',
   toc: 'Contents',
+  skip: 'Skip to the article',
   sections: 'On this page',
   back: 'Previous',
   next: 'Next',

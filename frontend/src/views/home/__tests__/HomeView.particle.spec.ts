@@ -33,11 +33,14 @@ vi.mock('@/stores/app', () => ({
 
 vi.mock('vue-i18n', async (importOriginal) => {
   const actual = await importOriginal<typeof import('vue-i18n')>()
+  const { default: zhLanding } = await import('@/i18n/locales/zh/landing')
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string, values?: Record<string, unknown>) =>
-        values ? `${key} ${Object.values(values).join(' ')}` : key,
+      t: (key: string, values?: Record<string, unknown>) => {
+        if (key === 'home.sections.hero.badge') return zhLanding.home.sections.hero.badge
+        return values ? `${key} ${Object.values(values).join(' ')}` : key
+      },
     }),
   }
 })
@@ -148,6 +151,12 @@ describe('HomeView default particle home branch', () => {
 
     expect(wrapper.find('[data-testid="home-particle"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="home-particle-background"]').exists()).toBe(true)
+  })
+
+  it('renders the exact Chinese homepage tagline', () => {
+    const wrapper = mountHome()
+    expect(wrapper.get('[data-testid="home-hero"] p').text()).toBe('我们不仅生产Tokens 更是智能的传递者')
+    wrapper.unmount()
   })
 
   it('renders every section of the particle home', () => {

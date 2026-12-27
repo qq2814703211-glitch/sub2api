@@ -6,14 +6,16 @@ import { clients } from '@/data/agentSetupGuides'
 import { apiDocs, type Page } from '@/data/apiDocs'
 import { docLink, type DocsUrls } from '@/utils/docsUrl'
 import Icon from '@/components/icons/Icon.vue'
+import Input from '@/components/common/Input.vue'
 
 const props = defineProps<{ pages: Page[]; urls: DocsUrls }>()
 const { t, locale } = useI18n()
 const router = useRouter()
 const modal = ref<HTMLDialogElement>()
-const input = ref<HTMLInputElement>()
+const input = ref<InstanceType<typeof Input>>()
 const query = ref('')
 const position = ref(0)
+const keyHint = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'
 const rows = computed(() => {
   const alternate = apiDocs((zh, en) => locale.value === 'zh' ? en : zh, props.urls)
   const articles = props.pages.flatMap((page, p) => page.sections.map((part, s) => {
@@ -47,13 +49,29 @@ function move(step: number) {
   const total = matches.value.length
   if (!total) return
   position.value = (position.value + step + total) % total
-  void nextTick(() => modal.value?.querySelector('.selected')?.scrollIntoView({ block: 'nearest' }))
+  void nextTick(() => modal.value?.querySelector('.selected')?.scrollIntoView?.({ block: 'nearest', behavior: 'instant' }))
 }
-function select(event: KeyboardEvent) {
-  const row = matches.value[position.value]
-  if (!row || event.isComposing) return
-  modal.value?.close()
-  void router.push(row.to)
+function handleSearchKey(event: KeyboardEvent) {
+  if (!(event.target instanceof HTMLInputElement) || event.isComposing) return
+  switch (event.key) {
+    case 'Escape':
+      event.preventDefault()
+      modal.value?.close()
+      break
+    case 'ArrowUp':
+    case 'ArrowDown':
+      event.preventDefault()
+      move(event.key === 'ArrowDown' ? 1 : -1)
+      break
+    case 'Enter': {
+      const row = matches.value[position.value]
+      if (!row) return
+      event.preventDefault()
+      modal.value?.close()
+      void router.push(row.to)
+      break
+    }
+  }
 }
 function open() {
   modal.value?.showModal()
@@ -72,20 +90,29 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
 </script>
 
 <template>
-  <button class="search-trigger" :aria-label="t('docs.search')" aria-keyshortcuts="Control+k Meta+k" @click="open">
-    <Icon name="search" /><span>{{ t('docs.search') }}</span><kbd>⌘ K</kbd>
+  <button type="button" class="btn btn-secondary search-trigger" :aria-label="t('docs.search')" aria-haspopup="dialog"
+    aria-keyshortcuts="Control+K Meta+K" @click="open">
+    <Icon name="search" size="sm" /><span>{{ t('docs.search') }}</span><kbd aria-hidden="true">{{ keyHint }}</kbd>
   </button>
   <dialog ref="modal" class="docs-search" :aria-label="t('docs.search')" @click.self="modal?.close()">
-    <div class="row">
-      <input ref="input" v-model="query" type="search" :placeholder="t('docs.search')" :aria-label="t('docs.search')"
-        @keydown.up.prevent="move(-1)" @keydown.down.prevent="move(1)" @keydown.enter.prevent="select">
-      <button v-if="query" :aria-label="t('docs.clear')" @click="query = ''; input?.focus()"><Icon name="x" /></button>
-      <button @click="modal?.close()">{{ t('docs.close') }}</button>
+    <div class="row docs-search-bar">
+      <Input ref="input" v-model="query" type="search" :label="t('docs.search')" class="docs-search-field"
+        autocomplete="off" @keydown="handleSearchKey">
+        <template #prefix><Icon name="search" size="sm" /></template>
+        <template #suffix>
+          <button v-if="query" type="button" class="btn btn-ghost btn-icon" :aria-label="t('docs.clear')" @click="query = ''; input?.focus()">
+            <Icon name="x" size="sm" />
+          </button>
+        </template>
+      </Input>
+      <button type="button" class="btn btn-ghost btn-icon docs-search-close" :aria-label="t('docs.close')" @click="modal?.close()">
+        <Icon name="x" size="md" />
+      </button>
     </div>
     <div class="results">
-      <p v-if="!matches.length" role="status">{{ t('docs.empty') }}</p>
+      <p v-if="!matches.length" class="docs-search-empty" role="status">{{ t('docs.empty') }}</p>
       <RouterLink v-for="(row, i) in matches" :key="row.page.id + row.part.id" :to="row.to"
-        :class="{ selected: i === position }" @click="modal?.close()">
+        :aria-current="i === position ? 'true' : undefined" :class="{ selected: i === position }" @click="modal?.close()">
         <strong>{{ row.page.title }} · {{ row.part.title }}</strong>
         <span>{{ row.part.text }}</span>
       </RouterLink>

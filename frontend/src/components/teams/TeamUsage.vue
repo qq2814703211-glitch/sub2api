@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import DataTable from '@/components/common/DataTable.vue'
 import { teamScope, type TeamUsageFilters, type Usage } from '@/api/teamCollaboration'
 import TeamPager from './TeamPager.vue'
 import TeamState from './TeamState.vue'
@@ -7,7 +8,7 @@ import { useTeam, useSnapshot, money, when } from './useTeam'
 
 const props = defineProps<{ id: number; admin?: boolean; summary?: Usage; personal?: boolean }>()
 const emit = defineEmits<{ denied: [] }>()
-const { tr, label } = useTeam()
+const { tr, label, columns, resultCount } = useTeam()
 const start = ref('')
 const end = ref('')
 const model = ref('')
@@ -48,19 +49,19 @@ function apply() {
 }
 </script>
 <template>
-  <div class="stack">
-    <form v-if="!summary" class="line items-end" @submit.prevent="apply">
-      <label>
+  <div class="min-w-0 space-y-5">
+    <form v-if="!summary" class="flex flex-wrap items-end gap-3" @submit.prevent="apply">
+      <label class="min-w-0 text-sm font-medium">
         {{ tr('start') }}
-        <input v-model="start" type="date" class="input" :max="end" required />
+        <input v-model="start" type="date" class="input mt-1" :max="end" required />
       </label>
-      <label>
+      <label class="min-w-0 text-sm font-medium">
         {{ tr('end') }}
-        <input v-model="end" type="date" class="input" :min="start" required />
+        <input v-model="end" type="date" class="input mt-1" :min="start" required />
       </label>
-      <label v-if="!personal">
+      <label class="min-w-0 text-sm font-medium" v-if="!personal">
         {{ tr('requestMember') }}
-        <select v-model="member" class="input">
+        <select v-model="member" class="input mt-1">
           <option :value="undefined">{{ tr('allMembers') }}</option>
           <option v-for="m in usage?.members" :key="m.user_id" :value="m.user_id">
             {{ m.username || m.email }} #{{ m.user_id }}
@@ -70,15 +71,15 @@ function apply() {
           </option>
         </select>
       </label>
-      <label>
+      <label class="min-w-0 text-sm font-medium">
         {{ tr('requestModel') }}
-        <input v-model="model" class="input" type="text" />
+        <input v-model="model" class="input mt-1" type="text" />
       </label>
       <button class="btn btn-secondary" :disabled="loading">{{ tr('filter') }}</button>
     </form>
     <TeamState v-if="!usage" :error="error" @retry="reload" />
     <template v-else>
-      <div v-if="!summary" class="stats">
+      <dl v-if="!summary" class="card grid grid-cols-2 gap-4 p-4 sm:grid-cols-3 2xl:grid-cols-6">
         <div
           v-for="[key, val] in [
             ['requests', usage.requests],
@@ -89,81 +90,62 @@ function apply() {
             ['cost', money(usage.actual_cost)],
           ]"
           :key="key"
-          class="panel"
+          class="team-surface"
         >
-          <span class="quiet">{{ tr(String(key)) }}</span
-          ><strong class="figure">{{ val }}</strong>
+          <dt class="team-cell-detail">{{ tr(String(key)) }}</dt>
+          <dd class="font-semibold tabular-nums">{{ val }}</dd>
         </div>
-      </div>
-      <section class="panel stack">
-        <div class="line spread">
-          <h3>{{ tr(personal ? 'spent' : 'ranking') }}</h3>
-          <small>{{ usage.start_date }} – {{ usage.end_date }}</small>
+      </dl>
+      <section class="space-y-3">
+        <div class="flex flex-wrap items-baseline justify-between gap-2">
+          <h3 class="text-lg font-semibold">{{ tr(personal ? 'spent' : 'ranking') }}</h3>
+          <p class="team-cell-detail tabular-nums">{{ usage.start_date }} – {{ usage.end_date }}</p>
         </div>
-        <p v-if="personal && !summary" class="quiet">{{ tr('selfOnly') }}</p>
-        <div v-if="usage.members?.length" class="scroller" tabindex="0">
-          <table class="mobile">
-            <thead>
-              <tr>
-                <th>{{ tr('member') }}</th>
-                <th>{{ tr('requests') }}</th>
-                <template v-if="!summary"
-                  ><th>{{ tr('input') }}</th>
-                  <th>{{ tr('output') }}</th>
-                  <th>{{ tr('cache') }}</th>
-                  <th>{{ tr('total') }}</th></template
-                >
-                <th>{{ tr('cost') }}</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="m in summary ? usage.members.slice(0, 5) : usage.members" :key="m.user_id">
-                <td class="wrap">
-                  <div>
-                    {{ m.username || m.email || `#${m.user_id}`
-                    }}<small>{{ label(m.role) }} · #{{ m.user_id }}</small>
-                  </div>
-                </td>
-                <td :data-label="tr('requests')">{{ m.requests }}</td>
-                <template v-if="!summary"
-                  ><td :data-label="tr('input')">{{ m.input_tokens }}</td>
-                  <td :data-label="tr('output')">{{ m.output_tokens }}</td>
-                  <td :data-label="tr('cache')">{{ m.cache_tokens }}</td>
-                  <td :data-label="tr('total')">{{ money(m.total_cost) }}</td></template
-                >
-                <td :data-label="tr('cost')">{{ money(m.actual_cost) }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <p v-else class="quiet">{{ tr('none') }}</p>
+        <p v-if="personal && !summary" class="text-sm text-gray-600 dark:text-gray-400">{{ tr('selfOnly') }}</p>
+        <DataTable
+          class="team-table"
+          :columns="columns(['member', 'requests', ...(!summary ? ['input', 'output', 'cache', 'total'] : []), 'cost'])"
+          :data="summary ? usage.members?.slice(0, 5) ?? [] : usage.members ?? []"
+          row-key="user_id"
+        >
+          <template #cell-member="{ row }">
+            <div class="team-cell-text">
+              <strong>{{ row.username || row.email || '#' + row.user_id }}</strong>
+              <span class="team-cell-detail">{{ label(row.role) }} · #{{ row.user_id }}</span>
+            </div>
+          </template>
+          <template #cell-requests="{ row }"><span class="tabular-nums">{{ row.requests }}</span></template>
+          <template #cell-input="{ row }"><span class="tabular-nums">{{ row.input_tokens }}</span></template>
+          <template #cell-output="{ row }"><span class="tabular-nums">{{ row.output_tokens }}</span></template>
+          <template #cell-cache="{ row }"><span class="tabular-nums">{{ row.cache_tokens }}</span></template>
+          <template #cell-total="{ row }"><span class="tabular-nums">{{ money(row.total_cost) }}</span></template>
+          <template #cell-cost="{ row }"><span class="tabular-nums">{{ money(row.actual_cost) }}</span></template>
+          <template #empty>{{ tr('noUsage') }}</template>
+        </DataTable>
       </section>
-      <section v-if="history" class="panel stack">
-        <h3>{{ tr('history') }} · {{ history.total }}</h3>
-        <div v-if="history.items.length" class="scroller" tabindex="0">
-          <table class="mobile">
-            <thead>
-              <tr>
-                <th v-for="key in ['time', 'member', 'requestModel', 'keyId', 'tokens', 'cost']" :key="key">
-                  {{ tr(key) }}
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="item in history.items" :key="item.id">
-                <td class="wrap">
-                  <div>{{ when(item.created_at) }}<small>{{ item.request_id }}</small></div>
-                </td>
-                <td :data-label="tr('member')">#{{ item.user_id }}</td>
-                <td class="wrap" :data-label="tr('requestModel')">{{ item.model }}</td>
-                <td :data-label="tr('keyId')">#{{ item.api_key_id }}</td>
-                <td :data-label="tr('tokens')">{{ item.tokens }}</td>
-                <td :data-label="tr('cost')">{{ money(item.actual_cost) }}</td>
-              </tr>
-            </tbody>
-          </table>
+      <section v-if="history" class="space-y-3">
+        <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+          <h3 class="text-lg font-semibold">{{ tr('history') }}</h3>
+          <p class="team-cell-detail tabular-nums">{{ resultCount(history.total) }}</p>
         </div>
-        <p v-else class="quiet">{{ tr('none') }}</p>
+        <DataTable
+          class="team-table"
+          :columns="columns(['time', 'member', 'requestModel', 'keyId', 'tokens', 'cost'])"
+          :data="history.items ?? []"
+          row-key="id"
+        >
+          <template #cell-time="{ row }">
+            <div class="team-cell-text tabular-nums">
+              {{ when(row.created_at) }}<code class="team-cell-detail">{{ row.request_id }}</code>
+            </div>
+          </template>
+          <template #cell-member="{ row }">#{{ row.user_id }}</template>
+          <template #cell-requestModel="{ row }"><span class="team-cell-text">{{ row.model }}</span></template>
+          <template #cell-keyId="{ row }">#{{ row.api_key_id }}</template>
+          <template #cell-tokens="{ row }"><span class="tabular-nums">{{ row.tokens }}</span></template>
+          <template #cell-cost="{ row }"><span class="tabular-nums">{{ money(row.actual_cost) }}</span></template>
+          <template #empty>{{ tr('noRequests') }}</template>
+        </DataTable>
         <TeamPager v-model="page" :total="history.total" />
       </section>
     </template>

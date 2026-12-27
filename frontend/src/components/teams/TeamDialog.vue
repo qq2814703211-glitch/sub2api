@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { onUnmounted } from 'vue'
+import { onUnmounted, useId } from 'vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
 import { useTeam } from './useTeam'
+
 const { tr } = useTeam()
-// This conditional dialog unmounts without toggling BaseDialog.show.
+const formId = useId()
+// Preserve focus when a caller removes the dialog from the DOM.
 const opener = document.activeElement
 onUnmounted(() => {
   if (opener instanceof HTMLElement && opener.isConnected && document.activeElement === document.body) {
@@ -13,23 +16,27 @@ onUnmounted(() => {
 defineProps<{ title: string; busy?: boolean; danger?: boolean; disabled?: boolean; submit?: string }>()
 defineEmits<{ close: []; confirm: [] }>()
 </script>
+
 <template>
-  <BaseDialog :show="true" :title="title" :show-close-button="!busy" @close="!busy && $emit('close')">
-    <form class="tc stack" @submit.prevent="!disabled && !busy && $emit('confirm')">
+  <BaseDialog
+    :show="true"
+    :title="title"
+    :show-close-button="!busy"
+    :close-on-escape="!busy"
+    @close="$emit('close')"
+  >
+    <form :id="formId" class="team-ui space-y-4" :aria-busy="busy" @submit.prevent="!disabled && !busy && $emit('confirm')">
       <slot />
-      <div class="line justify-end">
+    </form>
+    <template #footer>
+      <div class="team-ui flex flex-wrap justify-end gap-2">
         <button type="button" class="btn btn-secondary" :disabled="busy" @click="$emit('close')">
           {{ tr('cancel') }}
         </button>
-        <button
-          type="submit"
-          class="btn"
-          :class="danger ? 'btn-danger' : 'btn-primary'"
-          :disabled="busy || disabled"
-        >
-          {{ submit || tr('confirm') }}
+        <button type="submit" :form="formId" class="btn" :class="danger ? 'btn-danger' : 'btn-primary'" :disabled="busy || disabled">
+          <LoadingSpinner v-if="busy" size="sm" color="white" class="motion-reduce:animate-none" />{{ submit || tr('confirm') }}
         </button>
       </div>
-    </form></BaseDialog
-  >
+    </template>
+  </BaseDialog>
 </template>

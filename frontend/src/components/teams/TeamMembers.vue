@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import DataTable from '@/components/common/DataTable.vue'
+import StatusBadge from '@/components/common/StatusBadge.vue'
+import Icon from '@/components/icons/Icon.vue'
 import {
   teamScope,
   workspace,
@@ -15,7 +18,7 @@ import TeamReceipt from './TeamReceipt.vue'
 import { when, money, expired, useTeam, useSnapshot, useAction } from './useTeam'
 const props = defineProps<{ team: Team; owner?: boolean; admin?: boolean }>()
 const emit = defineEmits<{ saved: []; denied: [] }>()
-const { tr, label, quota } = useTeam()
+const { tr, label, quota, columns, resultCount } = useTeam()
 const scope = teamScope(props.team.id, props.admin),
   api = workspace(props.team.id)
 const page = ref(1)
@@ -104,124 +107,101 @@ function openInvite() {
 </script>
 
 <template>
-  <div class="stack">
+  <div class="min-w-0 space-y-5">
     <TeamState v-if="!members" :error="error" @retry="reload" />
-    <section v-else class="panel stack">
-      <div class="line spread">
-        <h3>{{ tr('member') }} · {{ members.length }}</h3>
-        <button v-if="!admin && team.status === 'active'" class="btn btn-primary" @click="openInvite">
-          {{ tr('invite') }}
+    <section v-else class="space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+          <h3 class="text-lg font-semibold">{{ tr('member') }}</h3>
+          <p class="team-cell-detail tabular-nums">{{ resultCount(members.length) }}</p>
+        </div>
+        <button v-if="!admin && team.status === 'active'" type="button" class="btn btn-primary" @click="openInvite">
+          <Icon name="plus" size="md" aria-hidden="true" />{{ tr('invite') }}
         </button>
       </div>
-      <div v-if="members.length" class="scroller" tabindex="0">
-        <table class="mobile">
-          <thead>
-            <tr>
-              <th v-for="key in ['member', 'role', 'used', 'joinedAt', 'action']" :key="key">
-                {{ tr(key) }}
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="m in members" :key="m.user_id">
-              <td class="wrap">
-                <div>
-                  <strong>{{ m.username || `#${m.user_id}` }}</strong
-                  ><small>{{ m.email }}</small>
-                </div>
-              </td>
-              <td :data-label="tr('role')">
-                <div>
-                  {{ label(m.role) }}<small>{{ label(m.status) }}</small>
-                </div>
-              </td>
-              <td :data-label="tr('used')">{{ money(m.quota_used) }} / {{ quota(m.quota_limit) }}</td>
-              <td :data-label="tr('joinedAt')">{{ when(m.joined_at) }}</td>
-              <td class="wrap">
-                <div
-                  v-if="
-                    !team.deleted_at && m.role !== 'owner' && (admin || owner || m.role === 'member')
-                  "
-                  class="line"
-                >
-                  <template v-if="!admin"
-                    ><button class="btn btn-secondary" @click="select(m, 'edit')">
-                      {{ tr('edit') }}</button
-                    ><button class="btn btn-ghost" @click="select(m, 'reset')">
-                      {{ tr('reset') }}
-                    </button></template
-                  ><button class="btn btn-ghost warn" @click="select(m, 'remove')">
-                    {{ tr('remove') }}
-                  </button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p v-else>{{ tr('none') }}</p>
+      <DataTable
+        class="team-table"
+        :columns="columns(['member', 'role', 'status', 'used', 'joinedAt', ...(!team.deleted_at ? ['actions'] : [])])"
+        :data="members"
+        row-key="user_id"
+      >
+        <template #cell-member="{ row }">
+          <div class="team-cell-text">
+            <strong>{{ row.username || '#' + row.user_id }}</strong>
+            <span v-if="row.email" class="team-cell-detail">{{ row.email }}</span>
+          </div>
+        </template>
+        <template #cell-role="{ row }"><span class="badge badge-gray">{{ label(row.role) }}</span></template>
+        <template #cell-status="{ row }"><StatusBadge :status="row.status" :label="label(row.status)" class="justify-end md:justify-start" /></template>
+        <template #cell-used="{ row }"><span class="tabular-nums">{{ money(row.quota_used) }} / {{ quota(row.quota_limit) }}</span></template>
+        <template #cell-joinedAt="{ row }">{{ when(row.joined_at) }}</template>
+        <template #cell-actions="{ row }">
+          <div v-if="!team.deleted_at && row.role !== 'owner' && (admin || owner || row.role === 'member')" class="flex flex-wrap gap-1">
+            <template v-if="!admin">
+              <button type="button" class="btn btn-secondary btn-sm" @click="select(row, 'edit')">{{ tr('edit') }}</button>
+              <button type="button" class="btn btn-ghost btn-sm" @click="select(row, 'reset')">{{ tr('reset') }}</button>
+            </template>
+            <button type="button" class="btn btn-ghost btn-sm text-red-700 dark:text-red-300" @click="select(row, 'remove')">{{ tr('remove') }}</button>
+          </div>
+        </template>
+        <template #empty>{{ tr('noMembers') }}</template>
+      </DataTable>
     </section>
     <template v-if="!admin">
       <TeamState v-if="!history" :error="historyError" @retry="refreshInvites" />
-      <section v-else class="panel stack">
-        <h3>{{ tr('invites') }}</h3>
-        <div v-for="inv in history.items" :key="inv.id" class="line spread">
-          <div>
-            <strong>{{ inv.invitee_email || tr('link') }}</strong> · {{ label(inv.role)
-            }}<small
-              >{{ tr('expires') }} · {{ when(inv.expires_at) }} · {{ tr('uses') }} {{ inv.used_count }} /
-              {{ inv.max_uses }}</small
-            >
-          </div>
-          <div class="line">
-            <span class="chip">{{
-              label(inv.status === 'pending' && expired(inv.expires_at) ? 'expired' : inv.status)
-            }}</span
-            ><button
-              v-if="
-                inv.status === 'pending' && !expired(inv.expires_at) && (owner || inv.role === 'member')
-              "
-              class="btn btn-secondary"
-              @click="revoking = inv"
-            >
-              {{ tr('revoke') }}
-            </button>
-          </div>
-        </div>
-        <p v-if="!history.items?.length" class="quiet">{{ tr('none') }}</p>
+      <section v-else class="space-y-3">
+        <h3 class="text-lg font-semibold">{{ tr('invites') }}</h3>
+        <DataTable class="team-table" :columns="columns(['invitation', 'role', 'expires', 'uses', 'status', 'actions'])" :data="history.items ?? []" row-key="id">
+          <template #cell-invitation="{ row }"><strong class="team-cell-text">{{ row.invitee_email || tr('link') }}</strong></template>
+          <template #cell-role="{ row }"><span class="badge badge-gray">{{ label(row.role) }}</span></template>
+          <template #cell-expires="{ row }">{{ when(row.expires_at) }}</template>
+          <template #cell-uses="{ row }"><span class="tabular-nums">{{ row.used_count }} / {{ row.max_uses }}</span></template>
+          <template #cell-status="{ row }">
+            <span class="badge badge-gray">{{ label(row.status === 'pending' && expired(row.expires_at) ? 'expired' : row.status) }}</span>
+          </template>
+          <template #cell-actions="{ row }">
+            <button
+              v-if="row.status === 'pending' && !expired(row.expires_at) && (owner || row.role === 'member')"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              @click="revoking = row"
+            >{{ tr('revoke') }}</button>
+          </template>
+          <template #empty>{{ tr('noInvites') }}</template>
+        </DataTable>
         <TeamPager v-model="page" :total="history.total" />
       </section>
     </template>
     <TeamDialog
       v-if="inviting"
-      :title="tr('invite')"
+      :title="tr('invite')" :submit="tr('invite')"
       :busy="busy"
       @close="inviting = false"
       @confirm="invite"
     >
-      <label
+      <label class="input-label min-w-0 space-y-1"
         >{{ tr('kind')
         }}<select v-model="draft.invite_type" class="input">
           <option value="link">{{ tr('link') }}</option>
           <option value="direct">{{ tr('direct') }}</option>
         </select></label
       >
-      <label v-if="draft.invite_type === 'direct'"
+      <label class="input-label min-w-0 space-y-1" v-if="draft.invite_type === 'direct'"
         >{{ tr('email') }}<input v-model.trim="draft.invitee_email" required type="email" class="input"
       /></label>
-      <label v-else
+      <label class="input-label min-w-0 space-y-1" v-else
         >{{ tr('maxUses')
         }}<input v-model.number="draft.max_uses" required type="number" min="1" max="1000" class="input"
       /></label>
-      <div class="duo">
-        <label
+      <div class="grid min-w-0 gap-4 sm:grid-cols-2">
+        <label class="input-label min-w-0 space-y-1"
           >{{ tr('role')
           }}<select v-model="draft.role" class="input">
             <option value="member">{{ tr('member') }}</option>
             <option v-if="owner" value="admin">{{ tr('admin') }}</option>
           </select></label
         >
-        <label
+        <label class="input-label min-w-0 space-y-1"
           >{{ tr('hours')
           }}<input
             v-model.number="draft.expires_in_hours"
@@ -232,10 +212,10 @@ function openInvite() {
             required
         /></label></div
     ></TeamDialog>
-    <TeamReceipt v-if="receipt" :title="tr('link')" :value="receipt" @close="receipt = ''" />
+    <TeamReceipt v-if="receipt" :title="tr('link')" :hint="tr('linkReceiptHint')" :value="receipt" @close="receipt = ''" />
     <TeamDialog
       v-if="revoking"
-      :title="tr('revoke')"
+      :title="tr('revoke')" :submit="tr('revoke')"
       :busy="busy"
       danger
       @close="revoking = undefined"
@@ -245,7 +225,7 @@ function openInvite() {
     >
     <TeamDialog
       v-if="target"
-      :title="tr(action)"
+      :title="tr(action)" :submit="tr(action === 'edit' ? 'save' : action)"
       :busy="busy"
       :danger="action !== 'edit'"
       @close="target = undefined"
@@ -253,21 +233,21 @@ function openInvite() {
     >
       <strong>{{ target.username }} · {{ target.email || `#${target.user_id}` }}</strong>
       <template v-if="action === 'edit'"
-        ><label v-if="owner"
+        ><label class="input-label min-w-0 space-y-1" v-if="owner"
           >{{ tr('role')
           }}<select v-model="target.role" class="input">
             <option value="member">{{ tr('member') }}</option>
             <option value="admin">{{ tr('admin') }}</option>
           </select></label
         >
-        <label
+        <label class="input-label min-w-0 space-y-1"
           >{{ tr('status')
           }}<select v-model="target.status" class="input">
             <option value="active">{{ tr('active') }}</option>
             <option value="suspended">{{ tr('suspended') }}</option>
           </select></label
         >
-        <label
+        <label class="input-label min-w-0 space-y-1"
           >{{ tr('quota')
           }}<input
             v-model.number="target.quota_limit"

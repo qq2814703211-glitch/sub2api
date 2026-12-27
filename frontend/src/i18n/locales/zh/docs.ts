@@ -4,6 +4,7 @@ export default {
   keys: '管理密钥',
   setup: '接入指南',
   toc: '目录',
+  skip: '跳到正文',
   sections: '本页内容',
   back: '上一篇',
   next: '下一篇',

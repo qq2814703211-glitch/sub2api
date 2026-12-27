@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import DataTable from '@/components/common/DataTable.vue'
 import { teamScope, type Team } from '@/api/teamCollaboration'
 import TeamState from './TeamState.vue'
 import TeamPager from './TeamPager.vue'
@@ -7,7 +8,7 @@ import TeamMoney from './TeamMoney.vue'
 import { useTeam, useSnapshot, money, when } from './useTeam'
 const props = defineProps<{ team: Team; admin?: boolean; owner?: boolean }>()
 const emit = defineEmits<{ denied: []; saved: [] }>()
-const { tr, label } = useTeam()
+const { tr, label, columns } = useTeam()
 const page = ref(1),
   action = ref<'deposit' | 'withdraw'>()
 const {
@@ -21,14 +22,14 @@ const {
 )
 </script>
 <template>
-  <div class="stack">
-    <div v-if="!admin" class="panel line spread">
+  <div class="min-w-0 space-y-5">
+    <div v-if="!admin" class="card flex flex-wrap items-center justify-between gap-3 p-4 sm:p-5">
       <div>
-        <span class="quiet">{{ tr('balance') }}</span
-        ><strong class="figure">{{ money(team.balance) }}</strong
-        ><small>{{ tr('frozen') }} · {{ money(team.frozen_balance) }}</small>
+        <span class="text-sm text-gray-600 dark:text-gray-400">{{ tr('balance') }}</span
+        ><strong class="block text-lg font-semibold tabular-nums">{{ money(team.balance) }}</strong
+        ><small class="team-cell-detail">{{ tr('frozen') }} {{ money(team.frozen_balance) }}</small>
       </div>
-      <div class="line">
+      <div class="flex flex-wrap items-center gap-2">
         <button
           v-if="team.status === 'active' || (owner && (team.balance ?? 0) < 0)"
           class="btn btn-primary"
@@ -42,36 +43,26 @@ const {
       </div>
     </div>
     <TeamState v-if="!ledger" :error="error" @retry="reload" />
-    <section v-else class="panel stack">
-      <h3>{{ tr('billing') }}</h3>
-      <div v-if="ledger.items?.length" class="scroller" tabindex="0">
-        <table class="mobile">
-          <thead>
-            <tr>
-              <th v-for="key in ['time', 'action', 'actor', 'amount', 'after', 'note']" :key="key">
-                {{ tr(key) }}
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="row in ledger.items" :key="row.id">
-              <td class="wrap">
-                <div>
-                  {{ when(row.created_at) }}<small :title="tr('ref')">{{ row.ref_id }}</small>
-                </div>
-              </td>
-              <td :data-label="tr('action')">{{ label(row.action) }}</td>
-              <td class="wrap" :data-label="tr('actor')">
-                {{ row.actor_username || `#${row.actor_user_id}` }}
-              </td>
-              <td :data-label="tr('amount')">{{ money(row.amount) }}</td>
-              <td :data-label="tr('after')">{{ money(row.team_balance_after) }}</td>
-              <td class="wrap" :data-label="tr('note')">{{ row.note || '—' }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p v-else class="quiet">{{ tr('none') }}</p>
+    <section v-else class="space-y-3">
+      <h3 class="text-lg font-semibold">{{ tr('ledger') }}</h3>
+      <DataTable
+        class="team-table"
+        :columns="columns(['time', 'action', 'actor', 'amount', 'after', 'note'])"
+        :data="ledger.items ?? []"
+        row-key="id"
+      >
+        <template #cell-time="{ row }">
+          <div class="team-cell-text tabular-nums">
+            {{ when(row.created_at) }}<code class="team-cell-detail" :title="tr('ref')">{{ row.ref_id }}</code>
+          </div>
+        </template>
+        <template #cell-action="{ row }">{{ label(row.action) }}</template>
+        <template #cell-actor="{ row }"><span class="team-cell-text">{{ row.actor_username || '#' + row.actor_user_id }}</span></template>
+        <template #cell-amount="{ row }"><span class="tabular-nums">{{ money(row.amount) }}</span></template>
+        <template #cell-after="{ row }"><span class="tabular-nums">{{ money(row.team_balance_after) }}</span></template>
+        <template #cell-note="{ row }"><span class="team-cell-text">{{ row.note || '—' }}</span></template>
+        <template #empty>{{ tr('noLedger') }}</template>
+      </DataTable>
       <TeamPager v-model="page" :total="ledger.total" />
     </section>
     <TeamMoney
