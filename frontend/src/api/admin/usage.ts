@@ -83,6 +83,7 @@ export interface CreateUsageCleanupTaskRequest {
 export interface AdminUsageQueryParams extends UsageQueryParams {
   user_id?: number
   exact_total?: boolean
+  request_scope?: 'success'
   billing_mode?: string
   upstream_model_mismatch?: boolean
   sort_by?: string

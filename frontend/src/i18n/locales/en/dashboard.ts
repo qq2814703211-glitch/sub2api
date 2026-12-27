@@ -551,6 +551,7 @@ export default {
         auth: 'Auth failed', rate_limit: 'Rate limited', quota: 'Balance/Subscription',
         invalid_request: 'Invalid request', service_unavailable: 'Service unavailable',
         upstream: 'Upstream error', internal: 'Platform error', other: 'Other', cyber: 'Cyber policy',
+        usage_incomplete: 'Incomplete usage',
       },
       detail: {
         title: 'Error Request Detail',

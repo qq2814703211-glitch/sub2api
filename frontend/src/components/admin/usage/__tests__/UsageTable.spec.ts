@@ -152,24 +152,19 @@ const baseImageRow = {
   image_size_breakdown: null,
 }
 
-it('separates incomplete, refused, and locally estimated usage in the shared billing cell', async () => {
-  const base = { ...baseImageRow, model: 'grok-4.7', image_count: 0, total_cost: 0, actual_cost: 0, billing_mode: 'usage_incomplete' }
+it('labels successful usage that was estimated locally', () => {
+  const base = { ...baseImageRow, model: 'grok-4.7', image_count: 0, billing_mode: 'token' }
   const rows = [
-    { ...base, request_id: 'missing' },
-    { ...base, request_id: 'refused', request_error: { id: 7, status_code: 403, message: 'Request refused' } },
-    { ...base, request_id: 'cut', usage_estimated: true, billing_mode: 'token' },
+    { ...base, request_id: 'reported' },
+    { ...base, request_id: 'estimated', usage_estimated: true },
   ]
   const wrapper = mount(UsageTable, {
     props: { data: rows, columns: [] },
     global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
   })
-  expect(wrapper.get('[data-request-id="missing"]').text()).toContain('admin.usage.billingModeIncomplete')
-  const refusal = wrapper.get('[data-request-id="refused"] button')
-  expect(refusal.text()).toContain('HTTP 403')
-  expect(refusal.text()).toContain('Request refused')
-  await refusal.trigger('click')
-  expect(wrapper.emitted('openErrorDetail')).toEqual([[7]])
-  expect(wrapper.get('[data-request-id="cut"]').text()).toContain('admin.usage.usageEstimated')
+  expect(wrapper.get('[data-request-id="reported"]').text()).toContain('Token')
+  expect(wrapper.get('[data-request-id="reported"]').text()).not.toContain('admin.usage.usageEstimated')
+  expect(wrapper.get('[data-request-id="estimated"]').text()).toContain('admin.usage.usageEstimated')
   wrapper.unmount()
 })
 

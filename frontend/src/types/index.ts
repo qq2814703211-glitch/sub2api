@@ -1932,7 +1932,6 @@ export type ImageSizeBreakdown = Record<string, number>
 
 export interface UsageLog {
   usage_estimated?: boolean
-  request_error?: { id: number; status_code: number; message: string }
   id: number
   user_id: number
   api_key_id: number

@@ -556,6 +556,7 @@ export default {
         auth: '认证失败', rate_limit: '限流', quota: '余额/订阅',
         invalid_request: '参数错误', service_unavailable: '服务暂时不可用',
         upstream: '上游错误', internal: '平台错误', other: '其他', cyber: '安全策略',
+        usage_incomplete: '用量不完整',
       },
       detail: {
         title: '错误请求详情',

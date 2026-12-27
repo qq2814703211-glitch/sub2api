@@ -3,10 +3,10 @@
     <div class="usage-page min-w-0 space-y-4">
       <InflightUsagePanel />
       <div v-if="errorViewEnabled" class="flex gap-2 border-b border-gray-200 dark:border-dark-700">
-        <button class="tab" :class="{ 'tab-active': activeTab === 'usage' }" @click="activeTab = 'usage'">
+        <button type="button" class="tab" :aria-pressed="activeTab === 'usage'" :class="{ 'tab-active': activeTab === 'usage' }" @click="activeTab = 'usage'">
           {{ t('usage.tabs.usage') }}
         </button>
-        <button class="tab" :class="{ 'tab-active': activeTab === 'errors' }" @click="switchToErrors">
+        <button type="button" class="tab" :aria-pressed="activeTab === 'errors'" :class="{ 'tab-active': activeTab === 'errors' }" @click="switchToErrors">
           {{ t('usage.tabs.errors') }}
         </button>
       </div>
@@ -197,7 +197,6 @@
           :default-sort-key="sortState.sort_by"
           :default-sort-order="sortState.sort_order"
           @sort="handleSort"
-          @openErrorDetail="openUsageError"
           @ipGeoBatchFailed="handleIpGeoBatchFailed"
         />
 
@@ -227,7 +226,6 @@
         @ipGeoBatchFailed="handleIpGeoBatchFailed"
       />
     </div>
-    <UserErrorDetailModal v-if="errorViewEnabled" v-model:show="showUsageError" :error-id="usageErrorID" />
   </AppLayout>
 
 </template>
@@ -251,10 +249,10 @@ import GroupDistributionChart from '@/components/charts/GroupDistributionChart.v
 import EndpointDistributionChart from '@/components/charts/EndpointDistributionChart.vue'
 import TokenUsageTrend from '@/components/charts/TokenUsageTrend.vue'
 import Icon from '@/components/icons/Icon.vue'
-import UserErrorDetailModal from '@/components/user/UserErrorDetailModal.vue'
 import UserErrorRequestsTable from '@/components/user/UserErrorRequestsTable.vue'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import { formatReasoningEffort } from '@/utils/format'
+import { FILTERABLE_ERROR_CATEGORIES } from '@/utils/errorCategory'
 import { getBillingModeLabel, getDisplayBillingMode as resolveDisplayBillingMode } from '@/utils/billingMode'
 import { resolveUsageRequestType, requestTypeToLegacyStream } from '@/utils/usageRequestType'
 import type {
@@ -294,12 +292,6 @@ const chartsLoading = ref(false)
 const modelStatsLoading = ref(false)
 const endpointStatsLoading = ref(false)
 const exporting = ref(false)
-const showUsageError = ref(false)
-const usageErrorID = ref<number | null>(null)
-function openUsageError(id: number) {
-  usageErrorID.value = id
-  showUsageError.value = true
-}
 
 const errorRows = ref<UserErrorRequest[]>([])
 const errorLoading = ref(false)
@@ -333,11 +325,9 @@ const errorModelOptions = computed<SelectOption[]>(() => {
   return opts
 })
 
-const errorCategoryCodes = ['auth', 'rate_limit', 'quota', 'invalid_request', 'service_unavailable', 'upstream', 'internal', 'cyber']
-
 const errorCategoryOptions = computed<SelectOption[]>(() => [
   { value: '', label: t('usage.errors.allCategories') },
-  ...errorCategoryCodes.map((c) => ({ value: c, label: t('usage.errors.categories.' + c) })),
+  ...FILTERABLE_ERROR_CATEGORIES.map((c) => ({ value: c, label: t('usage.errors.categories.' + c) })),
 ])
 
 // 状态码候选用固定常用列表(与管理端 UsageFilters 共用常量),不受当前页数据限制:
@@ -736,7 +726,7 @@ const exportToCSV = async () => {
       log.inbound_endpoint || '',
       log.ip_address || '',
       getRequestTypeExportText(log),
-      log.request_error ? `HTTP ${log.request_error.status_code}` : getBillingModeLabel(getDisplayBillingMode(log), t),
+      getBillingModeLabel(getDisplayBillingMode(log), t),
       log.input_tokens,
       log.output_tokens,
       log.cache_read_tokens,
@@ -1002,7 +992,7 @@ function restore(q: LocationQuery) {
   errorSortOrder.value = q.error_order === 'asc' ? 'asc' : 'desc'
   errorFilter.value = {
     model: typeof q.error_model === 'string' ? q.error_model : '',
-    category: typeof q.error_category === 'string' && errorCategoryCodes.includes(q.error_category) ? q.error_category : '',
+    category: typeof q.error_category === 'string' && FILTERABLE_ERROR_CATEGORIES.includes(q.error_category) ? q.error_category : '',
     api_key_id: positive(q.error_key) ?? null,
     status_code: positive(q.error_status, 599) ?? null,
   }

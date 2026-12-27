@@ -1,12 +1,10 @@
 export const BILLING_MODE_TOKEN = 'token'
-export const BILLING_MODE_INCOMPLETE = 'usage_incomplete'
 export const BILLING_MODE_PER_REQUEST = 'per_request'
 export const BILLING_MODE_IMAGE = 'image'
 export const BILLING_MODE_VIDEO = 'video'
 
 export function getBillingModeLabel(mode: string | null | undefined, t: (key: string) => string): string {
   switch (mode) {
-    case BILLING_MODE_INCOMPLETE: return t('admin.usage.billingModeIncomplete')
     case 'per_second': return t('modelPlaza.table.perSecond')
     case 'per_image': return t('modelPlaza.table.perImage')
     case BILLING_MODE_PER_REQUEST: return t('admin.usage.billingModePerRequest')
@@ -18,7 +16,6 @@ export function getBillingModeLabel(mode: string | null | undefined, t: (key: st
 
 export function getBillingModeBadgeClass(mode: string | null | undefined): string {
   switch (mode) {
-    case BILLING_MODE_INCOMPLETE: return 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-200'
     case BILLING_MODE_PER_REQUEST: return 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-300'
     case BILLING_MODE_IMAGE: return 'bg-pink-100 text-pink-700 dark:bg-pink-900/30 dark:text-pink-300'
     case BILLING_MODE_VIDEO: return 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'

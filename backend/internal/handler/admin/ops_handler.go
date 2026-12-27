@@ -228,7 +228,8 @@ func (h *OpsHandler) ListRequestErrors(c *gin.Context) {
 	if pageSize > 500 {
 		pageSize = 500
 	}
-	startTime, endTime, err := parseOpsTimeRange(c, "1h")
+	scope := strings.TrimSpace(c.Query("request_scope"))
+	startTime, endTime, err := parseOpsTimeRangeWithLimit(c, "1h", scope != "usage")
 	if err != nil {
 		response.BadRequest(c, err.Error())
 		return
@@ -242,8 +243,11 @@ func (h *OpsHandler) ListRequestErrors(c *gin.Context) {
 		filter.EndTime = &endTime
 	}
 	filter.View = parseOpsViewParam(c)
-	switch strings.TrimSpace(c.Query("request_scope")) {
+	switch scope {
 	case "":
+	case "usage":
+		filter.UsageRequests = true
+		filter.ExcludeCountTokens = true
 	case "sla_terminal":
 		filter.SLATerminalOnly = true
 		// The trend uses the SLA outcome, not the ordinary business flag.
@@ -271,9 +275,7 @@ func (h *OpsHandler) ListRequestErrors(c *gin.Context) {
 	// 分类(用户侧粗分类码)→ phase/type ANY 条件,与用户端 /usage/errors 同一映射;
 	// 未知分类返回空切片 = 不过滤。与 phase 参数可同时设置(AND 语义)。
 	if cat := strings.TrimSpace(c.Query("category")); cat != "" {
-		phases, types := service.CategoryToFilter(cat)
-		filter.ErrorPhasesAny = phases
-		filter.ErrorTypesAny = types
+		filter.SetUsageCategory(cat)
 	}
 
 	if platform := strings.TrimSpace(c.Query("platform")); platform != "" {
@@ -294,6 +296,24 @@ func (h *OpsHandler) ListRequestErrors(c *gin.Context) {
 			return
 		}
 		filter.AccountID = &id
+	}
+	if filter.UsageRequests {
+		if v := strings.TrimSpace(c.Query("user_id")); v != "" {
+			id, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || id <= 0 {
+				response.BadRequest(c, "Invalid user_id")
+				return
+			}
+			filter.UserID = &id
+		}
+		if v := strings.TrimSpace(c.Query("api_key_id")); v != "" {
+			id, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || id <= 0 {
+				response.BadRequest(c, "Invalid api_key_id")
+				return
+			}
+			filter.APIKeyID = &id
+		}
 	}
 
 	if v := strings.TrimSpace(c.Query("resolved")); v != "" {
@@ -340,8 +360,21 @@ func (h *OpsHandler) ListRequestErrors(c *gin.Context) {
 // GetRequestError returns request error detail.
 // GET /api/v1/admin/ops/request-errors/:id
 func (h *OpsHandler) GetRequestError(c *gin.Context) {
-	// same storage; just proxy to existing detail
-	h.GetErrorLogByID(c)
+	if h.opsService == nil {
+		response.Error(c, http.StatusServiceUnavailable, "Ops service not available")
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(c.Param("id")), 10, 64)
+	if err != nil || id == 0 {
+		response.BadRequest(c, "Invalid error id")
+		return
+	}
+	detail, err := h.opsService.GetUsageRequestError(c.Request.Context(), id)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, detail)
 }
 
 // ListRequestErrorUpstreamErrors lists upstream error logs correlated to a request error.
@@ -718,6 +751,10 @@ func (h *OpsHandler) UpdateErrorResolution(c *gin.Context) {
 }
 
 func parseOpsTimeRange(c *gin.Context, defaultRange string) (time.Time, time.Time, error) {
+	return parseOpsTimeRangeWithLimit(c, defaultRange, true)
+}
+
+func parseOpsTimeRangeWithLimit(c *gin.Context, defaultRange string, limitToMonth bool) (time.Time, time.Time, error) {
 	startStr := strings.TrimSpace(c.Query("start_time"))
 	endStr := strings.TrimSpace(c.Query("end_time"))
 
@@ -752,7 +789,7 @@ func parseOpsTimeRange(c *gin.Context, defaultRange string) (time.Time, time.Tim
 		if start.After(end) {
 			return time.Time{}, time.Time{}, fmt.Errorf("invalid time range: start_time must be <= end_time")
 		}
-		if end.Sub(start) > 30*24*time.Hour {
+		if limitToMonth && end.Sub(start) > 30*24*time.Hour {
 			return time.Time{}, time.Time{}, fmt.Errorf("invalid time range: max window is 30 days")
 		}
 		return start, end, nil

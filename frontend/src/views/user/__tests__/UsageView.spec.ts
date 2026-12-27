@@ -282,6 +282,24 @@ describe('user UsageView', () => {
     wrapper.unmount()
   })
 
+  it('restores the incomplete usage filter and shows those results only in error requests', async () => {
+    const row = { id: -12, category: 'usage_incomplete', status_code: 0 }
+    listMyErrorRequests.mockResolvedValueOnce({ items: [row], total: 1 })
+    const wrapper = mountUsageView({ tab: 'errors', error_category: 'usage_incomplete' })
+    await flushPromises()
+
+    expect(listMyErrorRequests).toHaveBeenCalledWith(expect.objectContaining({ category: 'usage_incomplete', page: 1 }))
+    expect(wrapper.getComponent({ name: 'UserErrorRequestsTable' }).props('rows')).toEqual([row])
+    expect(wrapper.findComponent(UsageTable).exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Export CSV')
+
+    await wrapper.findAll('button').find((button) => button.text() === 'Usage records')!.trigger('click')
+    expect(wrapper.findComponent({ name: 'UserErrorRequestsTable' }).exists()).toBe(false)
+    expect(wrapper.findComponent(UsageTable).exists()).toBe(true)
+    expect(wrapper.text()).toContain('Export CSV')
+    wrapper.unmount()
+  })
+
   it('loads logs, stats, model stats, and snapshot on first render', async () => {
     const wrapper = mountUsageView()
     await flushPromises()

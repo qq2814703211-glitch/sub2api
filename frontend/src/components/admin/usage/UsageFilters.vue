@@ -81,7 +81,14 @@
         <!-- Model Filter -->
         <div class="w-full sm:w-auto sm:min-w-[220px]">
           <label class="input-label">{{ t('usage.model') }}</label>
-          <Select v-model="filters.model" :options="modelOptions" searchable @change="emitChange" />
+          <Select
+            v-model="filters.model"
+            :aria-label="t('usage.model')"
+            :options="modelOptions"
+            :creatable="mode === 'errors'"
+            searchable
+            @change="emitChange"
+          />
         </div>
 
         <!-- Account Filter -->
@@ -159,7 +166,7 @@
         <!-- Error Category Filter (errors only) -->
         <div v-if="mode === 'errors'" class="w-full sm:w-auto sm:min-w-[180px]">
           <label class="input-label">{{ t('usage.errors.category') }}</label>
-          <Select v-model="filters.error_category" :options="errorCategoryOptions" @change="emitChange" />
+          <Select :aria-label="t('usage.errors.category')" v-model="filters.error_category" :options="errorCategoryOptions" @change="emitChange" />
         </div>
 
         <!-- Status Code Filter (errors only) -->
@@ -204,6 +211,7 @@ import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
 import { COMMON_ERROR_STATUS_CODES } from '@/utils/errorBadges'
+import { FILTERABLE_ERROR_CATEGORIES } from '@/utils/errorCategory'
 import type { SimpleApiKey, SimpleUser } from '@/api/admin/usage'
 
 type ModelValue = Record<string, any>
@@ -303,12 +311,9 @@ const errorPhaseOptions = computed<SelectOption[]>(() => [
   { value: 'internal', label: t('admin.ops.errorLog.typeInternal') },
 ])
 
-// 分类码同用户端 /usage 错误筛选;"other" 无法反查为过滤条件,刻意不列
-const errorCategoryCodes = ['auth', 'rate_limit', 'quota', 'invalid_request', 'service_unavailable', 'upstream', 'internal', 'cyber']
-
 const errorCategoryOptions = computed<SelectOption[]>(() => [
   { value: null, label: t('usage.errors.allCategories') },
-  ...errorCategoryCodes.map((c) => ({ value: c, label: t('usage.errors.categories.' + c) })),
+  ...FILTERABLE_ERROR_CATEGORIES.map((c) => ({ value: c, label: t('usage.errors.categories.' + c) })),
 ])
 
 const statusCodeOptions = computed<SelectOption[]>(() => [

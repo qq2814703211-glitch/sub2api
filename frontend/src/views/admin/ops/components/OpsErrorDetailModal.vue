@@ -93,7 +93,7 @@
           <div class="text-xs font-semibold uppercase tracking-wider text-gray-500">{{ t('admin.ops.errorDetail.status') }}</div>
           <div class="mt-1">
             <span :class="['inline-flex items-center rounded-lg px-2 py-1 text-xs font-semibold ring-1 ring-inset', statusClass]">
-              {{ detail.status_code }}
+              {{ detail.status_code || '—' }}
             </span>
           </div>
         </div>
@@ -280,6 +280,7 @@ import Icon from '@/components/icons/Icon.vue'
 import { useAppStore } from '@/stores'
 import { opsAPI, type OpsErrorDetail } from '@/api/admin/ops'
 import { formatDateTime } from '@/utils/format'
+import { USAGE_INCOMPLETE_CATEGORY } from '@/utils/errorCategory'
 import { useClipboard } from '@/composables/useClipboard'
 import { extractReportedHeaderGroups, resolveUpstreamPayload } from '../utils/errorDetailResponse'
 
@@ -303,8 +304,9 @@ const appStore = useAppStore()
 
 const loading = ref(false)
 const detail = ref<OpsErrorDetail | null>(null)
+let requestVersion = 0
 
-const showUpstreamList = computed(() => props.errorType === 'request')
+const showUpstreamList = computed(() => props.errorType === 'request' && (props.errorId ?? 0) > 0)
 
 const requestId = computed(() => detail.value?.request_id || detail.value?.client_request_id || '')
 
@@ -317,7 +319,7 @@ const rootCauseMessage = computed(() => {
     const value = meaningfulPayload(candidate)
     if (value) return value
   }
-  return ''
+  return current.type === USAGE_INCOMPLETE_CATEGORY ? t('usage.errors.categories.usage_incomplete') : ''
 })
 
 const diagnosticPayloadSections = computed(() => {
@@ -353,7 +355,7 @@ function diagnosticPayloadLabel(key: DiagnosticPayloadKey): string {
 }
 
 const title = computed(() => {
-  if (!props.errorId) return t('admin.ops.errorDetail.title')
+  if ((props.errorId ?? 0) <= 0) return t('admin.ops.errorDetail.title')
   return t('admin.ops.errorDetail.titleWithId', { id: String(props.errorId) })
 })
 
@@ -411,7 +413,7 @@ function toggleUpstreamDetail(id: number) {
   expandedUpstreamDetailIds.value = next
 }
 
-async function fetchCorrelatedUpstreamErrors(requestErrorId: number) {
+async function fetchCorrelatedUpstreamErrors(requestErrorId: number, version: number) {
   correlatedUpstreamLoading.value = true
   try {
     const res = await opsAPI.listRequestErrorUpstreamErrors(
@@ -419,12 +421,13 @@ async function fetchCorrelatedUpstreamErrors(requestErrorId: number) {
       { page: 1, page_size: 100, view: 'all' },
       { include_detail: true }
     )
-    correlatedUpstream.value = res.items || []
+    if (version === requestVersion) correlatedUpstream.value = res.items || []
   } catch (err) {
+    if (version !== requestVersion) return
     console.error('[OpsErrorDetailModal] Failed to load correlated upstream errors', err)
     correlatedUpstream.value = []
   } finally {
-    correlatedUpstreamLoading.value = false
+    if (version === requestVersion) correlatedUpstreamLoading.value = false
   }
 }
 
@@ -446,36 +449,36 @@ function prettyJSON(raw?: string): string {
   }
 }
 
-async function fetchDetail(id: number) {
+async function fetchDetail(id: number, version: number) {
   loading.value = true
   try {
     const kind = props.errorType || (detail.value?.phase === 'upstream' ? 'upstream' : 'request')
     const d = kind === 'upstream' ? await opsAPI.getUpstreamErrorDetail(id) : await opsAPI.getRequestErrorDetail(id)
-    detail.value = d
+    if (version === requestVersion) detail.value = d
   } catch (err: any) {
+    if (version !== requestVersion) return
     detail.value = null
     appStore.showError(err?.message || t('admin.ops.failedToLoadErrorDetail'))
   } finally {
-    loading.value = false
+    if (version === requestVersion) loading.value = false
   }
 }
 
 watch(
   () => [props.show, props.errorId] as const,
-  ([show, id]) => {
-    if (!show) {
+  ([show, id], _, onCleanup) => {
+    const version = ++requestVersion
+    onCleanup(() => { requestVersion++ })
+    if (!show || !id || (id < 0 && props.errorType !== 'request')) {
       detail.value = null
+      loading.value = false
       return
     }
-    if (typeof id === 'number' && id > 0) {
-      expandedUpstreamDetailIds.value = new Set()
-      fetchDetail(id)
-      if (props.errorType === 'request') {
-        fetchCorrelatedUpstreamErrors(id)
-      } else {
-        correlatedUpstream.value = []
-      }
-    }
+    expandedUpstreamDetailIds.value = new Set()
+    correlatedUpstream.value = []
+    correlatedUpstreamLoading.value = false
+    void fetchDetail(id, version)
+    if (showUpstreamList.value) void fetchCorrelatedUpstreamErrors(id, version)
   },
   { immediate: true }
 )

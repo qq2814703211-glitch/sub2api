@@ -286,6 +286,8 @@ type UsageLogFilters struct {
 	UpstreamModelMismatch *bool
 	StartTime             *time.Time
 	EndTime               *time.Time
+	// SuccessfulOnly is for request history. Aggregates and the raw ledger use all rows.
+	SuccessfulOnly bool
 	// ExactTotal requests exact COUNT(*) for pagination. Default false for fast large-table paging.
 	ExactTotal bool
 }

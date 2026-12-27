@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 
+import { loadLocaleMessages } from '@/i18n'
 import UserUsageView from '@/views/user/UsageView.vue'
 import AdminUsageView from '@/views/admin/UsageView.vue'
 
@@ -17,7 +18,7 @@ const {
   adminGetSnapshotV2,
   adminGetModelStats,
   adminGetById,
-  listErrorLogs,
+  listRequestErrors,
 } = vi.hoisted(() => ({
   userQuery: vi.fn(),
   userGetStats: vi.fn(),
@@ -30,7 +31,7 @@ const {
   adminGetSnapshotV2: vi.fn(),
   adminGetModelStats: vi.fn(),
   adminGetById: vi.fn(),
-  listErrorLogs: vi.fn(),
+  listRequestErrors: vi.fn(),
 }))
 
 const messages: Record<string, string> = {
@@ -116,7 +117,7 @@ vi.mock('@/api/admin/usage', () => ({
 }))
 
 vi.mock('@/api/admin/ops', () => ({
-  listErrorLogs,
+  listRequestErrors,
 }))
 
 vi.mock('@/stores/app', () => ({
@@ -240,7 +241,7 @@ describe('usage reasoning effort page display', () => {
     adminGetSnapshotV2.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
     adminGetModelStats.mockReset().mockResolvedValue({ models: [] })
     adminGetById.mockReset().mockResolvedValue({ id: 7, email: 'liu.jialin@code-dance.com' })
-    listErrorLogs.mockReset().mockResolvedValue({ items: [], total: 0 })
+    listRequestErrors.mockReset().mockResolvedValue({ items: [], total: 0 })
   })
 
   afterEach(() => {
@@ -322,6 +323,7 @@ describe('usage reasoning effort page display', () => {
   })
 
   it('displays Persistent reasoning effort and downgraded Persistent mapping', async () => {
+    await loadLocaleMessages('en')
     userQuery.mockResolvedValue({
       items: [{ ...userMappedLog, request_id: 'req-user-persistent', model: 'gpt-6.3-astra', reasoning_effort: 'persistent' }],
       total: 1,

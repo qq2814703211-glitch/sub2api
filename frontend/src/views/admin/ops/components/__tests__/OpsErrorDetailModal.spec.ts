@@ -39,6 +39,36 @@ describe('OpsErrorDetailModal', () => {
     mocks.listRequestErrorUpstreamErrors.mockResolvedValue({ items: [] })
   })
 
+  it('opens an incomplete usage entry and ignores responses from the previous request', async () => {
+    let resolvePrevious!: (result: unknown) => void
+    mocks.getRequestErrorDetail
+      .mockReturnValueOnce(new Promise((resolve) => { resolvePrevious = resolve }))
+      .mockResolvedValueOnce({
+        id: -12,
+        created_at: '2026-08-19T00:00:00Z',
+        type: 'usage_incomplete',
+        status_code: 0,
+        request_id: 'req-incomplete',
+      })
+
+    const wrapper = shallowMount(OpsErrorDetailModal, {
+      props: { show: true, errorId: 7, errorType: 'request' },
+      global: { stubs: { BaseDialog: { template: '<div><slot /></div>' }, Icon: true } }
+    })
+    await wrapper.setProps({ errorId: -12 })
+    await flushPromises()
+    resolvePrevious({ id: 7, status_code: 403, message: 'Previous refusal' })
+    await flushPromises()
+
+    expect(mocks.getRequestErrorDetail.mock.calls).toEqual([[7], [-12]])
+    expect(mocks.listRequestErrorUpstreamErrors).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('usage.errors.categories.usage_incomplete')
+    expect(wrapper.text()).toContain('req-incomplete')
+    expect(wrapper.text()).not.toContain('Previous refusal')
+    expect(wrapper.text()).toMatch(/admin\.ops\.errorDetail\.status\s*—/)
+    wrapper.unmount()
+  })
+
   it('prioritizes upstream root cause and deduplicates diagnostic payloads', async () => {
     mocks.getRequestErrorDetail.mockResolvedValue({
       id: 1,

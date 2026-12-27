@@ -39,9 +39,15 @@
         </template>
 
         <template #cell-status="{ row }">
-          <span class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium" :class="statusClass(row.status_code)">
-            {{ row.status_code || '-' }}
-          </span>
+          <button
+            type="button"
+            class="inline-flex min-h-6 min-w-6 items-center justify-center rounded px-2 py-0.5 text-xs font-medium hover:underline focus-visible:ring-2 focus-visible:ring-primary-500"
+            :class="statusClass(row.status_code)"
+            @click.stop="openDetail(row.id)"
+          >
+            <span class="sr-only">{{ t('usage.errors.detail.title') }}</span>
+            {{ row.status_code || '—' }}
+          </button>
         </template>
 
         <template #cell-category="{ row }">

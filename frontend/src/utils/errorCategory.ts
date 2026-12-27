@@ -3,7 +3,15 @@
  * 镜像后端 service.MapUserErrorCategory(backend/internal/service/ops_user_error.go),
  * 两处修改须同步。返回稳定分类码,展示文案走 i18n `usage.errors.categories.*`。
  */
+export const USAGE_INCOMPLETE_CATEGORY = 'usage_incomplete'
+
+export const FILTERABLE_ERROR_CATEGORIES = [
+  'auth', 'rate_limit', 'quota', 'invalid_request', 'service_unavailable',
+  'upstream', 'internal', 'cyber', USAGE_INCOMPLETE_CATEGORY,
+]
+
 export function mapErrorCategory(phase?: string | null, errType?: string | null): string {
+  if (errType === USAGE_INCOMPLETE_CATEGORY) return USAGE_INCOMPLETE_CATEGORY
   switch ((phase || '').toLowerCase()) {
     case 'auth':
       return 'auth'

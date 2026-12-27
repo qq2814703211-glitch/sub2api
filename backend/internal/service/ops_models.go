@@ -153,6 +153,9 @@ type OpsErrorLogFilter struct {
 	// Used to map user-facing coarse categories to backend conditions.
 	ErrorPhasesAny []string
 	ErrorTypesAny  []string
+	// UsageRequests projects client-visible errors and incomplete usage for the Usage page.
+	UsageRequests bool
+	UsageCategory string
 
 	// View controls error categorization for list endpoints.
 	// - errors: exclude business-limited rows; provider 429/529 remain by default

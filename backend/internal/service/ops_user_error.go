@@ -2,6 +2,8 @@ package service
 
 import "time"
 
+const UserErrorCategoryUsageIncomplete = "usage_incomplete"
+
 // UserErrorRequest 是面向终端用户的"错误请求"精简脱敏视图（白名单）。
 // 严禁包含 account / api_key_prefix / upstream_endpoint / user_email 等
 // 敏感或内部字段。注：message（网关标准化错误描述）与 key_name
@@ -39,6 +41,9 @@ type UserErrorRequestList struct {
 // MapUserErrorCategory 把后端 error_phase + error_type 映射为用户侧粗分类码。
 // 返回的是稳定的分类 code（前端做 i18n），不是展示文案。
 func MapUserErrorCategory(phase, errType string) string {
+	if errType == UserErrorCategoryUsageIncomplete {
+		return UserErrorCategoryUsageIncomplete
+	}
 	switch phase {
 	case "auth":
 		return "auth"
@@ -63,6 +68,11 @@ func MapUserErrorCategory(phase, errType string) string {
 	return "other"
 }
 
+func (f *OpsErrorLogFilter) SetUsageCategory(category string) {
+	f.UsageCategory = category
+	f.ErrorPhasesAny, f.ErrorTypesAny = CategoryToFilter(category)
+}
+
 // CategoryToFilter 把用户侧分类码反向映射为后端过滤条件（plain ANY）。
 // 未知分类返回两个空切片（即不施加分类过滤）。
 // 注意："other" 与未知分类都走 default 返回空切片——"other" 无对应的 phase/type 组合，无法精确反查，因此等价于不过滤。
@@ -84,6 +94,8 @@ func CategoryToFilter(category string) (phases []string, errorTypes []string) {
 		return nil, []string{"invalid_request_error"}
 	case "cyber":
 		return []string{"request"}, []string{"cyber_policy", ContentModerationActionClaudeSafeguard}
+	case UserErrorCategoryUsageIncomplete:
+		return nil, []string{UserErrorCategoryUsageIncomplete}
 	default:
 		return nil, nil
 	}

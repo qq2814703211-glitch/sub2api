@@ -29,7 +29,7 @@ func (s *stubOpsRepoForUserErr) ListErrorLogs(ctx context.Context, f *OpsErrorLo
 	}, nil
 }
 
-func (s *stubOpsRepoForUserErr) GetErrorLogByID(ctx context.Context, id int64) (*OpsErrorLogDetail, error) {
+func (s *stubOpsRepoForUserErr) GetUsageRequestError(ctx context.Context, id int64, userID *int64) (*OpsErrorLogDetail, error) {
 	if s.detailErrToReturn != nil {
 		return nil, s.detailErrToReturn
 	}

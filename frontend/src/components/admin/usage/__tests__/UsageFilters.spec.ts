@@ -2,6 +2,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 
 import UsageFilters from '../UsageFilters.vue'
+import Select from '@/components/common/Select.vue'
 
 // --- i18n messages (only what UsageFilters needs) ---
 const messages: Record<string, string> = {
@@ -118,6 +119,20 @@ function deferred<T>() {
 
   return { promise, resolve, reject }
 }
+
+it('accepts a model absent from successful usage when filtering error requests', async () => {
+  const wrapper = mountFilters()
+  const modelSelect = () => wrapper.findAllComponents(Select).find((select) => select.props('ariaLabel') === 'Model')!
+
+  expect(modelSelect().props('creatable')).toBe(false)
+  await wrapper.setProps({ mode: 'errors' })
+  expect(modelSelect().props('creatable')).toBe(true)
+  modelSelect().vm.$emit('update:modelValue', 'error-only-model')
+  modelSelect().vm.$emit('change', 'error-only-model')
+  expect(wrapper.props('modelValue').model).toBe('error-only-model')
+  expect(wrapper.emitted('change')).toHaveLength(1)
+  wrapper.unmount()
+})
 
 describe('UsageFilters — user search dropdown', () => {
   beforeEach(() => {

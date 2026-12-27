@@ -93,20 +93,9 @@ func (h *UsageHandler) userUsageLogs(c *gin.Context, records []service.UsageLog)
 	}
 
 	acceptLanguage := c.GetHeader("Accept-Language")
-	// Resolve the same permission as /usage/errors once, only on pages with refusals.
-	var errorViewChecked, errorViewAllowed bool
 	out := make([]dto.UsageLog, 0, len(records))
 	for i := range records {
 		item := dto.UsageLogFromService(&records[i]).Localized(acceptLanguage)
-		if records[i].RequestError != nil {
-			if !errorViewChecked {
-				errorViewAllowed = h.settingService != nil && h.settingService.IsUserErrorViewAllowed(c.Request.Context())
-				errorViewChecked = true
-			}
-			if errorViewAllowed {
-				item.RequestError = records[i].RequestError
-			}
-		}
 		if records[i].ChannelID != nil && exposed[*records[i].ChannelID] {
 			item.ApplyResponseModel(&records[i])
 		}
@@ -294,6 +283,7 @@ func (h *UsageHandler) List(c *gin.Context) {
 		SortOrder: c.DefaultQuery("sort_order", "desc"),
 	}
 
+	parsed.Filters.SuccessfulOnly = true
 	records, result, err := h.usageService.ListWithFilters(c.Request.Context(), params, parsed.Filters)
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -327,7 +317,7 @@ func (h *UsageHandler) ListErrors(c *gin.Context) {
 		pageSize = 100
 	}
 
-	filter := &service.OpsErrorLogFilter{Page: page, PageSize: pageSize}
+	filter := &service.OpsErrorLogFilter{Page: page, PageSize: pageSize, UsageRequests: true}
 
 	// Date range (half-open [start, end)), reuse usage-list semantics.
 	userTZ := c.Query("timezone")
@@ -371,11 +361,7 @@ func (h *UsageHandler) ListErrors(c *gin.Context) {
 		filter.StatusCodes = []int{n}
 	}
 
-	if cat := strings.TrimSpace(c.Query("category")); cat != "" {
-		phases, types := service.CategoryToFilter(cat)
-		filter.ErrorPhasesAny = phases
-		filter.ErrorTypesAny = types
-	}
+	filter.SetUsageCategory(strings.TrimSpace(c.Query("category")))
 
 	// 排序对齐用量明细:列白名单与方向归一在 repo 层,非法值回退 created_at DESC。
 	filter.SetSort(c.Query("sort_by"), c.Query("sort_order"))
@@ -405,7 +391,7 @@ func (h *UsageHandler) GetErrorDetail(c *gin.Context) {
 		return
 	}
 	id, err := strconv.ParseInt(strings.TrimSpace(c.Param("id")), 10, 64)
-	if err != nil || id <= 0 {
+	if err != nil || id == 0 {
 		response.BadRequest(c, "Invalid id")
 		return
 	}
@@ -432,15 +418,9 @@ func (h *UsageHandler) GetByID(c *gin.Context) {
 		return
 	}
 
-	record, err := h.usageService.GetByID(c.Request.Context(), usageID)
+	record, err := h.usageService.GetUserSuccessfulRequest(c.Request.Context(), subject.UserID, usageID)
 	if err != nil {
 		response.ErrorFrom(c, err)
-		return
-	}
-
-	// 验证所有权
-	if record.UserID != subject.UserID {
-		response.Forbidden(c, "Not authorized to access this record")
 		return
 	}
 

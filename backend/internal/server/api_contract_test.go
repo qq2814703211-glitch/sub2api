@@ -2654,6 +2654,14 @@ func (r *stubUsageLogRepo) Delete(ctx context.Context, id int64) error {
 	return errors.New("not implemented")
 }
 
+func (r *stubUsageLogRepo) GetSuccessfulByID(ctx context.Context, userID, id int64) (*service.UsageLog, error) {
+	log, err := r.GetByID(ctx, id)
+	if err == nil && (log == nil || log.UserID != userID) {
+		return nil, service.ErrUsageLogNotFound
+	}
+	return log, err
+}
+
 func (r *stubUsageLogRepo) ListByUser(ctx context.Context, userID int64, params pagination.PaginationParams) ([]service.UsageLog, *pagination.PaginationResult, error) {
 	logs := r.userLogs[userID]
 	total := int64(len(logs))

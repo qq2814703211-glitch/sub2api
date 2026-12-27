@@ -72,6 +72,7 @@
             :key="tab.key"
             type="button"
             data-testid="usage-detail-tab"
+            :aria-pressed="activeTab === tab.key"
             class="-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-3 text-sm font-medium transition-colors sm:px-4"
             :class="activeTab === tab.key
               ? 'border-primary-500 text-primary-700 dark:text-primary-400'
@@ -132,7 +133,6 @@
             :default-sort-key="'created_at'"
             :default-sort-order="'desc'"
             @sort="handleSort"
-            @openErrorDetail="openError"
             @userClick="handleUserClick"
             @ipGeoBatchFailed="handleIpGeoBatchFailed"
           />
@@ -211,7 +211,7 @@ import UsageCleanupDialog from '@/components/admin/usage/UsageCleanupDialog.vue'
 import UserBalanceHistoryModal from '@/components/admin/user/UserBalanceHistoryModal.vue'
 import OpsErrorLogTable from '@/views/admin/ops/components/OpsErrorLogTable.vue'
 import OpsErrorDetailModal from '@/views/admin/ops/components/OpsErrorDetailModal.vue'
-import { listErrorLogs } from '@/api/admin/ops'
+import { listRequestErrors } from '@/api/admin/ops'
 import type { OpsErrorLog } from '@/api/admin/ops'
 import ModelDistributionChart from '@/components/charts/ModelDistributionChart.vue'; import GroupDistributionChart from '@/components/charts/GroupDistributionChart.vue'; import TokenUsageTrend from '@/components/charts/TokenUsageTrend.vue'
 import EndpointDistributionChart from '@/components/charts/EndpointDistributionChart.vue'
@@ -393,6 +393,7 @@ const buildUsageListParams = (
     page_size: pageSize,
     exact_total: exactTotal,
     ...filters.value,
+    request_scope: 'success',
     stream: legacyStream === null ? undefined : legacyStream,
     sort_by: sortState.sort_by,
     sort_order: sortState.sort_order
@@ -596,6 +597,8 @@ const exportToExcel = async () => {
   const c = new AbortController(); exportAbortController = c
   try {
     let p = 1; let total = pagination.total; let exportedCount = 0
+    const pageSize = 100
+    const exportParams = buildUsageListParams(p, pageSize, true)
     const XLSX = await import('xlsx')
     const headers = [
       t('usage.time'), t('admin.usage.user'), t('admin.usage.username'), t('usage.apiKeyFilter'),
@@ -615,7 +618,7 @@ const exportToExcel = async () => {
     const ws = XLSX.utils.aoa_to_sheet([headers])
     while (true) {
       const res = await adminUsageAPI.list(
-        buildUsageListParams(p, 100, true),
+        { ...exportParams, page: p },
         { signal: c.signal }
       )
       if (c.signal.aborted) break; if (p === 1) { total = res.total; exportProgress.total = total }
@@ -631,7 +634,7 @@ const exportToExcel = async () => {
         log.total_cost?.toFixed(6) || '0.000000', log.actual_cost?.toFixed(6) || '0.000000',
         ((log.account_stats_cost ?? log.total_cost) * (log.account_rate_multiplier ?? 1)).toFixed(6), log.first_token_ms ?? '', log.duration_ms,
         log.request_id || '', log.upstream_request_id || '', log.user_agent || '', log.ip_address || '',
-        log.request_error ? `HTTP ${log.request_error.status_code}` : getBillingModeLabel(getDisplayBillingMode(log), t),
+        getBillingModeLabel(getDisplayBillingMode(log), t),
         log.usage_estimated === true
       ])
       if (rows.length) {
@@ -640,7 +643,7 @@ const exportToExcel = async () => {
       exportedCount += rows.length
       exportProgress.current = exportedCount
       exportProgress.progress = total > 0 ? Math.min(100, Math.round(exportedCount / total * 100)) : 0
-      if (exportedCount >= total || res.items.length < 100) break; p++
+      if (exportedCount >= total || res.items.length < pageSize) break; p++
     }
     if(!c.signal.aborted) {
       const wb = XLSX.utils.book_new()
@@ -656,7 +659,7 @@ const exportToExcel = async () => {
         new Blob([workbookBytes], {
           type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
         }),
-        `usage_${filters.value.start_date}_to_${filters.value.end_date}.xlsx`
+        `usage_${exportParams.start_date}_to_${exportParams.end_date}.xlsx`
       )
       appStore.showSuccess(t('usage.exportSuccess'))
     }
@@ -857,10 +860,11 @@ const loadAdminErrors = async () => {
   const seq = ++errReqSeq
   errLoading.value = true
   try {
-    const resp = await listErrorLogs({
+    const resp = await listRequestErrors({
       page: errPage.value,
       page_size: errPageSize.value,
       view: 'all',
+      request_scope: 'usage',
       start_time: toRFC3339(filters.value.start_date),
       end_time: toRFC3339(filters.value.end_date, true),
       user_id: filters.value.user_id ?? undefined,
@@ -879,6 +883,8 @@ const loadAdminErrors = async () => {
     errTotal.value = resp.total
   } catch (error) {
     if (seq !== errReqSeq) return
+    errRows.value = []
+    errTotal.value = 0
     console.error('Failed to load admin errors:', error)
     appStore.showError(t('usage.errors.failedToLoad'))
   } finally {

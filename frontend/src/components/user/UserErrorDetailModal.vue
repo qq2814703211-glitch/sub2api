@@ -35,7 +35,7 @@
         <div>
           <span class="font-medium text-gray-500 dark:text-dark-400">{{ t('usage.errors.status') }}</span>
           <p class="mt-0.5">
-            <span class="badge" :class="statusClass(detail.status_code)">{{ detail.status_code || '-' }}</span>
+            <span class="badge" :class="statusClass(detail.status_code)">{{ detail.status_code || '—' }}</span>
           </p>
         </div>
         <!-- Category -->

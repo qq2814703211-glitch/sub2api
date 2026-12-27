@@ -717,6 +717,12 @@ func (s *OpsService) GetErrorLogs(ctx context.Context, filter *OpsErrorLogFilter
 // ListUserErrorRequests 返回某个用户自己的错误请求（精简脱敏）。
 // 强制：仅当前用户、View=all（含业务限流/余额类）、排除 count_tokens 噪声。
 func (s *OpsService) ListUserErrorRequests(ctx context.Context, userID int64, filter *OpsErrorLogFilter) (*UserErrorRequestList, error) {
+	if userID <= 0 {
+		return nil, infraerrors.Unauthorized("OPS_ERROR_USER_REQUIRED", "User not authenticated")
+	}
+	if s.opsRepo == nil {
+		return nil, infraerrors.ServiceUnavailable("OPS_REPO_UNAVAILABLE", "Ops repository not available")
+	}
 	if filter == nil {
 		filter = &OpsErrorLogFilter{}
 	}
@@ -782,28 +788,53 @@ func (s *OpsService) GetErrorLogByID(ctx context.Context, id int64) (*OpsErrorLo
 	return detail, nil
 }
 
-// GetUserErrorRequestDetail 返回某用户自己某条错误请求的脱敏详情(含 error_body)。
-// 安全:强制按用户归属校验;非本人记录一律返回 NotFound(不泄露存在性)。
+// GetUsageRequestError returns the admin view for an error shown in usage history.
+func (s *OpsService) GetUsageRequestError(ctx context.Context, id int64) (*OpsErrorLogDetail, error) {
+	if err := s.RequireMonitoringEnabled(ctx); err != nil {
+		return nil, err
+	}
+	if id > 0 {
+		return s.GetErrorLogByID(ctx, id)
+	}
+	return s.loadUsageRequestError(ctx, id, nil)
+}
+
+// GetUserErrorRequestDetail checks ownership and applies the public field allowlist.
 func (s *OpsService) GetUserErrorRequestDetail(ctx context.Context, userID, id int64) (*UserErrorRequestDetail, error) {
+	if userID <= 0 {
+		return nil, infraerrors.Unauthorized("OPS_ERROR_USER_REQUIRED", "User not authenticated")
+	}
+	detail, err := s.loadUsageRequestError(ctx, id, &userID)
+	if err != nil {
+		return nil, err
+	}
+	return ToUserErrorRequestDetail(detail), nil
+}
+
+func (s *OpsService) loadUsageRequestError(ctx context.Context, id int64, userID *int64) (*OpsErrorLogDetail, error) {
 	if s.opsRepo == nil {
 		return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
 	}
-	if id <= 0 {
+	if id == 0 {
 		return nil, infraerrors.BadRequest("OPS_ERROR_INVALID_ID", "invalid error id")
 	}
-	detail, err := s.opsRepo.GetErrorLogByID(ctx, id)
+	repo, ok := s.opsRepo.(interface {
+		GetUsageRequestError(context.Context, int64, *int64) (*OpsErrorLogDetail, error)
+	})
+	if !ok {
+		return nil, infraerrors.ServiceUnavailable("OPS_REPO_UNAVAILABLE", "Usage error repository not available")
+	}
+	detail, err := repo.GetUsageRequestError(ctx, id, userID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
 		}
 		return nil, infraerrors.InternalServer("OPS_ERROR_LOAD_FAILED", "Failed to load ops error log").WithCause(err)
 	}
-	// 归属只能由通过鉴权时写入的 user_id 确定。
-	ownedDirectly := detail.UserID != nil && *detail.UserID == userID
-	if !ownedDirectly {
+	if detail == nil || userID != nil && (detail.UserID == nil || *detail.UserID != *userID) {
 		return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
 	}
-	return ToUserErrorRequestDetail(detail), nil
+	return detail, nil
 }
 
 func (s *OpsService) UpdateErrorResolution(ctx context.Context, errorID int64, resolved bool, resolvedByUserID *int64) error {

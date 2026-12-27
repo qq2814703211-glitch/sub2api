@@ -1098,7 +1098,7 @@ export async function getOpenAITokenStats(
 }
 
 export type OpsErrorListView = 'errors' | 'excluded' | 'all'
-export type OpsRequestScope = 'sla_terminal'
+export type OpsRequestScope = 'sla_terminal' | 'usage'
 export type OpsUpstreamScope = 'excl_rate_limit'
 
 export type OpsErrorListQueryParams = {

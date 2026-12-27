@@ -73,6 +73,29 @@ func TestAdminUsageListDistinguishesIdenticalFastAndExactTotals(t *testing.T) {
 	}
 }
 
+func TestAdminUsageListRequestScopeKeepsRawAuditAvailable(t *testing.T) {
+	repo := &adminUsageRepoCapture{}
+	router := newAdminUsageRequestTypeTestRouter(repo)
+	for _, tt := range []struct {
+		query string
+		want  bool
+	}{
+		{"", false},
+		{"&request_scope=success", true},
+	} {
+		rec := httptest.NewRecorder()
+		path := "/admin/usage?user_id=42&exact_total=true&page_size=1000" + tt.query
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, tt.want, repo.listFilters.SuccessfulOnly)
+		require.True(t, repo.listFilters.ExactTotal)
+		require.EqualValues(t, 42, repo.listFilters.UserID)
+	}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/usage?request_scope=unknown", nil))
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
 func TestAdminUsageListRequestTypePriority(t *testing.T) {
 	repo := &adminUsageRepoCapture{}
 	router := newAdminUsageRequestTypeTestRouter(repo)

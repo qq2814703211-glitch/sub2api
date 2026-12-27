@@ -225,6 +225,10 @@ func (r *opsRepository) ListErrorLogs(ctx context.Context, filter *service.OpsEr
 	if r == nil || r.db == nil {
 		return nil, fmt.Errorf("nil ops repository")
 	}
+	return listOpsErrorLogs(ctx, r.db, filter)
+}
+
+func listOpsErrorLogs(ctx context.Context, db sqlExecutor, filter *service.OpsErrorLogFilter) (*service.OpsErrorLogList, error) {
 	if filter == nil {
 		filter = &service.OpsErrorLogFilter{}
 	}
@@ -242,15 +246,23 @@ func (r *opsRepository) ListErrorLogs(ctx context.Context, filter *service.OpsEr
 	}
 
 	where, args := buildOpsErrorLogsWhere(filter)
-	countSQL := "SELECT COUNT(*) FROM ops_error_logs e " + where
-
-	var total int
-	if err := r.db.QueryRowContext(ctx, countSQL, args...).Scan(&total); err != nil {
-		return nil, err
-	}
-
 	offset := (page - 1) * pageSize
 	argsWithLimit := append(args, pageSize, offset)
+	pageSQL := "ORDER BY " + opsErrorLogsOrderBy(filter) + " LIMIT $" + itoa(len(args)+1) + " OFFSET $" + itoa(len(args)+2)
+	prefix, source, suffix := "", "ops_error_logs e", where+" "+pageSQL
+	clientIPColumn := "host(e.client_ip)"
+	apiKeyJoin := "ak.id = e.api_key_id"
+	var total int
+	if filter.UsageRequests {
+		// Count and page the same snapshot, then hydrate only the visible items.
+		prefix = usageErrorListCTE(where)
+		source = usageErrorPageSource(pageSQL)
+		suffix = "ORDER BY " + opsErrorLogsOrderBy(filter)
+		clientIPColumn = "e.client_ip"
+		apiKeyJoin += " AND ak.user_id = e.user_id"
+	} else if err := scanSingleRow(ctx, db, "SELECT COUNT(*) FROM "+source+" "+where, args, &total); err != nil {
+		return nil, err
+	}
 	selectSQL := `
 SELECT
   e.id,
@@ -277,7 +289,7 @@ SELECT
   COALESCE(a.name, ''),
   e.group_id,
   COALESCE(g.name, ''),
-  CASE WHEN e.client_ip IS NULL THEN NULL ELSE host(e.client_ip) END,
+  ` + clientIPColumn + `,
   COALESCE(e.request_path, ''),
   e.stream,
   COALESCE(e.inbound_endpoint, ''),
@@ -287,18 +299,20 @@ SELECT
   COALESCE(e.user_agent, ''),
   e.request_type,
   COALESCE(ak.name, ''),
-  ak.deleted_at
-FROM ops_error_logs e
+  ak.deleted_at`
+	if filter.UsageRequests {
+		selectSQL += ", totals.total"
+	}
+	selectSQL = prefix + selectSQL + `
+FROM ` + source + `
 LEFT JOIN accounts a ON e.account_id = a.id
 LEFT JOIN groups g ON e.group_id = g.id
 LEFT JOIN users u ON e.user_id = u.id
 LEFT JOIN users u2 ON e.resolved_by_user_id = u2.id
-LEFT JOIN api_keys ak ON ak.id = e.api_key_id
-` + where + `
-ORDER BY ` + opsErrorLogsOrderBy(filter) + `
-LIMIT $` + itoa(len(args)+1) + ` OFFSET $` + itoa(len(args)+2)
+LEFT JOIN api_keys ak ON ` + apiKeyJoin + `
+` + suffix
 
-	rows, err := r.db.QueryContext(ctx, selectSQL, argsWithLimit...)
+	rows, err := db.QueryContext(ctx, selectSQL, argsWithLimit...)
 	if err != nil {
 		return nil, err
 	}
@@ -307,6 +321,10 @@ LIMIT $` + itoa(len(args)+1) + ` OFFSET $` + itoa(len(args)+2)
 	out := make([]*service.OpsErrorLog, 0, pageSize)
 	for rows.Next() {
 		var item service.OpsErrorLog
+		var id sql.NullInt64
+		var createdAt sql.NullTime
+		var phase, errorType, severity sql.NullString
+		var stream sql.NullBool
 		var statusCode sql.NullInt64
 		var clientIP sql.NullString
 		var userID sql.NullInt64
@@ -322,14 +340,14 @@ LIMIT $` + itoa(len(args)+1) + ` OFFSET $` + itoa(len(args)+2)
 		var requestType sql.NullInt64
 		var apiKeyName string
 		var apiKeyDeletedAt sql.NullTime
-		if err := rows.Scan(
-			&item.ID,
-			&item.CreatedAt,
-			&item.Phase,
-			&item.Type,
+		dest := []any{
+			&id,
+			&createdAt,
+			&phase,
+			&errorType,
 			&item.Owner,
 			&item.Source,
-			&item.Severity,
+			&severity,
 			&statusCode,
 			&item.Platform,
 			&item.Model,
@@ -349,7 +367,7 @@ LIMIT $` + itoa(len(args)+1) + ` OFFSET $` + itoa(len(args)+2)
 			&groupName,
 			&clientIP,
 			&item.RequestPath,
-			&item.Stream,
+			&stream,
 			&item.InboundEndpoint,
 			&item.UpstreamEndpoint,
 			&item.RequestedModel,
@@ -358,9 +376,19 @@ LIMIT $` + itoa(len(args)+1) + ` OFFSET $` + itoa(len(args)+2)
 			&requestType,
 			&apiKeyName,
 			&apiKeyDeletedAt,
-		); err != nil {
+		}
+		if filter.UsageRequests {
+			dest = append(dest, &total)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
+		if !id.Valid {
+			continue // Empty page, with the filtered total from the same query.
+		}
+		item.ID, item.CreatedAt = id.Int64, createdAt.Time
+		item.Phase, item.Type, item.Severity = phase.String, errorType.String, severity.String
+		item.Stream = stream.Bool
 		if resolvedAt.Valid {
 			t := resolvedAt.Time
 			item.ResolvedAt = &t
@@ -421,7 +449,14 @@ func (r *opsRepository) GetErrorLogByID(ctx context.Context, id int64) (*service
 	if id <= 0 {
 		return nil, fmt.Errorf("invalid id")
 	}
+	return getOpsErrorLogDetail(ctx, r.db, "e.id = $1", id)
+}
 
+func getOpsErrorLogDetail(ctx context.Context, db sqlExecutor, where string, args ...any) (*service.OpsErrorLogDetail, error) {
+	return queryOpsErrorLogDetail(ctx, db, "ak.id = e.api_key_id", where, args...)
+}
+
+func queryOpsErrorLogDetail(ctx context.Context, db sqlExecutor, apiKeyJoin, where string, args ...any) (*service.OpsErrorLogDetail, error) {
 	q := `
 SELECT
   e.id,
@@ -474,8 +509,8 @@ FROM ops_error_logs e
 LEFT JOIN users u ON e.user_id = u.id
 LEFT JOIN accounts a ON e.account_id = a.id
 LEFT JOIN groups g ON e.group_id = g.id
-LEFT JOIN api_keys ak ON ak.id = e.api_key_id
-WHERE e.id = $1
+LEFT JOIN api_keys ak ON ` + apiKeyJoin + `
+WHERE ` + where + `
 LIMIT 1`
 
 	var out service.OpsErrorLogDetail
@@ -497,7 +532,7 @@ LIMIT 1`
 	var detailAPIKeyName string
 	var detailAPIKeyDeletedAt sql.NullTime
 
-	err := r.db.QueryRowContext(ctx, q, id).Scan(
+	err := scanSingleRow(ctx, db, q, args,
 		&out.ID,
 		&out.CreatedAt,
 		&out.Phase,
@@ -942,7 +977,7 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 	} else if filter.UpstreamTrendOnly {
 		// Match GetErrorTrend's upstream_excl, including recovered attempts.
 		clauses = append(clauses, "e.error_owner = 'provider' AND NOT e.is_business_limited AND COALESCE(e.upstream_status_code, e.status_code, 0) NOT IN (429, 529)")
-	} else if !opsFilterIncludesRecoveredProviderRows(filter, phaseFilter) {
+	} else if !filter.UsageRequests && !opsFilterIncludesRecoveredProviderRows(filter, phaseFilter) {
 		clauses = append(clauses, "(COALESCE(e.status_code, 0) >= 400 OR e.error_type = 'cyber_policy')")
 	}
 
@@ -1050,12 +1085,16 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 		clauses = append(clauses, "e.api_key_id = $"+itoa(len(args)))
 	}
 	if m := strings.TrimSpace(filter.Model); m != "" {
+		modelColumn := "COALESCE(e.requested_model, e.model, '')"
+		if filter.UsageRequests {
+			modelColumn = "COALESCE(NULLIF(e.requested_model, ''), e.model, '')"
+		}
 		if filter.ModelFuzzy {
 			args = append(args, "%"+escapeLikePattern(m)+"%")
-			clauses = append(clauses, "COALESCE(e.requested_model, e.model, '') ILIKE $"+itoa(len(args)))
+			clauses = append(clauses, modelColumn+" ILIKE $"+itoa(len(args)))
 		} else {
 			args = append(args, m)
-			clauses = append(clauses, "COALESCE(e.requested_model, e.model, '') = $"+itoa(len(args)))
+			clauses = append(clauses, modelColumn+" = $"+itoa(len(args)))
 		}
 	}
 	if filter.ExcludeCountTokens {
@@ -1068,6 +1107,9 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 	if len(filter.ErrorTypesAny) > 0 {
 		args = append(args, pq.Array(filter.ErrorTypesAny))
 		clauses = append(clauses, "e.error_type = ANY($"+itoa(len(args))+")")
+	}
+	if filter.UsageRequests && filter.UsageCategory == "internal" {
+		clauses = append(clauses, "e.error_type <> 'usage_incomplete'")
 	}
 
 	return "WHERE " + strings.Join(clauses, " AND "), args

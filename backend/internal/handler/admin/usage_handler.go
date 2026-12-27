@@ -61,6 +61,11 @@ type CreateUsageCleanupTaskRequest struct {
 // GET /api/v1/admin/usage
 func (h *UsageHandler) List(c *gin.Context) {
 	page, pageSize := response.ParsePagination(c)
+	scope := strings.TrimSpace(c.Query("request_scope"))
+	if scope != "" && scope != "success" {
+		response.BadRequest(c, "Invalid request_scope")
+		return
+	}
 	exactTotal := false
 	if exactTotalRaw := strings.TrimSpace(c.Query("exact_total")); exactTotalRaw != "" {
 		parsed, err := strconv.ParseBool(exactTotalRaw)
@@ -205,6 +210,7 @@ func (h *UsageHandler) List(c *gin.Context) {
 		StartTime:             startTime,
 		EndTime:               endTime,
 		ExactTotal:            exactTotal,
+		SuccessfulOnly:        scope == "success",
 	}
 
 	records, result, err := h.usageService.ListWithFilters(c.Request.Context(), params, filters)

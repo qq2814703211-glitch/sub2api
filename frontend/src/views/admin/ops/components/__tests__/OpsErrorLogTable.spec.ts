@@ -45,6 +45,15 @@ function mountTable(row: Partial<OpsErrorLog>) {
 }
 
 describe('OpsErrorLogTable user/api-key/account columns', () => {
+  it('renders incomplete usage when there is no HTTP status', async () => {
+    const wrapper = mountTable({ id: -12, phase: 'internal', type: 'usage_incomplete', status_code: 0, message: '' })
+    await wrapper.setProps({ visibleColumnKeys: ['category', 'status'] })
+    const [category, status] = wrapper.findAll('tbody td')
+    expect(category.text()).toBe('usage.errors.categories.usage_incomplete')
+    expect(status.get('span').text()).toBe('—')
+    wrapper.unmount()
+  })
+
   // 回归:上游错误行(phase=upstream, owner=provider)以前在单一「用户」列里只显示账号、
   // 丢失用户;现在用户/API Key/账号各占独立列,三者同时可见。
   it('renders user, api key and account in separate columns for an upstream row', () => {

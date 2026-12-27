@@ -153,18 +153,9 @@
         </template>
 
         <template #cell-billing_mode="{ row }">
-          <button
-            v-if="row.request_error"
-            type="button"
-            class="flex max-w-64 flex-col items-start gap-1 text-left text-xs hover:underline"
-            @click.stop="emit('openErrorDetail', row.request_error.id)"
-          >
-            <span class="badge badge-danger">HTTP {{ row.request_error.status_code }}</span>
-            <span class="whitespace-normal break-words text-gray-700 dark:text-dark-200">{{ row.request_error.message }}</span>
-          </button>
-          <div v-else class="flex flex-col items-start gap-1">
+          <div class="flex flex-col items-start gap-1">
             <span class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium" :class="getBillingModeBadgeClass(getDisplayBillingMode(row))">
-              {{ row.billing_mode !== BILLING_MODE_INCOMPLETE && deepseekTool(row.model) ? t('deepseekTools.billingMode') : getBillingModeLabel(getDisplayBillingMode(row), t) }}
+              {{ deepseekTool(row.model) ? t('deepseekTools.billingMode') : getBillingModeLabel(getDisplayBillingMode(row), t) }}
             </span>
             <span v-if="row.usage_estimated" class="text-xs text-gray-600 dark:text-dark-300">{{ t('admin.usage.usageEstimated') }}</span>
           </div>
@@ -596,7 +587,6 @@ import {
 } from '@/utils/latencyHealth'
 import {
   BILLING_MODE_TOKEN,
-  BILLING_MODE_INCOMPLETE,
   getBillingModeLabel,
   getBillingModeBadgeClass,
   isImageUsage,
@@ -656,7 +646,6 @@ const props = withDefaults(defineProps<Props>(), {
   flat: false
 })
 const emit = defineEmits<{
-  openErrorDetail: [id: number]
   userClick: [userID: number, email?: string]
   sort: [key: string, order: 'asc' | 'desc']
   ipGeoBatchFailed: []

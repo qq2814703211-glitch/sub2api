@@ -23,9 +23,16 @@ type userUsageRepoCapture struct {
 	trendFilters usagestats.UsageLogFilters
 	groupFilters usagestats.UsageLogFilters
 	listRows     []service.UsageLog
+	detailUserID int64
+	detailID     int64
 	stats        *usagestats.UsageStats
 	modelStats   []usagestats.ModelStat
 	groupStats   []usagestats.GroupStat
+}
+
+func (s *userUsageRepoCapture) GetSuccessfulByID(_ context.Context, userID, id int64) (*service.UsageLog, error) {
+	s.detailUserID, s.detailID = userID, id
+	return nil, service.ErrUsageLogNotFound
 }
 
 func (s *userUsageRepoCapture) ListWithFilters(ctx context.Context, params pagination.PaginationParams, filters usagestats.UsageLogFilters) ([]service.UsageLog, *pagination.PaginationResult, error) {
@@ -89,6 +96,7 @@ func newUserUsageRequestTypeTestRouter(repo *userUsageRepoCapture) *gin.Engine {
 	})
 	router.GET("/usage", handler.List)
 	router.GET("/usage/stats", handler.Stats)
+	router.GET("/usage/:id", handler.GetByID)
 	router.GET("/usage/dashboard/models", handler.DashboardModels)
 	router.GET("/usage/dashboard/snapshot-v2", handler.DashboardSnapshotV2)
 	return router
@@ -104,9 +112,20 @@ func TestUserUsageListRequestTypePriority(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, int64(42), repo.listFilters.UserID)
+	require.True(t, repo.listFilters.SuccessfulOnly)
 	require.NotNil(t, repo.listFilters.RequestType)
 	require.Equal(t, int16(service.RequestTypeWSV2), *repo.listFilters.RequestType)
 	require.Nil(t, repo.listFilters.Stream)
+}
+
+func TestUserUsageDetailUsesAuthenticatedOwnerAndSuccessScope(t *testing.T) {
+	repo := &userUsageRepoCapture{}
+	router := newUserUsageRequestTypeTestRouter(repo)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/usage/49?user_id=8", nil))
+	require.Equal(t, http.StatusNotFound, rec.Code)
+	require.EqualValues(t, 42, repo.detailUserID)
+	require.EqualValues(t, 49, repo.detailID)
 }
 
 func TestUserUsageListInvalidRequestType(t *testing.T) {

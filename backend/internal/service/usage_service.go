@@ -163,6 +163,10 @@ func (s *UsageService) GetByID(ctx context.Context, id int64) (*UsageLog, error)
 	return log, nil
 }
 
+func (s *UsageService) GetUserSuccessfulRequest(ctx context.Context, userID, id int64) (*UsageLog, error) {
+	return s.usageRepo.GetSuccessfulByID(ctx, userID, id)
+}
+
 // ListByUser 获取用户的使用日志列表
 func (s *UsageService) ListByUser(ctx context.Context, userID int64, params pagination.PaginationParams) ([]UsageLog, *pagination.PaginationResult, error) {
 	logs, pagination, err := s.usageRepo.ListByUser(ctx, userID, params)
