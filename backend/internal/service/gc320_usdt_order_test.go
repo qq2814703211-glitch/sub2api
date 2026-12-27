@@ -26,6 +26,7 @@ import (
 const (
 	gc320BinanceAddress = "0x1111111111111111111111111111111111111111"
 	gc320PolygonAddress = "0x2222222222222222222222222222222222222222"
+	gc320SolanaAddress  = "Asq1XwemWJkh7coEbHCWYLH8tn8JRMbnSXe7PxB4CfdV"
 )
 
 // gc320QuoteFixture builds a live quote. The base clock is the real current
@@ -224,7 +225,7 @@ func gc320R02Amounts(t *testing.T) {
 	// 18-decimal chain must also be exact and beyond int64.
 	solanaClient, solDB, solCtx := gc320Postgres(t)
 	solUser := gc320SeedUser(t, solDB, solCtx)
-	solSettings := gc320NativeSettings("solana", "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB")
+	solSettings := gc320NativeSettings("solana", gc320SolanaAddress)
 	solRepo := &gc320SettingRepo{values: solSettings}
 	solCfg := &PaymentConfigService{entClient: solanaClient, settingRepo: solRepo}
 	solCfg.nativeUsdtQuoteFunc = func(context.Context, *NativeUsdtConfig) (*NativeUsdtQuote, error) {

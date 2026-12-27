@@ -76,7 +76,7 @@ func gc320R11QuoteFloor6_63(t *testing.T) {
 	t.Run("solana_6_decimals", func(t *testing.T) {
 		client, db, ctx := gc320Postgres(t)
 		userID := gc320SeedUser(t, db, ctx)
-		settings := gc320NativeSettings("solana", "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB")
+		settings := gc320NativeSettings("solana", gc320SolanaAddress)
 		repo := &gc320SettingRepo{values: settings}
 		cfgSvc := &PaymentConfigService{entClient: client, settingRepo: repo}
 		cfgSvc.nativeUsdtQuoteFunc = func(context.Context, *NativeUsdtConfig) (*NativeUsdtQuote, error) {
