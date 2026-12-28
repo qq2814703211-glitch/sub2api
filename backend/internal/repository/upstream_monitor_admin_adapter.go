@@ -30,7 +30,8 @@ type UpMonAdminRepositoryAdapter struct {
 	// admin composition (and its HTTP tests) injects the real account
 	// repository through NewUpMonAccountCostSource without naming an
 	// unexported type from another package.
-	Account UpMonLocalCostSource
+	Account      UpMonLocalCostSource
+	profitSpends upmonProfitSpendCache
 }
 
 // NewUpMonAdminRepositoryAdapter builds the adapter used by the admin routes.

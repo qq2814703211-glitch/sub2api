@@ -263,6 +263,19 @@ func TestGC320M02SiteCalendarWithoutRequestTimezone(t *testing.T) {
 	profit := r14Get(t, router, root+"/daily-profit")
 	require.Equal(t, "2026-12-28", profit["today"])
 	require.Equal(t, "Asia/Shanghai", profit["timezone"])
+	history := r14Get(t, router, root+"/billing-history?from=2026-12-27&to=2026-12-29&timezone=UTC")
+	require.Equal(t, profit["timezone"], history["timezone"])
+	points := history["billing_series"].([]any)
+	require.Len(t, points, 2)
+	require.Equal(t, "2026-12-27", points[0].(map[string]any)["day"])
+	latest := points[1].(map[string]any)
+	for _, field := range []string{"day", "total", "unattributed_spend", "unresolved_spend", "partial_costs", "observed_channels", "total_channels", "key_only_channels"} {
+		require.Contains(t, latest, field)
+		require.Equal(t, profit[field], latest[field], field)
+	}
+	require.NotContains(t, latest, "channels")
+	invalid := h.mDo(t, http.MethodGet, root+"/billing-history?from=2026-12-27", nil)
+	require.Equal(t, http.StatusBadRequest, invalid.Code)
 	for _, tc := range []struct {
 		name, query, day, zone, start, end string
 	}{
@@ -275,6 +288,7 @@ func TestGC320M02SiteCalendarWithoutRequestTimezone(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := r14Get(t, router, root+"/overview"+tc.query)
+			require.Equal(t, profit["today"], data["today"])
 			require.Equal(t, tc.day, data["selected_day"])
 			require.Equal(t, tc.zone, data["timezone"])
 			for field, want := range map[string]string{"coverage_start": tc.start, "coverage_end": tc.end} {

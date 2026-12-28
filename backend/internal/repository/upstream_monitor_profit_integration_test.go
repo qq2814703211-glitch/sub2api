@@ -178,6 +178,17 @@ func TestUpmonReadDailyProfit(t *testing.T) {
 	require.Equal(t, service.UpMonProfitCost{ChannelID: channel.ID, Amount: final, Currency: "USD", Source: "upstream_ops_snapshots"}, costs[0])
 	require.Equal(t, service.UpMonProfitCost{ChannelID: channel.ID, KeyID: remoteKey.ID, Amount: keyDebit, Currency: "USD", Source: "upstream_refresh", Partial: true}, costs[1])
 
+	tomorrow := end.Format(upmonDayLayout)
+	rangeEnd := end.AddDate(0, 0, 1)
+	rangeData, err := adapter.ReadDailyProfitRange(ctx, start, rangeEnd)
+	require.NoError(t, err)
+	require.Len(t, rangeData, 2)
+	require.Equal(t, data, rangeData[day])
+	nextData, err := adapter.ReadDailyProfit(ctx, end, rangeEnd)
+	require.NoError(t, err)
+	require.Equal(t, nextData, rangeData[tomorrow])
+	require.Contains(t, rangeData[tomorrow].Spends, service.UpMonProfitSpend{BindingID: current, Amount: decimal.RequireFromString("8.0800000000")})
+
 	setRetention(at(1))
 	data, err = adapter.ReadDailyProfit(ctx, start, end)
 	require.NoError(t, err)
@@ -194,6 +205,64 @@ func TestUpmonReadDailyProfit(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, data.HistoryUnavailable, "a day older than every raw log must be marked unavailable")
 	require.Empty(t, data.Spends)
+
+	t.Run("historical changes invalidate cached spends while bills remain live", func(t *testing.T) {
+		var previousClosed, previousZone string
+		var previousEnabled bool
+		err := integrationDB.QueryRowContext(ctx, "SELECT closed_before::text, timezone_name, enabled FROM usage_key_daily_state WHERE id=1").Scan(&previousClosed, &previousZone, &previousEnabled)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_, err := integrationDB.ExecContext(ctx, "UPDATE usage_key_daily_state SET closed_before=$1::date, timezone_name=$2, enabled=$3 WHERE id=1", previousClosed, previousZone, previousEnabled)
+			require.NoError(t, err)
+		})
+		setRetention(start)
+		closeDay := func() {
+			t.Helper()
+			_, err := integrationDB.ExecContext(ctx, "UPDATE usage_key_daily_state SET closed_before=$1::date, timezone_name=$2, enabled=true WHERE id=1", tomorrow, loc.String())
+			require.NoError(t, err)
+		}
+		read := func() *service.UpMonDailyProfitData {
+			t.Helper()
+			rangeData, err := adapter.ReadDailyProfitRange(ctx, start, rangeEnd)
+			require.NoError(t, err)
+			return rangeData[day]
+		}
+		amount := func(data *service.UpMonDailyProfitData, bindingID int64) string {
+			t.Helper()
+			for _, row := range data.Spends {
+				if row.BindingID == bindingID && !row.Inferred {
+					return row.Amount.String()
+				}
+			}
+			t.Fatalf("binding %d has no spend", bindingID)
+			return ""
+		}
+		closeDay()
+		warm := read()
+		cacheDay := upmonProfitDay{label: day, start: start.UTC(), end: end.UTC()}
+		entry, ok := adapter.profitSpends.days[cacheDay]
+		require.True(t, ok, "published day should be cached")
+		require.Equal(t, "5.05", amount(warm, first))
+
+		// The async closing path can change only the upstream daily data.
+		_, err = integrationDB.ExecContext(ctx, `UPDATE upmon_daily SET final_value=55.5 WHERE business_day=$1::date AND timezone=$2 AND channel_id=$3 AND scope='channel'`, day, loc.String(), channel.ID)
+		require.NoError(t, err)
+		corrected := read()
+		require.Contains(t, corrected.Costs, service.UpMonProfitCost{ChannelID: channel.ID, Amount: decimal.RequireFromString("55.5"), Currency: "USD", Source: "upstream_ops_snapshots"})
+		require.Equal(t, entry.expires, adapter.profitSpends.days[cacheDay].expires, "upstream corrections should not force a usage scan")
+
+		// Pricing attribution changes even when the request's business day stays the same.
+		_, err = integrationDB.ExecContext(ctx, `UPDATE upmon_bindings SET ended_at=$1 WHERE id=$2`, at(3), first)
+		require.NoError(t, err)
+		require.Equal(t, "2.02", amount(read(), first))
+
+		// A late historical insert rolls the usage watermark back through the real trigger.
+		logUsage(account.ID, "7.77", at(2).Add(30*time.Minute), nil)
+		require.Equal(t, "9.79", amount(read(), first))
+		var closed string
+		require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT closed_before::text FROM usage_key_daily_state WHERE id=1").Scan(&closed))
+		require.Equal(t, day, closed)
+	})
 }
 
 func TestUpmonReadDailyProfitChannelTimezones(t *testing.T) {
@@ -280,5 +349,24 @@ func TestUpmonReadDailyProfitChannelTimezones(t *testing.T) {
 	checkRead("America/Bogota", func(data *service.UpMonDailyProfitData) {
 		require.True(t, data.MismatchedChannels[ny.ID], "both instants must match, even when the day starts at the same UTC offset")
 		require.Empty(t, costsFor(data, ny))
+	})
+
+	t.Run("midnight DST transition does not shift the next date", func(t *testing.T) {
+		loc, err := time.LoadLocation("America/Santiago")
+		require.NoError(t, err)
+		start := time.Date(2026, time.September, 5, 0, 0, 0, 0, loc)
+		transition := service.UpMonBusinessDayStart(time.Date(2026, time.September, 6, 0, 0, 0, 0, time.UTC), loc).In(loc)
+		require.Equal(t, 1, transition.Hour())
+		next := time.Date(2026, time.September, 7, 0, 0, 0, 0, loc)
+		end := time.Date(2026, time.September, 8, 0, 0, 0, 0, loc)
+		got, err := adapter.ReadDailyProfitRange(ctx, start, end)
+		require.NoError(t, err)
+		require.Len(t, got, 3)
+		bounds := []time.Time{start, transition, next, end}
+		for i, begin := range bounds[:len(bounds)-1] {
+			want, err := adapter.ReadDailyProfit(ctx, begin, bounds[i+1])
+			require.NoError(t, err)
+			require.Equal(t, want, got[begin.Format(time.DateOnly)])
+		}
 	})
 }

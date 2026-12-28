@@ -2,6 +2,9 @@ package service
 
 import (
 	"context"
+	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -51,6 +54,13 @@ type upMonDailyProfitReader interface {
 	ReadDailyProfit(ctx context.Context, start, end time.Time) (*UpMonDailyProfitData, error)
 }
 
+// UpMonBillingMaxDays bounds one billing history request.
+const UpMonBillingMaxDays = 366
+
+type upMonDailyProfitRangeReader interface {
+	ReadDailyProfitRange(ctx context.Context, start, end time.Time) (map[string]*UpMonDailyProfitData, error)
+}
+
 type UpMonProfitMetric struct {
 	SiteSpend    *decimal.Decimal `json:"site_spend"`
 	UpstreamCost *decimal.Decimal `json:"upstream_cost"`
@@ -68,21 +78,33 @@ type UpMonProfitMetric struct {
 	KeyOnly         bool   `json:"key_only,omitempty"`
 }
 
+type UpMonBillingSeriesPoint struct {
+	Day               string            `json:"day"`
+	Total             UpMonProfitMetric `json:"total"`
+	ObservedChannels  int               `json:"observed_channels"`
+	KeyOnlyChannels   int               `json:"key_only_channels"`
+	TotalChannels     int               `json:"total_channels"`
+	UnattributedSpend *decimal.Decimal  `json:"unattributed_spend"`
+	UnresolvedSpend   *decimal.Decimal  `json:"unresolved_spend"`
+	PartialCosts      bool              `json:"partial_costs"`
+}
+
+type UpMonBillingHistory struct {
+	BillingSeries []UpMonBillingSeriesPoint `json:"billing_series"`
+	Timezone      string                    `json:"timezone"`
+	AsOf          time.Time                 `json:"as_of"`
+}
+
 type UpMonDailyProfit struct {
-	Day               string                      `json:"day"`
-	Today             string                      `json:"today"`
-	Timezone          string                      `json:"timezone"`
-	AsOf              time.Time                   `json:"as_of"`
-	Currency          string                      `json:"currency"`
-	Total             UpMonProfitMetric           `json:"total"`
-	ObservedChannels  int                         `json:"observed_channels"`
-	KeyOnlyChannels   int                         `json:"key_only_channels"`
-	TotalChannels     int                         `json:"total_channels"`
-	UnattributedSpend *decimal.Decimal            `json:"unattributed_spend"`
-	Channels          map[int64]UpMonProfitMetric `json:"channels"`
-	Groups            map[int64]UpMonProfitMetric `json:"groups"`
-	Bindings          map[int64]UpMonProfitMetric `json:"bindings"`
-	Keys              map[int64]UpMonProfitMetric `json:"keys"`
+	UpMonBillingSeriesPoint
+	Today    string                      `json:"today"`
+	Timezone string                      `json:"timezone"`
+	AsOf     time.Time                   `json:"as_of"`
+	Currency string                      `json:"currency"`
+	Channels map[int64]UpMonProfitMetric `json:"channels"`
+	Groups   map[int64]UpMonProfitMetric `json:"groups"`
+	Bindings map[int64]UpMonProfitMetric `json:"bindings"`
+	Keys     map[int64]UpMonProfitMetric `json:"keys"`
 }
 
 func (s *UpMonAdminService) DailyProfit(ctx context.Context, day string) (*UpMonDailyProfit, error) {
@@ -111,6 +133,68 @@ func (s *UpMonAdminService) DailyProfit(ctx context.Context, day string) (*UpMon
 	result := data.aggregate()
 	result.Day, result.Today, result.Timezone, result.AsOf = day, today, tz, now.UTC()
 	return result, nil
+}
+
+// BillingHistory reads an inclusive date range on the site accounting calendar.
+func (s *UpMonAdminService) BillingHistory(ctx context.Context, fromDay, toDay string) (*UpMonBillingHistory, error) {
+	if s == nil {
+		return nil, UpMonAdminError(UpMonAdminErrUnavailable, "upstream monitor is not configured")
+	}
+	reader, ok := s.Repo.(upMonDailyProfitRangeReader)
+	if !ok {
+		return nil, UpMonAdminError(UpMonAdminErrUnavailable, "billing history is unavailable")
+	}
+	fromDay, toDay = strings.TrimSpace(fromDay), strings.TrimSpace(toDay)
+	first, err := parseBillingHistoryDate(fromDay)
+	if err != nil {
+		return nil, err
+	}
+	last, err := parseBillingHistoryDate(toDay)
+	if err != nil {
+		return nil, err
+	}
+	if last.Before(first) {
+		return nil, UpMonAdminError(UpMonAdminErrInvalid, "billing history to day must be on or after from day")
+	}
+	if last.After(first.AddDate(0, 0, UpMonBillingMaxDays-1)) {
+		return nil, UpMonAdminError(UpMonAdminErrInvalid, fmt.Sprintf("billing history supports up to %d days per request", UpMonBillingMaxDays))
+	}
+	now := s.now()
+	result := &UpMonBillingHistory{BillingSeries: []UpMonBillingSeriesPoint{}, Timezone: GroupUsageTimezoneName(), AsOf: now.UTC()}
+	today := GroupUsageDate(now)
+	if fromDay > today {
+		return result, nil
+	}
+	if toDay > today {
+		last, err = ParseGroupUsageDate(today)
+		if err != nil {
+			return nil, err
+		}
+	}
+	start := groupUsageDayStart(first.Year(), first.Month(), first.Day())
+	end := groupUsageDayStart(last.Year(), last.Month(), last.Day()+1)
+	days, err := reader.ReadDailyProfitRange(ctx, start, end)
+	if err != nil {
+		return nil, err
+	}
+	result.BillingSeries = make([]UpMonBillingSeriesPoint, 0, len(days))
+	for _, day := range slices.Sorted(maps.Keys(days)) {
+		data := days[day]
+		ledger := data.ledger()
+		ledger.addKeyDebits(data, nil)
+		point := ledger.billingPoint(data, nil)
+		point.Day = day
+		result.BillingSeries = append(result.BillingSeries, point)
+	}
+	return result, nil
+}
+
+func parseBillingHistoryDate(day string) (time.Time, error) {
+	date, err := time.Parse(groupUsageDateFormat, day)
+	if err != nil || date.Year() < 1 || date.Format(groupUsageDateFormat) != day || GroupUsageDate(groupUsageDayStart(date.Year(), date.Month(), date.Day())) != day {
+		return time.Time{}, UpMonAdminError(UpMonAdminErrInvalid, "billing history requires valid from and to site dates (YYYY-MM-DD)")
+	}
+	return date, nil
 }
 
 // Sum all intervals of an account on the same group and key for the selected day.
@@ -227,7 +311,7 @@ func (b *upMonProfitBucket) metric(historyUnavailable bool) UpMonProfitMetric {
 		m.Reason = "history_unavailable"
 		return m
 	}
-	if b.reason == "no_binding" {
+	if b.reason == "no_binding" && b.cost == nil {
 		return m
 	}
 	m.SiteSpend = &b.spend
@@ -295,8 +379,16 @@ func (d *UpMonDailyProfitData) ledger() *upMonProfitLedger {
 		}
 		if row.KeyID == 0 {
 			channel.setCost(row, channel.kind)
-		} else if key := l.keys[row.KeyID]; key != nil && key.channelID == row.ChannelID {
-			key.setCost(row, channel.kind)
+		} else if key := l.keys[row.KeyID]; key != nil {
+			if key.channelID == row.ChannelID {
+				key.setCost(row, channel.kind)
+			}
+		} else {
+			// A recorded key debit survives rebinding or removal of the last binding.
+			// It belongs to the channel, with no group or account attribution.
+			var debit upMonProfitBucket
+			debit.setCost(row, channel.kind)
+			channel.keyDebits.addCost(&debit)
 		}
 	}
 	return l
@@ -361,28 +453,13 @@ func (l *upMonProfitLedger) addSpend(row UpMonProfitSpend) {
 func (d *UpMonDailyProfitData) aggregate() *UpMonDailyProfit {
 	l := d.ledger()
 	report := &UpMonDailyProfit{
-		Currency: "USD", TotalChannels: len(d.Channels),
+		Currency: "USD",
 		Channels: make(map[int64]UpMonProfitMetric, len(d.Channels)),
 		Groups:   make(map[int64]UpMonProfitMetric, len(d.Groups)),
 		Bindings: make(map[int64]UpMonProfitMetric, len(d.Bindings)),
 		Keys:     make(map[int64]UpMonProfitMetric, len(l.keys)),
 	}
-	if !d.HistoryUnavailable {
-		report.UnattributedSpend = &l.unattributed
-	}
-	for id, key := range l.keys {
-		if d.MismatchedChannels[key.channelID] {
-			key.reason = "timezone_mismatch"
-		}
-		group := l.groups[key.groupID]
-		if group.reason != "shared_group" {
-			group.addCost(&key.upMonProfitBucket)
-		}
-		l.channels[key.channelID].keyDebits.addCost(&key.upMonProfitBucket)
-		metric := key.metric(d.HistoryUnavailable)
-		metric.Shared = key.shared
-		report.Keys[id] = metric
-	}
+	l.addKeyDebits(d, report.Keys)
 	for id, group := range l.groups {
 		report.Groups[id] = group.metric(d.HistoryUnavailable)
 	}
@@ -402,11 +479,36 @@ func (d *UpMonDailyProfitData) aggregate() *UpMonDailyProfit {
 		}
 		report.Bindings[id] = m
 	}
-	l.writeTotals(report, d)
+	report.UpMonBillingSeriesPoint = l.billingPoint(d, report.Channels)
 	return report
 }
 
-func (l *upMonProfitLedger) writeTotals(report *UpMonDailyProfit, data *UpMonDailyProfitData) {
+func (l *upMonProfitLedger) addKeyDebits(data *UpMonDailyProfitData, keys map[int64]UpMonProfitMetric) {
+	for id, key := range l.keys {
+		if data.MismatchedChannels[key.channelID] {
+			key.reason = "timezone_mismatch"
+		}
+		l.channels[key.channelID].keyDebits.addCost(&key.upMonProfitBucket)
+		if keys == nil {
+			continue
+		}
+		group := l.groups[key.groupID]
+		if group.reason != "shared_group" {
+			group.addCost(&key.upMonProfitBucket)
+		}
+		metric := key.metric(data.HistoryUnavailable)
+		metric.Shared = key.shared
+		keys[id] = metric
+	}
+}
+
+func (l *upMonProfitLedger) billingPoint(data *UpMonDailyProfitData, channels map[int64]UpMonProfitMetric) UpMonBillingSeriesPoint {
+	point := UpMonBillingSeriesPoint{TotalChannels: len(data.Channels)}
+	unresolved := decimal.Zero
+	if !data.HistoryUnavailable {
+		point.UnattributedSpend = &l.unattributed
+		point.UnresolvedSpend = &unresolved
+	}
 	l.total.partial = !l.unattributed.IsZero()
 	for id, channel := range l.channels {
 		if data.MismatchedChannels[id] && channel.reason != "no_binding" {
@@ -414,15 +516,21 @@ func (l *upMonProfitLedger) writeTotals(report *UpMonDailyProfit, data *UpMonDai
 		} else if channel.cost == nil && channel.keyDebits.cost != nil {
 			channel.addCost(&channel.keyDebits)
 			channel.partial, channel.keyOnly = true, true
-			report.KeyOnlyChannels++
+			point.KeyOnlyChannels++
 		}
 		if channel.cost != nil {
-			report.ObservedChannels++
+			point.ObservedChannels++
+		} else {
+			unresolved = unresolved.Add(channel.spend)
 		}
+		point.PartialCosts = point.PartialCosts || channel.cost == nil || channel.partial
 		l.total.addCost(&channel.upMonProfitBucket)
-		report.Channels[id] = channel.metric(data.HistoryUnavailable)
+		if channels != nil {
+			channels[id] = channel.metric(data.HistoryUnavailable)
+		}
 	}
 	// Coverage counts describe the mixture of full bills and key debits.
 	l.total.reason, l.total.keyOnly = "", false
-	report.Total = l.total.metric(data.HistoryUnavailable)
+	point.Total = l.total.metric(data.HistoryUnavailable)
+	return point
 }

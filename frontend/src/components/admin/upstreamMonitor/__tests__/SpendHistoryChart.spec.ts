@@ -1,84 +1,182 @@
 import { mount } from '@vue/test-utils'
-import type { Chart, ChartData, ChartEvent, ChartOptions, TooltipItem, TooltipModel } from 'chart.js'
+import type { Chart, ChartData, ChartEvent, ChartOptions, Plugin } from 'chart.js'
 import { expect, it, vi } from 'vitest'
 import { createI18n } from 'vue-i18n'
-import type { Overview } from '@/api/admin/upstreamMonitor'
+import type { BillingSeriesPoint, ProfitMetric } from '@/api/admin/upstreamMonitor'
 import en from '@/i18n/locales/en/admin/upstreamMonitor'
 import SpendHistoryChart from '../SpendHistoryChart.vue'
 
 vi.mock('vue-chartjs', () => ({
-  Bar: { name: 'Bar', props: ['data', 'options'], template: '<canvas />' }
+  Bar: { name: 'Bar', props: ['data', 'options', 'plugins'], template: '<canvas />' }
 }))
 
-const days = ['2026-12-31', '2027-01-01', '2027-01-02']
-const point = (day: string, currency: string, value: string | null, estimated?: boolean): Overview['series'][number] => ({
-  day, currency, amount: { value, currency, timezone: 'UTC', estimated }
-})
-function render(series: Overview['series']) {
+const days = ['2026-12-30', '2026-12-31', '2027-01-01', '2027-01-02', '2027-01-03', '2027-01-04']
+function point(
+  day: string, sale: string | null, cost: string | null, unattributed: string | null,
+  flags: Partial<ProfitMetric> = {}, coverage: Partial<BillingSeriesPoint> = {}
+): BillingSeriesPoint {
+  return {
+    day,
+    total: { site_spend: sale, upstream_cost: cost, profit: null, ...flags },
+    unattributed_spend: unattributed,
+    observed_channels: cost === null ? 0 : 2,
+    total_channels: 2,
+    key_only_channels: 0,
+    unresolved_spend: sale === null ? null : '0',
+    partial_costs: cost === null,
+    ...coverage
+  }
+}
+function render(billingSeries: BillingSeriesPoint[], selectedDay = days[0]) {
   return mount(SpendHistoryChart, {
-    props: { days, series, selectedDay: days[1] },
+    props: { days, billingSeries, selectedDay },
     global: { plugins: [createI18n({ legacy: false, locale: 'en', messages: { en: { admin: en } } })] }
   })
 }
+const field = (key: string) => '[data-bill-chart-field="' + key + '"]'
 
-it('uses separate zero-based plots and keeps missing values distinct from recorded zero', async () => {
+it('keeps the positive stack at total sales and shows costs beyond attributed sales below zero', async () => {
   const wrapper = render([
-    point(days[0], 'USD', '9.50'),
-    point(days[1], 'USD', '0'),
-    point(days[2], 'USD', null),
-    point(days[0], 'CNY', '7.25000017'),
-    point(days[0], '', '3')
+    point(days[0], '12', '5', '2'),
+    point(days[1], '6', '7', '2'),
+    point(days[2], '0', '4', '0'),
+    point(days[3], '3', null, '1', {}, { unresolved_spend: '2' }),
+    point(days[4], '0', '0', '0')
   ])
-  const plots = wrapper.findAllComponents({ name: 'Bar' })
-  const data = plots.map((plot) => plot.props('data') as ChartData<'bar'>)
-  expect(data.map(({ labels }) => labels)).toEqual([days, days, days])
-  expect(data.map(({ datasets }) => datasets[0].data)).toEqual([[3, null, null], [7.25000017, null, null], [9.5, 0, null]])
-  expect(wrapper.findAll('figcaption span').map((node) => node.text())).toEqual([
-    'Daily spend (unknown currency)', '2027-01-01 · No data',
-    'Daily spend (CNY)', '2027-01-01 · No data', 'Daily spend (USD)', '2027-01-01 · USD 0.00'
-  ])
+  const bar = wrapper.getComponent({ name: 'Bar' })
+  const data = bar.props('data') as ChartData<'bar'>
+  const options = bar.props('options') as ChartOptions<'bar'>
+  expect(data.labels).toEqual(days)
+  expect(Object.fromEntries(data.datasets.map(({ label, data }) => [label, data]))).toEqual({
+    cost: [5, 4, 0, null, 0, null],
+    profit: [5, 0, 0, null, 0, null],
+    unresolved: [null, null, null, 2, null, null],
+    unattributed: [2, 2, 0, 1, 0, null],
+    deficit: [0, -3, -4, null, 0, null]
+  })
+  expect(options.scales).toMatchObject({ x: { stacked: true }, y: { beginAtZero: true, stacked: true } })
+  const detail = wrapper.get('[data-bill-chart-detail]')
+  expect(detail.get(field('profit')).text()).toBe('USD 7.00')
 
-  const options = plots[2].props('options') as ChartOptions<'bar'>
-  expect(options.scales?.y).toMatchObject({ beginAtZero: true })
-  const chart = { scales: { x: { getValueForPixel: () => 0 } } } as unknown as Chart
-  options.onClick?.({ x: 25 } as ChartEvent, [], chart)
-  expect(wrapper.emitted('select')).toEqual([[days[0]]])
-  await wrapper.setProps({ selectedDay: days[0] })
-  expect(wrapper.findAll('figcaption')[1].text()).toContain('CNY 7.25000017')
+  await wrapper.setProps({ selectedDay: days[1] })
+  expect(detail.get(field('sale')).text()).toBe('USD 6.00')
+  expect(detail.get(field('cost')).text()).toBe('USD 7.00')
+  expect(detail.get(field('profit')).text()).toBe('USD -1.00')
+  expect(detail.get(field('unattributed')).text()).toBe('USD 2.00')
+  expect(detail.get(field('deficit')).text()).toBe('USD -3.00')
+
+  await wrapper.setProps({ selectedDay: days[3] })
+  expect(detail.get(field('profit')).text()).toBe('No data')
+  expect(detail.get(field('deficit')).text()).toBe('No data')
+  await wrapper.setProps({ selectedDay: days[4] })
+  expect(detail.get(field('profit')).text()).toBe('USD 0.00')
+  await wrapper.setProps({ selectedDay: days[5] })
+  expect(detail.get(field('sale')).text()).toBe('No data')
 })
 
-it('shows an empty state when observations are unavailable', () => {
-  const wrapper = render(days.map((day) => point(day, '', null)))
-  expect(wrapper.find('canvas').exists()).toBe(false)
-  expect(wrapper.text()).toBe('No spend data was collected in this date range.')
-})
-
-it('marks estimated amounts in the caption and tooltip when a value is present', async () => {
+it('keeps exact amounts and marks estimates independently of partial coverage', async () => {
+  const estimated = point(days[0], '2.000000000001', '2.000000000002', '0.000000000001', {
+    cost_estimated: true, cost_source: 'api_key', partial: true
+  }, { key_only_channels: 1, partial_costs: true })
   const wrapper = render([
-    point(days[0], 'USD', '9.50', false),
-    point(days[1], 'USD', '0', true),
-    point(days[2], 'USD', null, true)
+    estimated,
+    point(days[1], '9.50', '8.25', '0.50', { cost_source: 'account', partial: true }),
+    point(days[2], null, '1', null, { reason: 'history_unavailable' })
   ])
-  const chart = wrapper.getComponent({ name: 'Bar' })
-  const data = chart.props('data') as ChartData<'bar'>
-  const options = chart.props('options') as ChartOptions<'bar'>
-  const tooltipLabel = options.plugins?.tooltip?.callbacks?.label
-  const estimatedCost = en.upstreamMonitor.profit.estimatedCost
-  const caption = wrapper.get('figcaption')
+  const detail = wrapper.get('[data-bill-chart-detail]')
+  expect(detail.get(field('sale')).text()).toBe('USD 2.000000000001')
+  expect(detail.get(field('cost')).text()).toBe('USD 2.000000000002*')
+  expect(detail.get(field('cost')).get('button').attributes('data-profit-source')).toBe(en.upstreamMonitor.profit.estimatedKeyProbe)
+  expect(detail.get(field('profit')).text()).toBe('USD -0.000000000001*')
+  expect(detail.get(field('deficit')).text()).toBe('USD -0.000000000002*')
+  expect(detail.text()).toContain('Cost coverage is partial')
+  expect(detail.text()).toContain('1 from key totals')
 
-  expect(caption.text()).toContain('USD 0.00*')
-  expect(caption.get('sup').attributes('aria-hidden')).toBe('true')
-  expect(caption.get('button').attributes('data-profit-source')).toBe(estimatedCost)
-  expect(days.map((_, dataIndex) => tooltipLabel?.call(
-    {} as TooltipModel<'bar'>,
-    { dataset: data.datasets[0], dataIndex } as TooltipItem<'bar'>
-  ))).toEqual(['USD 9.50', 'USD 0.00*', 'No data'])
-
-  await wrapper.setProps({ selectedDay: days[0] })
-  expect(caption.text()).toContain('USD 9.50')
-  expect(caption.find('sup').exists()).toBe(false)
+  await wrapper.setProps({ selectedDay: days[1] })
+  expect(detail.get(field('profit')).text()).toBe('USD 1.25')
+  expect(detail.get(field('profit')).find('sup').exists()).toBe(false)
+  expect(detail.text()).not.toContain('Cost coverage is partial')
 
   await wrapper.setProps({ selectedDay: days[2] })
-  expect(caption.text()).toContain('No data')
-  expect(caption.find('sup').exists()).toBe(false)
+  expect(detail.get(field('cost')).text()).toBe('USD 1.00')
+  expect(detail.get(field('sale')).text()).toBe('No data')
+  expect(detail.get(field('profit')).text()).toBe('No data')
+  expect(detail.get(field('deficit')).text()).toBe('No data')
+})
+
+it('holds sales with missing channel costs out of the profit and cost segments', () => {
+  const wrapper = render([
+    point(days[0], '110', '12', '0', { partial: true }, { unresolved_spend: '100', partial_costs: true }),
+    point(days[1], '113', '12', '3', { partial: true }, { unresolved_spend: '100', partial_costs: true })
+  ])
+  const data = wrapper.getComponent({ name: 'Bar' }).props('data') as ChartData<'bar'>
+  expect(Object.fromEntries(data.datasets.map(({ label, data }) => [label, data.slice(0, 2)]))).toEqual({
+    cost: [10, 10], profit: [0, 0], unresolved: [100, 100], unattributed: [0, 3], deficit: [-2, -2]
+  })
+  const detail = wrapper.get('[data-bill-chart-detail]')
+  expect(detail.get(field('sale')).text()).toBe('USD 110.00')
+  expect(detail.get(field('cost')).text()).toBe('USD 12.00')
+  expect(detail.get(field('profit')).text()).toBe('USD 98.00')
+  expect(detail.get(field('unresolved')).text()).toBe('USD 100.00')
+  expect(detail.get(field('deficit')).text()).toBe('USD -2.00')
+  expect(detail.find('sup').exists()).toBe(false)
+  expect(detail.text()).toContain('Cost coverage is partial')
+})
+
+it('marks cost-only days separately from zero sales and supports preview, click and keyboard', async () => {
+  const wrapper = render([
+    point(days[0], '12', '5', '2'),
+    point(days[2], null, '0', null, { reason: 'history_unavailable' }),
+    point(days[3], '0', '0', '0')
+  ])
+  const bar = wrapper.getComponent({ name: 'Bar' })
+  const options = bar.props('options') as ChartOptions<'bar'>
+  const [plugin] = bar.props('plugins') as Plugin<'bar'>[]
+  const ctx = {
+    save: vi.fn(), restore: vi.fn(), beginPath: vi.fn(), closePath: vi.fn(),
+    moveTo: vi.fn(), lineTo: vi.fn(), fill: vi.fn(), arc: vi.fn(), stroke: vi.fn()
+  }
+  const chart = {
+    ctx, chartArea: { top: 30, width: 100 },
+    scales: { x: { getValueForPixel: () => 2, getPixelForValue: (index: number) => 10 * index }, y: { getPixelForValue: () => 100 } }
+  } as unknown as Chart<'bar'>
+  plugin.afterDatasetsDraw?.(chart, {}, {})
+  expect(ctx.moveTo).toHaveBeenCalledWith(20, 33)
+  expect(ctx.fill).toHaveBeenCalledTimes(1)
+  expect(ctx.arc).toHaveBeenCalledTimes(1)
+  expect(ctx.arc).toHaveBeenCalledWith(30, 100, 3, 0, Math.PI * 2)
+  expect(wrapper.get('ul').text()).toContain('Cost recorded without sales data')
+
+  const event = { x: 25, type: 'mousemove' } as ChartEvent
+  plugin.afterEvent?.(chart, { event, replay: false, inChartArea: true, cancelable: false }, {})
+  await wrapper.vm.$nextTick()
+  const detail = wrapper.get('[data-bill-chart-detail]')
+  expect(detail.get('time').text()).toBe(days[2])
+  expect(detail.get(field('cost')).text()).toBe('USD 0.00')
+  expect(detail.get(field('sale')).text()).toBe('No data')
+  expect(detail.get(field('profit')).text()).toBe('No data')
+  expect(detail.get(field('deficit')).text()).toBe('No data')
+  expect(detail.text()).toContain('Cost recorded without sales data')
+  expect(wrapper.emitted('select')).toBeUndefined()
+
+  const plot = wrapper.get('[data-bill-chart-plot]')
+  await plot.trigger('mouseleave')
+  expect(detail.get('time').text()).toBe(days[0])
+  options.onClick?.({ x: 25 } as ChartEvent, [], chart)
+  await wrapper.setProps({ selectedDay: days[1] })
+  await plot.trigger('keydown', { key: 'ArrowRight' })
+  await plot.trigger('keydown', { key: 'End' })
+  expect(wrapper.emitted('select')).toEqual([[days[2]], [days[2]], [days[5]]])
+})
+
+it('shows an empty state for missing bills and renders a range with only cost observations', async () => {
+  const wrapper = render([point(days[0], null, null, null)])
+  expect(wrapper.find('canvas').exists()).toBe(false)
+  expect(wrapper.text()).toBe('No billing data for this date range.')
+
+  await wrapper.setProps({ billingSeries: [point(days[0], null, '2.50', null)] })
+  const data = wrapper.getComponent({ name: 'Bar' }).props('data') as ChartData<'bar'>
+  expect(data.datasets.every(({ data }) => data.every((value) => value === null))).toBe(true)
+  expect(wrapper.get(field('cost')).text()).toBe('USD 2.50')
+  expect(wrapper.get(field('profit')).text()).toBe('No data')
 })

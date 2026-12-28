@@ -3,21 +3,19 @@ package repository
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/lib/pq"
-
-	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 // The retention watermark detects partial days. The oldest raw log also detects
 // days entirely before the observed history when the watermark predates it.
 const upmonDailyProfitHistorySQL = `
-SELECT COALESCE((SELECT retained_from > $1 FROM usage_key_daily_state WHERE id = 1), FALSE)
-    OR COALESCE((SELECT created_at >= $2 FROM usage_logs ORDER BY created_at LIMIT 1), FALSE)
+SELECT (SELECT created_at FROM usage_logs ORDER BY created_at LIMIT 1),
+       state.retained_from, state.closed_before::text, state.timezone_name,
+       state.enabled, state.invalidation_epoch
+FROM (SELECT 1 AS id) AS singleton
+LEFT JOIN usage_key_daily_state state USING (id)
 `
 
 // Separate the binding history into disjoint intervals before joining the daily
@@ -50,65 +48,50 @@ WITH binding_edges AS (
     UNION ALL
     SELECT account_id, '-infinity'::timestamptz, started_at, binding_id, TRUE FROM first_bindings
 )
-SELECT COALESCE(a.binding_id, 0), COALESCE(a.inferred, FALSE), SUM(u.actual_cost)
+SELECT width_bucket(u.created_at, $3::timestamptz[]) AS day_index,
+       COALESCE(a.binding_id, 0), COALESCE(a.inferred, FALSE), SUM(u.actual_cost)
 FROM usage_logs u
 LEFT JOIN assignments a ON a.account_id = u.account_id
     AND COALESCE(u.pricing_at, u.created_at) >= a.starts_at
     AND COALESCE(u.pricing_at, u.created_at) < a.ends_at
 WHERE u.created_at >= $1 AND u.created_at < $2
-GROUP BY 1, 2
-ORDER BY 1, 2
+  AND ($4::int[] IS NULL OR width_bucket(u.created_at, $3::timestamptz[]) = ANY($4))
+GROUP BY 1, 2, 3
 `
 
-// Preserve the actual binding for every debit. A later active binding with the
-// same attribution dimensions can display that history on its current row.
 const upmonDailyProfitBindingsSQL = `
-WITH referenced_bindings AS (
-    SELECT id, account_id, channel_id, group_id, remote_key_id
-    FROM upmon_bindings WHERE id = ANY($3::bigint[])
-), relevant_bindings AS (
-    SELECT id FROM upmon_bindings
-    WHERE started_at < $2 AND (ended_at IS NULL OR ended_at > GREATEST(started_at, $1::timestamptz))
-    UNION
-    SELECT id FROM referenced_bindings
-    UNION
-    SELECT active.id FROM upmon_bindings active
-    JOIN referenced_bindings referenced USING (account_id, channel_id, group_id)
-    WHERE active.ended_at IS NULL AND active.remote_key_id IS NOT DISTINCT FROM referenced.remote_key_id
-)
-SELECT b.id, b.account_id, b.channel_id, b.group_id, COALESCE(b.remote_key_id, 0), b.ended_at IS NULL
-FROM relevant_bindings relevant JOIN upmon_bindings b USING (id)
-ORDER BY b.id
+SELECT id, account_id, channel_id, group_id, COALESCE(remote_key_id, 0), ended_at IS NULL, started_at, ended_at
+FROM upmon_bindings ORDER BY id
 `
 
 const upmonDailyProfitCostSQL = `
-SELECT channel_id, COALESCE(remote_key_id, 0), amount, currency, source,
+SELECT business_day::text, channel_id, COALESCE(remote_key_id, 0), amount, currency, source,
        completeness <> 'complete' OR NULLIF(btrim(null_reason), '') IS NOT NULL OR amount < 0
 FROM (
-    SELECT DISTINCT ON (d.channel_id, d.remote_key_id)
-           d.channel_id, d.remote_key_id, COALESCE(d.final_value, d.latest_value) AS amount,
+    SELECT DISTINCT ON (d.business_day, d.channel_id, d.remote_key_id)
+           d.business_day, d.channel_id, d.remote_key_id, COALESCE(d.final_value, d.latest_value) AS amount,
            d.currency, d.source, d.completeness, d.null_reason
     FROM upmon_daily d
-    JOIN unnest($2::bigint[], $3::text[], $4::text[], $5::text[]) AS eligible(channel_id, current_timezone, legacy_channel_timezone, legacy_key_timezone)
-        ON d.channel_id = eligible.channel_id
+    JOIN unnest($3::date[], $4::bigint[], $5::text[], $6::text[], $7::text[])
+        AS eligible(business_day, channel_id, current_timezone, legacy_channel_timezone, legacy_key_timezone)
+        ON d.business_day = eligible.business_day AND d.channel_id = eligible.channel_id
         AND d.timezone IN (eligible.current_timezone, CASE WHEN d.scope = 'channel'
             THEN NULLIF(eligible.legacy_channel_timezone, '') ELSE NULLIF(eligible.legacy_key_timezone, '') END)
-    WHERE d.business_day = $1::date
+    WHERE d.business_day >= $1::date AND d.business_day <= $2::date
         AND COALESCE(d.final_value, d.latest_value)::text NOT IN ('NaN', 'Infinity', '-Infinity')
-    ORDER BY d.channel_id, d.remote_key_id, (d.source = $6) ASC, d.observed_through DESC NULLS LAST,
+    ORDER BY d.business_day, d.channel_id, d.remote_key_id, (d.source = $8) ASC, d.observed_through DESC NULLS LAST,
         CASE WHEN d.scope = 'channel' THEN d.timezone = eligible.legacy_channel_timezone
              ELSE d.timezone = eligible.current_timezone END DESC
 ) daily
-ORDER BY channel_id, remote_key_id NULLS FIRST
+ORDER BY business_day, channel_id, remote_key_id NULLS FIRST
 `
 
 // Match both boundaries, including days whose UTC offset changes. Older
 // refreshes could label channel totals with an invalid name and use UTC for
 // key debits when the stored name had surrounding whitespace.
-func upmonDailyProfitCostTimezones(day, configured string, start, end time.Time) (current, legacyChannel, legacyKey string, matches bool) {
-	current, loc := service.UpMonChannelBusinessTimezone(configured)
+func upmonDailyProfitCostTimezones(day, configured, current string, loc *time.Location, start, end time.Time) (legacyChannel, legacyKey string, matches bool) {
 	if !upmonProfitMatchesNaturalDay(day, loc, start, end) {
-		return "", "", "", false
+		return "", "", false
 	}
 	trimmed := strings.TrimSpace(configured)
 	if current != trimmed && trimmed != "" {
@@ -117,82 +100,12 @@ func upmonDailyProfitCostTimezones(day, configured string, start, end time.Time)
 	if current != "UTC" && trimmed != configured && upmonProfitMatchesNaturalDay(day, time.UTC, start, end) {
 		legacyKey = "UTC"
 	}
-	return current, legacyChannel, legacyKey, true
+	return legacyChannel, legacyKey, true
 }
 
 func upmonProfitMatchesNaturalDay(day string, loc *time.Location, start, end time.Time) bool {
 	return naturalDayIn(start, loc) == day && naturalDayIn(start.Add(-time.Nanosecond), loc) < day &&
 		naturalDayIn(end.Add(-time.Nanosecond), loc) == day && naturalDayIn(end, loc) > day
-}
-
-// ReadDailyProfit captures billed usage and the upstream daily observations
-// under one snapshot so rebindings, refreshes and cleanup cannot mix versions.
-func (r *UpMonAdminRepositoryAdapter) ReadDailyProfit(ctx context.Context, start, end time.Time) (*service.UpMonDailyProfitData, error) {
-	db, ok := r.Upmon.db.(upmonBeginner)
-	if !ok {
-		return nil, errors.New("upmon daily profit: database does not support transactions")
-	}
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
-	if err != nil {
-		return nil, fmt.Errorf("upmon daily profit: begin snapshot: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	out := service.UpMonDailyProfitData{MismatchedChannels: make(map[int64]bool)}
-	if err := tx.QueryRowContext(ctx, upmonDailyProfitHistorySQL, start, end).Scan(&out.HistoryUnavailable); err != nil {
-		return nil, fmt.Errorf("upmon daily profit: read usage retention: %w", err)
-	}
-	if err := readUpmonProfitRows(ctx, tx, &out.Spends, "usage", upmonDailyProfitSpendSQL, func(rows *sql.Rows, row *service.UpMonProfitSpend) error {
-		return rows.Scan(&row.BindingID, &row.Inferred, &row.Amount)
-	}, start, end); err != nil {
-		return nil, err
-	}
-	var usedBindings []int64
-	for _, spend := range out.Spends {
-		if spend.BindingID != 0 {
-			usedBindings = append(usedBindings, spend.BindingID)
-		}
-	}
-	if err := readUpmonProfitRows(ctx, tx, &out.Bindings, "bindings", upmonDailyProfitBindingsSQL, func(rows *sql.Rows, row *service.UpMonProfitBinding) error {
-		return rows.Scan(&row.ID, &row.AccountID, &row.ChannelID, &row.GroupID, &row.KeyID, &row.Active)
-	}, start, end, pqInt64Array(usedBindings)); err != nil {
-		return nil, err
-	}
-	day := start.Format(upmonDayLayout)
-	var eligibleChannels []int64
-	var currentTimezones, legacyChannelTimezones, legacyKeyTimezones []string
-	if err := readUpmonProfitRows(ctx, tx, &out.Channels, "channels", "SELECT id, type, timezone FROM upmon_channels ORDER BY id", func(rows *sql.Rows, row *service.UpMonProfitChannel) error {
-		var timezone string
-		if err := rows.Scan(&row.ID, &row.Kind, &timezone); err != nil {
-			return err
-		}
-		currentTZ, legacyChannelTZ, legacyKeyTZ, matches := upmonDailyProfitCostTimezones(day, timezone, start, end)
-		if !matches {
-			out.MismatchedChannels[row.ID] = true
-			return nil
-		}
-		eligibleChannels = append(eligibleChannels, row.ID)
-		currentTimezones = append(currentTimezones, currentTZ)
-		legacyChannelTimezones = append(legacyChannelTimezones, legacyChannelTZ)
-		legacyKeyTimezones = append(legacyKeyTimezones, legacyKeyTZ)
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	if err := readUpmonProfitRows(ctx, tx, &out.Costs, "upstream cost", upmonDailyProfitCostSQL, func(rows *sql.Rows, row *service.UpMonProfitCost) error {
-		return rows.Scan(&row.ChannelID, &row.KeyID, &row.Amount, &row.Currency, &row.Source, &row.Partial)
-	}, day, pq.Array(eligibleChannels), pq.Array(currentTimezones), pq.Array(legacyChannelTimezones), pq.Array(legacyKeyTimezones), UpmonDailySourceRefreshUnverified); err != nil {
-		return nil, err
-	}
-	if err := readUpmonProfitRows(ctx, tx, &out.Groups, "groups", "SELECT id, channel_id FROM upmon_groups ORDER BY id", func(rows *sql.Rows, row *service.UpMonProfitGroup) error {
-		return rows.Scan(&row.ID, &row.ChannelID)
-	}); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("upmon daily profit: commit snapshot: %w", err)
-	}
-	return &out, nil
 }
 
 func readUpmonProfitRows[T any](ctx context.Context, tx *sql.Tx, out *[]T, entity, query string, scan func(*sql.Rows, *T) error, args ...any) error {

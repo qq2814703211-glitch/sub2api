@@ -3,42 +3,48 @@
     <div class="min-w-0 space-y-6">
       <BalanceOverview
         :version="version"
+        :manual-version="manualVersion"
         :day="profitDay"
+        :requested-day="chosenProfitDay"
         :today="siteToday"
-        :ready="!!profitDay || profitError"
+        :channels="items"
+        :day-report="dayReport"
+        :day-loading="dayLoading"
+        :day-error="profitError"
         @calendar="overviewToday = $event"
         @interval="scheduleReads"
         @select="selectProfitDay"
-      />
-      <MonitorActivity :version="version" />
-      <section data-profit-overview class="card min-w-0" aria-labelledby="upmon-profit-title">
-        <header class="flex flex-wrap items-end justify-between gap-x-6 gap-y-3 border-b border-gray-200 px-4 py-3 dark:border-dark-700 sm:px-5">
-          <div>
-            <h2 id="upmon-profit-title" class="text-sm font-semibold text-gray-900 dark:text-gray-100">{{ label('profit.title') }}</h2>
-            <p v-if="profit?.timezone" class="mt-1 text-xs text-gray-600 dark:text-gray-300">
-              {{ label('timezone') }} {{ profit.timezone }}
+      >
+        <template #profit>
+          <section data-profit-overview class="min-w-0 border-t border-gray-200 px-4 py-4 dark:border-dark-700 sm:px-5" aria-labelledby="upmon-profit-title" :aria-busy="profitLoading">
+            <header class="mb-3 flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
+              <div>
+                <h3 id="upmon-profit-title" class="text-sm font-semibold text-gray-900 dark:text-gray-100">{{ label('profit.title') }}</h3>
+                <p v-if="profit?.timezone" class="mt-1 text-xs text-gray-600 dark:text-gray-300">
+                  {{ label('timezone') }} {{ profit.timezone }}
+                </p>
+              </div>
+              <ProfitDayInput :day="profitDay" :today="siteToday" @change="selectProfitDay" />
+            </header>
+            <ProfitMetrics overview :metric="dayReport?.total" :loading="dayLoading" :error="profitError" />
+            <p v-if="dayReport?.total.partial" class="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-gray-600 dark:text-gray-300">
+              <span>{{ label('profit.coverage', { observed: dayReport.observed_channels, total: dayReport.total_channels }) }}</span>
+              <span v-if="dayReport.key_only_channels > 0" data-profit-key-coverage>
+                {{ label('profit.keyOnlyCoverage', { count: dayReport.key_only_channels }) }}
+              </span>
+              <span class="tabular-nums [overflow-wrap:anywhere]">
+                {{ label('profit.unattributed', { amount: amount(dayReport.unattributed_spend, dayReport.currency) }) }}
+              </span>
             </p>
-          </div>
-          <ProfitDayInput :day="profitDay" :today="siteToday" @change="selectProfitDay" />
-        </header>
-        <div class="min-w-0 px-4 py-3 sm:px-5" :aria-busy="profitLoading">
-          <ProfitMetrics overview :metric="dayReport?.total" :loading="dayLoading" :error="profitError" />
-          <p v-if="dayReport?.total.partial" class="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-gray-600 dark:text-gray-300">
-            <span>{{ label('profit.coverage', { observed: dayReport.observed_channels, total: dayReport.total_channels }) }}</span>
-            <span v-if="dayReport.key_only_channels > 0" data-profit-key-coverage>
-              {{ label('profit.keyOnlyCoverage', { count: dayReport.key_only_channels }) }}
-            </span>
-            <span class="tabular-nums [overflow-wrap:anywhere]">
-              {{ label('profit.unattributed', { amount: amount(dayReport.unattributed_spend, dayReport.currency) }) }}
-            </span>
-          </p>
-          <p v-if="dayLoading" role="status" class="mt-2 text-xs text-gray-600 dark:text-gray-300">{{ label('profit.loading') }}</p>
-          <div v-if="profitError" class="mt-2 flex flex-wrap items-center gap-2 text-xs text-red-700 dark:text-red-300">
-            <p role="alert">{{ label(dayReport ? 'profit.refreshFailed' : 'profit.failed') }}</p>
-            <button type="button" class="btn btn-secondary btn-sm min-h-11 sm:min-h-8" @click="loadProfit">{{ label('retry') }}</button>
-          </div>
-        </div>
-      </section>
+            <p v-if="dayLoading" role="status" class="mt-2 text-xs text-gray-600 dark:text-gray-300">{{ label('profit.loading') }}</p>
+            <div v-if="profitError" class="mt-2 flex flex-wrap items-center gap-2 text-xs text-red-700 dark:text-red-300">
+              <p role="alert">{{ label(dayReport ? 'profit.refreshFailed' : 'profit.failed') }}</p>
+              <button type="button" class="btn btn-secondary btn-sm min-h-11 sm:min-h-8" @click="loadProfit">{{ label('retry') }}</button>
+            </div>
+          </section>
+        </template>
+      </BalanceOverview>
+      <MonitorActivity :version="version" />
       <section aria-labelledby="upmon-channels-title" class="min-w-0 space-y-4">
         <header class="flex flex-wrap items-center justify-between gap-3">
           <h2 id="upmon-channels-title" class="text-lg font-semibold text-gray-900 dark:text-white">
@@ -310,13 +316,17 @@ const busy = ref(false)
 const refreshingAll = ref(false)
 const refreshingId = ref<number>()
 const version = ref(0)
+const manualVersion = ref(0)
 const detailVersion = ref(0)
 const profit = ref<DailyProfit | null>(null)
 const overviewToday = ref('')
 const chosenProfitDay = ref('') // Empty follows the site's current business day.
 const profitLoading = ref(true)
 const profitError = ref(false)
-const siteToday = computed(() => profit.value?.today || overviewToday.value)
+const siteToday = computed(() => {
+  const reportToday = profit.value?.today || ''
+  return reportToday > overviewToday.value ? reportToday : overviewToday.value
+})
 const profitDay = computed(() => chosenProfitDay.value || siteToday.value)
 const dayReport = computed(() => profit.value?.day === profitDay.value ? profit.value : null)
 const dayLoading = computed(() => profitLoading.value && !dayReport.value)
@@ -354,7 +364,7 @@ const visible = computed(() => {
   return showing
 })
 let seq = 0
-let profitSeq = 0
+let profitRequest: AbortController | undefined
 let readTimer: number | undefined
 let readInterval = 0
 let nextReadAt = 0
@@ -375,7 +385,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   seq++
-  profitSeq++
+  profitRequest?.abort()
   window.clearTimeout(readTimer)
   document.removeEventListener('visibilitychange', readIfDue)
 })
@@ -414,17 +424,19 @@ function selectProfitDay(day: string) {
   void loadProfit()
 }
 async function loadProfit() {
-  const n = ++profitSeq
+  profitRequest?.abort()
+  const request = new AbortController()
+  profitRequest = request
   profitLoading.value = true
   profitError.value = false
   try {
-    const data = await monitor.dailyProfit(chosenProfitDay.value)
-    if (n !== profitSeq) return
+    const data = await monitor.dailyProfit(chosenProfitDay.value, request.signal)
+    if (request.signal.aborted) return
     profit.value = data
   } catch {
-    if (n === profitSeq) profitError.value = true
+    if (!request.signal.aborted) profitError.value = true
   } finally {
-    if (n === profitSeq) profitLoading.value = false
+    if (!request.signal.aborted) profitLoading.value = false
   }
 }
 async function list() {
@@ -472,6 +484,7 @@ function onSaved(refreshId?: number) {
 function reload() {
   if (readInterval) nextReadAt = Date.now() + readInterval
   version.value++
+  manualVersion.value++
   detailVersion.value++
   messages.value = []
   savedNotice.value = false
@@ -489,6 +502,7 @@ async function perform(work: () => Promise<unknown>) {
     await work()
     if (readInterval) nextReadAt = Date.now() + readInterval
     version.value++
+    manualVersion.value++
     detailVersion.value++
     void loadProfit()
     await list()
@@ -511,6 +525,7 @@ function refresh(id?: number, afterSave = false) {
     } catch (e) {
       if (afterSave) {
         version.value++
+        manualVersion.value++
         detailVersion.value++
         void loadProfit()
         await list()

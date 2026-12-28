@@ -149,6 +149,7 @@ export interface ChannelGroup extends Omit<Pinned, 'channel_name'> {
 export interface Overview {
   series: { day: string; currency: string; amount: Money }[]
   selected_day: string
+  today?: string
   selected_spend: { channel_id: number; channel_name: string; spent: Money }[]
   current_balances: {
     channel_id: number
@@ -181,17 +182,28 @@ export interface ProfitMetric {
   account_spend?: string | null
 }
 
-export interface DailyProfit {
+export interface BillingSeriesPoint {
   day: string
-  today: string
-  timezone: string
-  as_of: string
-  currency: string
   total: ProfitMetric
   observed_channels: number
   total_channels: number
   key_only_channels: number
   unattributed_spend: string | null
+  unresolved_spend?: string | null
+  partial_costs?: boolean
+}
+
+export interface BillingHistory {
+  billing_series: BillingSeriesPoint[]
+  timezone: string
+  as_of: string
+}
+
+export interface DailyProfit extends BillingSeriesPoint {
+  today: string
+  timezone: string
+  as_of: string
+  currency: string
   channels: Record<string, ProfitMetric>
   groups: Record<string, ProfitMetric>
   bindings: Record<string, ProfitMetric>
@@ -323,9 +335,10 @@ async function get<T>(path: string, params: Record<string, string> = {}) {
   return (await apiClient.get<T>(path, { params: { ...params, timezone: timezone() } })).data
 }
 
-async function getOnSiteCalendar<T>(path: string, params: Record<string, string>) {
+async function getOnSiteCalendar<T>(path: string, params: Record<string, string>, signal?: AbortSignal) {
   return (await apiClient.get<T>(path, {
     params,
+    signal,
     paramsSerializer: {
       // Omitting timezone lets the server apply its accounting calendar for every browser.
       serialize: query => new URLSearchParams(Object.entries(query).filter(([key, value]) => key !== 'timezone' && value !== '')).toString()
@@ -334,10 +347,12 @@ async function getOnSiteCalendar<T>(path: string, params: Record<string, string>
 }
 
 export const monitor = {
-  overview: (from: string, to: string, day: string) =>
-    getOnSiteCalendar<Overview>(root + '/overview', { from, to, day }),
-  dailyProfit: (day: string) =>
-    getOnSiteCalendar<DailyProfit>(root + '/daily-profit', day ? { day } : {}),
+  overview: (from: string, to: string, day: string, signal?: AbortSignal) =>
+    getOnSiteCalendar<Overview>(root + '/overview', { from, to, day }, signal),
+  billingHistory: (from: string, to: string, signal?: AbortSignal) =>
+    getOnSiteCalendar<BillingHistory>(root + '/billing-history', { from, to }, signal),
+  dailyProfit: (day: string, signal?: AbortSignal) =>
+    getOnSiteCalendar<DailyProfit>(root + '/daily-profit', day ? { day } : {}, signal),
   channels: async () => (await get<{ items: Summary[] }>(channels)).items ?? [],
   channelPage: (page: number, pageSize: number, search: string, status: string, sort: string, failureKind = '') =>
     get<{ items: Summary[]; total: number; pages: number }>(channels, {

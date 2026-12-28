@@ -55,6 +55,7 @@ import { defineComponent, nextTick } from 'vue'
 import zh from '@/i18n/locales/zh/admin/upstreamMonitor'
 import en from '@/i18n/locales/en/admin/upstreamMonitor'
 import type { DailyProfit } from '@/api/admin/upstreamMonitor'
+import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import SpendHistoryChart from '@/components/admin/upstreamMonitor/SpendHistoryChart.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
 
@@ -115,6 +116,7 @@ const profitFixture = (selectedDay = today, reportToday = today): DailyProfit =>
 const profitReads = () => http.get.mock.calls.filter(([path]) => path.endsWith('/daily-profit'))
 const overviewQueries = () => http.get.mock.calls.filter(([path]) => path.endsWith('/overview'))
   .map(([, options]) => options.paramsSerializer.serialize({ ...options.params, timezone: 'Pacific/Honolulu' }))
+const historyReads = () => http.get.mock.calls.filter(([path]) => path.endsWith('/billing-history'))
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -137,6 +139,7 @@ beforeEach(() => {
           timezone: siteTimezone,
           default_refresh_interval_seconds: 300,
           series: [{ day, currency: 'USD', amount: amount(null) }],
+          today,
           selected_day: opts?.params?.day || today,
           selected_spend: [
             { channel_id: 4, channel_name: 'North', spent: amount(selected ? '7.25' : null) },
@@ -148,6 +151,25 @@ beforeEach(() => {
           ]
         }
       }
+    if (path.endsWith('/billing-history')) {
+      return {
+        data: {
+          timezone: siteTimezone,
+          as_of: checked,
+          billing_series: [day, today].filter(date => date >= opts.params.from && date <= opts.params.to).map(date => {
+            const report = profitFixture(date)
+            return {
+              day: date,
+              total: { ...report.total, site_spend: '7.25' },
+              unattributed_spend: report.unattributed_spend,
+              observed_channels: report.observed_channels,
+              key_only_channels: report.key_only_channels,
+              total_channels: report.total_channels
+            }
+          })
+        }
+      }
+    }
     if (path.endsWith('/pinned-groups')) return { data: { items: [group] } }
     if (path.endsWith('/groups'))
       return { data: { items: [{ ...group, stable_key: 'rid:9', pinned: false }] } }
@@ -233,7 +255,7 @@ async function render(locale: 'zh' | 'en' = 'zh') {
       plugins: [
         createI18n({ legacy: false, locale, messages: { zh: { admin: zh }, en: { admin: en } }, missingWarn: false, fallbackWarn: false })
       ],
-      stubs: { teleport: true, DateRangePicker: true, Icon: true, RouterLink: true }
+      stubs: { teleport: true, DateRangePicker: true, SpendHistoryChart: true, Icon: true, RouterLink: true }
     }
   })
   await flushPromises()
@@ -247,13 +269,30 @@ it('O02 搜索只过滤渠道列表', async () => {
   expect(w.get('[data-channel-id]').text()).toContain('West')
   w.unmount()
 })
-it('O03 选择空观测日也查所有上游消费，不重查今日渠道', async () => {
+it('O03 余额、全站每日利润和默认展开的历史账单在同一分区，选日复用历史范围', async () => {
   const w = await render()
-  expect(w.get('details').attributes()).toHaveProperty('open')
+  const overview = w.get('[aria-labelledby=upmon-overview-title]')
+  const sections = ['[data-balances]', '[data-profit-overview]', '[data-billing-history]']
+  expect(overview.findAll(sections.join(', ')).map(section => section.element))
+    .toEqual(sections.map(selector => overview.get(selector).element))
+  const history = overview.get('[data-billing-history]')
+  expect(history.attributes()).toHaveProperty('open')
+  expect(history.get('summary').text()).toBe(copy.spendHistory)
+  const chart = w.getComponent(SpendHistoryChart)
+  expect(chart.props('billingSeries').map(point => point.day)).toEqual([day, today])
+  expect(chart.props('billingSeries').find(point => point.day === day)?.total.site_spend).toBe('7.25')
+  expect(chart.props('selectedDay')).toBe(today)
   await w.get('[data-spend] select').setValue(day)
   await flushPromises()
-  expect(w.get('[data-spend]').text()).toContain('7.25')
-  expect(w.get('[data-spend]').text()).toContain('West')
+  expect(chart.props('selectedDay')).toBe(day)
+  expect(chart.props('billingSeries').find(point => point.day === day)?.total).toEqual(profitFixture(day).total)
+  expect(chart.props('billingSeries').find(point => point.day === today)?.total.site_spend).toBe('7.25')
+  expect(w.get('[data-billing-channel="4"] [data-profit-field=site_spend]').text()).toBe('USD 6.00*')
+  expect(w.get('[data-billing-channel="4"] [data-profit-field=upstream_cost]').text()).toBe('USD 4.00')
+  expect(w.get('[data-billing-channel="4"] [data-profit-field=profit]').text()).toBe('USD -0.90*')
+  expect(w.get('[data-billing-channel="5"]').text()).toContain('West')
+  expect(overviewQueries()).toEqual(['', 'day=2026-11-30'])
+  expect(historyReads()).toHaveLength(1)
   expect(http.get.mock.calls.filter(([p]) => p.endsWith('/channels'))).toHaveLength(1)
   w.unmount()
 })
@@ -284,8 +323,10 @@ it('共享站点业务日与单日报表，精确显示总计、渠道和行内�
   expect(options.params).toEqual({})
   expect(options.paramsSerializer.serialize({ timezone: 'Europe/London' })).toBe('')
   const [, overview] = http.get.mock.calls.find(([path]) => path.endsWith('/overview'))!
-  expect(overview.params).toEqual({ from: '2026-11-25', to: today, day: today })
-  expect(overview.paramsSerializer.serialize({ ...overview.params, timezone: 'Europe/London' })).toBe('from=2026-11-25&to=2026-12-01&day=2026-12-01')
+  expect(overview.params).toEqual({ from: '', to: '', day: '' })
+  expect(overview.paramsSerializer.serialize({ ...overview.params, timezone: 'Europe/London' })).toBe('')
+  const [, history] = historyReads()[0]
+  expect(history.paramsSerializer.serialize({ ...history.params, timezone: 'Europe/London' })).toBe('from=2026-11-25&to=2026-12-01')
 
   w.getComponent(SpendHistoryChart).vm.$emit('select', day)
   await flushPromises()
@@ -294,7 +335,7 @@ it('共享站点业务日与单日报表，精确显示总计、渠道和行内�
   expect(w.get('[data-channel-profit="4"] [data-profit-field=site_spend]').text()).toContain('USD 6.00')
   expect(w.get('[data-balances]').text()).toContain('USD 0.00')
   expect(profitReads().map(([, { params }]) => params)).toEqual([{}, { day }])
-  expect(overviewQueries()).toEqual(['from=2026-11-25&to=2026-12-01&day=2026-12-01', 'from=2026-11-25&to=2026-12-01&day=2026-11-30'])
+  expect(overviewQueries()).toEqual(['', 'day=2026-11-30'])
 })
 
 it.each(['zh', 'en'] as const)('分别展示成本覆盖、成本来源和估算，切日同步更新 (%s)', async (locale) => {
@@ -329,6 +370,7 @@ it.each(['zh', 'en'] as const)('分别展示成本覆盖、成本来源和估算
   const otherChannel = w.get('[data-channel-profit="5"]')
   const group = w.get('[data-group-id="8"]')
   expect(channel.get('[data-profit-key-only]').text()).toBe(strings.keyOnly)
+  expect(w.get('[data-billing-channel="4"] [data-profit-key-only]').text()).toBe(strings.keyOnly)
   expect(report.text()).toContain(strings.knownProfit)
   const source = channel.get('[data-profit-field=upstream_cost] button[data-profit-source]')
   expect(source.text()).toBe('USD 4.00')
@@ -353,10 +395,16 @@ it.each(['zh', 'en'] as const)('分别展示成本覆盖、成本来源和估算
   expect(report.find('[data-profit-key-coverage]').exists()).toBe(false)
   expect(channel.find('[data-profit-key-only]').exists()).toBe(false)
   expect(otherChannel.get('[data-profit-reason=timezone_mismatch]').text()).toBe(strings.reasons.timezone_mismatch)
+  expect(w.get('[data-billing-channel="5"] [data-profit-reason=timezone_mismatch]').text()).toBe(strings.reasons.timezone_mismatch)
+  expect(w.get('[data-billing-channel="5"] [data-profit-field=upstream_cost] [aria-hidden=true]').text()).toBe('—')
   expect(otherChannel.findAll('[data-profit-estimate]')).toHaveLength(0)
   expect(group.findAll('[data-profit-estimate]')).toHaveLength(0)
   expect(group.get('[data-profit-field=upstream_cost] button[data-profit-source]').attributes('data-profit-source')).toBe(strings.costSources.account_key)
-  for (const [scope, description] of [[report, strings.mixedEstimatedCost], [channel, strings.costSources.snapshot]] as const) {
+  for (const [scope, description] of [
+    [report, strings.mixedEstimatedCost],
+    [channel, strings.costSources.snapshot],
+    [w.get('[data-billing-channel="4"]'), strings.costSources.snapshot]
+  ] as const) {
     expect(scope.find('[data-profit-field=site_spend] [data-profit-estimate]').exists()).toBe(false)
     for (const field of ['upstream_cost', 'profit']) {
       const value = scope.get(`[data-profit-field=${field}]`)
@@ -431,9 +479,15 @@ it('快速切日忽略迟到日报，各处不显示上一日金额，刷新保�
   const original = http.get.getMockImplementation()!
   let finishOld!: (response: { data: DailyProfit }) => void
   const old = new Promise<{ data: DailyProfit }>((resolve) => { finishOld = resolve })
-  const earlier = '2026-11-29'
+  const earlier = '2026-11-22'
+  let earlierSales = '8.25'
   http.get.mockImplementation((path: string, opts) => {
     if (path.endsWith('/daily-profit') && opts.params.day === day) return old
+    if (path.endsWith('/daily-profit') && opts.params.day === earlier) {
+      const report = profitFixture(earlier)
+      report.channels[4].site_spend = earlierSales
+      return Promise.resolve({ data: report })
+    }
     return original(path, opts)
   })
   http.post.mockResolvedValueOnce({ data: { items: [{ channel_id: 4, applied: true }] } })
@@ -441,17 +495,166 @@ it('快速切日忽略迟到日报，各处不显示上一日金额，刷新保�
   const date = w.get<HTMLInputElement>('[data-profit-overview] [data-profit-date]')
   await date.setValue(day)
   expect(w.get('[data-channel-profit="4"] [data-profit-field=site_spend]').text()).not.toContain('3.10')
+  const billing = w.get('[data-billing-channel="4"] [data-profit-field=site_spend]')
+  expect(billing.text()).toContain(copy.profit.loading)
+  expect(billing.text()).not.toContain('3.10')
   await date.setValue(earlier)
   await flushPromises()
   finishOld({ data: profitFixture(day) })
   await flushPromises()
+  expect(billing.text()).toBe('USD 8.25*')
 
+  earlierSales = '9.75'
   await w.findAll('button').find((b) => b.text().includes(copy.allRefresh))!.trigger('click')
   await flushPromises()
   expect(date.element.value).toBe(earlier)
   expect((w.get('[data-spend] select').element as HTMLSelectElement).value).toBe(earlier)
+  expect(billing.text()).toBe('USD 9.75*')
+  const chart = w.getComponent(SpendHistoryChart)
+  expect(chart.props('days')).not.toContain(earlier)
+  expect(chart.props('billingSeries').find(point => point.day === earlier)?.total).toEqual(profitFixture(earlier).total)
   expect(profitReads().map(([, { params }]) => params)).toEqual([{}, { day }, { day: earlier }, { day: earlier }])
-  expect(overviewQueries().slice(-2)).toEqual(Array(2).fill('from=2026-11-25&to=2026-12-01&day=2026-11-29'))
+  expect(overviewQueries()).toEqual(['', 'day=2026-11-30', 'day=2026-11-22', 'day=2026-11-22'])
+  expect(historyReads()).toHaveLength(2)
+})
+
+it('自定义范围联动选日，旧范围的迟到回包不会替换最新图表', async () => {
+  const original = http.get.getMockImplementation()!
+  let finishOld!: (response: Awaited<ReturnType<typeof original>>) => void
+  const old = new Promise(resolve => { finishOld = resolve })
+  const first = { startDate: '2026-11-06', endDate: '2026-11-08', preset: null }
+  const latest = { startDate: '2026-11-10', endDate: '2026-11-16', preset: null }
+  http.get.mockImplementation(async (path: string, opts) => {
+    if (path.endsWith('/billing-history') && opts.params.from === first.startDate) return old
+    return original(path, opts)
+  })
+  const w = await render()
+  const picker = w.getComponent(DateRangePicker)
+  const date = w.get<HTMLInputElement>('[data-profit-overview] [data-profit-date]')
+  picker.vm.$emit('change', first)
+  await flushPromises()
+  expect(date.element.value).toBe(first.endDate)
+  expect(w.findComponent(SpendHistoryChart).exists()).toBe(false)
+  picker.vm.$emit('change', latest)
+  await flushPromises()
+  expect(date.element.value).toBe(latest.endDate)
+  const expectedDates = ['2026-11-10', '2026-11-11', '2026-11-12', '2026-11-13', '2026-11-14', '2026-11-15', '2026-11-16']
+  expect(w.getComponent(SpendHistoryChart).props('days')).toEqual(expectedDates)
+  expect(historyReads().at(-2)?.[1].signal.aborted).toBe(true)
+  finishOld(await original('/admin/upstream-monitor/billing-history', { params: { from: first.startDate, to: first.endDate } }))
+  await flushPromises()
+  expect(w.getComponent(SpendHistoryChart).props('days')).toEqual(expectedDates)
+  expect(w.get('[data-billing-channel="4"] [data-profit-field=site_spend]').text()).toBe('USD 6.00*')
+})
+
+it('日期范围超出 366 天时保留原先选日和图表', async () => {
+  const w = await render('en')
+  const picker = w.getComponent(DateRangePicker)
+  const chart = w.getComponent(SpendHistoryChart)
+  const series = chart.props('billingSeries')
+  picker.vm.$emit('change', { startDate: '2025-11-30', endDate: today, preset: null })
+  await flushPromises()
+  expect(w.get('[data-billing-history] [role=alert]').text()).toBe(en.upstreamMonitor.billViewRangeLimit.replace('{days}', '366'))
+  expect(picker.props('startDate')).toBe('2026-11-25')
+  expect(chart.props('selectedDay')).toBe(today)
+  expect(chart.props('billingSeries')).toEqual(series)
+  expect(overviewQueries()).toHaveLength(1)
+  expect(historyReads()).toHaveLength(1)
+  expect(profitReads()).toHaveLength(1)
+})
+
+it('历史账单从最近七天分批读取，失败日期重试前不列入图表', async () => {
+  const original = http.get.getMockImplementation()!
+  const newest = { from: '2026-11-25', to: today }
+  const missing = { from: '2026-11-18', to: '2026-11-24' }
+  const oldest = { from: '2026-11-15', to: '2026-11-17' }
+  let resolveLatest!: (response: unknown) => void
+  let holdLatest = true
+  let failMissing = true
+  http.get.mockImplementation(async (path: string, opts) => {
+    if (path.endsWith('/billing-history')) {
+      if (holdLatest && opts.params.from === newest.from) {
+        return new Promise(resolve => { resolveLatest = resolve })
+      }
+      if (failMissing && opts.params.from === missing.from) throw new Error('fixture history unavailable')
+    }
+    return original(path, opts)
+  })
+  const w = await render()
+  expect(w.get('[data-balances]').text()).toContain('USD 0.00')
+  expect(w.get('[data-profit-overview] [data-profit-field=profit]').text()).toBe('USD -0.000000000012')
+  expect(w.get('[data-billing-progress]').text()).toBe('已读取 0/7 天账单')
+  expect(w.findComponent(SpendHistoryChart).exists()).toBe(false)
+
+  holdLatest = false
+  w.getComponent(DateRangePicker).vm.$emit('change', { startDate: oldest.from, endDate: today, preset: null })
+  await flushPromises()
+  resolveLatest(await original('/admin/upstream-monitor/billing-history', { params: newest }))
+  await flushPromises()
+  expect(historyReads().map(([, { params }]) => params)).toEqual([newest, newest, missing, oldest])
+  expect(historyReads()[0][1].signal.aborted).toBe(true)
+  expect(w.get('[data-billing-history] [role=alert]').text()).toBe(copy.billViewPartial)
+  const chart = w.getComponent(SpendHistoryChart)
+  expect(chart.props('days')).toHaveLength(10)
+  expect(chart.props('days')).not.toContain(missing.from)
+  expect(chart.props('days')).toContain(oldest.from)
+  expect(w.get('[data-billing-channel="4"] [data-profit-field=upstream_cost]').text()).toBe('USD 4.00')
+
+  failMissing = false
+  await w.get('[data-billing-retry]').trigger('click')
+  await flushPromises()
+  expect(historyReads().map(([, { params }]) => params)).toEqual([newest, newest, missing, oldest, missing])
+  expect(chart.props('days')).toHaveLength(17)
+  expect(w.find('[data-billing-retry]').exists()).toBe(false)
+  expect(overviewQueries()).toEqual([''])
+  expect(profitReads()).toHaveLength(1)
+})
+
+it('成本因时区不一致缺失时补充所选日的原币扣费', async () => {
+  const original = http.get.getMockImplementation()!
+  http.get.mockImplementation(async (path: string, opts) => {
+    if (path.endsWith('/daily-profit')) {
+      const report = profitFixture(opts.params.day)
+      report.channels[4] = { site_spend: '0', upstream_cost: null, profit: null, reason: 'timezone_mismatch' }
+      return { data: report }
+    }
+    const response = await original(path, opts)
+    if (path.endsWith('/overview') && opts.params.day === day) {
+      response.data.selected_spend[0].spent = { value: '18.123', currency: 'CNY', timezone: 'Asia/Tokyo' }
+    }
+    return response
+  })
+  const w = await render()
+  const billing = w.get('[data-billing-channel="4"]')
+  expect(billing.find('[data-billing-raw]').exists()).toBe(false)
+  await w.get('[data-spend] select').setValue(day)
+  await flushPromises()
+  expect(billing.get('[data-billing-raw]').text()).toBe(copy.billViewRawSpend + ' CNY 18.123 (Asia/Tokyo)')
+  expect(billing.get('[data-profit-field=site_spend]').text()).toBe('USD 0.00')
+  expect(billing.get('[data-profit-field=upstream_cost] [aria-hidden=true]').text()).toBe('—')
+  expect(billing.get('[data-profit-field=profit] [aria-hidden=true]').text()).toBe('—')
+})
+
+it('账单明细区分实零和缺失，并覆盖名称列表外的日报渠道', async () => {
+  const original = http.get.getMockImplementation()!
+  http.get.mockImplementation(async (path: string, opts) => {
+    if (!path.endsWith('/daily-profit')) return original(path, opts)
+    const report = profitFixture(opts.params.day)
+    report.channels[4] = { site_spend: '0', upstream_cost: '0', profit: '0', cost_source: 'account' }
+    report.channels[6] = { site_spend: '0', upstream_cost: '4.001', profit: '-4.001', key_only: true, cost_source: 'api_key' }
+    return { data: report }
+  })
+  const w = await render()
+  const cost = (id: number) => w.get(`[data-billing-channel="${id}"] [data-profit-field=upstream_cost]`)
+  expect(cost(4).text()).toBe('USD 0.00')
+  expect(cost(5).get('[aria-hidden=true]').text()).toBe('—')
+  expect(cost(5).text()).toContain(copy.noData)
+  const keyOnly = w.get('[data-billing-channel="6"]')
+  expect(keyOnly.text()).toContain(copy.channelNumber.replace('{id}', '6'))
+  expect(keyOnly.get('[data-profit-key-only]').text()).toBe(copy.profit.keyOnly)
+  const loss = keyOnly.get('[data-profit-field=profit]')
+  expect(loss.text()).toBe('USD -4.001')
+  expect(loss.get('.text-red-700').exists()).toBe(true)
 })
 
 it('站点跨日时跟随今日，历史日期固定且可重新回到今日', async () => {
@@ -500,13 +703,15 @@ it('日报读取失败时，历史图和余额可用，重试读取所选日期'
 
   await w.get('[data-spend] select').setValue(day)
   await flushPromises()
-  expect(w.get('[data-spend]').text()).toContain('USD 7.25')
+  expect(w.get('[data-billing-channel="4"] [data-profit-field=upstream_cost]').get('[aria-hidden=true]').text()).toBe('—')
+  expect(w.get('[data-billing-channel="4"] [data-billing-raw]').text()).toContain('USD 7.25')
   expect(report.get('[role=alert]').text()).toBe(copy.profit.failed)
   available = true
   await report.get('[role=alert] + button').trigger('click')
   await flushPromises()
   expect(report.find('[role=alert]').exists()).toBe(false)
   expect(report.get('[data-profit-field=site_spend]').text()).toBe('USD 4.00')
+  expect(w.get('[data-billing-channel="4"] [data-profit-field=upstream_cost]').text()).toBe('USD 4.00')
   expect(profitReads().map(([, { params }]) => params)).toEqual([{}, { day }, { day }])
 })
 
@@ -523,11 +728,12 @@ it('总览重试仍按当前站点日读取', async () => {
   const w = await render()
   const overview = w.get('[aria-labelledby=upmon-overview-title]')
   expect(overview.get('[role=alert]').text()).toContain('fixture overview unavailable')
+  expect(overview.get('[data-billing-channel="4"] [data-profit-field=site_spend]').text()).toBe('USD 3.10*')
   await overview.get('[role=alert] button').trigger('click')
   await flushPromises()
   expect(overview.find('[role=alert]').exists()).toBe(false)
   expect(overview.get('[data-balances]').text()).toContain('USD 0.00')
-  expect(overviewQueries()).toEqual(Array(2).fill('from=2026-11-25&to=2026-12-01&day=2026-12-01'))
+  expect(overviewQueries()).toEqual(['', ''])
 })
 
 it('O04 单值余额合计标明覆盖渠道，真零和未知分开', async () => {
@@ -726,7 +932,12 @@ it('自动读取在标签页隐藏或编辑时暂停，恢复后只读取已保�
     await nextTick()
     await flushPromises()
     expect(channelReads()).toBe(3)
-    expect(overviewQueries()).toEqual(Array(3).fill('from=2026-11-25&to=2026-12-01&day=2026-12-01'))
+    expect(overviewQueries()).toEqual(['', '', ''])
+    expect(historyReads().map(([, { params }]) => params)).toEqual([
+      { from: '2026-11-25', to: today },
+      { from: day, to: today },
+      { from: day, to: today }
+    ])
     expect(http.post).not.toHaveBeenCalled()
   } finally {
     wrapper?.unmount()

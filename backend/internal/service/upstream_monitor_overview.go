@@ -908,6 +908,7 @@ type UpMonOverview struct {
 	// different currencies are never summed into one number.
 	Currencies                    []string              `json:"currencies"`
 	SelectedDay                   string                `json:"selected_day"`
+	Today                         string                `json:"today"`
 	SelectedSpend                 []UpMonChannelSpend   `json:"selected_spend"`
 	CurrentBalances               []UpMonChannelBalance `json:"current_balances"`
 	AsOf                          time.Time             `json:"as_of"`
@@ -927,9 +928,10 @@ func (s *UpMonAdminService) Overview(ctx context.Context, timezoneName, fromDay,
 	if err != nil {
 		return nil, err
 	}
+	now := s.now()
 	selected := strings.TrimSpace(day)
 	if selected == "" {
-		selected = naturalDayInService(s.now(), tz)
+		selected = naturalDayInService(now, tz)
 	}
 	if strings.TrimSpace(fromDay) == "" {
 		fromDay = selected
@@ -948,9 +950,10 @@ func (s *UpMonAdminService) Overview(ctx context.Context, timezoneName, fromDay,
 	overview := &UpMonOverview{
 		Series:                        []UpMonOverviewSeriesPoint{},
 		SelectedDay:                   selected,
+		Today:                         GroupUsageDate(now),
 		SelectedSpend:                 []UpMonChannelSpend{},
 		CurrentBalances:               []UpMonChannelBalance{},
-		AsOf:                          s.now().UTC(),
+		AsOf:                          now.UTC(),
 		Timezone:                      tz,
 		CoverageStart:                 upMonTimePtr(start),
 		CoverageEnd:                   upMonTimePtr(end),

@@ -284,6 +284,7 @@ describe('ChannelDetails account bindings', () => {
     expect(date().element.value).toBe(currentDay)
     expect(groupValue(5, 'profit')).toBe('USD 3.50')
     expect(groupValue(6, 'site_spend')).toBe('USD 0.00')
+    expect(groupValue(6, 'profit')).toBe('—' + zh.upstreamMonitor.noData)
     expect(wrapper.get('[data-group-id="6"] [data-profit-reason]').text()).toBe(zh.upstreamMonitor.profit.reasons.missing_cost)
     expect(getBindings).not.toHaveBeenCalled()
 
@@ -294,9 +295,20 @@ describe('ChannelDetails account bindings', () => {
     const previousProfit = {
       ...currentProfit,
       day: previousDay,
+      groups: {
+        5: { site_spend: '0', upstream_cost: '0.00001', profit: '-0.00001' },
+        6: { site_spend: '2', upstream_cost: '2', profit: '0' }
+      },
       bindings: { 4: { ...currentProfit.bindings[4], site_spend: '4.6', account_spend: '1.1', profit: '2.5' } }
     }
     await wrapper.setProps({ profit: previousProfit, profitLoading: false })
+    const priorGroup = (id: number) => wrapper.get('[data-group-id="' + id + '"] [data-profit-field="profit"]')
+    expect(groupValue(5, 'site_spend')).toBe('USD 0.00')
+    expect(groupValue(5, 'profit')).toBe('USD -0.00001')
+    expect(priorGroup(5).get('span').classes()).toContain('text-red-700')
+    expect(priorGroup(5).find('[data-profit-estimate]').exists()).toBe(false)
+    expect(groupValue(6, 'profit')).toBe('USD 0.00')
+    expect(priorGroup(6).find('.text-red-700').exists()).toBe(false)
     getBindings.mockResolvedValueOnce({ data: { ...linked, selected_day: previousDay } })
     await wrapper.get('[data-section=bindings]').trigger('click')
     await flushPromises()
@@ -324,7 +336,10 @@ describe('ChannelDetails account bindings', () => {
       ...currentProfit,
       bindings: {
         4: { ...currentProfit.bindings[4], account_inferred: true, cost_source: 'account_key' },
-        3: { ...currentProfit.bindings[4], account_spend: '0.75', inferred: true, partial: true, cost_source: 'api_key' }
+        3: {
+          ...currentProfit.bindings[4], site_spend: '1', upstream_cost: '2.1', profit: '-1.1',
+          account_spend: '0.75', inferred: true, partial: true, cost_source: 'api_key'
+        }
       }
     } }, locale)
     await flushPromises()
@@ -335,6 +350,9 @@ describe('ChannelDetails account bindings', () => {
     expect(historical.get('[data-profit-field="account_spend"]').text()).toBe('USD 0.75')
     expect(historical.findAll('[data-profit-estimate]')).toHaveLength(2)
     expect(historical.get('[data-profit-field="site_spend"] [data-profit-estimate]').text()).toBe('*')
+    const loss = historical.get('[data-profit-field="profit"] button')
+    expect(loss.text()).toBe('USD -1.10*')
+    expect(loss.classes()).toContain('text-red-700')
     expect(historical.get('[data-profit-field="profit"] [data-profit-estimate]').text()).toBe('*')
     expect(source(historical, 'site_spend')).toContain(strings.inferred)
     expect(source(historical, 'upstream_cost')).toContain(strings.costSources.api_key)

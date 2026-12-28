@@ -58,6 +58,7 @@ func TestGC320M01AuthAnonymousIsUnauthorized(t *testing.T) {
 	}{
 		{http.MethodGet, "/api/v1/admin/upstream-monitor/overview?day=2026-03-21&timezone=UTC", nil},
 		{http.MethodGet, "/api/v1/admin/upstream-monitor/daily-profit", nil},
+		{http.MethodGet, "/api/v1/admin/upstream-monitor/billing-history?from=2026-03-21&to=2026-03-22", nil},
 		{http.MethodGet, "/api/v1/admin/upstream-monitor/announcements", nil},
 		{http.MethodGet, "/api/v1/admin/upstream-monitor/rate-changes", nil},
 		{http.MethodGet, "/api/v1/admin/upstream-monitor/channels", nil},

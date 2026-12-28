@@ -4,10 +4,13 @@
       <div
         v-for="field in fields"
         :key="field.key"
-        class="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2"
-        :class="overview ? 'border-b border-gray-200 pb-2 last:border-0 last:pb-0 dark:border-dark-700 sm:block sm:border-b-0 sm:px-4 sm:pb-0 sm:first:pl-0' : undefined"
+        class="min-w-0"
+        :class="[
+          !billing && 'flex flex-wrap items-baseline justify-between gap-x-2',
+          overview && 'border-b border-gray-200 pb-2 last:border-0 last:pb-0 dark:border-dark-700 sm:block sm:border-b-0 sm:px-4 sm:pb-0 sm:first:pl-0'
+        ]"
       >
-        <dt class="text-xs text-gray-600 dark:text-gray-300">
+        <dt class="text-xs text-gray-600 dark:text-gray-300" :class="billing && 'md:sr-only'">
           {{ label(field.label) }}
         </dt>
         <dd
@@ -19,6 +22,7 @@
             v-if="metric?.[field.key] != null"
             :value="metric[field.key]"
             currency="USD"
+            :kind="field.key === 'profit' ? 'profit' : undefined"
             :estimated="field.estimated"
             :description="field.description"
           />
@@ -48,12 +52,14 @@ const props = defineProps<{
   loading?: boolean
   error?: boolean
   overview?: boolean
+  billing?: boolean
   binding?: boolean
   inline?: boolean
 }>()
 const { label } = useMonitorText()
 
 const layout = computed(() => {
+  if (props.billing) return 'grid grid-cols-3 gap-x-2 sm:gap-x-4'
   if (props.overview) return 'grid gap-y-2 sm:grid-cols-3 sm:divide-x sm:divide-gray-200 dark:sm:divide-dark-700'
   if (!props.inline) return 'space-y-1'
   return props.binding && props.metric?.shared
@@ -81,7 +87,7 @@ const fields = computed(() => {
 
   return [
     {
-      key: 'site_spend', label: props.overview ? 'profit.allowance' : 'profit.siteSpend',
+      key: 'site_spend', label: props.billing ? 'billViewSales' : props.overview ? 'profit.allowance' : 'profit.siteSpend',
       estimated: metric?.inferred, description: inferred
     },
     ...(shared ? [{
@@ -92,7 +98,7 @@ const fields = computed(() => {
       estimated: metric?.cost_estimated, description: cost
     },
     {
-      key: 'profit', label: props.overview ? totalLabel : 'profit.difference',
+      key: 'profit', label: props.overview || props.billing ? totalLabel : 'profit.difference',
       estimated: metric?.inferred || metric?.cost_estimated, description: [cost, inferred].filter(Boolean).join(' ')
     }
   ] as const

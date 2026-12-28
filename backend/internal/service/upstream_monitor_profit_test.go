@@ -46,6 +46,216 @@ func TestUpMonDailyProfitSiteDay(t *testing.T) {
 	}
 }
 
+type overviewProfitReaderStub struct {
+	UpMonAdminRepository
+	days                   map[string]*UpMonDailyProfitData
+	start, end             time.Time
+	rangeReads, dailyReads int
+}
+
+func (r *overviewProfitReaderStub) ListChannels(context.Context) ([]UpMonAdminChannel, error) {
+	return nil, nil
+}
+
+func (r *overviewProfitReaderStub) ReadDailyProfitRange(_ context.Context, start, end time.Time) (map[string]*UpMonDailyProfitData, error) {
+	r.start, r.end = start, end
+	r.rangeReads++
+	return r.days, nil
+}
+
+func (r *overviewProfitReaderStub) ReadDailyProfit(_ context.Context, start, _ time.Time) (*UpMonDailyProfitData, error) {
+	r.dailyReads++
+	return r.days[GroupUsageDate(start)], nil
+}
+
+func TestUpMonBillingHistoryMatchesSiteDailyProfit(t *testing.T) {
+	previous := timezone.Name()
+	require.NoError(t, timezone.Init("America/Santiago"))
+	t.Cleanup(func() { require.NoError(t, timezone.Init(previous)) })
+	const yesterday = "2026-09-05"
+	const today = "2026-09-06"
+	d := decimal.RequireFromString
+	repo := &overviewProfitReaderStub{days: map[string]*UpMonDailyProfitData{
+		today: {
+			Channels: []UpMonProfitChannel{{ID: 1, Kind: "sub2api"}, {ID: 2, Kind: "newapi"}, {ID: 3, Kind: "newapi"}},
+			Groups:   []UpMonProfitGroup{{ID: 10, ChannelID: 1}},
+			Bindings: []UpMonProfitBinding{
+				{ID: 1, AccountID: 71, ChannelID: 1, GroupID: 10, KeyID: 101},
+				{ID: 2, AccountID: 72, ChannelID: 1, GroupID: 10, KeyID: 101, Active: true},
+			},
+			Spends: []UpMonProfitSpend{{BindingID: 1, Amount: d("1.300000000001")}, {Amount: d("0.700000000001")}},
+			Costs: []UpMonProfitCost{
+				{ChannelID: 1, KeyID: 101, Amount: d("1.420000000002"), Currency: "USD", Source: UpMonProbeSource},
+				{ChannelID: 1, KeyID: 102, Amount: d("0.000000000003"), Currency: "USD", Source: UpMonProbeHistoricalRate},
+				{ChannelID: 2, KeyID: 201, Amount: d("1.000000000002"), Currency: "USD", Source: "upstream_refresh"},
+				{ChannelID: 3, KeyID: 301, Amount: d("100"), Currency: "USD", Source: "newapi_closed_day_estimate"},
+				{ChannelID: 3, Amount: decimal.Zero, Currency: "USD", Source: "upstream_refresh"},
+			},
+		},
+		yesterday: {
+			HistoryUnavailable: true,
+			Channels:           []UpMonProfitChannel{{ID: 1, Kind: "sub2api"}},
+			Costs:              []UpMonProfitCost{{ChannelID: 1, Amount: d("0.05"), Currency: "USD", Source: "upstream_refresh_normalized"}},
+		},
+	}}
+	svc := &UpMonAdminService{Repo: repo, Now: func() time.Time { return time.Date(2026, 9, 7, 1, 0, 0, 0, time.UTC) }}
+	ctx := context.Background()
+	history, err := svc.BillingHistory(ctx, yesterday, "2026-09-07")
+	require.NoError(t, err)
+	require.Equal(t, 1, repo.rangeReads)
+	require.Zero(t, repo.dailyReads)
+	require.Equal(t, "America/Santiago", repo.start.Location().String())
+	require.Equal(t, "2026-09-05T04:00:00Z", repo.start.UTC().Format(time.RFC3339))
+	require.Equal(t, "2026-09-07T03:00:00Z", repo.end.UTC().Format(time.RFC3339))
+	require.Equal(t, "America/Santiago", history.Timezone)
+	require.Equal(t, time.Date(2026, 9, 7, 1, 0, 0, 0, time.UTC), history.AsOf)
+	require.Len(t, history.BillingSeries, 2)
+	require.Equal(t, yesterday, history.BillingSeries[0].Day)
+	require.Equal(t, today, history.BillingSeries[1].Day)
+	for _, point := range history.BillingSeries {
+		report, err := svc.DailyProfit(ctx, point.Day)
+		require.NoError(t, err)
+		require.Equal(t, report.UpMonBillingSeriesPoint, point)
+	}
+	unknown, point := history.BillingSeries[0], history.BillingSeries[1]
+	require.Nil(t, unknown.UnattributedSpend)
+	require.Nil(t, unknown.UnresolvedSpend)
+	require.Nil(t, unknown.Total.SiteSpend)
+	require.Nil(t, unknown.Total.Profit)
+	require.Equal(t, "0.05", unknown.Total.UpstreamCost.String())
+	require.Equal(t, "2.000000000002", point.Total.SiteSpend.String())
+	require.Equal(t, "2.420000000007", point.Total.UpstreamCost.String())
+	require.Equal(t, "-0.420000000005", point.Total.Profit.String())
+	require.Equal(t, "0.700000000001", point.UnattributedSpend.String())
+	require.Equal(t, "0", point.UnresolvedSpend.String())
+	require.True(t, point.PartialCosts)
+	require.True(t, point.Total.CostEstimated)
+	require.Equal(t, 2, point.KeyOnlyChannels)
+	require.Equal(t, 3, point.TotalChannels)
+	require.Equal(t, 3, point.ObservedChannels)
+	encoded, err := json.Marshal(point)
+	require.NoError(t, err)
+	require.JSONEq(t, `{
+		"day":"2026-09-06",
+		"total":{"site_spend":"2.000000000002","upstream_cost":"2.420000000007","profit":"-0.420000000005","partial":true,"cost_source":"mixed","cost_estimated":true},
+		"observed_channels":3,"total_channels":3,"key_only_channels":2,"unattributed_spend":"0.700000000001",
+		"unresolved_spend":"0","partial_costs":true
+	}`, string(encoded))
+	report, err := svc.DailyProfit(ctx, today)
+	require.NoError(t, err)
+	require.Equal(t, "1.420000000002", report.Groups[10].UpstreamCost.String())
+	require.Equal(t, "0", report.Channels[2].SiteSpend.String())
+	require.Equal(t, "-1.000000000002", report.Channels[2].Profit.String())
+	require.False(t, report.Channels[3].CostEstimated)
+	require.NotContains(t, report.Keys, int64(102))
+}
+
+func TestUpMonBillingHistoryBounds(t *testing.T) {
+	repo := &overviewProfitReaderStub{}
+	svc := &UpMonAdminService{Repo: repo, Now: func() time.Time { return time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC) }}
+	ctx := context.Background()
+	for _, bounds := range [][2]string{{"", ""}, {"2026-12-28", ""}, {"", "2026-12-28"}, {"2026-12-28", "2026-12-27"}, {"2026-2-28", "2026-12-28"}, {"2026-12-28", "2026-12-32"}} {
+		_, err := svc.BillingHistory(ctx, bounds[0], bounds[1])
+		require.Error(t, err, bounds)
+		status, reason, _ := UpMonAdminErrorStatus(err)
+		require.Equal(t, 400, status, bounds)
+		require.Equal(t, "UPSTREAM_MONITOR_INVALID", reason, bounds)
+	}
+	_, err := svc.BillingHistory(ctx, "2025-12-27", "2026-12-28")
+	require.ErrorContains(t, err, "billing history supports up to 366 days per request")
+	require.Zero(t, repo.rangeReads)
+	history, err := svc.BillingHistory(ctx, "2026-12-29", "2026-12-30")
+	require.NoError(t, err)
+	require.Equal(t, []UpMonBillingSeriesPoint{}, history.BillingSeries)
+	require.Zero(t, repo.rangeReads)
+	_, err = svc.BillingHistory(ctx, "2025-12-28", "2026-12-28")
+	require.NoError(t, err)
+	require.Equal(t, 1, repo.rangeReads)
+	overview, err := svc.Overview(ctx, "UTC", "2025-12-27", "2026-12-28", "")
+	require.NoError(t, err)
+	require.Len(t, overview.Series, UpMonBillingMaxDays+1)
+	require.Equal(t, 1, repo.rangeReads)
+	encoded, err := json.Marshal(overview)
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), `"billing_series"`)
+}
+
+func TestUpMonDailyProfitSeparatesMissingUpstreamCosts(t *testing.T) {
+	d := decimal.RequireFromString
+	data := UpMonDailyProfitData{
+		Channels: []UpMonProfitChannel{{ID: 1, Kind: "sub2api"}, {ID: 2, Kind: "sub2api"}},
+		Groups:   []UpMonProfitGroup{{ID: 10, ChannelID: 1}, {ID: 20, ChannelID: 2}},
+		Bindings: []UpMonProfitBinding{
+			{ID: 1, ChannelID: 1, GroupID: 10, KeyID: 101, Active: true},
+			{ID: 2, ChannelID: 2, GroupID: 20, KeyID: 201, Active: true},
+		},
+		Spends: []UpMonProfitSpend{{BindingID: 1, Amount: d("10")}, {BindingID: 2, Amount: d("100")}},
+		Costs:  []UpMonProfitCost{{ChannelID: 1, Amount: d("12"), Currency: "USD", Source: "upstream_refresh_normalized"}},
+	}
+	report := data.aggregate()
+	require.Equal(t, "110", report.Total.SiteSpend.String())
+	require.Equal(t, "12", report.Total.UpstreamCost.String())
+	require.Equal(t, "98", report.Total.Profit.String())
+	require.Equal(t, "0", report.UnattributedSpend.String())
+	require.Equal(t, "100", report.UnresolvedSpend.String())
+	coveredSales := report.Total.SiteSpend.Sub(*report.UnresolvedSpend).Sub(*report.UnattributedSpend)
+	require.Equal(t, "10", coveredSales.String())
+	require.Equal(t, "-2", coveredSales.Sub(*report.Total.UpstreamCost).String())
+	require.True(t, report.PartialCosts)
+	require.False(t, report.Total.CostEstimated)
+
+	data.Spends = append(data.Spends, UpMonProfitSpend{Amount: d("3.25")})
+	report = data.aggregate()
+	require.Equal(t, "3.25", report.UnattributedSpend.String())
+	require.Equal(t, "100", report.UnresolvedSpend.String())
+	require.True(t, report.PartialCosts)
+
+	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 2, KeyID: 201, Amount: d("0"), Currency: "USD", Source: UpMonProbeSource})
+	report = data.aggregate()
+	require.Equal(t, "0", report.UnresolvedSpend.String())
+	require.True(t, report.PartialCosts)
+	require.False(t, report.Total.CostEstimated)
+
+	data.Costs[1].KeyID, data.Costs[1].Source = 0, "upstream_refresh_normalized"
+	report = data.aggregate()
+	require.True(t, report.Total.Partial)
+	require.False(t, report.PartialCosts)
+	require.Equal(t, "0", report.UnresolvedSpend.String())
+
+	data.Costs[0].Source = "upstream_ops_snapshots"
+	report = data.aggregate()
+	require.True(t, report.PartialCosts)
+	require.True(t, report.Total.CostEstimated)
+	require.Equal(t, "0", report.UnresolvedSpend.String())
+}
+
+func TestUpMonDailyProfitStandaloneKeyDebitWithoutSiteSales(t *testing.T) {
+	d := decimal.RequireFromString
+	data := UpMonDailyProfitData{
+		Channels: []UpMonProfitChannel{{ID: 1, Kind: "sub2api"}},
+		Costs: []UpMonProfitCost{
+			{ChannelID: 1, KeyID: 101, Amount: d("0.125"), Currency: "USD", Source: UpMonProbeSource},
+			{ChannelID: 1, KeyID: 102, Amount: d("50"), Currency: "USD", Source: "upstream_refresh_unverified"},
+			{ChannelID: 1, KeyID: 103, Amount: d("40"), Currency: "USD", Source: "upstream_refresh"},
+			{ChannelID: 1, KeyID: 104, Amount: d("30"), Currency: "CNY", Source: UpMonProbeSource},
+		},
+	}
+	report := data.aggregate()
+	require.Equal(t, "0", report.Total.SiteSpend.String())
+	require.Equal(t, "0.125", report.Total.UpstreamCost.String())
+	require.Equal(t, "-0.125", report.Total.Profit.String())
+	require.True(t, report.Total.MissingCosts)
+	require.False(t, report.Total.CostEstimated)
+	require.Equal(t, 1, report.ObservedChannels)
+	require.Equal(t, 1, report.KeyOnlyChannels)
+	require.Empty(t, report.Keys)
+	data.Costs = data.Costs[1:]
+	report = data.aggregate()
+	require.Nil(t, report.Total.UpstreamCost)
+	require.Nil(t, report.Total.Profit)
+	require.Zero(t, report.ObservedChannels)
+}
+
 func TestUpMonDailyProfitSharedKeysAndRebinding(t *testing.T) {
 	d := decimal.RequireFromString
 	data := UpMonDailyProfitData{
@@ -190,7 +400,7 @@ func TestUpMonDailyProfitEstimateFollowsSelectedBill(t *testing.T) {
 	r = data.aggregate()
 	require.True(t, r.Total.CostEstimated)
 	require.Equal(t, "snapshot", r.Channels[2].CostSource)
-	require.Nil(t, r.Channels[2].Profit)
+	require.Equal(t, "-5", r.Channels[2].Profit.String())
 	require.Equal(t, "9", r.Total.UpstreamCost.String())
 }
 
