@@ -11,22 +11,34 @@ import (
 	"strings"
 )
 
+const (
+	officialOpenAIStandardHeading = "### Standard pricing data"
+	officialOpenAITokenCount      = `([0-9]+K?|[0-9]{1,3}(?:,[0-9]{3})+)`
+)
+
 var officialOpenAIFields = []string{officialInput, officialOutput, officialCacheRead, officialCache30m, officialCache12h}
-var officialOpenAIContextRE = regexp.MustCompile(`(?m)^Short context: ≤([0-9]+K?) input tokens\. Long context: >([0-9]+K?) input tokens\.$`)
+var officialOpenAIFlagshipRE = regexp.MustCompile(`(?m)^(?:## )?Flagship models[ \t]*$`)
+var officialOpenAIFlagshipEndRE = regexp.MustCompile(`(?m)^(?:##[ \t]+.+|<a id="(?:image-tokens|specialized-models|built-in-tools|cloud-platforms|fine-tuning)"></a>)[ \t]*$`)
+var officialOpenAIStandardRE = regexp.MustCompile(`(?m)^` + officialOpenAIStandardHeading + `[ \t]*$`)
+var officialOpenAIUnitRE = regexp.MustCompile(`(?m)^[ \t]*Prices per 1M tokens\.[ \t]*$`)
+var officialOpenAIContextRules = []*regexp.Regexp{
+	regexp.MustCompile(`(?m)^Short context: ≤` + officialOpenAITokenCount + ` input tokens\. Long context: >` + officialOpenAITokenCount + ` input tokens\.$`),
+	regexp.MustCompile(`(?m)^For models and service tiers with \*\*Long\*\* rates, use \*\*Short\*\* for requests with up to ` + officialOpenAITokenCount + ` input tokens, including cached input\. Above ` + officialOpenAITokenCount + ` input tokens, Long rates apply to all input and output tokens in that request\.$`),
+}
 var officialOpenAIWriteRE = regexp.MustCompile(`(?m)^- The cache write price is for 30 minutes of retention\. A 12-hour cache write costs (\$[0-9.]+) per million tokens for short-context requests at Standard pricing\.$`)
-var officialOpenAIRuleRE = regexp.MustCompile(`(?m)^- For requests with more than ([0-9]+K?) input tokens, input and cache rates (double|increase to [0-9.]+ times the short-context rate) and output costs ([0-9.]+) times the short-context rate for the full request\.$`)
+var officialOpenAIRuleRE = regexp.MustCompile(`(?m)^- For requests with more than ` + officialOpenAITokenCount + ` input tokens, input and cache rates (double|increase to [0-9.]+ times the short-context rate) and output costs ([0-9.]+) times the short-context rate for the full request\.$`)
 
 func officialOpenAIThreshold(raw string) (int, bool) {
 	value, ok := strings.CutSuffix(raw, "K")
-	n, err := strconv.Atoi(value)
+	n, err := strconv.Atoi(strings.ReplaceAll(value, ",", ""))
 	if err != nil || n <= 0 || n > 100_000_000 {
 		return 0, false
 	}
 	if ok {
+		if n > 100_000 {
+			return 0, false
+		}
 		n *= 1000
-	}
-	if n > 100_000_000 {
-		return 0, false
 	}
 	return n, true
 }
@@ -62,20 +74,13 @@ func loadOfficialOpenAI(ctx context.Context, f modelPricingSyncFetcher) (map[str
 func parseOfficialOpenAI(pricing []byte, modelDocs map[string][]byte) (map[string]PriceSyncQuote, map[string]string) {
 	quotes := make(map[string]PriceSyncQuote)
 	problems := make(map[string]string)
-	doc := string(pricing)
-	contextRule := officialOpenAIContextRE.FindAllStringSubmatch(doc, -1)
-	threshold, ok := 0, false
-	if len(contextRule) == 1 && contextRule[0][1] == contextRule[0][2] {
-		threshold, ok = officialOpenAIThreshold(contextRule[0][1])
-	}
-	prefix, _, found := strings.Cut(doc, "### Standard pricing data\n")
-	if !ok || !found || !strings.Contains(prefix, "Prices per 1M tokens.") {
+	section, threshold, err := officialOpenAIStandardSection(string(pricing))
+	if err != nil {
 		for _, model := range officialOpenAIModels {
-			problems[model] = "missing explicit USD Standard per-million pricing or input-token context boundary"
+			problems[model] = err.Error()
 		}
 		return quotes, problems
 	}
-	section := officialMarkdownSection(doc, "### Standard pricing data")
 	want := []string{"Model", "Short context input", "Short context output", "Short context cached input", "Short context 30m write", "Short context 12h write", "Long context input", "Long context output", "Long context cached input", "Long context 30m write", "Long context 12h write"}
 	labeled := false
 	rows := map[string][][]string{}
@@ -127,7 +132,39 @@ func parseOfficialOpenAI(pricing []byte, modelDocs map[string][]byte) (map[strin
 	return quotes, problems
 }
 
+func officialOpenAIStandardSection(doc string) (string, int, error) {
+	doc = strings.ReplaceAll(doc, "\r\n", "\n")
+	start := officialOpenAIFlagshipRE.FindStringIndex(doc)
+	if start == nil {
+		return "", 0, fmt.Errorf("OpenAI Flagship models section missing")
+	}
+	flagship := doc[start[1]:]
+	// The Markdown export marks subsequent pricing categories with anchors.
+	// Restrict both rates and units to the flagship category.
+	if end := officialOpenAIFlagshipEndRE.FindStringIndex(flagship); end != nil {
+		flagship = flagship[:end[0]]
+	}
+	standard := officialOpenAIStandardRE.FindAllStringIndex(flagship, 2)
+	if len(standard) != 1 || !officialOpenAIUnitRE.MatchString(flagship[:standard[0][0]]) {
+		return "", 0, fmt.Errorf("missing or ambiguous OpenAI Flagship Standard table or per-million-token unit")
+	}
+	var boundaries [][]string
+	for _, rule := range officialOpenAIContextRules {
+		boundaries = append(boundaries, rule.FindAllStringSubmatch(flagship, 2)...)
+	}
+	if len(boundaries) != 1 {
+		return "", 0, fmt.Errorf("missing or ambiguous OpenAI Flagship Standard input-token context boundary")
+	}
+	short, shortOK := officialOpenAIThreshold(boundaries[0][1])
+	long, longOK := officialOpenAIThreshold(boundaries[0][2])
+	if !shortOK || !longOK || short != long {
+		return "", 0, fmt.Errorf("conflicting OpenAI Flagship Standard input-token context boundaries")
+	}
+	return officialMarkdownSection(flagship[standard[0][0]:], officialOpenAIStandardHeading), short, nil
+}
+
 func checkOfficialOpenAIModel(doc, model string, threshold int, short, long map[string]float64) error {
+	doc = strings.ReplaceAll(doc, "\r\n", "\n")
 	if !slices.Contains(strings.Split(doc, "\n"), "Model ID: `"+model+"`") {
 		return fmt.Errorf("exact OpenAI model-page identity missing")
 	}

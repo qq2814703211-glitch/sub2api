@@ -2,11 +2,11 @@
   <header class="glass sticky top-0 z-30 shrink-0 border-b border-gray-200 dark:border-dark-800">
     <div class="flex h-16 items-center justify-between gap-2 px-2 sm:px-4 md:px-6">
       <!-- Left: Mobile Menu Toggle + Page Title -->
-      <div class="flex min-w-0 items-center gap-2 sm:gap-4">
+      <div class="flex items-center gap-2 sm:gap-4" :class="hasCustomHeaderButtons ? 'min-w-10 max-w-[40%] lg:min-w-0' : 'min-w-0'">
         <button
           aria-controls="console-navigation" :aria-expanded="!!appStore.mobileOpen"
           @click="toggleMobileSidebar"
-          class="btn-ghost btn-icon lg:hidden"
+          class="btn-ghost btn-icon shrink-0 lg:hidden"
           :aria-label="t('common.toggleMenu')"
         >
           <Icon name="menu" size="md" />
@@ -16,16 +16,24 @@
           <h1 :title="pageTitle" class="truncate text-base lg:text-lg font-semibold text-gray-900 dark:text-white">
             {{ pageTitle }}
           </h1>
-          <p v-if="pageDescription" class="hidden truncate text-xs text-gray-500 dark:text-dark-400 xl:block">
+          <p
+            v-if="pageDescription"
+            :title="hasCustomHeaderButtons ? pageDescription : undefined"
+            class="hidden truncate text-xs text-gray-500 dark:text-dark-400 xl:block"
+            :class="{ '[contain:inline-size]': hasCustomHeaderButtons }"
+          >
             {{ pageDescription }}
           </p>
         </div>
       </div>
 
       <!-- Right: Page Actions + Custom Buttons + Announcements + Resources + Account -->
-      <div class="console-tools flex shrink-0 items-center gap-1 sm:gap-2">
-        <div id="console-actions" class="empty:hidden"></div>
-        <CustomHeaderButtons v-if="user && customHeaderButtons.length" :buttons="customHeaderButtons" />
+      <div
+        class="console-tools flex items-center justify-end gap-1 sm:gap-2"
+        :class="hasCustomHeaderButtons ? 'min-w-min flex-1' : 'shrink-0'"
+      >
+        <div id="console-actions" class="shrink-0 empty:hidden"></div>
+        <CustomHeaderButtons v-if="hasCustomHeaderButtons" :buttons="customHeaderButtons" />
         <!-- Announcement Bell -->
         <AnnouncementBell v-if="user" class="shrink-0" />
 
@@ -82,7 +90,7 @@
         </Teleport>
 
         <!-- Language Switcher -->
-        <LocaleSwitcher />
+        <LocaleSwitcher class="shrink-0" />
 
         <!-- Subscription Progress (for users with active subscriptions; not mounted at all when the feature is off) -->
         <Teleport defer to="#console-resources" :disabled="!docked">
@@ -92,7 +100,7 @@
         <!-- Balance Display -->
         <div
           v-if="user"
-          class="group relative hidden items-center gap-2 rounded-lg border border-gray-200 bg-white px-3 py-1.5 dark:border-dark-800 dark:bg-dark-900 sm:flex"
+          class="group relative hidden shrink-0 items-center gap-2 rounded-lg border border-gray-200 bg-white px-3 py-1.5 dark:border-dark-800 dark:bg-dark-900 sm:flex"
         >
           <svg
             class="h-4 w-4 text-gray-500 dark:text-dark-400"
@@ -295,6 +303,7 @@ const onboardingStore = useOnboardingStore()
 
 const user = computed(() => authStore.user)
 const customHeaderButtons = computed(() => appStore.cachedPublicSettings?.custom_header_buttons ?? [])
+const hasCustomHeaderButtons = computed(() => !!user.value && customHeaderButtons.value.length > 0)
 const dropdownOpen = ref(false)
 const dropdownRef = ref<HTMLElement | null>(null)
 const contactInfo = computed(() => appStore.contactInfo)

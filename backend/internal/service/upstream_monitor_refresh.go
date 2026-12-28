@@ -460,11 +460,9 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 		AttemptedAt:     attemptedAt,
 		notifySecrets:   []string{cfg.Password, cfg.TurnstileToken},
 	}
-	cfg.Timezone = strings.TrimSpace(cfg.Timezone)
-	if _, err := time.LoadLocation(cfg.Timezone); cfg.Timezone == "" || err != nil {
-		cfg.Timezone = "UTC"
-	}
-	cfg.BusinessDay = result.AttemptedAt.In(upMonLocation(cfg.Timezone)).Format("2006-01-02")
+	tz, loc := UpMonChannelBusinessTimezone(cfg.Timezone)
+	cfg.Timezone = tz
+	cfg.BusinessDay = result.AttemptedAt.In(loc).Format("2006-01-02")
 	cfg.Now = func() time.Time { return result.AttemptedAt }
 	conn, err := s.connectorFor(cfg.Type)
 	if err != nil {

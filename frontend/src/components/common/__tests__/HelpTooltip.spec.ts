@@ -106,6 +106,31 @@ describe('HelpTooltip', () => {
     expect(tooltip.style.display).toBe('none')
   })
 
+  it('opens the accessible trigger on focus or tap and dismisses it on Escape or an outside click', async () => {
+    const wrapper = mount(HelpTooltip, {
+      attachTo: document.body,
+      props: { content: 'column details', label: 'Column help', trigger: 'auto' },
+    })
+    const trigger = wrapper.get('button')
+    const tooltip = getTooltipElement()
+    expect(trigger.attributes('aria-label')).toBe('Column help')
+    expect(trigger.attributes('aria-describedby')).toBe(tooltip.id)
+
+    trigger.element.focus()
+    await nextTick()
+    expect(tooltip.style.display).not.toBe('none')
+    trigger.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await nextTick()
+    expect(tooltip.style.display).toBe('none')
+    expect(document.activeElement).toBe(trigger.element)
+
+    await trigger.trigger('click')
+    expect(tooltip.style.display).not.toBe('none')
+    document.body.click()
+    await nextTick()
+    expect(tooltip.style.display).toBe('none')
+  })
+
   it.each([
     { scrollX: 120, scrollY: 0 },
     { scrollX: 0, scrollY: 240 },

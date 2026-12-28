@@ -38,6 +38,7 @@
               :metric="profit?.[group.group_id]"
               :loading="profitLoading"
               :error="profitError"
+              estimate-markers
             />
           </li>
         </ul>

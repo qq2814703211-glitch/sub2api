@@ -84,6 +84,12 @@ import { useI18n } from 'vue-i18n'
 import { uploadAnnouncementImage } from '@/api/admin/announcementImages'
 import AnnouncementContent from '@/components/common/AnnouncementContent.vue'
 import type { AnnouncementContentFormat } from '@/types'
+import {
+  announcementImageTypes as imageTypes,
+  announcementImageUploadError,
+  maxAnnouncementImageSizeMiB as maxImageSizeMiB,
+  validateAnnouncementImage,
+} from '@/utils/announcementImage'
 
 const props = defineProps<{ disabled?: boolean; required?: boolean }>()
 const source = defineModel<string>({ required: true })
@@ -99,9 +105,6 @@ const previewId = id + '-preview'
 const imageHintId = id + '-image-hint'
 const uploadErrorId = id + '-upload-error'
 
-const imageTypes = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
-const imageExtension = /\.(png|jpe?g|webp|gif)$/i
-const maxImageSizeMiB = 5
 const editor = ref<HTMLTextAreaElement>()
 const filePicker = ref<HTMLInputElement>()
 const imageButton = ref<HTMLButtonElement>()
@@ -141,29 +144,10 @@ function onPaste(event: ClipboardEvent) {
   void insertImage(images[0])
 }
 
-function validateImage(file: File): string {
-  if (file.type && file.type !== 'application/octet-stream') {
-    if (!imageTypes.includes(file.type)) return 'invalidImageType'
-  } else if (!imageExtension.test(file.name)) {
-    return 'invalidImageType'
-  }
-  if (file.size === 0) return 'invalidImage'
-  if (file.size > maxImageSizeMiB * 1024 * 1024) return 'imageTooLarge'
-  return ''
-}
-
-function errorMessage(error: unknown): string {
-  const status = error && typeof error === 'object' && 'status' in error ? error.status : undefined
-  if (status === 413) return 'imageTooLarge'
-  if (status === 415) return 'invalidImageType'
-  if (status === 400) return 'invalidImage'
-  return 'uploadFailed'
-}
-
 async function insertImage(file: File) {
   const textarea = editor.value
   if (locked.value || !textarea) return
-  uploadError.value = validateImage(file)
+  uploadError.value = validateAnnouncementImage(file)
   if (uploadError.value) return
 
   const originalSource = source.value
@@ -193,7 +177,7 @@ async function insertImage(file: File) {
     source.value = editorText.slice(0, position) + image + editorText.slice(position)
     caret = position + image.length
   } catch (error) {
-    if (!controller.signal.aborted) uploadError.value = errorMessage(error)
+    if (!controller.signal.aborted) uploadError.value = announcementImageUploadError(error)
   } finally {
     if (!controller.signal.aborted) {
       uploadController = undefined

@@ -24,6 +24,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/server/drain"
 	"github.com/Wei-Shaw/sub2api/internal/server/graceful"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/internal/setup"
 	"github.com/Wei-Shaw/sub2api/internal/web"
 
@@ -118,6 +119,9 @@ func main() {
 
 	// Check if setup is needed
 	if setup.NeedsSetup() {
+		if !backgroundJobsEnabled() {
+			log.Fatal("setup mode is unavailable while BACKGROUND_JOBS_ENABLED=false")
+		}
 		// Check if auto-setup is enabled (for Docker deployment)
 		if setup.AutoSetupEnabled() {
 			log.Println("Auto setup mode enabled...")
@@ -227,14 +231,14 @@ func runMainServer(rt *graceful.Runtime) {
 				log.Printf("Plugin manager started in degraded state: %v", err)
 			}
 		}
-		if app.PromptAudit != nil {
-			if err := app.PromptAudit.Start(context.Background()); err != nil {
-				// Startup continues so unrelated APIs stay up. Fail-closed (unavailable)
-				// applies only when a persisted blocking policy was observed; without
-				// blocking intent, Prompt Audit stays ModeOff so the gateway remains
-				// usable and administrators can still disable the feature (#4560).
-				log.Printf("Prompt Audit started in degraded state: %v", err)
-			}
+	}
+	if service.RequestConsumersEnabled() && app.PromptAudit != nil {
+		if err := app.PromptAudit.StartWithWorker(context.Background(), backgroundJobsEnabled()); err != nil {
+			// Startup continues so unrelated APIs stay up. Fail-closed (unavailable)
+			// applies only when a persisted blocking policy was observed; without
+			// blocking intent, Prompt Audit stays ModeOff so the gateway remains
+			// usable and administrators can still disable the feature (#4560).
+			log.Printf("Prompt Audit started in degraded state: %v", err)
 		}
 	}
 

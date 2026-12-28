@@ -716,6 +716,8 @@ describe("admin SettingsView payment visible method controls", () => {
   });
 
   describe("custom header buttons", () => {
+    beforeEach(() => uploadAnnouncementImage.mockReset());
+
     const docsButton: CustomHeaderButton = {
       id: "docs", text: "Docs", icon: "", action: "link", url: "/docs",
       title: "", content: "", content_format: "markdown",
@@ -866,7 +868,7 @@ describe("admin SettingsView payment visible method controls", () => {
 
         await title.setValue("Chat");
         await editor.get("textarea").setValue("Welcome");
-        const fileInput = editor.get('input[type="file"]');
+        const fileInput = editor.get('input[type="file"]:not([data-testid="header-button-icon-file"])');
         Object.defineProperty(fileInput.element, "files", { value: [new File(["image"], "qr.png", { type: "image/png" })] });
         await fileInput.trigger("change");
         expect(uploadAnnouncementImage).toHaveBeenCalled();
@@ -888,6 +890,99 @@ describe("admin SettingsView payment visible method controls", () => {
         expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
           custom_header_buttons: [expect.objectContaining({ action: "dialog", url: "", title: "Chat", content: expect.stringContaining("example.png") })],
         }));
+      } finally {
+        wrapper.unmount();
+      }
+    });
+
+    it("uploads, previews, replaces and restores icons while preserving legacy buttons", async () => {
+      const legacyButton = { ...docsButton, icon: "qq" } as const;
+      const telegramButton = { ...docsButton, id: "tg", text: "Telegram", icon: "telegram" } as const;
+      const plainButton = { ...docsButton, id: "help", text: "Help", url: "/help" };
+      const legacyButtons = [legacyButton, communityButton, telegramButton, plainButton];
+      const firstIcon = "/api/v1/announcements/images/" + "1".repeat(64) + ".png";
+      const nextIcon = "/api/v1/announcements/images/" + "2".repeat(64) + ".webp";
+      let finishUpload!: (url: string) => void;
+      getSettings.mockResolvedValue({ ...baseSettingsResponse, custom_header_buttons: legacyButtons });
+      updateSettings.mockImplementation(async (payload) => ({ ...baseSettingsResponse, ...payload }));
+      const wrapper = mountView(document.body);
+      const page = new DOMWrapper(document.body);
+      try {
+        await flushPromises();
+        await wrapper.get("#settings-tab-features").trigger("click");
+        const row = wrapper.findAll('[data-testid="header-button-row"]')[0];
+        const editor = () => page.get('[role="dialog"]');
+        const edit = () => row.get('[data-header-action="edit"]').trigger("click");
+        const apply = () => editor().get('[data-testid="apply-header-button"]').trigger("click");
+        const save = async () => {
+          await wrapper.get("form").trigger("submit");
+          await flushPromises();
+        };
+        const preview = () => editor().get('[data-testid="header-button-icon-preview"]');
+        const upload = async (file: File) => {
+          const input = editor().get('[data-testid="header-button-icon-file"]');
+          Object.defineProperty(input.element, "files", { value: [file], configurable: true });
+          await input.trigger("change");
+        };
+
+        await edit();
+        expect(preview().find("svg").exists()).toBe(true);
+        await upload(new File(["image"], "icon.svg", { type: "image/svg+xml" }));
+        expect(uploadAnnouncementImage).not.toHaveBeenCalled();
+        expect(editor().get('[role="alert"]').text()).toContain("invalidImageType");
+
+        uploadAnnouncementImage.mockReturnValueOnce(new Promise<string>((resolve) => { finishUpload = resolve; }));
+        const file = new File(["image"], "icon.png", { type: "image/png" });
+        await upload(file);
+        expect(uploadAnnouncementImage).toHaveBeenLastCalledWith(file, expect.any(AbortSignal));
+        expect(editor().get('[data-testid="apply-header-button"]').attributes("disabled")).toBeDefined();
+        await save();
+        expect(updateSettings).not.toHaveBeenCalled();
+        finishUpload(firstIcon);
+        await flushPromises();
+        expect(preview().get("img").attributes("src")).toContain(firstIcon);
+        await apply();
+        await save();
+        expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+          custom_header_buttons: [{ ...legacyButton, icon_url: firstIcon }, ...legacyButtons.slice(1)],
+        }));
+        expect(row.get("img").attributes("src")).toContain(firstIcon);
+
+        await edit();
+        expect(preview().get("img").attributes("src")).toContain(firstIcon);
+        uploadAnnouncementImage.mockRejectedValueOnce({ status: 413 });
+        const replacement = new File(["new image"], "icon.webp", { type: "image/webp" });
+        await upload(replacement);
+        await flushPromises();
+        expect(editor().get('[role="alert"]').text()).toContain("imageTooLarge");
+        expect(preview().get("img").attributes("src")).toContain(firstIcon);
+
+        uploadAnnouncementImage.mockResolvedValueOnce(nextIcon);
+        await upload(replacement);
+        await flushPromises();
+        expect(preview().get("img").attributes("src")).toContain(nextIcon);
+        await editor().get('[data-testid="cancel-header-button"]').trigger("click");
+        expect(row.get("img").attributes("src")).toContain(firstIcon);
+
+        await edit();
+        uploadAnnouncementImage.mockResolvedValueOnce(nextIcon);
+        await upload(replacement);
+        await flushPromises();
+        await apply();
+        await save();
+        expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+          custom_header_buttons: [{ ...legacyButton, icon_url: nextIcon }, ...legacyButtons.slice(1)],
+        }));
+        expect(row.get("img").attributes("src")).toContain(nextIcon);
+
+        await edit();
+        await editor().get('[data-testid="remove-header-button-icon"]').trigger("click");
+        expect(preview().find("svg").exists()).toBe(true);
+        expect(document.activeElement).toBe(editor().get('[data-testid="header-button-icon"]').element);
+        await apply();
+        await save();
+        expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({ custom_header_buttons: legacyButtons }));
+        expect(row.find("img").exists()).toBe(false);
       } finally {
         wrapper.unmount();
       }

@@ -85,44 +85,39 @@ const upmonDailyProfitCostSQL = `
 SELECT channel_id, COALESCE(remote_key_id, 0), amount, currency, source,
        completeness <> 'complete' OR NULLIF(btrim(null_reason), '') IS NOT NULL OR amount < 0
 FROM (
-    SELECT d.channel_id, d.remote_key_id, COALESCE(d.final_value, d.latest_value) AS amount,
+    SELECT DISTINCT ON (d.channel_id, d.remote_key_id)
+           d.channel_id, d.remote_key_id, COALESCE(d.final_value, d.latest_value) AS amount,
            d.currency, d.source, d.completeness, d.null_reason
     FROM upmon_daily d
-    JOIN unnest($2::bigint[], $3::text[], $4::text[]) AS eligible(channel_id, channel_timezone, key_timezone)
+    JOIN unnest($2::bigint[], $3::text[], $4::text[], $5::text[]) AS eligible(channel_id, current_timezone, legacy_channel_timezone, legacy_key_timezone)
         ON d.channel_id = eligible.channel_id
-        AND d.timezone = CASE WHEN d.scope = 'channel' THEN eligible.channel_timezone ELSE NULLIF(eligible.key_timezone, '') END
+        AND d.timezone IN (eligible.current_timezone, CASE WHEN d.scope = 'channel'
+            THEN NULLIF(eligible.legacy_channel_timezone, '') ELSE NULLIF(eligible.legacy_key_timezone, '') END)
     WHERE d.business_day = $1::date
+        AND COALESCE(d.final_value, d.latest_value)::text NOT IN ('NaN', 'Infinity', '-Infinity')
+    ORDER BY d.channel_id, d.remote_key_id, (d.source = $6) ASC, d.observed_through DESC NULLS LAST,
+        CASE WHEN d.scope = 'channel' THEN d.timezone = eligible.legacy_channel_timezone
+             ELSE d.timezone = eligible.current_timezone END DESC
 ) daily
-WHERE amount::text NOT IN ('NaN', 'Infinity', '-Infinity')
 ORDER BY channel_id, remote_key_id NULLS FIRST
 `
 
-// Compare both boundaries of the selected day, including days when the UTC
-// offset changes. Use the stored labels written by the current configuration.
-func upmonDailyProfitCostTimezones(day, configured string, start, end time.Time) (string, string, bool) {
-	channelTZ := strings.TrimSpace(configured)
-	if channelTZ == "" {
-		channelTZ = "UTC"
-	}
-	loc, err := time.LoadLocation(channelTZ)
-	if err != nil {
-		loc = time.UTC
-	}
+// Match both boundaries, including days whose UTC offset changes. Older
+// refreshes could label channel totals with an invalid name and use UTC for
+// key debits when the stored name had surrounding whitespace.
+func upmonDailyProfitCostTimezones(day, configured string, start, end time.Time) (current, legacyChannel, legacyKey string, matches bool) {
+	current, loc := service.UpMonChannelBusinessTimezone(configured)
 	if !upmonProfitMatchesNaturalDay(day, loc, start, end) {
-		return "", "", false
+		return "", "", "", false
 	}
-
-	// The channel writer trims its label and falls back to a UTC day when
-	// it cannot load the location. The key writer falls back to UTC for
-	// both the day and the label when the original value is invalid.
-	keyTZ := channelTZ
-	if err != nil || configured != channelTZ {
-		keyTZ = "UTC"
-		if !upmonProfitMatchesNaturalDay(day, time.UTC, start, end) {
-			keyTZ = ""
-		}
+	trimmed := strings.TrimSpace(configured)
+	if current != trimmed && trimmed != "" {
+		legacyChannel = trimmed
 	}
-	return channelTZ, keyTZ, true
+	if current != "UTC" && trimmed != configured && upmonProfitMatchesNaturalDay(day, time.UTC, start, end) {
+		legacyKey = "UTC"
+	}
+	return current, legacyChannel, legacyKey, true
 }
 
 func upmonProfitMatchesNaturalDay(day string, loc *time.Location, start, end time.Time) bool {
@@ -165,27 +160,28 @@ func (r *UpMonAdminRepositoryAdapter) ReadDailyProfit(ctx context.Context, start
 	}
 	day := start.Format(upmonDayLayout)
 	var eligibleChannels []int64
-	var channelTimezones, keyTimezones []string
+	var currentTimezones, legacyChannelTimezones, legacyKeyTimezones []string
 	if err := readUpmonProfitRows(ctx, tx, &out.Channels, "channels", "SELECT id, type, timezone FROM upmon_channels ORDER BY id", func(rows *sql.Rows, row *service.UpMonProfitChannel) error {
 		var timezone string
 		if err := rows.Scan(&row.ID, &row.Kind, &timezone); err != nil {
 			return err
 		}
-		channelTZ, keyTZ, matches := upmonDailyProfitCostTimezones(day, timezone, start, end)
+		currentTZ, legacyChannelTZ, legacyKeyTZ, matches := upmonDailyProfitCostTimezones(day, timezone, start, end)
 		if !matches {
 			out.MismatchedChannels[row.ID] = true
 			return nil
 		}
 		eligibleChannels = append(eligibleChannels, row.ID)
-		channelTimezones = append(channelTimezones, channelTZ)
-		keyTimezones = append(keyTimezones, keyTZ)
+		currentTimezones = append(currentTimezones, currentTZ)
+		legacyChannelTimezones = append(legacyChannelTimezones, legacyChannelTZ)
+		legacyKeyTimezones = append(legacyKeyTimezones, legacyKeyTZ)
 		return nil
 	}); err != nil {
 		return nil, err
 	}
 	if err := readUpmonProfitRows(ctx, tx, &out.Costs, "upstream cost", upmonDailyProfitCostSQL, func(rows *sql.Rows, row *service.UpMonProfitCost) error {
 		return rows.Scan(&row.ChannelID, &row.KeyID, &row.Amount, &row.Currency, &row.Source, &row.Partial)
-	}, day, pq.Array(eligibleChannels), pq.Array(channelTimezones), pq.Array(keyTimezones)); err != nil {
+	}, day, pq.Array(eligibleChannels), pq.Array(currentTimezones), pq.Array(legacyChannelTimezones), pq.Array(legacyKeyTimezones), UpmonDailySourceRefreshUnverified); err != nil {
 		return nil, err
 	}
 	if err := readUpmonProfitRows(ctx, tx, &out.Groups, "groups", "SELECT id, channel_id FROM upmon_groups ORDER BY id", func(rows *sql.Rows, row *service.UpMonProfitGroup) error {

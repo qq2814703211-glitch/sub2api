@@ -40,7 +40,9 @@ func TestPricePublishCoverageOfficialOpenAITTLReplacesLegacyDimensions(t *testin
 			s, b := publishFixture(t, &publishTestStore{})
 			s.settings = publishLegacyReader(`{"enabled":false,"manual_overrides":{"` + tc.model + `":` + tc.manual + `}}`)
 			s.cfg.Collector = collectPriceSyncV2
-			s.fetcher = priceCoverageFetcher(priceCoverageOfficialBodies(t))
+			bodies := priceCoverageOfficialBodies(t)
+			bodies[officialOpenAIURL] = officialFixture(t, "openai-pricing-current.md")
+			s.fetcher = priceCoverageFetcher(bodies)
 			before := publishConfig(t, s)
 			require.Contains(t, before.ManualOverrides, tc.model)
 			_, err := s.Sync(ctx)
@@ -58,12 +60,26 @@ func TestPricePublishCoverageOfficialOpenAITTLReplacesLegacyDimensions(t *testin
 			require.Equal(t, "auto", s.active.Models[tc.model].Mode)
 			for _, band := range []struct {
 				input int
+				long  bool
 				want  float64
-			}{{271500, tc.short}, {271501, tc.long}} {
-				cost, e := b.CalculateCost(tc.model, UsageTokens{InputTokens: band.input, CacheCreationTokens: 500, CacheCreation30mTokens: 500}, 1)
+			}{{269500, false, tc.short}, {269501, true, tc.long}} {
+				tokens := UsageTokens{
+					InputTokens: band.input, OutputTokens: 1000, CacheReadTokens: 2000,
+					CacheCreationTokens: 500, CacheCreation30mTokens: 500,
+				}
+				cost, e := b.CalculateCost(tc.model, tokens, 1)
 				require.NoError(t, e)
 				require.InDelta(t, band.want, cost.CacheCreationCost, 1e-12)
-				cost, e = b.CalculateCost(tc.model, UsageTokens{InputTokens: band.input, CacheCreationTokens: 500, CacheCreation12hTokens: 500}, 1)
+				rates := row.Auto.Rates
+				if band.long {
+					rates = row.Auto.Tiers[0].Rates
+				}
+				require.Equal(t, band.long, cost.LongContextBillingApplied)
+				require.InDelta(t, float64(tokens.InputTokens)*rates[officialInput], cost.InputCost, 1e-12)
+				require.InDelta(t, float64(tokens.OutputTokens)*rates[officialOutput], cost.OutputCost, 1e-12)
+				require.InDelta(t, float64(tokens.CacheReadTokens)*rates[officialCacheRead], cost.CacheReadCost, 1e-12)
+				tokens.CacheCreation30mTokens, tokens.CacheCreation12hTokens = 0, 500
+				cost, e = b.CalculateCost(tc.model, tokens, 1)
 				require.NoError(t, e)
 				require.InDelta(t, 2*band.want, cost.CacheCreationCost, 1e-12)
 			}

@@ -15,7 +15,13 @@
           class="min-w-0 max-w-full font-semibold tabular-nums [overflow-wrap:anywhere]"
           :class="overview ? 'text-base sm:mt-1 sm:text-2xl' : 'text-xs'"
         >
-          <span v-if="metric?.[field.key] != null">{{ amount(metric[field.key], 'USD') }}</span>
+          <span v-if="metric?.[field.key] != null">
+            {{ amount(metric[field.key], 'USD') }}<sup
+              v-if="estimated(field.key)"
+              class="ml-0.5 text-amber-800 dark:text-amber-300"
+              data-profit-estimate
+            ><span aria-hidden="true">*</span><span class="sr-only">{{ label('profit.estimateMarker') }}</span></sup>
+          </span>
           <span v-else class="font-normal text-gray-600 dark:text-gray-300">
             <span aria-hidden="true">—</span>
             <span class="sr-only">{{ label(loading ? 'profit.loading' : error ? 'profit.failed' : 'noData') }}</span>
@@ -23,13 +29,13 @@
         </dd>
       </div>
     </dl>
-    <div v-if="metric && (metric.partial || metric.key_only || metric.reason || metric.inferred || (binding && metric.shared))" class="mt-1 space-y-0.5 text-xs text-gray-600 dark:text-gray-300">
-      <p v-if="metric.partial || metric.key_only || metric.reason" class="flex flex-wrap gap-x-2">
-        <span v-if="metric.partial" class="font-medium text-amber-800 dark:text-amber-300">{{ label('profit.partial') }}</span>
+    <div v-if="metric && (showPartial || metric.key_only || metric.reason || showInferred || (binding && metric.shared))" class="mt-1 space-y-0.5 text-xs text-gray-600 dark:text-gray-300">
+      <p v-if="showPartial || metric.key_only || metric.reason" class="flex flex-wrap gap-x-2">
+        <span v-if="showPartial" class="font-medium text-amber-800 dark:text-amber-300">{{ label('profit.partial') }}</span>
         <span v-if="metric.key_only" data-profit-key-only>{{ label('profit.keyOnly') }}</span>
         <span v-if="metric.reason" :data-profit-reason="metric.reason">{{ label('profit.reasons.' + metric.reason) }}</span>
       </p>
-      <p v-if="metric.inferred">{{ label('profit.inferred') }}</p>
+      <p v-if="showInferred">{{ label('profit.inferred') }}</p>
       <p v-if="binding && metric.shared">{{ label('profit.sharedKeyTotal') }}</p>
     </div>
   </div>
@@ -47,8 +53,17 @@ const props = defineProps<{
   overview?: boolean
   binding?: boolean
   inline?: boolean
+  estimateMarkers?: boolean
 }>()
 const { label, amount } = useMonitorText()
+const showPartial = computed(() => !props.estimateMarkers && props.metric?.partial)
+const showInferred = computed(() => !props.estimateMarkers && props.metric?.inferred)
+
+function estimated(field: 'site_spend' | 'account_spend' | 'upstream_cost' | 'profit') {
+  if (!props.estimateMarkers) return false
+  return (field !== 'site_spend' && field !== 'account_spend' && props.metric?.partial) ||
+    ((field === 'site_spend' || field === 'profit') && props.metric?.inferred)
+}
 
 const layout = computed(() => {
   if (props.overview) return 'grid gap-y-2 sm:grid-cols-3 sm:divide-x sm:divide-gray-200 dark:sm:divide-dark-700'

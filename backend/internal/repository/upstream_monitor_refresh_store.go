@@ -151,10 +151,7 @@ func (s *UpMonRefreshStore) LoadRefreshChannelAt(ctx context.Context, channelID 
 	if err != nil {
 		return nil, err
 	}
-	loc, err := time.LoadLocation(strings.TrimSpace(cfg.Timezone))
-	if err != nil || strings.TrimSpace(cfg.Timezone) == "" {
-		loc = time.UTC
-	}
+	_, loc := service.UpMonChannelBusinessTimezone(cfg.Timezone)
 	day := attemptedAt.In(loc)
 	start := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, loc)
 	end := start.AddDate(0, 0, 1)
@@ -912,12 +909,7 @@ func recordRefreshObservationTx(ctx context.Context, tx *sql.Tx, channelID, gene
 	if err := tx.QueryRowContext(ctx, `SELECT timezone, currency FROM upmon_channels WHERE id = $1`, channelID).Scan(&timezoneName, &currency); err != nil {
 		return err
 	}
-	bizTZ := strings.TrimSpace(timezoneName)
-	loc, locErr := time.LoadLocation(bizTZ)
-	if locErr != nil || bizTZ == "" {
-		loc = time.UTC
-		bizTZ = "UTC"
-	}
+	bizTZ, loc := service.UpMonChannelBusinessTimezone(timezoneName)
 	businessDay := attempted.In(loc).Format("2006-01-02")
 
 	balanceOK := result.Balance != nil && result.BalanceError == "" && result.Balance.Balance != nil

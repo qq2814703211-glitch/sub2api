@@ -42,13 +42,7 @@ func (s *SettingService) UpdateSettingsOmitting(ctx context.Context, settings *S
 	if err != nil {
 		return err
 	}
-	omitted.dropFrom(updates)
-
-	if err := s.settingRepo.SetMultiple(ctx, updates); err != nil {
-		return err
-	}
-	s.refreshCachedSettingsAfterWrite(ctx, settings, omitted)
-	return nil
+	return s.persistSystemSettingsUpdates(ctx, settings, updates, omitted)
 }
 
 // UpdateSettingsWithAuthSourceDefaults persists system settings and auth-source defaults in a single write.
@@ -72,7 +66,16 @@ func (s *SettingService) UpdateSettingsWithAuthSourceDefaultsOmitting(ctx contex
 	for key, value := range authSourceUpdates {
 		updates[key] = value
 	}
+	return s.persistSystemSettingsUpdates(ctx, settings, updates, omitted)
+}
+
+func (s *SettingService) persistSystemSettingsUpdates(ctx context.Context, settings *SystemSettings, updates map[string]string, omitted OmittedSettingKeys) error {
 	omitted.dropFrom(updates)
+	if _, changed := updates[SettingKeyCustomHeaderButtons]; changed {
+		if err := s.validateCustomHeaderButtonIcons(settings.CustomHeaderButtons); err != nil {
+			return infraerrors.BadRequest("INVALID_CUSTOM_HEADER_BUTTONS", err.Error())
+		}
+	}
 
 	if err := s.settingRepo.SetMultiple(ctx, updates); err != nil {
 		return err

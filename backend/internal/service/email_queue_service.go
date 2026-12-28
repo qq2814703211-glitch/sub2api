@@ -46,8 +46,8 @@ func NewEmailQueueService(emailService *EmailService, workers int) *EmailQueueSe
 		workers:      workers,
 	}
 
-	// Start workers only on the traffic-serving instance.
-	if BackgroundJobsEnabled() {
+	// These workers consume the email queue owned by this process.
+	if RequestConsumersEnabled() {
 		service.start()
 	}
 

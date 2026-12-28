@@ -306,18 +306,16 @@ type UpMonAdminRepository interface {
 	SetGroupPinned(ctx context.Context, groupID int64, pinned bool, expectedRevision *int64) (*UpMonAdminGroup, error)
 
 	ChannelDailyStats(ctx context.Context, channelID int64, timezoneName, fromDay, toDay string) (*UpMonAdminDailyStats, error)
-	// ChannelsDailyStats loads the window for many channels in one query so the
-	// overview does not issue one read per channel as the channel count grows.
-	ChannelsDailyStats(ctx context.Context, channelIDs []int64, timezoneName, fromDay, toDay string) (map[int64]*UpMonAdminDailyStats, error)
+	// ChannelsDailyStats loads one window for channels that share the stored
+	// business timezone setting, which can include a legacy label.
+	ChannelsDailyStats(ctx context.Context, channelIDs []int64, configuredTZ, fromDay, toDay string) (map[int64]*UpMonAdminDailyStats, error)
 	RemoteKeyDailyStats(ctx context.Context, channelID, remoteKeyID int64, timezoneName, day string) (*decimal.Decimal, string, error)
 	// ChannelBalances returns each channel's latest valid balance observation,
 	// read independently of the chart window. A channel with no observation is
 	// absent (unknown), a real zero is present with value 0.
 	ChannelBalances(ctx context.Context, channelIDs []int64) (map[int64]UpMonChannelBalanceValue, error)
 	ChannelBindingStats(ctx context.Context, channelID int64, timezoneName, day string, today time.Time) (*UpMonAdminBindingStats, error)
-	// ChannelTimezone returns the channel's own configured business timezone
-	// (upmon_channels.timezone). It is the timezone every upmon_daily row of
-	// this channel is written under and the boundary every read must resolve.
+	// ChannelTimezone returns the stored business timezone setting.
 	ChannelTimezone(ctx context.Context, channelID int64) (string, error)
 	// ChannelRemoteKeyDaily returns every remote-key-scope daily row of one
 	// channel written under the given timezone, keyed by remote key id then
@@ -362,19 +360,68 @@ func (s *UpMonAdminService) now() time.Time {
 	return time.Now()
 }
 
+// ResolveUpMonRequestTimezone uses the site's accounting timezone when a
+// caller omits the timezone. Explicit timezone names must be valid.
+func ResolveUpMonRequestTimezone(timezoneName string) (string, error) {
+	tz := strings.TrimSpace(timezoneName)
+	if tz == "" {
+		tz = GroupUsageTimezoneName()
+	}
+	if _, err := loadUpMonTimezone(tz); err != nil {
+		return "", UpMonAdminError(UpMonAdminErrInvalid, err.Error())
+	}
+	return tz, nil
+}
+
+// UpMonChannelBusinessTimezone returns the timezone used to collect and store
+// the channel's business day. Older channels with a blank or invalid setting
+// have observations based on UTC.
+func UpMonChannelBusinessTimezone(configured string) (string, *time.Location) {
+	tz := strings.TrimSpace(configured)
+	loc, err := loadUpMonTimezone(tz)
+	if err != nil {
+		return "UTC", time.UTC
+	}
+	return tz, loc
+}
+
+// groupUpMonChannelsByTimezone keeps the stored label for finding older UTC-day
+// rows with an invalid timezone label, while presenting the effective timezone.
+func groupUpMonChannelsByTimezone(channels []UpMonAdminChannel) (map[string][]int64, map[int64]string) {
+	groups := make(map[string][]int64)
+	zones := make(map[int64]string, len(channels))
+	for _, ch := range channels {
+		configured := strings.TrimSpace(ch.Timezone)
+		tz, _ := UpMonChannelBusinessTimezone(configured)
+		if configured == "" {
+			configured = tz
+		}
+		groups[configured] = append(groups[configured], ch.ID)
+		zones[ch.ID] = tz
+	}
+	return groups, zones
+}
+
+func loadUpMonTimezone(name string) (*time.Location, error) {
+	if name == "" {
+		return nil, errors.New("upstream monitor: timezone is required")
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, fmt.Errorf("upstream monitor: invalid timezone %q: %w", name, err)
+	}
+	return loc, nil
+}
+
 // SharedUpMonDayRange resolves an inclusive natural-day window in a timezone to
 // the half-open instant range [start, nextDay). It never silently shortens a
 // window: an unparsable bound or an unknown timezone is an error, because
 // answering with a narrower range while presenting the requested one would make
 // the caller's totals quietly wrong.
 func SharedUpMonDayRange(timezoneName, fromDay, toDay string) (start, end time.Time, location *time.Location, err error) {
-	trimmedTZ := strings.TrimSpace(timezoneName)
-	if trimmedTZ == "" {
-		return time.Time{}, time.Time{}, nil, errors.New("upstream monitor: timezone is required")
-	}
-	location, err = time.LoadLocation(trimmedTZ)
+	location, err = loadUpMonTimezone(strings.TrimSpace(timezoneName))
 	if err != nil {
-		return time.Time{}, time.Time{}, nil, fmt.Errorf("upstream monitor: invalid timezone %q: %w", trimmedTZ, err)
+		return time.Time{}, time.Time{}, nil, err
 	}
 	fromDay = strings.TrimSpace(fromDay)
 	toDay = strings.TrimSpace(toDay)
@@ -652,6 +699,9 @@ func (s *UpMonAdminService) ChannelPage(ctx context.Context, q UpMonChannelQuery
 	if s == nil || s.Repo == nil {
 		return nil, newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
 	}
+	if _, err := ResolveUpMonRequestTimezone(q.Timezone); err != nil {
+		return nil, err
+	}
 	all, err := s.Repo.ListChannels(ctx)
 	if err != nil {
 		return nil, err
@@ -700,7 +750,7 @@ func (s *UpMonAdminService) ChannelPage(ctx context.Context, q UpMonChannelQuery
 	if !byAmount {
 		channels = channels[start:end]
 	}
-	items, err := s.channelSummaries(ctx, channels, q.Timezone, q.Day, now)
+	items, err := s.channelSummaries(ctx, channels, q.Day, now)
 	if err != nil {
 		return nil, err
 	}
@@ -738,15 +788,7 @@ func (s *UpMonAdminService) ChannelPage(ctx context.Context, q UpMonChannelQuery
 	return result, nil
 }
 
-func (s *UpMonAdminService) channelSummaries(ctx context.Context, channels []UpMonAdminChannel, timezoneName, day string, now time.Time) ([]UpMonChannelSummary, error) {
-	// Request timezone is only the fallback for channels without a valid timezone.
-	effectiveTZ := strings.TrimSpace(timezoneName)
-	if effectiveTZ == "" {
-		effectiveTZ = strings.TrimSpace(GroupUsageTimezoneName())
-	}
-	if effectiveTZ == "" {
-		effectiveTZ = "UTC"
-	}
+func (s *UpMonAdminService) channelSummaries(ctx context.Context, channels []UpMonAdminChannel, day string, now time.Time) ([]UpMonChannelSummary, error) {
 	effectiveDay := strings.TrimSpace(day)
 	out := make([]UpMonChannelSummary, 0, len(channels))
 	// Every channel row is read under the CHANNEL's own configured business
@@ -756,14 +798,7 @@ func (s *UpMonAdminService) channelSummaries(ctx context.Context, channels []UpM
 	// no_data. The requested day keeps its calendar meaning; a request without
 	// a day resolves "today" per channel timezone. Reads are grouped by
 	// timezone so adding channels still batches instead of one query per row.
-	fallbackTZ := effectiveTZ
-	channelTZ := make(map[int64]string, len(channels))
-	groups := map[string][]int64{}
-	for _, ch := range channels {
-		ctz := upMonChannelTimezone(ch, fallbackTZ)
-		channelTZ[ch.ID] = ctz
-		groups[ctz] = append(groups[ctz], ch.ID)
-	}
+	groups, channelTZ := groupUpMonChannelsByTimezone(channels)
 	dayForTZ := func(ctz string) string {
 		if effectiveDay != "" {
 			return effectiveDay
@@ -773,9 +808,9 @@ func (s *UpMonAdminService) channelSummaries(ctx context.Context, channels []UpM
 	statsByChannel := map[int64]*UpMonAdminDailyStats{}
 	balancesByChannel := map[int64]UpMonChannelBalanceValue{}
 	if len(channels) > 0 {
-		for ctz, gids := range groups {
-			readDay := dayForTZ(ctz)
-			batched, err := s.Repo.ChannelsDailyStats(ctx, gids, ctz, readDay, readDay)
+		for configuredTZ, gids := range groups {
+			readDay := dayForTZ(channelTZ[gids[0]])
+			batched, err := s.Repo.ChannelsDailyStats(ctx, gids, configuredTZ, readDay, readDay)
 			if err != nil {
 				return nil, err
 			}
@@ -832,20 +867,6 @@ func (s *UpMonAdminService) channelSummaries(ctx context.Context, channels []UpM
 	return out, nil
 }
 
-// upMonChannelTimezone is the timezone a channel's business days are kept in:
-// upmon_channels.timezone, else the fallback (request/site/UTC). An invalid
-// stored value falls back instead of failing the whole listing.
-func upMonChannelTimezone(ch UpMonAdminChannel, fallback string) string {
-	tz := strings.TrimSpace(ch.Timezone)
-	if tz == "" {
-		return fallback
-	}
-	if _, err := time.LoadLocation(tz); err != nil {
-		return fallback
-	}
-	return tz
-}
-
 // UpMonOverviewSeriesPoint is one day of the overview chart.
 type UpMonOverviewSeriesPoint struct {
 	Day      string     `json:"day"`
@@ -891,19 +912,9 @@ func (s *UpMonAdminService) Overview(ctx context.Context, timezoneName, fromDay,
 	if s == nil || s.Repo == nil {
 		return nil, newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
 	}
-	channels, err := s.Repo.ListChannels(ctx)
+	tz, err := ResolveUpMonRequestTimezone(timezoneName)
 	if err != nil {
 		return nil, err
-	}
-	// No request timezone: use the site's configured timezone. Falling back to
-	// the first channel's timezone would make the answer depend on channel
-	// ordering and mix channels that keep different business days.
-	tz := strings.TrimSpace(timezoneName)
-	if tz == "" {
-		tz = strings.TrimSpace(GroupUsageTimezoneName())
-	}
-	if tz == "" {
-		tz = "UTC"
 	}
 	selected := strings.TrimSpace(day)
 	if selected == "" {
@@ -915,7 +926,11 @@ func (s *UpMonAdminService) Overview(ctx context.Context, timezoneName, fromDay,
 	if strings.TrimSpace(toDay) == "" {
 		toDay = selected
 	}
-	start, end, _, err := SharedUpMonDayRange(tz, fromDay, toDay)
+	start, end, loc, err := SharedUpMonDayRange(tz, fromDay, toDay)
+	if err != nil {
+		return nil, err
+	}
+	channels, err := s.Repo.ListChannels(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -938,17 +953,11 @@ func (s *UpMonAdminService) Overview(ctx context.Context, timezoneName, fromDay,
 	// business timezone (upmon_channels.timezone) — the timezone PersistRefresh
 	// writes them under — while the day labels keep the requested calendar. A
 	// browser timezone therefore never hides an existing observation.
-	channelTZ := make(map[int64]string, len(channels))
-	tzGroups := map[string][]int64{}
-	for _, ch := range channels {
-		ctz := upMonChannelTimezone(ch, tz)
-		channelTZ[ch.ID] = ctz
-		tzGroups[ctz] = append(tzGroups[ctz], ch.ID)
-	}
+	tzGroups, channelTZ := groupUpMonChannelsByTimezone(channels)
 	readWindow := func(first, last string) (map[int64]*UpMonAdminDailyStats, error) {
 		result := make(map[int64]*UpMonAdminDailyStats, len(channels))
-		for ctz, gids := range tzGroups {
-			batched, err := s.Repo.ChannelsDailyStats(ctx, gids, ctz, first, last)
+		for configuredTZ, gids := range tzGroups {
+			batched, err := s.Repo.ChannelsDailyStats(ctx, gids, configuredTZ, first, last)
 			if err != nil {
 				return nil, err
 			}
@@ -1009,10 +1018,6 @@ func (s *UpMonAdminService) Overview(ctx context.Context, timezoneName, fromDay,
 	}
 	sort.Strings(currencies)
 	overview.Currencies = currencies
-	loc, locErr := time.LoadLocation(tz)
-	if locErr != nil {
-		loc = time.UTC
-	}
 	for _, cur := range currencies {
 		byDay := spendByCurrency[cur]
 		for cursor := start; cursor.Before(end); cursor = cursor.AddDate(0, 0, 1) {
@@ -1211,12 +1216,9 @@ func (s *UpMonAdminService) ChannelBindings(ctx context.Context, channelID int64
 	if s == nil || s.Repo == nil {
 		return nil, newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
 	}
-	tz := strings.TrimSpace(timezoneName)
-	if tz == "" {
-		tz = strings.TrimSpace(GroupUsageTimezoneName())
-	}
-	if tz == "" {
-		tz = "UTC"
+	tz, err := ResolveUpMonRequestTimezone(timezoneName)
+	if err != nil {
+		return nil, err
 	}
 	return s.Repo.ChannelBindingStats(ctx, channelID, tz, strings.TrimSpace(day), s.now())
 }
@@ -1265,6 +1267,12 @@ func (s *UpMonAdminService) CreateChannel(ctx context.Context, in UpMonAdminChan
 	if in.RechargeMultiplierMode != "" && in.RechargeMultiplierMode != "multiply" && in.RechargeMultiplierMode != "divide" {
 		return nil, UpMonAdminError(UpMonAdminErrInvalid, "invalid recharge multiplier mode")
 	}
+	in.Timezone = strings.TrimSpace(in.Timezone)
+	if in.Timezone != "" {
+		if _, err := loadUpMonTimezone(in.Timezone); err != nil {
+			return nil, UpMonAdminError(UpMonAdminErrInvalid, err.Error())
+		}
+	}
 	return s.Repo.CreateChannel(ctx, in)
 }
 
@@ -1273,6 +1281,15 @@ func (s *UpMonAdminService) CreateChannel(ctx context.Context, in UpMonAdminChan
 func (s *UpMonAdminService) UpdateChannel(ctx context.Context, id int64, expectedRevision int64, patch UpMonAdminChannelPatch) (*UpMonAdminChannel, error) {
 	if s == nil || s.Repo == nil {
 		return nil, newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
+	}
+	if patch.Timezone != nil {
+		tz := strings.TrimSpace(*patch.Timezone)
+		if tz != "" {
+			if _, err := loadUpMonTimezone(tz); err != nil {
+				return nil, UpMonAdminError(UpMonAdminErrInvalid, err.Error())
+			}
+		}
+		patch.Timezone = &tz
 	}
 	return s.Repo.UpdateChannel(ctx, id, expectedRevision, patch)
 }

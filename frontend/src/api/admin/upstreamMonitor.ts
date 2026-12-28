@@ -314,8 +314,8 @@ async function getOnSiteCalendar<T>(path: string, params: Record<string, string>
   return (await apiClient.get<T>(path, {
     params,
     paramsSerializer: {
-      // The common GET interceptor adds the browser timezone. These reads use the site's calendar.
-      serialize: query => new URLSearchParams(Object.entries(query).filter(([key]) => key !== 'timezone')).toString()
+      // Omitting timezone lets the server apply its accounting calendar for every browser.
+      serialize: query => new URLSearchParams(Object.entries(query).filter(([key, value]) => key !== 'timezone' && value !== '')).toString()
     }
   })).data
 }

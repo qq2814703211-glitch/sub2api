@@ -1,5 +1,5 @@
 import { apiClient } from '../client'
-import { isUploadedAnnouncementImageURL } from '@/utils/announcementContent'
+import { isUploadedAnnouncementImageURL } from '@/utils/announcementImage'
 
 export async function uploadAnnouncementImage(file: File, signal: AbortSignal): Promise<string> {
   const form = new FormData()

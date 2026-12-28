@@ -93,9 +93,15 @@
           </ul>
         </section>
         <p v-if="loading && !items.length" role="status" class="sr-only">{{ t('common.loading') }}</p>
-        <p v-if="visible.some(row => row.groups?.length)" class="text-xs text-gray-600 dark:text-gray-300">
-          {{ label('profit.groupBasis') }}
-        </p>
+        <div v-if="!isDesktopViewport && visible.length" class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-medium text-gray-600 dark:text-gray-300">
+          <div v-for="column in profitNotes" :key="column.key" class="inline-flex items-center">
+            <span>{{ column.title }}</span>
+            <HelpTooltip trigger="auto" :label="column.helpLabel" width-class="w-64 max-w-[calc(100vw-1rem)]">
+              <p v-if="column.basis" class="mb-1.5">{{ column.basis }}</p>
+              <p>{{ label('profit.estimateNote') }} {{ label('profit.inferred') }}</p>
+            </HelpTooltip>
+          </div>
+        </div>
         <div class="channel-table card min-w-0 md:overflow-hidden">
           <DataTable
             :columns="columns"
@@ -106,6 +112,13 @@
             :expandable-actions="false"
             row-key="id"
           >
+            <template v-for="column in profitNotes" :key="column.key" #[`header-${column.key}`]>
+              <span>{{ column.title }}</span>
+              <HelpTooltip trigger="auto" :label="column.helpLabel" width-class="w-64 max-w-[calc(100vw-1rem)]">
+                <p v-if="column.basis" class="mb-1.5">{{ column.basis }}</p>
+                <p>{{ label('profit.estimateNote') }} {{ label('profit.inferred') }}</p>
+              </HelpTooltip>
+            </template>
             <template #cell-name="{ row }">
               <div :data-channel-id="row.id" class="whitespace-normal [overflow-wrap:anywhere] md:max-w-[14rem]">
                 <button
@@ -147,6 +160,7 @@
                 :metric="dayReport?.channels[row.id]"
                 :loading="dayLoading"
                 :error="profitError"
+                estimate-markers
               />
             </template>
             <template #cell-refresh_status="{ row }">
@@ -234,8 +248,10 @@
 </template>
 <script setup lang="ts">
 import { computed, ref, onMounted, onBeforeUnmount, watch } from 'vue'
+import { useMediaQuery } from '@vueuse/core'
 import Pagination from '@/components/common/Pagination.vue'
 import DataTable from '@/components/common/DataTable.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -272,6 +288,11 @@ const columns = computed(() => [
   { key: 'next_refresh_at', label: label('nextRefresh'), class: 'channel-next-check' },
   { key: 'actions', label: label('actions'), class: 'channel-actions' }
 ])
+const isDesktopViewport = useMediaQuery('(min-width: 768px)')
+const profitNotes = computed(() => [
+  { key: 'groups', title: label('groupRates'), basis: label('profit.groupBasis') },
+  { key: 'profit', title: label('profit.daily') }
+].map(column => ({ ...column, helpLabel: label('profit.columnHelp', { column: column.title }) })))
 const items = ref<Summary[]>([])
 const selected = ref<Summary>()
 const initialDetailSection = ref<'diagnostics' | 'groups'>('diagnostics')

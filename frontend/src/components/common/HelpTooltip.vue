@@ -1,17 +1,19 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, useTemplateRef, nextTick } from 'vue'
+import { onBeforeUnmount, onMounted, ref, useTemplateRef, nextTick, useId } from 'vue'
 import { getTooltipPosition } from '@/utils/floatingPanel'
 
 const props = withDefaults(defineProps<{
   content?: string
-  trigger?: 'hover' | 'click'
+  trigger?: 'hover' | 'click' | 'auto'
   widthClass?: string
+  label?: string
 }>(), {
   trigger: 'hover',
   widthClass: 'w-64',
 })
 
 const show = ref(false)
+const tooltipId = useId()
 const triggerRef = useTemplateRef<HTMLElement>('trigger')
 const tooltipRef = useTemplateRef<HTMLElement>('tooltip')
 const tooltipStyle = ref({ top: '0px', left: '0px' })
@@ -29,8 +31,16 @@ function closeTooltip() {
 }
 
 function onEnter() {
-  if (props.trigger !== 'hover') return
+  if (props.trigger === 'click') return
   openTooltip()
+}
+
+function onFocus() {
+  if (props.trigger === 'auto') openTooltip()
+}
+
+function onBlur() {
+  if (props.trigger === 'auto') closeTooltip()
 }
 
 function isInside(container: HTMLElement | null, target: EventTarget | null): boolean {
@@ -39,21 +49,23 @@ function isInside(container: HTMLElement | null, target: EventTarget | null): bo
 
 // 悬停模式下指针在触发图标与提示框之间往返时保持打开，便于选中提示里的文字。
 function onLeave(event: MouseEvent) {
-  if (props.trigger !== 'hover') return
+  if (props.trigger === 'click') return
   if (isInside(tooltipRef.value, event.relatedTarget)) return
+  if (props.trigger === 'auto' && triggerRef.value?.matches(':focus-visible')) return
   closeTooltip()
 }
 
 function onTooltipLeave(event: MouseEvent) {
-  if (props.trigger !== 'hover') return
+  if (props.trigger === 'click') return
   if (isInside(triggerRef.value, event.relatedTarget)) return
+  if (props.trigger === 'auto' && triggerRef.value?.matches(':focus-visible')) return
   closeTooltip()
 }
 
 function onClick(event: MouseEvent) {
-  if (props.trigger !== 'click') return
+  if (props.trigger === 'hover') return
   event.stopPropagation()
-  if (show.value) {
+  if (props.trigger === 'click' && show.value) {
     closeTooltip()
     return
   }
@@ -61,7 +73,7 @@ function onClick(event: MouseEvent) {
 }
 
 function onDocumentClick(event: MouseEvent) {
-  if (props.trigger !== 'click' || !show.value) return
+  if (props.trigger === 'hover' || !show.value) return
   const target = event.target as Node | null
   if (!target) return
   if (triggerRef.value?.contains(target) || tooltipRef.value?.contains(target)) return
@@ -69,7 +81,7 @@ function onDocumentClick(event: MouseEvent) {
 }
 
 function onDocumentKeydown(event: KeyboardEvent) {
-  if (props.trigger !== 'click') return
+  if (props.trigger === 'hover') return
   if (event.key === 'Escape') {
     closeTooltip()
   }
@@ -113,12 +125,19 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div
+  <component
+    :is="props.trigger === 'auto' ? 'button' : 'div'"
     ref="trigger"
     class="group relative ml-1 inline-flex items-center align-middle"
+    :class="props.trigger === 'auto' ? 'h-8 w-8 shrink-0 justify-center rounded focus-visible:outline-primary-600 md:h-6 md:w-6' : undefined"
+    :type="props.trigger === 'auto' ? 'button' : undefined"
+    :aria-label="props.label"
+    :aria-describedby="props.trigger === 'auto' ? tooltipId : undefined"
     @mouseenter="onEnter"
     @mouseleave="onLeave"
     @click="onClick"
+    @focus="onFocus"
+    @blur="onBlur"
   >
     <!-- Trigger Icon -->
     <slot name="trigger">
@@ -141,6 +160,7 @@ onBeforeUnmount(() => {
     <Teleport to="body">
       <!-- before: 伪元素朝触发图标延伸一段透明区域，盖住提示框与图标之间的空隙，让指针能连续移入提示框。 -->
       <div
+        :id="tooltipId"
         ref="tooltip"
         v-show="show"
         role="tooltip"
@@ -170,5 +190,5 @@ onBeforeUnmount(() => {
         ></div>
       </div>
     </Teleport>
-  </div>
+  </component>
 </template>

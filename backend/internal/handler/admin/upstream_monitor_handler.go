@@ -146,7 +146,6 @@ func writeUpMonError(c *gin.Context, err error) {
 }
 
 func upMonDayQuery(c *gin.Context) (timezoneName, fromDay, toDay, day string, ok bool) {
-	timezoneName = strings.TrimSpace(c.Query("timezone"))
 	fromDay = strings.TrimSpace(c.Query("from"))
 	toDay = strings.TrimSpace(c.Query("to"))
 	day = strings.TrimSpace(c.Query("day"))
@@ -157,6 +156,11 @@ func upMonDayQuery(c *gin.Context) (timezoneName, fromDay, toDay, day string, ok
 			"error":   "UPSTREAM_MONITOR_INVALID",
 			"message": "from and to must be supplied together",
 		})
+		return "", "", "", "", false
+	}
+	timezoneName, err := service.ResolveUpMonRequestTimezone(c.Query("timezone"))
+	if err != nil {
+		writeUpMonError(c, err)
 		return "", "", "", "", false
 	}
 	if fromDay != "" {

@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strconv"
 	"strings"
@@ -239,27 +240,21 @@ func (a *UpMonAdminRepositoryAdapter) RemoteKeyDailyStats(ctx context.Context, c
 // and today), so a rate change never re-prices an earlier interval. The upstream
 // debit only appears when the remote key has its own same-day observation.
 func (a *UpMonAdminRepositoryAdapter) ChannelBindingStats(ctx context.Context, channelID int64, timezoneName, day string, today time.Time) (*service.UpMonAdminBindingStats, error) {
-	// Every daily read resolves against the CHANNEL's own business timezone:
-	// PersistRefresh writes upmon_daily under upmon_channels.timezone, so a
-	// browser sending its own timezone (Asia/Shanghai for a New York channel)
-	// must never turn an existing observation into no_data. The requested
-	// timezone only shapes the default day pick below when no day was given.
+	// Read the same business day and timezone bucket that PersistRefresh writes.
 	businessTZ, tzErr := a.ChannelTimezone(ctx, channelID)
-	if tzErr != nil || strings.TrimSpace(businessTZ) == "" {
-		businessTZ = strings.TrimSpace(timezoneName)
+	if tzErr != nil {
+		if !errors.Is(tzErr, sql.ErrNoRows) {
+			return nil, tzErr
+		}
+		// A missing channel has no business configuration and returns empty stats.
+		businessTZ = timezoneName
 	}
-	if businessTZ == "" {
-		businessTZ = "UTC"
-	}
+	businessTZ, loc := service.UpMonChannelBusinessTimezone(businessTZ)
 	timezoneName = businessTZ
 
 	stats, err := a.Upmon.ChannelBindingStats(ctx, channelID, timezoneName, day, today)
 	if err != nil {
 		return nil, err
-	}
-	loc, locErr := loadUpmonLocation(timezoneName)
-	if locErr != nil {
-		loc = time.UTC
 	}
 	dayStart, parseErr := time.ParseInLocation(upmonDayLayout, stats.SelectedDay, loc)
 	if parseErr != nil {
@@ -747,15 +742,13 @@ func upMonAdminNotFound(kind string) error {
 // query, using the (channel_id, timezone, business_day) index. The overview and
 // the list both need every channel's window; issuing one read per channel would
 // make the page slower with every upstream added.
-func (a *UpMonAdminRepositoryAdapter) ChannelsDailyStats(ctx context.Context, channelIDs []int64, timezoneName, fromDay, toDay string) (map[int64]*service.UpMonAdminDailyStats, error) {
+func (a *UpMonAdminRepositoryAdapter) ChannelsDailyStats(ctx context.Context, channelIDs []int64, configuredTZ, fromDay, toDay string) (map[int64]*service.UpMonAdminDailyStats, error) {
 	out := map[int64]*service.UpMonAdminDailyStats{}
 	if len(channelIDs) == 0 {
 		return out, nil
 	}
-	loc, err := loadUpmonLocation(timezoneName)
-	if err != nil {
-		return nil, err
-	}
+	configuredTZ = strings.TrimSpace(configuredTZ)
+	timezoneName, loc := service.UpMonChannelBusinessTimezone(configuredTZ)
 	from, err := time.ParseInLocation(upmonDayLayout, fromDay, loc)
 	if err != nil {
 		return nil, err
@@ -768,16 +761,19 @@ func (a *UpMonAdminRepositoryAdapter) ChannelsDailyStats(ctx context.Context, ch
 		return nil, errUpmonRangeOrdered
 	}
 	rows, err := a.Upmon.db.QueryContext(ctx, `
-		SELECT channel_id, to_char(business_day, 'YYYY-MM-DD'),
+		SELECT DISTINCT ON (channel_id, business_day) channel_id, to_char(business_day, 'YYYY-MM-DD'),
 		       CASE WHEN currency='' AND source='upstream_ops_snapshots' THEN 'USD' ELSE currency END,
 		       final_value, latest_value, null_reason
 		FROM upmon_daily
 		WHERE channel_id = ANY($1::bigint[])
-		  AND timezone = $2
+		  AND timezone IN ($2, NULLIF($5, ''))
 		  AND business_day >= $3::date AND business_day <= $4::date
 		  AND scope = 'channel'
-		ORDER BY channel_id ASC, business_day ASC
-	`, pqInt64Array(channelIDs), timezoneName, fromDay, toDay)
+		ORDER BY channel_id ASC, business_day ASC,
+		         (COALESCE(final_value, latest_value) IS NOT NULL) DESC,
+		         (source = $6) ASC,
+		         observed_through DESC NULLS LAST, (timezone = $5) DESC
+	`, pqInt64Array(channelIDs), timezoneName, fromDay, toDay, configuredTZ, UpmonDailySourceRefreshUnverified)
 	if err != nil {
 		return nil, err
 	}

@@ -2,6 +2,9 @@ import DOMPurify from 'dompurify'
 import { Marked } from 'marked'
 import { buildApiUrl } from '@/api/url'
 import type { AnnouncementContentFormat } from '@/types'
+import { isUploadedAnnouncementImageURL } from './announcementImage'
+
+export { isUploadedAnnouncementImageURL } from './announcementImage'
 
 const markdown = new Marked({ async: false, breaks: true, gfm: true })
 const allowedTags = [
@@ -22,10 +25,6 @@ const summarySeparators = [
 const webProtocols = ['https:', 'http:']
 const allowedLinkProtocols = [...webProtocols, 'mailto:', 'tel:']
 const maxSummaryLength = 160
-
-export function isUploadedAnnouncementImageURL(value: unknown): value is string {
-  return typeof value === 'string' && /^\/api\/v1\/announcements\/images\/[0-9a-f]{64}\.(png|jpg|webp|gif)$/.test(value)
-}
 
 function resolveContentURL(value: string, root: URL, protocols: string[]) {
   const original = value.trim()

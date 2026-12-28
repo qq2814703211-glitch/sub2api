@@ -27,6 +27,12 @@ func BackgroundJobsEnabled() bool {
 	return !strings.EqualFold(strings.TrimSpace(os.Getenv("BACKGROUND_JOBS_ENABLED")), "false")
 }
 
+// RequestConsumersEnabled lets a traffic-serving instance process request-local
+// work while scheduled jobs remain disabled.
+func RequestConsumersEnabled() bool {
+	return BackgroundJobsEnabled() || strings.EqualFold(strings.TrimSpace(os.Getenv("REQUEST_CONSUMERS_ENABLED")), "true")
+}
+
 func ProvideGrokOAuthService(proxyRepo ProxyRepository, oauthClient GrokOAuthClient, cfg *config.Config, redisClient *redis.Client) *GrokOAuthService {
 	svc := NewGrokOAuthService(proxyRepo, oauthClient, cfg)
 	// wire.go is depguard-exempt for redis; construct the Redis session store here.
@@ -513,7 +519,7 @@ func ProvideTimingWheelService() (*TimingWheelService, error) {
 // ProvideDeferredService creates and starts DeferredService
 func ProvideDeferredService(accountRepo AccountRepository, timingWheel *TimingWheelService) *DeferredService {
 	svc := NewDeferredService(accountRepo, timingWheel, 10*time.Second)
-	if BackgroundJobsEnabled() {
+	if RequestConsumersEnabled() {
 		svc.Start()
 	}
 	return svc
@@ -666,7 +672,7 @@ func ProvideOpsCleanupService(
 
 func ProvideOpsSystemLogSink(opsRepo OpsRepository) *OpsSystemLogSink {
 	sink := NewOpsSystemLogSink(opsRepo)
-	if BackgroundJobsEnabled() {
+	if RequestConsumersEnabled() {
 		sink.Start()
 	}
 	logger.SetSink(sink)
@@ -732,8 +738,8 @@ func ProvideModelPricingSyncService(
 // 停止逻辑挂在 cmd/server 的 provideCleanup。
 func ProvideAuditLogService(repo AuditLogRepository, settingService *SettingService) *AuditLogService {
 	svc := NewAuditLogService(repo, settingService)
-	if BackgroundJobsEnabled() {
-		svc.Start()
+	if RequestConsumersEnabled() {
+		svc.start(BackgroundJobsEnabled())
 	}
 	return svc
 }
@@ -929,7 +935,7 @@ func ProvideOpsService(
 	}
 	svc.authCacheInvalidationWorker = authCacheInvalidationWorker
 	svc.apiKeyService = apiKeyService
-	if BackgroundJobsEnabled() {
+	if RequestConsumersEnabled() {
 		svc.StartRuntimeSettingsRefresh(context.Background())
 	}
 	return svc
@@ -943,7 +949,7 @@ func ProvideOpsIngressRejectAggregator(opsRepo OpsRepository, opsService *OpsSer
 		return nil
 	}
 	aggregator := NewOpsIngressRejectAggregator(repo)
-	if BackgroundJobsEnabled() {
+	if RequestConsumersEnabled() {
 		aggregator.Start()
 	}
 	opsService.SetIngressRejectAggregator(aggregator)

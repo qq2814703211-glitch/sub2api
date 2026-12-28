@@ -143,3 +143,20 @@ func TestPromptServiceRejectsInvalidDeleteConfirmationClaims(t *testing.T) {
 		})
 	}
 }
+
+func TestPromptStartsConfigWithoutSharedWorker(t *testing.T) {
+	config := NewConfigManager(nil, staticSettingRepository{values: map[string]string{
+		SettingKeyPromptAuditConfig: "",
+		SettingKeyRiskControl:       "false",
+	}}, nil, prefixEncryptor{}, testTotpKeyConfig())
+	service := NewPromptService(config, NewPostgreSQLRepository(nil), NewRedisPayloadStore(nil), NewOpenAICompatibleScanner(), NewAtomicMetrics())
+	require.NoError(t, service.StartWithWorker(context.Background(), false))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		require.NoError(t, service.Shutdown(ctx))
+	})
+	require.NotNil(t, service.background)
+	require.NotNil(t, config.snapshot.Load())
+	require.Nil(t, service.runner.cancel)
+}

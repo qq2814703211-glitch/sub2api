@@ -220,6 +220,7 @@ export interface CustomHeaderButton {
   id: string
   text: string
   icon: 'qq' | 'wechat' | 'telegram' | ''
+  icon_url?: string
   action: 'link' | 'dialog'
   url: string
   title: string

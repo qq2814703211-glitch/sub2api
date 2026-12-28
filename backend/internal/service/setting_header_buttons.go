@@ -11,6 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/announcementimage"
 	"golang.org/x/net/idna"
 )
 
@@ -27,6 +28,7 @@ type CustomHeaderButton struct {
 	ID            string `json:"id"`
 	Text          string `json:"text"`
 	Icon          string `json:"icon"`
+	IconURL       string `json:"icon_url,omitempty"`
 	Action        string `json:"action"`
 	URL           string `json:"url"`
 	Title         string `json:"title"`
@@ -38,6 +40,12 @@ func parseCustomHeaderButtons(raw string) []CustomHeaderButton {
 	var buttons []CustomHeaderButton
 	if err := json.Unmarshal([]byte(raw), &buttons); err != nil {
 		return []CustomHeaderButton{}
+	}
+	// Keep the built-in icon and other buttons usable if stored icon data is invalid.
+	for i := range buttons {
+		if _, ok := announcementimage.NameFromURL(buttons[i].IconURL); !ok {
+			buttons[i].IconURL = ""
+		}
 	}
 	normalized, err := normalizeCustomHeaderButtons(buttons)
 	if err != nil {
@@ -79,6 +87,11 @@ func normalizeCustomHeaderButton(button CustomHeaderButton) (CustomHeaderButton,
 	default:
 		return button, fmt.Errorf("icon must be empty, qq, wechat, or telegram")
 	}
+	if button.IconURL != "" {
+		if _, ok := announcementimage.NameFromURL(button.IconURL); !ok {
+			return button, fmt.Errorf("icon_url must be a site-relative uploaded image path")
+		}
+	}
 	switch button.Action {
 	case "link":
 		button.URL = strings.TrimSpace(button.URL)
@@ -106,6 +119,26 @@ func normalizeCustomHeaderButton(button CustomHeaderButton) (CustomHeaderButton,
 		return button, fmt.Errorf("content_format must be markdown or html")
 	}
 	return button, nil
+}
+
+func (s *SettingService) validateCustomHeaderButtonIcons(buttons []CustomHeaderButton) error {
+	var dataDir string
+	if s.cfg != nil {
+		dataDir = s.cfg.Pricing.DataDir
+	}
+	store := announcementimage.NewStore(dataDir)
+	for i, button := range buttons {
+		if button.IconURL == "" {
+			continue
+		}
+		name, _ := announcementimage.NameFromURL(button.IconURL) // Already normalized.
+		file, err := store.Open(name)
+		if err != nil {
+			return fmt.Errorf("custom header button %d: icon_url must refer to an uploaded image", i+1)
+		}
+		_ = file.Close()
+	}
+	return nil
 }
 
 func validCustomHeaderButtonURL(raw string) bool {

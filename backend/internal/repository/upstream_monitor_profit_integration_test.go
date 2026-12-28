@@ -242,6 +242,7 @@ func TestUpmonReadDailyProfitChannelTimezones(t *testing.T) {
 	utc := channelWithZone("-utc", "UTC")
 	empty := channelWithZone("-empty", "")
 	invalid := channelWithZone("-invalid", "Invalid/Zone")
+	currentFallback := channelWithZone("-current-fallback", "Invalid/Zone")
 	ny := channelWithZone("-dst", "America/New_York")
 	key, err := upmon.UpsertRemoteKey(ctx, UpmonRemoteKeyInput{ChannelID: invalid.ID, SourceKey: "test-zone", Name: "test-zone"})
 	require.NoError(t, err)
@@ -253,6 +254,7 @@ func TestUpmonReadDailyProfitChannelTimezones(t *testing.T) {
 	storeCost(invalid, nil, "Invalid/Zone", amount)
 	storeCost(invalid, nil, "UTC", oldAmount)
 	storeCost(invalid, &key.ID, "UTC", amount)
+	storeCost(currentFallback, nil, "UTC", amount)
 	storeCost(ny, nil, "America/New_York", amount)
 
 	checkRead("Asia/Shanghai", func(data *service.UpMonDailyProfitData) {
@@ -262,6 +264,7 @@ func TestUpmonReadDailyProfitChannelTimezones(t *testing.T) {
 		require.Empty(t, costsFor(data, utc))
 		require.True(t, data.MismatchedChannels[empty.ID])
 		require.True(t, data.MismatchedChannels[invalid.ID])
+		require.True(t, data.MismatchedChannels[currentFallback.ID])
 	})
 	checkRead("UTC", func(data *service.UpMonDailyProfitData) {
 		require.False(t, data.MismatchedChannels[empty.ID])
@@ -271,6 +274,8 @@ func TestUpmonReadDailyProfitChannelTimezones(t *testing.T) {
 			{ChannelID: invalid.ID, Amount: amount, Currency: "USD"},
 			{ChannelID: invalid.ID, KeyID: key.ID, Amount: amount, Currency: "USD"},
 		}, costsFor(data, invalid))
+		require.False(t, data.MismatchedChannels[currentFallback.ID])
+		require.Equal(t, []service.UpMonProfitCost{{ChannelID: currentFallback.ID, Amount: amount, Currency: "USD"}}, costsFor(data, currentFallback))
 	})
 	checkRead("America/Bogota", func(data *service.UpMonDailyProfitData) {
 		require.True(t, data.MismatchedChannels[ny.ID], "both instants must match, even when the day starts at the same UTC offset")

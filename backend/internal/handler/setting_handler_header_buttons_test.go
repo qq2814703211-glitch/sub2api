@@ -20,6 +20,8 @@ func TestGetPublicSettingsCustomHeaderButtons(t *testing.T) {
 	const key = service.SettingKeyCustomHeaderButtons
 	const stored = `[{"id":"info","text":"Info","icon":"telegram","action":"dialog","title":"Information","content_format":"html","content":"</script><img src='/media/qr.png' alt='QR'>","private":"remove"}]`
 	const expected = `[{"id":"info","text":"Info","icon":"telegram","action":"dialog","url":"","title":"Information","content_format":"html","content":"</script><img src='/media/qr.png' alt='QR'>"}]`
+	const withIcon = `[{"id":"help","text":"Help","icon":"qq","icon_url":"/api/v1/announcements/images/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png","action":"link","url":"/help","title":"","content":"","content_format":"markdown"}]`
+	const unsafeIcon = `[{"id":"info","text":"Info","icon":"telegram","icon_url":"//elsewhere.test/info.png","action":"dialog","title":"Information","content_format":"html","content":"</script><img src='/media/qr.png' alt='QR'>"}]`
 	tests := []struct {
 		name string
 		data map[string]string
@@ -30,6 +32,8 @@ func TestGetPublicSettingsCustomHeaderButtons(t *testing.T) {
 		{"malformed", map[string]string{key: `{broken`}, `[]`},
 		{"unsafe stored link", map[string]string{key: `[{"id":"bad","text":"Bad","action":"link","url":"javascript:void(0)"}]`}, `[]`},
 		{"valid", map[string]string{key: stored}, expected},
+		{"custom icon", map[string]string{key: withIcon}, withIcon},
+		{"unsafe stored icon", map[string]string{key: unsafeIcon}, expected},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

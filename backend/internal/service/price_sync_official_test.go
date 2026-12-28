@@ -102,6 +102,86 @@ func TestPriceSyncOfficialOpenAI(t *testing.T) {
 	require.Contains(t, quotes, "gpt-6.2-sol")
 }
 
+func TestPriceSyncOfficialOpenAICurrent(t *testing.T) {
+	const contextRule = "For models and service tiers with **Long** rates, use **Short** for requests with up to 272,000 input tokens, including cached input. Above 272,000 input tokens, Long rates apply to all input and output tokens in that request."
+	const astraRow = "| gpt-6.2-astra | $8.00 | $40.00 | $0.40 | $10.00 | $20.00 | $16.00 | $60.00 | $0.80 | $20.00 | $40.00 |"
+	const specialized = "<a id=\"specialized-models\"></a>"
+	pricing := string(officialFixture(t, "openai-pricing-current.md"))
+	bodies := priceCoverageOfficialBodies(t)
+	bodies[officialOpenAIURL] = []byte(pricing)
+	quotes, problems, err := loadOfficialOpenAI(context.Background(), priceCoverageFetcher(bodies))
+	require.NoError(t, err)
+	require.Empty(t, problems)
+	require.Len(t, quotes, 2)
+	for _, tc := range []struct {
+		model string
+		short map[string]float64
+		long  map[string]float64
+	}{
+		{
+			model: "gpt-6.2-astra",
+			short: map[string]float64{officialInput: 8e-6, officialOutput: 40e-6, officialCacheRead: 0.40e-6, officialCache30m: 10e-6, officialCache12h: 20e-6},
+			long:  map[string]float64{officialInput: 16e-6, officialOutput: 60e-6, officialCacheRead: 0.80e-6, officialCache30m: 20e-6, officialCache12h: 40e-6},
+		},
+		{
+			model: "gpt-6.2-sol",
+			short: map[string]float64{officialInput: 2e-6, officialOutput: 10e-6, officialCacheRead: 0.10e-6, officialCache30m: 2.5e-6, officialCache12h: 5e-6},
+			long:  map[string]float64{officialInput: 4e-6, officialOutput: 15e-6, officialCacheRead: 0.20e-6, officialCache30m: 5e-6, officialCache12h: 10e-6},
+		},
+	} {
+		q := quotes[tc.model]
+		require.Equal(t, tc.model, q.Model)
+		require.Equal(t, "openai", q.Provider)
+		require.Equal(t, "USD", q.Currency)
+		require.Equal(t, "token", q.BillingMode)
+		require.InDeltaMapValues(t, tc.short, q.Rates, 1e-16)
+		require.Len(t, q.Tiers, 1)
+		require.Equal(t, 272000, q.Tiers[0].Threshold)
+		require.False(t, q.Tiers[0].Inclusive)
+		require.InDeltaMapValues(t, tc.long, q.Tiers[0].Rates, 1e-16)
+		require.Equal(t, officialOpenAIURL+"#standard-pricing-data", q.SourceURL)
+		require.Contains(t, q.Evidence, "model_rule="+officialOpenAIModelURL(tc.model)+"; sha256:")
+	}
+	for _, tc := range []struct {
+		name, from, to, why string
+	}{
+		{"no-boundary", contextRule, "", "context boundary"},
+		{"conflicting-counts", "Above 272,000", "Above 273,000", "conflicting"},
+		{"invalid-grouping", "Above 272,000", "Above 27,2000", "context boundary"},
+		{"excludes-cache", "including cached input", "excluding cached input", "context boundary"},
+		{"only-excess-tokens", "all input and output tokens in that request", "input tokens above the threshold", "context boundary"},
+		{"duplicate-boundary", contextRule, contextRule + "\nShort context: ≤272K input tokens. Long context: >272K input tokens.", "ambiguous"},
+		{"duplicate-table", "### Fast pricing data", "### Standard pricing data", "ambiguous"},
+		{"missing-flagship-unit", "    Prices per 1M tokens.", "    Prices per 1K tokens.", "per-million-token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Contains(t, pricing, tc.from)
+			bodies[officialOpenAIURL] = []byte(strings.Replace(pricing, tc.from, tc.to, 1))
+			quotes, problems, err := loadOfficialOpenAI(context.Background(), priceCoverageFetcher(bodies))
+			require.NoError(t, err)
+			require.Empty(t, quotes)
+			for _, model := range officialOpenAIModels {
+				require.Contains(t, problems[model], tc.why)
+			}
+		})
+	}
+	t.Run("never-reuses-a-neighbor-or-other-tier", func(t *testing.T) {
+		bodies[officialOpenAIURL] = []byte(strings.Replace(pricing, astraRow, "", 1))
+		quotes, problems, err := loadOfficialOpenAI(context.Background(), priceCoverageFetcher(bodies))
+		require.NoError(t, err)
+		require.NotContains(t, quotes, "gpt-6.2-astra")
+		require.Contains(t, problems["gpt-6.2-astra"], "exact USD Standard")
+		require.Contains(t, quotes, "gpt-6.2-sol")
+	})
+	t.Run("ignores-separate-pricing-categories", func(t *testing.T) {
+		bodies[officialOpenAIURL] = []byte(strings.Replace(pricing, specialized, specialized+"\n"+contextRule+"\n### Standard pricing data", 1))
+		quotes, problems, err := loadOfficialOpenAI(context.Background(), priceCoverageFetcher(bodies))
+		require.NoError(t, err)
+		require.Empty(t, problems)
+		require.Len(t, quotes, 2)
+	})
+}
+
 func TestPriceSyncOfficialAliyunCurrentTextFamilies(t *testing.T) {
 	body := officialFixture(t, "aliyun-current.mdx")
 	require.Contains(t, string(body), "## 阶梯计费规则")

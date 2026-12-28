@@ -34,7 +34,7 @@
       >
         <div class="min-w-0 flex-1 basis-full sm:basis-0">
           <div class="flex min-w-0 items-center gap-2 font-medium text-gray-900 dark:text-white">
-            <HeaderButtonIcon v-if="button.icon" :icon="button.icon" />
+            <HeaderButtonIcon :icon="button.icon" :icon-url="button.icon_url" />
             <span class="min-w-0 [overflow-wrap:anywhere]">{{ button.text }}</span>
           </div>
           <p class="mt-0.5 truncate text-xs text-gray-500 dark:text-gray-400" :title="button.action === 'link' ? button.url : button.title">
@@ -122,7 +122,14 @@
         <div class="grid gap-4 sm:grid-cols-2">
           <div>
             <label class="input-label" :for="id + '-icon'">{{ t(prefix + 'icon') }}</label>
-            <select :id="id + '-icon'" v-model="draft.icon" class="input" data-testid="header-button-icon">
+            <select
+              :id="id + '-icon'"
+              v-model="draft.icon"
+              class="input"
+              :disabled="disabled || uploading || !!draft.icon_url"
+              :aria-describedby="draft.icon_url ? id + '-icon-active' : undefined"
+              data-testid="header-button-icon"
+            >
               <option value="">{{ t(prefix + 'noIcon') }}</option>
               <option value="qq">QQ</option>
               <option value="wechat">{{ t(prefix + 'wechat') }}</option>
@@ -136,6 +143,50 @@
               <option value="dialog">{{ t(prefix + 'dialog') }}</option>
             </select>
           </div>
+        </div>
+        <div class="space-y-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <input
+              ref="iconFilePicker"
+              type="file"
+              :accept="announcementImageTypes.join(',')"
+              :aria-label="t(prefix + 'uploadIcon')"
+              :disabled="disabled || uploading"
+              data-testid="header-button-icon-file"
+              hidden
+              @change="onIconFileSelected"
+            />
+            <button
+              ref="iconUploadButton"
+              type="button"
+              class="btn btn-secondary min-h-11"
+              :disabled="disabled || uploading"
+              :aria-describedby="id + '-icon-hint' + (iconUploadError ? ' ' + id + '-icon-error' : '')"
+              data-testid="upload-header-button-icon"
+              @click="iconFilePicker?.click()"
+            >
+              {{ t(prefix + (draft.icon_url ? 'replaceIcon' : 'uploadIcon')) }}
+            </button>
+            <button
+              v-if="draft.icon_url"
+              type="button"
+              class="btn btn-ghost min-h-11"
+              :disabled="disabled || uploading"
+              data-testid="remove-header-button-icon"
+              @click="removeCustomIcon"
+            >
+              {{ t(prefix + (draft.icon ? 'restoreBuiltInIcon' : 'removeIcon')) }}
+            </button>
+            <div v-if="draft.icon || draft.icon_url" class="flex items-center gap-2 px-2 text-sm text-gray-600 dark:text-gray-300" data-testid="header-button-icon-preview">
+              <HeaderButtonIcon :icon="draft.icon" :icon-url="draft.icon_url" />
+              <span>{{ t(prefix + 'iconPreview') }}</span>
+            </div>
+          </div>
+          <p :id="id + '-icon-hint'" class="input-hint">{{ t(prefix + 'iconHint', { size: maxAnnouncementImageSizeMiB }) }}</p>
+          <p v-if="draft.icon_url" :id="id + '-icon-active'" class="sr-only">{{ t(prefix + 'customIconActive') }}</p>
+          <p v-if="iconUploadError" :id="id + '-icon-error'" class="text-sm text-red-700 dark:text-red-400" role="alert">
+            {{ t('admin.announcements.contentEditor.' + iconUploadError, { size: maxAnnouncementImageSizeMiB }) }}
+          </p>
         </div>
         <div v-if="draft.action === 'link'">
           <label class="input-label" :for="id + '-url'">{{ t(prefix + 'url') }}</label>
@@ -180,16 +231,16 @@
             <AnnouncementContentEditor
               v-model="draft.content"
               v-model:format="draft.content_format"
-              :disabled="disabled"
+              :disabled="disabled || iconUploading"
               required
-              @uploading="uploading = $event"
+              @uploading="contentImageUploading = $event"
             />
             <p v-if="errors.content" :id="id + '-content-error'" class="mt-1 text-sm text-red-600 dark:text-red-400" role="alert">{{ errors.content }}</p>
           </div>
         </template>
       </form>
       <template #footer>
-        <p v-if="uploading" class="mr-auto text-sm text-gray-500 dark:text-gray-400">{{ t(prefix + 'uploading') }}</p>
+        <p v-if="uploading" class="mr-auto text-sm text-gray-500 dark:text-gray-400" role="status">{{ t(prefix + 'uploading') }}</p>
         <button type="button" class="btn btn-secondary" :disabled="uploading" data-testid="cancel-header-button" @click="closeEditor">
           {{ t('common.cancel') }}
         </button>
@@ -202,13 +253,20 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, ref, useId } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, useId } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { uploadAnnouncementImage } from '@/api/admin/announcementImages'
 import AnnouncementContentEditor from '@/components/admin/announcements/AnnouncementContentEditor.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import HeaderButtonIcon from '@/components/common/HeaderButtonIcon.vue'
 import Icon from '@/components/icons/Icon.vue'
 import type { CustomHeaderButton } from '@/types'
+import {
+  announcementImageTypes,
+  announcementImageUploadError,
+  maxAnnouncementImageSizeMiB,
+  validateAnnouncementImage,
+} from '@/utils/announcementImage'
 import { sanitizeHeaderButtonUrl } from '@/utils/headerButtonUrl'
 
 const props = defineProps<{ disabled?: boolean }>()
@@ -221,10 +279,18 @@ const limits = { count: 20, text: 40, title: 200, url: 2048, content: 32 * 1024 
 const encoder = new TextEncoder()
 const draft = ref<CustomHeaderButton | null>(null)
 const attempted = ref(false)
-const uploading = ref(false)
+const contentImageUploading = ref(false)
+const iconUploading = ref(false)
+const uploading = computed(() => contentImageUploading.value || iconUploading.value)
+const iconUploadError = ref('')
+const iconFilePicker = ref<HTMLInputElement>()
+const iconUploadButton = ref<HTMLButtonElement>()
 const status = ref('')
 const addButton = ref<HTMLButtonElement | null>(null)
 const list = ref<HTMLOListElement | null>(null)
+let iconUploadController: AbortController | undefined
+
+onBeforeUnmount(() => iconUploadController?.abort())
 
 const errors = computed(() => {
   const value = draft.value
@@ -254,10 +320,48 @@ function openEditor(button?: CustomHeaderButton) {
   if (props.disabled || (!button && buttons.value.length >= limits.count)) return
 
   attempted.value = false
+  iconUploadError.value = ''
   draft.value = button ? { ...button } : {
     id: '', text: '', icon: '', action: 'link', url: '', title: '', content: '', content_format: 'markdown',
   }
   emit('editing', true)
+}
+
+async function onIconFileSelected(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  const value = draft.value
+  if (!file || !value || props.disabled || uploading.value) return
+
+  iconUploadError.value = validateAnnouncementImage(file)
+  if (iconUploadError.value) return
+
+  const controller = new AbortController()
+  iconUploadController = controller
+  iconUploading.value = true
+  try {
+    const url = await uploadAnnouncementImage(file, controller.signal)
+    if (!controller.signal.aborted) value.icon_url = url
+  } catch (error) {
+    if (!controller.signal.aborted) iconUploadError.value = announcementImageUploadError(error)
+  } finally {
+    if (!controller.signal.aborted) {
+      iconUploadController = undefined
+      iconUploading.value = false
+      await nextTick()
+      if (document.activeElement === document.body) iconUploadButton.value?.focus()
+    }
+  }
+}
+
+async function removeCustomIcon() {
+  if (!draft.value || props.disabled || uploading.value) return
+
+  delete draft.value.icon_url
+  iconUploadError.value = ''
+  await nextTick()
+  document.getElementById(id + '-icon')?.focus()
 }
 
 function closeEditor() {
@@ -284,6 +388,7 @@ async function applyEditor() {
     id: value.id || (globalThis.crypto?.randomUUID?.() ?? [Date.now(), Math.random().toString(36).slice(2)].join('-')),
     text: value.text.trim(),
     icon: value.icon,
+    ...(value.icon_url ? { icon_url: value.icon_url } : {}),
     action: value.action,
     url: isLink ? value.url.trim() : '',
     title: isLink ? '' : value.title.trim(),

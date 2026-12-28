@@ -327,13 +327,22 @@ describe('useAppStore', () => {
   // --- 公开设置 ---
 
   describe('公开设置加载', () => {
-    it('loads shortcuts from injected settings and clears them when an API refresh removes them', async () => {
-      const buttons = [{ id: 'support', text: 'Support', icon: '', action: 'link', url: '/help', title: '', content: '', content_format: 'markdown' }] as const
+    it('keeps custom button icons from injected and refreshed settings and clears removed shortcuts', async () => {
+      const buttons = [{
+        id: 'support', text: 'Support', icon: 'wechat', action: 'link', url: '/help', title: '', content: '',
+        content_format: 'markdown', icon_url: '/api/v1/announcements/images/' + 'a'.repeat(64) + '.png',
+      }] as const
       window.__APP_CONFIG__ = createPublicSettings({ custom_header_buttons: [...buttons] })
       const store = useAppStore()
       expect(store.initFromInjectedConfig()).toBe(true)
       expect(store.cachedPublicSettings?.custom_header_buttons).toEqual(buttons)
       expect(getPublicSettings).not.toHaveBeenCalled()
+
+      const refreshedButtons = [{ ...buttons[0], icon_url: '/api/v1/announcements/images/' + 'b'.repeat(64) + '.webp' }]
+      vi.mocked(getPublicSettings).mockResolvedValue(createPublicSettings({ custom_header_buttons: refreshedButtons }))
+      await store.fetchPublicSettings(true)
+      expect(store.cachedPublicSettings?.custom_header_buttons).toEqual(refreshedButtons)
+      expect(window.__APP_CONFIG__?.custom_header_buttons).toEqual(refreshedButtons)
 
       vi.mocked(getPublicSettings).mockResolvedValue(createPublicSettings({ custom_header_buttons: [] }))
       await store.fetchPublicSettings(true)

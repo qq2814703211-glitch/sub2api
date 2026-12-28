@@ -280,7 +280,7 @@ func (s *UpMonAdminService) CreateChannelWithCredential(ctx context.Context, cre
 
 func (s *UpMonAdminService) UpdateChannelWithCredential(ctx context.Context, id, revision int64, credential UpMonAdminCredentialInput, patch UpMonAdminChannelPatch) (*UpMonAdminChannel, error) {
 	return s.saveChannel(ctx, credential, func(repo UpMonAdminRepository) (*UpMonAdminChannel, error) {
-		return repo.UpdateChannel(ctx, id, revision, patch)
+		return (&UpMonAdminService{Repo: repo}).UpdateChannel(ctx, id, revision, patch)
 	})
 }
 

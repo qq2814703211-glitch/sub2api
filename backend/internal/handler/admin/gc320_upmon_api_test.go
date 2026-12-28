@@ -31,6 +31,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -238,6 +239,180 @@ func TestGC320M02DayBoundaryAndTimezone(t *testing.T) {
 		require.Nil(t, amount["value"], "an unobserved day must be null, not 0: %v", point)
 		require.NotEmpty(t, amount["reason"])
 		require.Equal(t, "UTC", amount["timezone"])
+	}
+}
+
+func mUseSiteTimezone(t *testing.T, zone string) {
+	t.Helper()
+	previous, previousLocation := timezone.Name(), time.Local
+	require.NoError(t, timezone.Init(zone))
+	t.Cleanup(func() {
+		time.Local = previousLocation
+		require.NoError(t, timezone.Init(previous))
+	})
+}
+
+func TestGC320M02SiteCalendarWithoutRequestTimezone(t *testing.T) {
+	h := mTestHarness(t)
+	mUseSiteTimezone(t, "Asia/Shanghai")
+	now := time.Date(2026, 12, 27, 16, 30, 0, 0, time.UTC)
+	svc := &service.UpMonAdminService{Repo: h.svc.Repo, Now: func() time.Time { return now }}
+	router := r14Router(t, svc)
+	const root = "/api/v1/admin/upstream-monitor"
+
+	profit := r14Get(t, router, root+"/daily-profit")
+	require.Equal(t, "2026-12-28", profit["today"])
+	require.Equal(t, "Asia/Shanghai", profit["timezone"])
+	for _, tc := range []struct {
+		name, query, day, zone, start, end string
+	}{
+		{"first load", "", "2026-12-28", "Asia/Shanghai", "2026-12-27T16:00:00Z", "2026-12-28T16:00:00Z"},
+		{"initial chart", "?from=2026-12-22&to=2026-12-28&day=2026-12-28", "2026-12-28", "Asia/Shanghai", "2026-12-21T16:00:00Z", "2026-12-28T16:00:00Z"},
+		{"day change", "?from=2026-12-22&to=2026-12-28&day=2026-12-26", "2026-12-26", "Asia/Shanghai", "2026-12-21T16:00:00Z", "2026-12-28T16:00:00Z"},
+		{"empty timezone", "?day=2026-12-26&timezone=", "2026-12-26", "Asia/Shanghai", "2026-12-25T16:00:00Z", "2026-12-26T16:00:00Z"},
+		{"blank timezone", "?day=2026-12-26&timezone=%20", "2026-12-26", "Asia/Shanghai", "2026-12-25T16:00:00Z", "2026-12-26T16:00:00Z"},
+		{"explicit timezone", "?day=2026-12-26&timezone=UTC", "2026-12-26", "UTC", "2026-12-26T00:00:00Z", "2026-12-27T00:00:00Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := r14Get(t, router, root+"/overview"+tc.query)
+			require.Equal(t, tc.day, data["selected_day"])
+			require.Equal(t, tc.zone, data["timezone"])
+			for field, want := range map[string]string{"coverage_start": tc.start, "coverage_end": tc.end} {
+				bound, err := time.Parse(time.RFC3339, data[field].(string))
+				require.NoError(t, err)
+				require.Equal(t, want, bound.UTC().Format(time.RFC3339))
+			}
+		})
+	}
+
+	channelID := h.mCreateChannel(t, fmt.Sprintf("site-calendar-%d", time.Now().UnixNano()))
+	t.Cleanup(func() {
+		_, err := h.db.Exec("DELETE FROM upmon_channels WHERE id = $1", channelID)
+		require.NoError(t, err)
+	})
+	channels := r14Get(t, router, root+"/channels?day=2026-12-26")
+	require.Equal(t, "2026-12-26", channels["day"])
+	bindingsPath := fmt.Sprintf("%s/channels/%d/bindings", root, channelID)
+	bindings := r14Get(t, router, bindingsPath+"?day=2026-12-26")
+	require.Equal(t, "2026-12-26", bindings["selected_day"])
+	require.Equal(t, "Asia/Shanghai", bindings["timezone"])
+
+	for _, path := range []string{root + "/overview", root + "/channels", bindingsPath} {
+		for _, query := range []string{"?timezone=Mars/Olympus", "?day=2026-12-26&timezone=Mars/Olympus"} {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+query, nil))
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			payload := mDecode(t, rec)
+			require.Equal(t, "UPSTREAM_MONITOR_INVALID", payload["error"])
+			require.Contains(t, payload["message"], "invalid timezone")
+		}
+	}
+	for _, query := range []string{"?from=2026-12-26", "?from=2026-12-27&to=2026-12-26", "?day=2026-02-30"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, root+"/overview"+query, nil))
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		require.Equal(t, "UPSTREAM_MONITOR_INVALID", mDecode(t, rec)["error"])
+	}
+}
+
+func TestGC320M02LegacyChannelTimezoneManualRefresh(t *testing.T) {
+	h := mTestHarness(t)
+	mUseSiteTimezone(t, "Asia/Shanghai")
+	ctx := context.Background()
+	now := time.Date(2026, 12, 27, 16, 30, 0, 0, time.UTC)
+	repo := repository.NewUpstreamMonitorRepository(h.db)
+	refresh := &service.UpMonRefreshService{
+		Store: repository.NewUpMonRefreshStore(repo, nil, nil),
+		Lease: repository.NewUpMonRepoLease(repo),
+		Now:   func() time.Time { return now },
+		ConnectorFor: func(service.UpMonChannelType) (service.UpMonConnector, error) {
+			return &m09Connector{}, nil
+		},
+	}
+	svc := &service.UpMonAdminService{Repo: h.svc.Repo, Refresh: refresh, Now: func() time.Time { return now }}
+	router := r14Router(t, svc)
+	const root = "/api/v1/admin/upstream-monitor"
+	invalidCreate := h.mDo(t, http.MethodPost, root+"/channels", map[string]any{
+		"name": "invalid-timezone", "type": "newapi", "site_url": "https://invalid-timezone.example.test", "timezone": "Invalid/Explicit",
+	})
+	require.Equal(t, http.StatusBadRequest, invalidCreate.Code, invalidCreate.Body.String())
+	require.Equal(t, "UPSTREAM_MONITOR_INVALID", mDecode(t, invalidCreate)["error"])
+
+	for _, tc := range []struct{ name, stored string }{{"empty", ""}, {"invalid", "Invalid/Legacy"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := fmt.Sprintf("legacy-%s-%d", tc.name, time.Now().UnixNano())
+			channelID := h.mCreateChannel(t, name)
+			t.Cleanup(func() {
+				_, err := h.db.ExecContext(ctx, "DELETE FROM upmon_channels WHERE id = $1", channelID)
+				require.NoError(t, err)
+			})
+			_, err := h.db.ExecContext(ctx, "UPDATE upmon_channels SET timezone = $2 WHERE id = $1", channelID, tc.stored)
+			require.NoError(t, err)
+			if tc.stored != "" {
+				_, err := h.db.ExecContext(ctx, `
+					INSERT INTO upmon_daily (channel_id, scope, business_day, timezone, currency, final_value, completeness)
+					VALUES ($1, 'channel', '2026-12-26', $2, 'USD', 9, 'complete'),
+					       ($1, 'channel', '2026-12-27', $2, 'USD', 8, 'complete')`, channelID, tc.stored)
+				require.NoError(t, err)
+			}
+			path := fmt.Sprintf("%s/channels/%d", root, channelID)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path+"/refresh", nil))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, true, mDecode(t, rec)["data"].(map[string]any)["applied"])
+
+			var day, zone string
+			require.NoError(t, h.db.QueryRowContext(ctx, `
+				SELECT to_char(business_day, 'YYYY-MM-DD'), timezone
+				FROM upmon_daily WHERE channel_id = $1 AND scope = 'channel' AND source = 'upstream_refresh'`, channelID).Scan(&day, &zone))
+			require.Equal(t, "2026-12-27", day)
+			require.Equal(t, "UTC", zone)
+
+			bindings := r14Get(t, router, path+"/bindings?day="+day)
+			require.Equal(t, "UTC", bindings["business_timezone"])
+			require.Equal(t, day, bindings["selected_day"])
+			list := r14Get(t, router, root+"/channels?search="+name)
+			items := list["items"].([]any)
+			require.Len(t, items, 1)
+			listedSpend := items[0].(map[string]any)["today_spent"].(map[string]any)
+			require.Equal(t, "UTC", listedSpend["timezone"])
+			require.Equal(t, "1.25", l10Num(t, listedSpend["value"]))
+			for _, day := range []string{"2026-12-26", "2026-12-27"} {
+				overview := r14Get(t, router, root+"/overview?day="+day)
+				require.Equal(t, "Asia/Shanghai", overview["timezone"])
+				found := false
+				for _, raw := range overview["selected_spend"].([]any) {
+					row := raw.(map[string]any)
+					if int64(row["channel_id"].(float64)) != channelID {
+						continue
+					}
+					found = true
+					spent := row["spent"].(map[string]any)
+					require.Equal(t, "UTC", spent["timezone"])
+					switch {
+					case day == "2026-12-27":
+						require.Equal(t, "1.25", l10Num(t, spent["value"]))
+					case tc.stored != "":
+						require.Equal(t, "9", l10Num(t, spent["value"]))
+					default:
+						require.Nil(t, spent["value"])
+					}
+				}
+				require.True(t, found)
+			}
+
+			patch := func(body map[string]any) *httptest.ResponseRecorder {
+				t.Helper()
+				return h.mDo(t, http.MethodPatch, path, body)
+			}
+			require.Equal(t, http.StatusOK, patch(map[string]any{"notes": "update legacy channel"}).Code)
+			invalid := patch(map[string]any{"timezone": "Invalid/Explicit"})
+			require.Equal(t, http.StatusBadRequest, invalid.Code, invalid.Body.String())
+			require.Equal(t, "UPSTREAM_MONITOR_INVALID", mDecode(t, invalid)["error"])
+			require.NoError(t, h.db.QueryRowContext(ctx, "SELECT timezone FROM upmon_channels WHERE id = $1", channelID).Scan(&zone))
+			require.Equal(t, tc.stored, zone)
+			require.Equal(t, http.StatusOK, patch(map[string]any{"timezone": ""}).Code)
+		})
 	}
 }
 
