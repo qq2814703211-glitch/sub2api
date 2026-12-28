@@ -188,19 +188,26 @@ func TestGC320N05PendingLegacyAnnouncementAndRecoveryDetails(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 3, delivery.Sent)
 	mails := f.smtp.Mails()
-	require.Contains(t, gc320DecodeSubject(mails[0].Subject), "旧公告标题")
-	legacy := gc320DecodeBody(mails[0].Raw)
+	require.Len(t, mails, 3)
+	// ClaimDueMail selects a batch, but UPDATE RETURNING does not order its rows.
+	bySubject := make(map[string]string, len(mails))
+	for _, mail := range mails {
+		bySubject[gc320DecodeSubject(mail.Subject)] = gc320DecodeBody(mail.Raw)
+	}
+	require.Len(t, bySubject, 3)
+	legacy := bySubject[ch.Name+" 上游新公告｜旧公告标题"]
 	require.Contains(t, legacy, "旧公告原文")
 	require.Contains(t, legacy, "<li>分条一</li><li>分条二</li>")
 	require.Contains(t, legacy, "发布时间</td><td>2026-12-25 22:30:00 (UTC+8)")
 	require.Contains(t, legacy, "检测时间</td><td>2026-12-25 22:30:00")
 	require.NotContains(t, legacy, "legacy-private")
 	require.NotContains(t, legacy, "历史库中的未筛选原文")
-	require.Contains(t, gc320DecodeBody(mails[1].Raw), "这条历史通知未保存公告正文")
-	require.NotContains(t, gc320DecodeBody(mails[1].Raw), "请在上游监控查看")
-	require.NotContains(t, gc320DecodeBody(mails[1].Raw), "历史原文存在，但没有重新观测到公告")
-	require.NotContains(t, gc320DecodeBody(mails[1].Raw), "javascript:")
-	require.Contains(t, gc320DecodeSubject(mails[2].Subject), "上游账号登录已恢复")
-	require.Contains(t, gc320DecodeBody(mails[2].Raw), "恢复时间</td><td>2026-12-25 22:30:00")
-	require.Contains(t, gc320DecodeBody(mails[2].Raw), "本次刷新已通过上游账号鉴权")
+	missing := bySubject[ch.Name+" 上游新公告"]
+	require.Contains(t, missing, "这条历史通知未保存公告正文")
+	require.NotContains(t, missing, "请在上游监控查看")
+	require.NotContains(t, missing, "历史原文存在，但没有重新观测到公告")
+	require.NotContains(t, missing, "javascript:")
+	recovery := bySubject[ch.Name+" 上游账号登录已恢复"]
+	require.Contains(t, recovery, "恢复时间</td><td>2026-12-25 22:30:00")
+	require.Contains(t, recovery, "本次刷新已通过上游账号鉴权")
 }
