@@ -159,6 +159,40 @@ export interface Overview {
   as_of: string
   timezone: string
 }
+export type ProfitReason = 'missing_cost' | 'no_key' | 'shared_group' | 'unverified_cost' |
+  'history_unavailable' | 'no_binding' | 'currency_mismatch' | 'timezone_mismatch' | 'unverified_rate'
+
+export interface ProfitMetric {
+  site_spend: string | null
+  upstream_cost: string | null
+  profit: string | null
+  reason?: ProfitReason
+  partial?: boolean
+  key_only?: boolean
+  inferred?: boolean
+  shared?: boolean
+  account_spend?: string | null
+}
+
+export interface DailyProfit {
+  day: string
+  today: string
+  timezone: string
+  as_of: string
+  currency: string
+  total: ProfitMetric
+  observed_channels: number
+  total_channels: number
+  key_only_channels: number
+  unattributed_spend: string | null
+  channels: Record<string, ProfitMetric>
+  groups: Record<string, ProfitMetric>
+  bindings: Record<string, ProfitMetric>
+  keys: Record<string, ProfitMetric>
+}
+
+export type BindingLocalNullReason = 'no_requests' | 'before_binding' | 'account_stats_unsettled' | 'query_failed' | 'no_data'
+
 interface Association {
   binding_id: number
   account_id: number
@@ -196,6 +230,10 @@ export interface Bindings {
   rows: (Association & {
     account_total_cost?: string | null
     local_null_reason?: string
+    today_local_null_reason?: BindingLocalNullReason
+    selected_local_null_reason?: BindingLocalNullReason
+    total_local_null_reason?: BindingLocalNullReason
+    account_total_null_reason?: BindingLocalNullReason
     upstream_currency?: string
     upstream_today_currency?: string
     upstream_selected_currency?: string
@@ -268,21 +306,25 @@ const root = '/admin/upstream-monitor',
   channels = root + '/channels',
   email = '/admin/settings/upstream-monitor-email'
 export const timezone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
-export function dayAt(offset = 0) {
-  const d = new Date()
-  d.setDate(d.getDate() + offset)
-  return [
-    d.getFullYear(),
-    String(d.getMonth() + 1).padStart(2, '0'),
-    String(d.getDate()).padStart(2, '0')
-  ].join('-')
-}
 async function get<T>(path: string, params: Record<string, string> = {}) {
   return (await apiClient.get<T>(path, { params: { ...params, timezone: timezone() } })).data
 }
+
+async function getOnSiteCalendar<T>(path: string, params: Record<string, string>) {
+  return (await apiClient.get<T>(path, {
+    params,
+    paramsSerializer: {
+      // The common GET interceptor adds the browser timezone. These reads use the site's calendar.
+      serialize: query => new URLSearchParams(Object.entries(query).filter(([key]) => key !== 'timezone')).toString()
+    }
+  })).data
+}
+
 export const monitor = {
   overview: (from: string, to: string, day: string) =>
-    get<Overview>(root + '/overview', { from, to, day }),
+    getOnSiteCalendar<Overview>(root + '/overview', { from, to, day }),
+  dailyProfit: (day: string) =>
+    getOnSiteCalendar<DailyProfit>(root + '/daily-profit', day ? { day } : {}),
   channels: async () => (await get<{ items: Summary[] }>(channels)).items ?? [],
   channelPage: (page: number, pageSize: number, search: string, status: string, sort: string, failureKind = '') =>
     get<{ items: Summary[]; total: number; pages: number }>(channels, {

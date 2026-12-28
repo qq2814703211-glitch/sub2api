@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -531,4 +532,158 @@ func TestUpmonBindingProtectsAgainstConcurrentLegacyProbe(t *testing.T) {
 	require.Equal(t, account.Name, got.Name)
 	require.Nil(t, got.Notes)
 	require.NotContains(t, got.Extra, service.UpstreamBillingProbeExtraKey)
+}
+
+func TestUpmonProbeBindingRequiresMatchingKeyAndGroup(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	repo := newAccountRepositoryWithSQL(client, integrationDB, nil)
+	upmon := NewUpstreamMonitorRepository(integrationDB)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	channel := upmonBindingTestChannel(t, upmon, suffix)
+	enabled := true
+	enabledChannel, err := upmon.UpdateChannel(ctx, channel.ID, channel.Revision, UpmonChannelPatch{MonitorEnabled: &enabled})
+	require.NoError(t, err)
+	require.True(t, enabledChannel.MonitorEnabled)
+	standard := upmonBindingTestGroup(t, upmon, channel.ID, "ordinary", "0.7", true)
+	probeGroup := func(name string, rawRate, baseRate string) int64 {
+		t.Helper()
+		var id int64
+		err := integrationDB.QueryRowContext(ctx, `
+			INSERT INTO upmon_groups (channel_id, stable_key, name, pinned, raw_ratio, effective_base_ratio, rate_source)
+			VALUES ($1, 'name:' || $2::text, $2, true, $3::numeric, $4::numeric, $5) RETURNING id
+		`, channel.ID, name, rawRate, baseRate, service.UpMonProbeSource).Scan(&id)
+		require.NoError(t, err)
+		return id
+	}
+	confirmedID := probeGroup("confirmed", "0.25", "0.25")
+	otherID := probeGroup("other", "0.5", "0.5")
+	badRateID := probeGroup("bad rate", "0.25", "0.75")
+	unusableRateID := probeGroup("unusable rate", "0", "0")
+	name := "bind-probe-" + suffix
+	apiKey := "sk-synthetic-" + name
+	account := upmonBindingTestAccount(t, client, name, 1.4, upmonBindingProbeExtra(true, true))
+	_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET credentials = jsonb_set(credentials, '{base_url}', to_jsonb($2::text)) WHERE id = $1`, account.ID, channel.SiteURL+"/v1")
+	require.NoError(t, err)
+	newKey := func(name, source, remoteID string) string {
+		t.Helper()
+		key, err := upmon.UpsertRemoteKey(ctx, UpmonRemoteKeyInput{
+			ChannelID: channel.ID, Name: name, SourceKey: source, RemoteKeyID: remoteID,
+		})
+		require.NoError(t, err)
+		return fmt.Sprintf("local:%d", key.ID)
+	}
+	correctSource := service.UpMonProbeKeySource(apiKey)
+	probeKey := newKey("confirmed", correctSource, "")
+	otherKey := newKey("confirmed", service.UpMonProbeKeySource("different-full-key"), "")
+	standardKey := newKey("confirmed", "remote:77", "77")
+	bind := func(edited *service.Account, groupID int64, ref string, probeEnabled *bool) error {
+		return repo.UpdateWithAccountBillingSettings(ctx, edited, service.AccountBillingSettingsUpdate{
+			ProbeEnabled: probeEnabled,
+			Binding: &service.UpstreamMonitorBindingUpdate{Target: &service.UpstreamMonitorBindingTarget{
+				GroupID: groupID, RemoteKeyRef: ref,
+			}},
+		})
+	}
+	load := func() *service.Account { return upmonLoadAccountForEdit(t, repo, account.ID) }
+	for _, tc := range []struct {
+		name    string
+		groupID int64
+		keyRef  string
+	}{
+		{"missing key", confirmedID, ""},
+		{"standard key with probe group", confirmedID, standardKey},
+		{"probe key with standard group", standard.ID, probeKey},
+		{"different full key", confirmedID, otherKey},
+		{"different group", otherID, probeKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.ErrorIs(t, bind(load(), tc.groupID, tc.keyRef, nil), errUpmonProbeBindingInvalid)
+		})
+	}
+	for _, rateCase := range []struct {
+		groupID int64
+		name    string
+	}{{badRateID, "bad rate"}, {unusableRateID, "unusable rate"}} {
+		_, err := integrationDB.ExecContext(ctx, `UPDATE upmon_remote_keys SET name = $1 WHERE channel_id = $2 AND source_key = $3`,
+			rateCase.name, channel.ID, correctSource)
+		require.NoError(t, err)
+		require.ErrorIs(t, bind(load(), rateCase.groupID, probeKey, nil), errUpmonProbeBindingInvalid)
+	}
+	_, err = integrationDB.ExecContext(ctx, `UPDATE upmon_remote_keys SET name = 'confirmed' WHERE channel_id = $1 AND source_key = $2`,
+		channel.ID, correctSource)
+	require.NoError(t, err)
+
+	badSite := load()
+	badSite.Credentials["base_url"] = "https://another-site.example.test"
+	require.ErrorIs(t, bind(badSite, confirmedID, probeKey, nil), errUpmonProbeBindingInvalid)
+	badKey := load()
+	badKey.Credentials["api_key"] = "another-key"
+	require.ErrorIs(t, bind(badKey, confirmedID, probeKey, nil), errUpmonProbeBindingInvalid)
+	disabled := false
+	require.ErrorIs(t, bind(load(), confirmedID, probeKey, &disabled), errUpmonProbeBindingInvalid)
+	stale := load()
+	_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET credentials = jsonb_set(credentials, '{api_key}', '"rotated"'::jsonb) WHERE id = $1`,
+		account.ID)
+	require.NoError(t, err)
+	require.ErrorIs(t, bind(stale, confirmedID, probeKey, nil), errUpmonProbeBindingInvalid)
+	_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET credentials = jsonb_set(credentials, '{api_key}', to_jsonb($2::text)) WHERE id = $1`,
+		account.ID, apiKey)
+	require.NoError(t, err)
+	require.Zero(t, upmonCountBindings(t, account.ID))
+	require.Equal(t, 1.4, upmonReadAccountRate(t, account.ID))
+	require.NoError(t, bind(load(), confirmedID, probeKey, nil))
+	first, err := upmon.GetActiveBinding(ctx, account.ID)
+	require.NoError(t, err)
+	require.Equal(t, confirmedID, first.GroupID)
+	require.Equal(t, 0.25, upmonReadAccountRate(t, account.ID))
+
+	// Re-submitting the same proven target is safe. An invalid rebind leaves its interval intact.
+	require.NoError(t, bind(load(), confirmedID, probeKey, nil))
+	require.ErrorIs(t, bind(load(), otherID, probeKey, nil), errUpmonProbeBindingInvalid)
+	stillActive, err := upmon.GetActiveBinding(ctx, account.ID)
+	require.NoError(t, err)
+	require.Equal(t, first, stillActive)
+	require.Equal(t, 1, upmonCountBindings(t, account.ID))
+	require.Equal(t, 0.25, upmonReadAccountRate(t, account.ID))
+
+	// Account edits that omit the binding must keep its verified identity.
+	for field, value := range map[string]string{"api_key": "rotated-key", "base_url": "https://another-site.example.test"} {
+		t.Run("editing bound "+field, func(t *testing.T) {
+			edited := load()
+			edited.Credentials[field] = value
+			err := repo.UpdateWithAccountBillingSettings(ctx, edited, service.AccountBillingSettingsUpdate{})
+			require.Equal(t, "UPSTREAM_MONITOR_PROBE_BINDING_IDENTITY_CHANGED", infraerrors.Reason(err))
+		})
+	}
+	edited := load()
+	require.Equal(t, apiKey, edited.GetCredential("api_key"))
+	require.Equal(t, channel.SiteURL+"/v1", edited.GetCredential("base_url"))
+	edited.Name = "renamed-" + name
+	edited.Credentials["base_url"] = channel.SiteURL
+	edited.Credentials["model_mapping"] = map[string]any{"test": "test"}
+	require.NoError(t, repo.UpdateWithAccountBillingSettings(ctx, edited, service.AccountBillingSettingsUpdate{SetName: true, ProbeEnabled: &disabled}))
+	require.Equal(t, edited.Name, load().Name)
+	require.Equal(t, false, load().Extra[service.UpstreamBillingProbeEnabledExtraKey])
+	stillActive, err = upmon.GetActiveBinding(ctx, account.ID)
+	require.NoError(t, err)
+	require.Equal(t, first, stillActive)
+	require.Equal(t, 0.25, upmonReadAccountRate(t, account.ID))
+
+	edited = load()
+	edited.Credentials["api_key"] = "rotated-key"
+	require.NoError(t, repo.UpdateWithAccountBillingSettings(ctx, edited, service.AccountBillingSettingsUpdate{
+		Binding: &service.UpstreamMonitorBindingUpdate{Unbind: true},
+	}))
+	require.Equal(t, "rotated-key", load().GetCredential("api_key"))
+	require.Nil(t, load().UpstreamMonitorBinding)
+	require.Equal(t, 1.4, upmonReadAccountRate(t, account.ID))
+
+	// Ordinary upstream-monitor bindings can still edit either credential.
+	require.NoError(t, bind(load(), standard.ID, standardKey, nil))
+	edited = load()
+	edited.Credentials["api_key"] = "different-ordinary-key"
+	edited.Credentials["base_url"] = "https://another-site.example.test"
+	require.NoError(t, repo.UpdateWithAccountBillingSettings(ctx, edited, service.AccountBillingSettingsUpdate{}))
+	require.Equal(t, standard.ID, load().UpstreamMonitorBinding.GroupID)
 }

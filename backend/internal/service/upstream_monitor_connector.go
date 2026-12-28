@@ -17,6 +17,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/shopspring/decimal"
 )
 
 // UpMon* 是本卡（gc320 up-connect）上游监控服务层的公共类型：
@@ -33,16 +35,17 @@ const (
 // UpMonChannelConfig 是已解密的渠道连接配置。调用方负责保护凭据引用，
 // 本包不记录 Password / TurnstileToken / 会话明文。
 type UpMonChannelConfig struct {
-	ID                     uint
-	Type                   UpMonChannelType
-	SiteURL                string
-	Username               string
-	Password               string
-	CredentialMode         string
-	LoginExtraParams       map[string]any
-	TurnstileToken         string
-	RechargeMultiplier     *float64
-	RechargeMultiplierMode string
+	ID                        uint
+	Type                      UpMonChannelType
+	SiteURL                   string
+	Username                  string
+	Password                  string
+	CredentialMode            string
+	LoginExtraParams          map[string]any
+	TurnstileToken            string
+	RechargeMultiplier        *float64
+	RechargeMultiplierDecimal *decimal.Decimal // Exact configured value for cost normalization.
+	RechargeMultiplierMode    string
 	// Timezone 是渠道声明的业务时区名（IANA）；为空表示按上游默认/站点时区。
 	Timezone    string
 	BusinessDay string // A refresh pins the same natural day for channel and key reads.
@@ -270,12 +273,16 @@ type upMonReads struct {
 	entries map[upMonReadKey]*upMonRead
 }
 
-// withUpMonReads shares successful repeated GETs within one refresh attempt.
+// withUpMonReads shares repeated GETs within one refresh attempt.
 func withUpMonReads(ctx context.Context) context.Context {
 	return context.WithValue(ctx, upMonReadsKey{}, &upMonReads{entries: make(map[upMonReadKey]*upMonRead)})
 }
 
 func upMonReadOnce(ctx context.Context, client *http.Client, target string, session *UpMonSession, fetch func() ([]byte, *UpMonError)) ([]byte, *UpMonError) {
+	return upMonSharedRead(ctx, client, target, session, false, fetch)
+}
+
+func upMonSharedRead(ctx context.Context, client *http.Client, target string, session *UpMonSession, retainFailure bool, fetch func() ([]byte, *UpMonError)) ([]byte, *UpMonError) {
 	if err := ctx.Err(); err != nil {
 		return nil, upMonTransportError(ctx, "", err)
 	}
@@ -299,7 +306,7 @@ func upMonReadOnce(ctx context.Context, client *http.Client, target string, sess
 	reads.mu.Unlock()
 	entry.data, entry.err = fetch()
 	reads.mu.Lock()
-	if entry.err != nil {
+	if entry.err != nil && !retainFailure {
 		delete(reads.entries, key)
 	}
 	close(entry.done)
@@ -652,13 +659,16 @@ type UpMonBalanceResult struct {
 
 // UpMonCostResult 渠道级（账号面板）消费分项。TodayCost/TotalCost 为 nil 时 Reason 说明原因。
 type UpMonCostResult struct {
-	TodayCost   *float64
-	TotalCost   *float64
-	TodayKind   UpMonErrorKind
-	TotalKind   UpMonErrorKind
-	TodayReason string
-	TotalReason string
-	Currency    string
+	TodayCost        *float64
+	TotalCost        *float64
+	TodayKind        UpMonErrorKind
+	TotalKind        UpMonErrorKind
+	TodayReason      string
+	TotalReason      string
+	Currency         string
+	TodayCostDecimal *decimal.Decimal `json:"-"`
+	TotalCostDecimal *decimal.Decimal `json:"-"`
+	Unverified       bool             `json:"-"` // Sub2API cost in wallet units without a verified multiplier.
 }
 
 func upMonReadAmount(raw json.RawMessage, field string) (*float64, *UpMonError) {
@@ -672,6 +682,18 @@ func upMonReadAmount(raw json.RawMessage, field string) (*float64, *UpMonError) 
 		return nil, newUpMonError(UpMonErrMissingField, 0, "missing "+field+" field")
 	}
 	return amount, nil
+}
+
+func upMonReadDecimalAmount(raw json.RawMessage, field string) (*decimal.Decimal, *UpMonError) {
+	// Keep the existing numeric input contract, then parse the original JSON to keep its precision.
+	if _, err := upMonReadAmount(raw, field); err != nil {
+		return nil, err
+	}
+	amount, err := decimal.NewFromString(string(raw))
+	if err != nil {
+		return nil, newUpMonError(UpMonErrInvalidResponse, 0, field+" is not a decimal number")
+	}
+	return &amount, nil
 }
 
 func upMonReadAmounts(data []byte) (map[string]json.RawMessage, *UpMonError) {
@@ -1009,14 +1031,16 @@ func upMonObservedNewAPIAccountGroup(ctx context.Context, cfg *UpMonChannelConfi
 
 // UpMonKeyDebit 某个远端 Key 在明确口径下的实扣金额（actual_cost）。
 type UpMonKeyDebit struct {
-	RemoteKeyID int64
-	Scope       UpMonKeyUsageScope
-	StartDate   string // YYYY-MM-DD（含）
-	EndDate     string // YYYY-MM-DD（含）
-	Timezone    string
-	Currency    string
-	Amount      *float64 // nil = 无数据/被拒，Reason 说明原因；真实 0 必须为非 nil 的 0
-	Reason      string
+	RemoteKeyID   int64
+	Scope         UpMonKeyUsageScope
+	StartDate     string // YYYY-MM-DD（含）
+	EndDate       string // YYYY-MM-DD（含）
+	Timezone      string
+	Currency      string
+	Amount        *float64 // nil = 无数据/被拒，Reason 说明原因；真实 0 必须为非 nil 的 0
+	Reason        string
+	AmountDecimal *decimal.Decimal `json:"-"`
+	Unverified    bool             `json:"-"` // Refresh debit in Sub2API wallet units without a verified multiplier.
 	// Cumulative 标明 Amount 是否为全历史累计；滚动窗口与指定区间均为 false，
 	// 严禁把批量接口 total_actual_cost（最近 30 天滚动窗）标成累计。
 	Cumulative bool
@@ -1047,6 +1071,7 @@ type UpMonConnector interface {
 	GetAnnouncements(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) ([]UpMonAnnouncement, error)
 	GetSubscriptionUsage(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) ([]UpMonSubscriptionUsage, error)
 	// GetKeyDebit 取指定远端 Key 在明确区间/口径的实扣；不支持或无法核实时 Amount 为 nil 并给 Reason。
+	// Sub2API 返回原始额度，刷新器将其换算后写入日表。
 	GetKeyDebit(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession, remoteKeyID int64, startDate, endDate, timezone string) (*UpMonKeyDebit, error)
 	// GetKeyDaily 取指定远端 Key 的逐自然日实扣点；站点不支持时返回 ErrUnavailable。
 	GetKeyDaily(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession, remoteKeyID int64, days int, timezone string) ([]UpMonKeyDailyPoint, error)

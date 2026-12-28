@@ -41,6 +41,11 @@ var (
 		"UPSTREAM_MONITOR_REVISION_CONFLICT",
 		"upstream monitor group changed since it was read; reload and retry",
 	)
+	// ErrUpstreamMonitorAccountAlreadyBound rejects an only-if-unbound request.
+	ErrUpstreamMonitorAccountAlreadyBound = infraerrors.Conflict(
+		"UPSTREAM_MONITOR_ACCOUNT_ALREADY_BOUND",
+		"account already has an active upstream monitor binding",
+	)
 	// ErrUpstreamMonitorBindingRateConflict rejects a manual rate edited in the
 	// same request that sets a binding: the binding owns the rate.
 	ErrUpstreamMonitorBindingRateConflict = infraerrors.Conflict(
@@ -107,7 +112,7 @@ func upstreamMonitorBindingRate(raw *decimal.Decimal) (float64, string) {
 // The HTTP contract distinguishes three cases that must never be collapsed:
 //   - the key is absent  -> keep whatever relation is in force
 //   - the key is null    -> explicit unbind
-//   - the key is an object {group_id, remote_key_ref, revision} -> set/replace
+//   - the key is an object -> set/replace; only_if_unbound requires no active binding
 //
 // A present-but-empty payload is an error, not a silent unbind.
 func UpstreamMonitorBindingField(raw json.RawMessage) (*UpstreamMonitorBindingUpdate, error) {
@@ -122,9 +127,10 @@ func UpstreamMonitorBindingField(raw json.RawMessage) (*UpstreamMonitorBindingUp
 		return &UpstreamMonitorBindingUpdate{Unbind: true}, nil
 	}
 	var payload struct {
-		GroupID      int64  `json:"group_id"`
-		RemoteKeyRef string `json:"remote_key_ref"`
-		Revision     int64  `json:"revision"`
+		GroupID       int64  `json:"group_id"`
+		RemoteKeyRef  string `json:"remote_key_ref"`
+		Revision      int64  `json:"revision"`
+		OnlyIfUnbound bool   `json:"only_if_unbound"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, ErrUpstreamMonitorBindingInvalid.WithCause(err)
@@ -134,9 +140,10 @@ func UpstreamMonitorBindingField(raw json.RawMessage) (*UpstreamMonitorBindingUp
 	}
 	return &UpstreamMonitorBindingUpdate{
 		Target: &UpstreamMonitorBindingTarget{
-			GroupID:      payload.GroupID,
-			RemoteKeyRef: strings.TrimSpace(payload.RemoteKeyRef),
-			Revision:     payload.Revision,
+			GroupID:       payload.GroupID,
+			RemoteKeyRef:  strings.TrimSpace(payload.RemoteKeyRef),
+			Revision:      payload.Revision,
+			OnlyIfUnbound: payload.OnlyIfUnbound,
 		},
 	}, nil
 }
@@ -147,4 +154,18 @@ type UpstreamMonitorBindingReader interface {
 	// ListActiveBindingStates returns the active binding state of the given
 	// accounts, keyed by account id. Absent accounts have no binding.
 	ListActiveBindingStates(ctx context.Context, accountIDs []int64) (map[int64]UpstreamMonitorBindingState, error)
+}
+
+// UpMonProbeBindingIdentityMatches compares the credentials that identify a
+// bound probe. Compare both the declared and effective endpoint for adaptive
+// accounts whose protocol settings may override the declared URL.
+func UpMonProbeBindingIdentityMatches(current, edited *Account) bool {
+	currentKey, _ := current.Credentials["api_key"].(string)
+	editedKey, _ := edited.Credentials["api_key"].(string)
+	sameSite := func(first, second string) bool {
+		return first == second || UpMonProbeSiteMatches(first, second)
+	}
+	return currentKey == editedKey &&
+		sameSite(current.GetCredential("base_url"), edited.GetCredential("base_url")) &&
+		sameSite(upstreamBillingProbeBaseURL(current), upstreamBillingProbeBaseURL(edited))
 }

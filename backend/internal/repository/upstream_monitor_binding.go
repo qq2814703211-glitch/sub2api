@@ -23,6 +23,7 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
 	"github.com/shopspring/decimal"
@@ -30,15 +31,28 @@ import (
 
 // upmonBindingTarget is the locked group row a binding resolves against.
 type upmonBindingTarget struct {
-	GroupID    int64
-	ChannelID  int64
-	Name       string
-	Pinned     bool
-	Status     string
-	Revision   int64
-	BaseRatio  sql.NullString
-	RateSource string
+	GroupID            int64
+	ChannelID          int64
+	Name               string
+	StableKey          string
+	Pinned             bool
+	Status             string
+	Revision           int64
+	BaseRatio          sql.NullString
+	RateSource         string
+	RawRateMatchesBase bool
 }
+
+type upmonBindingKey struct {
+	ID        int64
+	MaskedRef string
+	Source    string
+}
+
+var errUpmonProbeBindingInvalid = infraerrors.BadRequest(
+	"UPSTREAM_MONITOR_PROBE_BINDING_INVALID",
+	"upstream billing probe binding requires a verified key and group for this account on the same Sub2API site",
+)
 
 type upmonActiveBinding struct {
 	ID              int64
@@ -86,10 +100,12 @@ func (r *upmonSingleRow) Scan(dest ...any) error {
 func lockUpmonBindingGroup(ctx context.Context, client *dbent.Client, groupID int64) (*upmonBindingTarget, error) {
 	var out upmonBindingTarget
 	err := upmonQuerySingleRow(ctx, client, `
-		SELECT id, channel_id, name, pinned, status, revision, effective_base_ratio::text, rate_source
+		SELECT id, channel_id, name, stable_key, pinned, status, revision, effective_base_ratio::text, rate_source,
+		       COALESCE(raw_ratio = effective_base_ratio, false)
 		FROM upmon_groups WHERE id = $1
 		FOR UPDATE
-	`, groupID).Scan(&out.GroupID, &out.ChannelID, &out.Name, &out.Pinned, &out.Status, &out.Revision, &out.BaseRatio, &out.RateSource)
+	`, groupID).Scan(&out.GroupID, &out.ChannelID, &out.Name, &out.StableKey, &out.Pinned, &out.Status,
+		&out.Revision, &out.BaseRatio, &out.RateSource, &out.RawRateMatchesBase)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: group %d does not exist", service.ErrUpstreamMonitorGroupNotBindable, groupID)
 	}
@@ -130,34 +146,78 @@ func upmonBindingRestoreRate(prior sql.NullString) *float64 {
 	return &rate
 }
 
-func resolveUpmonBindingRemoteKey(ctx context.Context, client *dbent.Client, channelID int64, ref string) (*int64, string, error) {
-	if strings.TrimSpace(ref) == "" {
-		return nil, "", nil
-	}
+func resolveUpmonBindingRemoteKey(ctx context.Context, client *dbent.Client, channelID int64, ref string) (*upmonBindingKey, error) {
 	ref = strings.TrimSpace(ref)
-	var id, keyChannel int64
-	var masked string
+	if ref == "" {
+		return nil, nil
+	}
+	var key upmonBindingKey
 	// A reference may be the local id, the remote key id or its masked display
 	// value; all three are resolved inside the group's channel only.
 	err := upmonQuerySingleRow(ctx, client, `
-		SELECT MIN(id), MIN(channel_id), MIN(masked_ref)
+		SELECT MIN(id), MIN(masked_ref), MIN(source_key)
         FROM upmon_remote_keys
         WHERE channel_id = $1 AND status='active'
           AND CASE WHEN $2 LIKE 'local:%' THEN 'local:' || id::text = $2
               ELSE id::text = $2 OR remote_key_id = $2 OR (masked_ref <> '' AND masked_ref = $2) END
         HAVING COUNT(*)=1
-	`, channelID, ref).Scan(&id, &keyChannel, &masked)
+	`, channelID, ref).Scan(&key.ID, &key.MaskedRef, &key.Source)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, "", fmt.Errorf("%w: remote key %q", service.ErrUpstreamMonitorRemoteKeyForeign, ref)
+		return nil, fmt.Errorf("%w: remote key %q", service.ErrUpstreamMonitorRemoteKeyForeign, ref)
 	}
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	if keyChannel != channelID {
-		return nil, "", fmt.Errorf("%w: remote key %q belongs to channel %d, group channel is %d",
-			service.ErrUpstreamMonitorRemoteKeyForeign, ref, keyChannel, channelID)
+	return &key, nil
+}
+
+func validateUpmonProbeBinding(ctx context.Context, client *dbent.Client, account *service.Account, group *upmonBindingTarget, key *upmonBindingKey, rateAnomaly string) error {
+	probeGroup := group.RateSource == service.UpMonProbeSource
+	probeKey := key != nil && strings.HasPrefix(key.Source, service.UpMonProbeSource+":")
+	if !probeGroup && !probeKey {
+		return nil
 	}
-	return &id, masked, nil
+	if !probeGroup || !probeKey || group.StableKey != "name:"+group.Name ||
+		strings.TrimSpace(group.Name) == "" || !group.RawRateMatchesBase || rateAnomaly != "" {
+		return errUpmonProbeBindingInvalid
+	}
+
+	var site string
+	var current service.Account
+	var credentials []byte
+	var enabled bool
+	// The caller already holds the account and group locks. Acquire the other
+	// locks without waiting because channel refresh takes the channel lock first.
+	err := upmonQuerySingleRow(ctx, client, `
+		SELECT c.site_url, a.platform, a.type, a.status, a.credentials,
+		       COALESCE(a.extra -> 'upstream_billing_probe_enabled' = 'true'::jsonb, false)
+		FROM accounts a
+		JOIN upmon_channels c ON c.id = $2
+		JOIN upmon_remote_keys k ON k.channel_id = c.id AND k.id = $3
+		WHERE a.id = $1 AND a.deleted_at IS NULL AND c.type = 'sub2api' AND c.monitor_enabled
+		  AND k.status = 'active' AND k.source_key = $4 AND k.name = $5 AND k.remote_key_id = ''
+		FOR SHARE OF c, k NOWAIT
+	`, account.ID, group.ChannelID, key.ID, key.Source, group.Name).Scan(
+		&site, &current.Platform, &current.Type, &current.Status, &credentials, &enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errUpmonProbeBindingInvalid
+	}
+	var pgErr *pq.Error
+	if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+		return infraerrors.Conflict("UPSTREAM_MONITOR_PROBE_BINDING_BUSY", "upstream monitor channel or key is changing; retry the binding")
+	}
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(credentials, &current.Credentials); err != nil {
+		return err
+	}
+	current.Extra = map[string]any{service.UpstreamBillingProbeEnabledExtraKey: enabled}
+	if !service.UpMonProbeAccountMatches(&current, site, key.Source) ||
+		!service.UpMonProbeAccountMatches(account, site, key.Source) {
+		return errUpmonProbeBindingInvalid
+	}
+	return nil
 }
 
 func lockUpmonActiveBinding(ctx context.Context, client *dbent.Client, accountID int64) (*int64, error) {
@@ -166,6 +226,103 @@ func lockUpmonActiveBinding(ctx context.Context, client *dbent.Client, accountID
 		return nil, err
 	}
 	return &active.ID, nil
+}
+
+const upmonProbeBindingJoin = `
+	JOIN upmon_bindings b ON b.account_id = a.id AND b.ended_at IS NULL
+	LEFT JOIN upmon_remote_keys k ON k.id = b.remote_key_id AND k.channel_id = b.channel_id
+`
+
+const upmonProbeBindingCondition = `(b.base_rate_source = $2 OR starts_with(k.source_key, $2 || ':'))`
+
+var errUpmonProbeBindingIdentityChanged = infraerrors.Conflict(
+	"UPSTREAM_MONITOR_PROBE_BINDING_IDENTITY_CHANGED",
+	"unbind or replace the upstream billing probe binding before changing the account key or base URL",
+)
+
+// checkUpmonProbeBindingIdentity runs under the account lock, before the edit
+// can change either the account or its binding. Probe settings and unrelated
+// credentials are independent of the Key and site that the binding verified.
+func checkUpmonProbeBindingIdentity(ctx context.Context, client *dbent.Client, account *service.Account) error {
+	var current service.Account
+	var credentials []byte
+	err := upmonQuerySingleRow(ctx, client, `
+		SELECT a.platform, a.type, a.credentials
+		FROM accounts a`+upmonProbeBindingJoin+`
+		WHERE a.id = $1 AND `+upmonProbeBindingCondition+`
+	`, account.ID, service.UpMonProbeSource).Scan(&current.Platform, &current.Type, &credentials)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(credentials, &current.Credentials); err != nil {
+		return err
+	}
+	if !service.UpMonProbeBindingIdentityMatches(&current, account) {
+		return errUpmonProbeBindingIdentityChanged
+	}
+	return nil
+}
+
+func upmonProbeCredentialsMayChange(credentials map[string]any) bool {
+	for _, field := range []string{"api_key", "base_url", "api_base_urls", "api_protocol", "account_mode"} {
+		if _, present := credentials[field]; present {
+			return true
+		}
+	}
+	return false
+}
+
+func checkBulkUpmonProbeBindingIdentity(ctx context.Context, exec sqlExecutor, ids []int64, credentials map[string]any, payload []byte) error {
+	// Lock every target before reading bindings in a separate statement. An
+	// initially unbound target may have gained a binding while we waited.
+	rows, err := exec.QueryContext(ctx, `
+		SELECT id FROM accounts WHERE id = ANY($1) AND deleted_at IS NULL ORDER BY id FOR NO KEY UPDATE
+	`, pq.Array(ids))
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		// Drain the result to acquire each row lock.
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	rows, err = exec.QueryContext(ctx, `
+		SELECT a.id, a.platform, a.type, a.credentials, `+bulkAccountCredentialsSQL(credentials, "$3")+`
+		FROM accounts a`+upmonProbeBindingJoin+`
+		WHERE a.id = ANY($1) AND a.deleted_at IS NULL AND `+upmonProbeBindingCondition+`
+		ORDER BY a.id
+	`, pq.Array(ids), service.UpMonProbeSource, payload)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var current service.Account
+		var previous, next []byte
+		if err := rows.Scan(&current.ID, &current.Platform, &current.Type, &previous, &next); err != nil {
+			return err
+		}
+		edited := current
+		if err := json.Unmarshal(previous, &current.Credentials); err != nil {
+			return err
+		}
+		if err := json.Unmarshal(next, &edited.Credentials); err != nil {
+			return err
+		}
+		if !service.UpMonProbeBindingIdentityMatches(&current, &edited) {
+			return errUpmonProbeBindingIdentityChanged.WithMetadata(map[string]string{"account_id": strconv.FormatInt(current.ID, 10)})
+		}
+	}
+	return rows.Err()
 }
 
 func lockUpmonActiveBindingDetail(ctx context.Context, client *dbent.Client, accountID int64) (*upmonActiveBinding, error) {
@@ -253,6 +410,21 @@ func (r *accountRepository) bindUpstreamMonitorGroup(
 	account *service.Account,
 	target *service.UpstreamMonitorBindingTarget,
 ) (*float64, *service.UpstreamMonitorBindingState, error) {
+	if target.OnlyIfUnbound {
+		// updateLockedAccount already holds the account row lock. A read is
+		// enough here because this path never updates an existing binding.
+		var bound bool
+		err := upmonQuerySingleRow(ctx, client, `
+			SELECT EXISTS (SELECT 1 FROM upmon_bindings WHERE account_id = $1 AND ended_at IS NULL)
+		`, account.ID).Scan(&bound)
+		if err != nil {
+			return nil, nil, err
+		}
+		if bound {
+			return nil, nil, service.ErrUpstreamMonitorAccountAlreadyBound
+		}
+	}
+
 	group, err := lockUpmonBindingGroup(ctx, client, target.GroupID)
 	if err != nil {
 		return nil, nil, err
@@ -271,9 +443,19 @@ func (r *accountRepository) bindUpstreamMonitorGroup(
 			service.ErrUpstreamMonitorRevisionConflict, group.Name, group.Revision, target.Revision)
 	}
 
-	remoteKeyID, masked, err := resolveUpmonBindingRemoteKey(ctx, client, group.ChannelID, target.RemoteKeyRef)
+	remoteKey, err := resolveUpmonBindingRemoteKey(ctx, client, group.ChannelID, target.RemoteKeyRef)
 	if err != nil {
 		return nil, nil, err
+	}
+	rate, anomaly := upmonBindingGroupRate(group.BaseRatio, group.RateSource)
+	if err := validateUpmonProbeBinding(ctx, client, account, group, remoteKey, anomaly); err != nil {
+		return nil, nil, err
+	}
+	var remoteKeyID *int64
+	var masked string
+	if remoteKey != nil {
+		remoteKeyID = &remoteKey.ID
+		masked = remoteKey.MaskedRef
 	}
 
 	currentRate, err := lockUpmonAccountRate(ctx, client, account.ID)
@@ -281,16 +463,18 @@ func (r *accountRepository) bindUpstreamMonitorGroup(
 		return nil, nil, err
 	}
 
-	active, err := lockUpmonActiveBindingDetail(ctx, client, account.ID)
-	if err != nil {
-		return nil, nil, err
+	var active *upmonActiveBinding
+	if !target.OnlyIfUnbound {
+		active, err = lockUpmonActiveBindingDetail(ctx, client, account.ID)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	baseSource := group.RateSource
 	if baseSource == "" {
 		baseSource = service.UpMonBindingRateSourceBinding
 	}
-	rate, anomaly := upmonBindingGroupRate(group.BaseRatio, group.RateSource)
 	state := &service.UpstreamMonitorBindingState{
 		GroupID:         group.GroupID,
 		ChannelID:       group.ChannelID,
@@ -342,12 +526,22 @@ func (r *accountRepository) bindUpstreamMonitorGroup(
 		}
 	}
 
-	if err := upmonQuerySingleRow(ctx, client, `
+	insert := `
 		INSERT INTO upmon_bindings
 			(account_id, channel_id, group_id, remote_key_id, started_at, prior_rate_multiplier, prior_rate_source, base_rate_source, bound_by)
 		VALUES ($1,$2,$3,$4,NOW(),$5::numeric,$6,$7,'admin_account_edit')
-		RETURNING id
-	`, account.ID, group.ChannelID, group.GroupID, remoteKeyID, priorRate, priorSource, baseSource).Scan(&state.BindingID); err != nil {
+	`
+	if target.OnlyIfUnbound {
+		// The partial unique index also protects against writers that use a
+		// different lock, including UpstreamMonitorRepository.BindAccount.
+		insert += `ON CONFLICT (account_id) WHERE ended_at IS NULL DO NOTHING`
+	}
+	err = upmonQuerySingleRow(ctx, client, insert+` RETURNING id`,
+		account.ID, group.ChannelID, group.GroupID, remoteKeyID, priorRate, priorSource, baseSource).Scan(&state.BindingID)
+	if target.OnlyIfUnbound && errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, service.ErrUpstreamMonitorAccountAlreadyBound
+	}
+	if err != nil {
 		return nil, nil, err
 	}
 	state.PriorRate = upmonBindingRestoreRate(priorRate)

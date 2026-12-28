@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/shopspring/decimal"
 )
 
 // upMonNewAPIConnector 读取 NewAPI 风格上游站点。
@@ -248,8 +250,10 @@ func (c *upMonNewAPIConnector) CheckAuth(ctx context.Context, cfg *UpMonChannelC
 }
 
 type upMonNewAPIStatus struct {
-	QuotaPerUnit float64
-	Price        float64
+	QuotaPerUnit      float64
+	Price             float64
+	quotaPerUnitExact *decimal.Decimal
+	priceExact        *decimal.Decimal
 }
 
 func upMonNewAPIFetchStatus(ctx context.Context, httpClient *http.Client, site string) (*upMonNewAPIStatus, *UpMonError) {
@@ -262,11 +266,13 @@ func upMonNewAPIFetchStatus(ctx context.Context, httpClient *http.Client, site s
 		return nil, parseErr
 	}
 	status := &upMonNewAPIStatus{}
-	if v, err := upMonReadAmount(fields["quota_per_unit"], "quota_per_unit"); err == nil {
-		status.QuotaPerUnit = *v
+	if value, err := upMonReadDecimalAmount(fields["quota_per_unit"], "quota_per_unit"); err == nil {
+		status.quotaPerUnitExact = value
+		status.QuotaPerUnit, _ = value.Float64()
 	}
-	if v, err := upMonReadAmount(fields["price"], "price"); err == nil {
-		status.Price = *v
+	if value, err := upMonReadDecimalAmount(fields["price"], "price"); err == nil {
+		status.priceExact = value
+		status.Price, _ = value.Float64()
 	}
 	return status, nil
 }
@@ -297,6 +303,31 @@ func (s *upMonNewAPIStatus) convert(quota float64, cfg *UpMonChannelConfig) (*fl
 	}
 	amount := UpMonApplyRechargeMultiplier(quota/s.QuotaPerUnit, upMonNewAPIMultiplier(cfg, s.Price), cfg.RechargeMultiplierMode)
 	return upMonFiniteAmount(amount)
+}
+
+func (s *upMonNewAPIStatus) convertCost(quota *decimal.Decimal, cfg *UpMonChannelConfig) *decimal.Decimal {
+	if quota == nil || s.currency() == "quota" {
+		return quota
+	}
+	// Apply the manual multiplier or reciprocal price before dividing to round only once.
+	numerator, denominator := *quota, *s.quotaPerUnitExact
+	multiply := upMonNormalizeRechargeMultiplierMode(cfg.RechargeMultiplierMode) == upMonRechargeMultiplierModeMultiply
+	multiplier := cfg.RechargeMultiplierDecimal
+	if (multiplier == nil || !multiplier.IsPositive()) && upMonValidAmount(cfg.RechargeMultiplier) && *cfg.RechargeMultiplier > 0 {
+		value := decimal.NewFromFloat(*cfg.RechargeMultiplier)
+		multiplier = &value
+	}
+	switch {
+	case multiplier != nil && multiplier.IsPositive() && multiply:
+		numerator = numerator.Mul(*multiplier)
+	case multiplier != nil && multiplier.IsPositive():
+		denominator = denominator.Mul(*multiplier)
+	case s.Price > 0 && multiply:
+		denominator = denominator.Mul(*s.priceExact)
+	case s.Price > 0:
+		numerator = numerator.Mul(*s.priceExact)
+	}
+	return UpMonNormalizeSub2Cost(&numerator, &denominator, upMonRechargeMultiplierModeDivide)
 }
 
 func (c *upMonNewAPIConnector) GetBalance(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) (*UpMonBalanceResult, error) {
@@ -336,11 +367,8 @@ func (c *upMonNewAPIConnector) GetCosts(ctx context.Context, cfg *UpMonChannelCo
 
 	quotaToday, statErr := c.selfStatQuota(ctx, httpClient, site, session, 0, start, end, "")
 	res := &UpMonCostResult{Currency: status.currency()}
-	if statErr != nil {
-		res.setToday(nil, statErr)
-	} else {
-		res.setToday(status.convert(quotaToday, cfg))
-	}
+	res.TodayCostDecimal = status.convertCost(quotaToday, cfg)
+	res.setToday(upMonSub2CostFloat(res.TodayCostDecimal, statErr))
 
 	data, selfErr := upMonNewAPIGetJSON(ctx, httpClient, site, "/api/user/self", session)
 	if selfErr != nil {
@@ -350,7 +378,14 @@ func (c *upMonNewAPIConnector) GetCosts(ctx context.Context, cfg *UpMonChannelCo
 		res.setTotal(nil, selfErr)
 		return res, nil
 	}
-	res.setTotal(status.readAmount(data, "used_quota", cfg))
+	fields, totalErr := upMonReadAmounts(data)
+	if totalErr != nil {
+		res.setTotal(nil, totalErr)
+		return res, nil
+	}
+	quotaTotal, totalErr := upMonReadDecimalAmount(fields["used_quota"], "used_quota")
+	res.TotalCostDecimal = status.convertCost(quotaTotal, cfg)
+	res.setTotal(upMonSub2CostFloat(res.TotalCostDecimal, totalErr))
 	return res, nil
 }
 
@@ -368,7 +403,7 @@ func (s *upMonNewAPIStatus) readAmount(data []byte, field string, cfg *UpMonChan
 
 // selfStatQuota 调 GET /api/log/self/stat?type=&token_name=&start_timestamp=&end_timestamp=&group=
 // 被非管理员调用时上游按 log_setting.max_range_days 强制时间窗；超限会返回 out_of_range。
-func (c *upMonNewAPIConnector) selfStatQuota(ctx context.Context, httpClient *http.Client, site string, session *UpMonSession, logType int, startUnix, endUnix int64, tokenName string) (float64, *UpMonError) {
+func (c *upMonNewAPIConnector) selfStatQuota(ctx context.Context, httpClient *http.Client, site string, session *UpMonSession, logType int, startUnix, endUnix int64, tokenName string) (*decimal.Decimal, *UpMonError) {
 	q := url.Values{}
 	q.Set("type", strconv.Itoa(logType))
 	q.Set("token_name", tokenName)
@@ -379,17 +414,13 @@ func (c *upMonNewAPIConnector) selfStatQuota(ctx context.Context, httpClient *ht
 	q.Set("end_timestamp", strconv.FormatInt(endUnix, 10))
 	data, err := upMonNewAPIGetJSON(ctx, httpClient, site, "/api/log/self/stat?"+q.Encode(), session)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	fields, err := upMonReadAmounts(data)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	quota, err := upMonReadAmount(fields["quota"], "quota")
-	if err != nil {
-		return 0, err
-	}
-	return *quota, nil
+	return upMonReadDecimalAmount(fields["quota"], "quota")
 }
 
 // GetGroupRates 读取 /api/user/self/groups：map[groupName]{ratio, desc}。
@@ -680,12 +711,14 @@ func (c *upMonNewAPIConnector) GetKeyDebit(ctx context.Context, cfg *UpMonChanne
 		return out, nil
 	}
 	out.Currency = status.currency()
-	amount, amountErr := status.convert(quota, cfg)
+	converted := status.convertCost(quota, cfg)
+	amount, amountErr := upMonSub2CostFloat(converted, nil)
 	if amountErr != nil {
 		out.Reason = amountErr.Error()
 		return out, nil
 	}
 	out.Amount = amount
+	out.AmountDecimal = converted
 	if out.Currency == "quota" {
 		out.Note = strings.TrimSpace(out.Note + " 缺 quota_per_unit 换算依据，金额以原单位 quota 表示")
 	}

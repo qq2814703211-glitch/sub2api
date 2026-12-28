@@ -190,6 +190,17 @@ func (h *UpstreamMonitorHandler) Overview(c *gin.Context) {
 	response.Success(c, overview)
 }
 
+// DailyProfit uses the site's accounting day even when a client supplies a
+// browser timezone. An upstream day cannot be split into smaller time windows.
+func (h *UpstreamMonitorHandler) DailyProfit(c *gin.Context) {
+	report, err := h.service.DailyProfit(c.Request.Context(), c.Query("day"))
+	if err != nil {
+		writeUpMonError(c, err)
+		return
+	}
+	response.Success(c, report)
+}
+
 // ListChannels GET /api/v1/admin/upstream-monitor/channels
 func (h *UpstreamMonitorHandler) ListChannels(c *gin.Context) {
 	timezoneName, fromDay, toDay, day, ok := upMonDayQuery(c)
@@ -440,6 +451,7 @@ func RegisterUpstreamMonitorRoutes(admin *gin.RouterGroup, h *UpstreamMonitorHan
 	monitor := admin.Group("/upstream-monitor")
 	{
 		monitor.GET("/overview", h.Overview)
+		monitor.GET("/daily-profit", h.DailyProfit)
 		monitor.GET("/announcements", h.GlobalAnnouncements)
 		monitor.GET("/rate-changes", h.GlobalRateChanges)
 		monitor.GET("/channels", h.ListChannels)

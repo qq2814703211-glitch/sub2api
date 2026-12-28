@@ -246,6 +246,59 @@ func TestGC320K03NewAPIQuotaUnits(t *testing.T) {
 	require.Contains(t, balMissing.Reason, "missing quota")
 }
 
+func TestGC320K03NewAPIRefreshPreservesSmallQuotaCosts(t *testing.T) {
+	key := map[string]any{"id": 501, "name": "key-a", "status": 1}
+	state := &gc320KNewAPIServer{
+		selfQuota: upMonFloat(1), selfUsed: upMonFloat(1), statQuota: upMonFloat(1),
+		tokens: []map[string]any{key}, tokenByID: map[string]map[string]any{"501": key},
+	}
+	srv := httptest.NewServer(state.handler(t))
+	defer srv.Close()
+
+	for _, tt := range []struct {
+		name       string
+		unit       float64
+		price      float64
+		multiplier *float64
+		mode       string
+		currency   string
+		want       string
+	}{
+		{name: "one quota", unit: 500000, price: 1, currency: "USD", want: "0.000002"},
+		{name: "price divide", unit: 500000, price: 0.5, currency: "USD", want: "0.000001"},
+		{name: "price multiply", unit: 500000, price: 0.5, mode: "multiply", currency: "USD", want: "0.000004"},
+		{name: "configured override", unit: 500000, price: 0.5, multiplier: upMonFloat(4), currency: "USD", want: "0.0000005"},
+		{name: "no price", unit: 500000, currency: "USD", want: "0.000002"},
+		{name: "no divisor", price: 0.5, currency: "quota", want: "1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			state.mu.Lock()
+			state.quotaPerUnit, state.price = tt.unit, tt.price
+			state.mu.Unlock()
+
+			cfg := gc320KNewAPICfg(srv)
+			cfg.RechargeMultiplier, cfg.RechargeMultiplierMode = tt.multiplier, tt.mode
+			refresh := UpMonRefreshService{Now: func() time.Time { return time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC) }}
+			result := refresh.collect(context.Background(), &UpMonRefreshChannel{
+				Config: *cfg, BoundRemoteIDs: []int64{501}, IgnoreAnnouncements: true,
+			}, "")
+			require.NotNil(t, result.Costs)
+			require.Equal(t, tt.currency, result.Costs.Currency)
+			require.NotNil(t, result.Costs.TodayCostDecimal)
+			require.NotNil(t, result.Costs.TotalCostDecimal)
+			require.Equal(t, tt.want, result.Costs.TodayCostDecimal.String())
+			require.Equal(t, tt.want, result.Costs.TotalCostDecimal.String())
+			require.Len(t, result.KeyDebits, 1)
+			require.Equal(t, tt.currency, result.KeyDebits[0].Currency)
+			require.NotNil(t, result.KeyDebits[0].AmountDecimal)
+			require.Equal(t, tt.want, result.KeyDebits[0].AmountDecimal.String())
+			if tt.name == "one quota" {
+				require.Equal(t, upMonFloat(0), result.Balance.Balance)
+			}
+		})
+	}
+}
+
 // K04：NewAPI 逐 Key 只能按 token_name 汇总；同名不唯一 → null+原因；
 // 逐日不可用明确 unavailable；不得用 tokens.used_quota 冒充区间实扣。
 func TestGC320K04NewAPIKeyFilteredDebit(t *testing.T) {

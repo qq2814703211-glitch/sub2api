@@ -1,4 +1,4 @@
-import { beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { RouteRecordRaw } from 'vue-router'
 
 const captured = vi.hoisted(() => ({ routes: [] as unknown[] }))
@@ -49,11 +49,15 @@ it('O01 上游监控和渠道监控是两个管理员页面', async () => {
     expect(route?.meta, path).toMatchObject({ requiresAuth: true, requiresAdmin: true })
   }
 })
-import { mount, flushPromises } from '@vue/test-utils'
+import { enableAutoUnmount, mount, flushPromises } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
 import { defineComponent, nextTick } from 'vue'
 import zh from '@/i18n/locales/zh/admin/upstreamMonitor'
 import en from '@/i18n/locales/en/admin/upstreamMonitor'
+import type { DailyProfit } from '@/api/admin/upstreamMonitor'
+import SpendHistoryChart from '@/components/admin/upstreamMonitor/SpendHistoryChart.vue'
+
+enableAutoUnmount(afterEach)
 const http = vi.hoisted(() => ({ get: vi.fn(), patch: vi.fn(), post: vi.fn(), delete: vi.fn() }))
 vi.mock('@/api/client', () => ({ apiClient: http }))
 vi.mock('@/components/layout/AppLayout.vue', () => ({
@@ -89,15 +93,36 @@ const group = {
   effective_base_ratio: '0.25'
 }
 const day = '2026-11-30'
+const today = '2026-12-01'
+const siteTimezone = 'Asia/Shanghai'
+const profitFixture = (selectedDay = today, reportToday = today): DailyProfit => ({
+  day: selectedDay,
+  today: reportToday,
+  timezone: siteTimezone,
+  as_of: checked,
+  currency: 'USD',
+  total: { site_spend: selectedDay === today ? '9007199254740993.000000000001' : '4', upstream_cost: '5', profit: '-0.000000000012', partial: true },
+  observed_channels: 1,
+  total_channels: 2,
+  key_only_channels: 0,
+  unattributed_spend: '0.000000001',
+  channels: { 4: { site_spend: selectedDay === today ? '3.1' : '6', upstream_cost: '4', profit: '-0.9', inferred: true } },
+  groups: { 8: { site_spend: '1.02', upstream_cost: null, profit: null, reason: 'shared_group' } },
+  bindings: {},
+  keys: {}
+})
+const profitReads = () => http.get.mock.calls.filter(([path]) => path.endsWith('/daily-profit'))
+
 beforeEach(() => {
   vi.clearAllMocks()
   http.get.mockImplementation(async (path: string, opts) => {
     const selected = opts?.params?.day === day
+    if (path.endsWith('/daily-profit')) return { data: profitFixture(opts?.params?.day) }
     if (path.endsWith('/channels'))
       return {
         data: {
           items: [
-            channel,
+            { ...channel, groups: [group] },
             { ...channel, id: 5, name: 'West', display_name: 'West', monitor_enabled: false, balance: amount('6', 'CNY'), next_refresh_at: null, last_error: '' }
           ]
         }
@@ -106,9 +131,10 @@ beforeEach(() => {
       return {
         data: {
           as_of: checked,
+          timezone: siteTimezone,
           default_refresh_interval_seconds: 300,
           series: [{ day, currency: 'USD', amount: amount(null) }],
-          selected_day: selected ? day : '2026-12-01',
+          selected_day: opts?.params?.day || today,
           selected_spend: [
             { channel_id: 4, channel_name: 'North', spent: amount(selected ? '7.25' : null) },
             { channel_id: 5, channel_name: 'West', spent: amount('0') }
@@ -154,7 +180,7 @@ beforeEach(() => {
             key_count: 1,
             shared_key_count: 1
           },
-          selected_day: day,
+          selected_day: opts?.params?.day || today,
           currency: 'USD',
           rows: [
             {
@@ -227,6 +253,153 @@ it('O03 选择空观测日也查所有上游消费，不重查今日渠道', asy
   expect(w.get('[data-spend]').text()).toContain('West')
   expect(http.get.mock.calls.filter(([p]) => p.endsWith('/channels'))).toHaveLength(1)
   w.unmount()
+})
+
+it('共享站点业务日与单日报表，精确显示总计、渠道和行内分组', async () => {
+  const w = await render()
+  const report = w.get('[data-profit-overview]')
+  const date = report.get<HTMLInputElement>('[data-profit-date]')
+  expect(date.element.value).toBe(today)
+  expect(date.attributes('max')).toBe(today)
+  expect(report.text()).toContain('消费额度')
+  expect(report.get('[data-profit-field=site_spend]').text()).toBe('USD 9007199254740993.000000000001')
+  expect(report.get('[data-profit-field=profit]').text()).toBe('USD -0.000000000012')
+  expect(report.text()).toContain('已采集成本的渠道 1/2')
+  expect(report.text()).toContain('未归属站内消费 USD 0.000000001')
+  expect(w.get('[data-channel-profit="4"]').text()).toContain(copy.profit.inferred)
+  const metrics = w.get('[data-group-id="8"]')
+  expect(metrics.get('[data-profit-field=site_spend]').text()).toBe('USD 1.02')
+  expect(metrics.get('[data-profit-reason=shared_group]').text()).toBe(copy.profit.reasons.shared_group)
+  expect(profitReads()).toHaveLength(1)
+  const [, options] = profitReads()[0]
+  expect(options.params).toEqual({})
+  expect(options.paramsSerializer.serialize({ timezone: 'Europe/London' })).toBe('')
+  const [, overview] = http.get.mock.calls.find(([path]) => path.endsWith('/overview'))!
+  expect(overview.params).toEqual({ from: '2026-11-25', to: today, day: today })
+  expect(overview.paramsSerializer.serialize({ ...overview.params, timezone: 'Europe/London' })).toBe('from=2026-11-25&to=2026-12-01&day=2026-12-01')
+
+  w.getComponent(SpendHistoryChart).vm.$emit('select', day)
+  await flushPromises()
+  expect(date.element.value).toBe(day)
+  expect(report.get('[data-profit-field=site_spend]').text()).toBe('USD 4.00')
+  expect(w.get('[data-channel-profit="4"] [data-profit-field=site_spend]').text()).toBe('USD 6.00')
+  expect(w.get('[data-balances]').text()).toContain('USD 0.00')
+  expect(profitReads().map(([, { params }]) => params)).toEqual([{}, { day }])
+})
+
+it.each(['zh', 'en'] as const)('说明 Key 实扣覆盖并区分日界与倍率原因 (%s)', async (locale) => {
+  const original = http.get.getMockImplementation()!
+  http.get.mockImplementation(async (path: string, opts) => {
+    if (!path.endsWith('/daily-profit')) return original(path, opts)
+    const report = profitFixture(opts.params.day)
+    if (report.day !== today) return { data: report }
+    report.observed_channels = 17
+    report.total_channels = 26
+    report.key_only_channels = 6
+    report.channels[4] = { ...report.channels[4], partial: true, key_only: true }
+    report.channels[5] = { site_spend: '2', upstream_cost: null, profit: null, reason: 'timezone_mismatch' }
+    report.groups[8] = { site_spend: '1.02', upstream_cost: null, profit: null, reason: 'unverified_rate' }
+    return { data: report }
+  })
+  const strings = (locale === 'zh' ? zh : en).upstreamMonitor.profit
+  const w = await render(locale)
+  const report = w.get('[data-profit-overview]')
+  expect(report.text()).toContain('17/26')
+  expect(report.text()).toContain(strings.partial)
+  expect(report.get('[data-profit-key-coverage]').text()).toBe(strings.keyOnlyCoverage.replace('{count}', '6'))
+  expect(report.text()).toContain(strings.unattributed.replace('{amount}', 'USD 0.000000001'))
+  const channel = w.get('[data-channel-profit="4"]')
+  expect(channel.get('[data-profit-key-only]').text()).toBe(strings.keyOnly)
+  expect(channel.text()).toContain(strings.partial)
+  expect(channel.get('[data-profit-field=upstream_cost]').text()).toBe('USD 4.00')
+  expect(w.get('[data-channel-profit="5"] [data-profit-reason=timezone_mismatch]').text()).toBe(strings.reasons.timezone_mismatch)
+  expect(w.get('[data-group-id="8"] [data-profit-reason=unverified_rate]').text()).toBe(strings.reasons.unverified_rate)
+
+  await report.get('[data-profit-date]').setValue(day)
+  await flushPromises()
+  expect(report.find('[data-profit-key-coverage]').exists()).toBe(false)
+  expect(channel.find('[data-profit-key-only]').exists()).toBe(false)
+})
+
+it('快速切日忽略迟到日报，各处不显示上一日金额，刷新保留历史日', async () => {
+  const original = http.get.getMockImplementation()!
+  let finishOld!: (response: { data: DailyProfit }) => void
+  const old = new Promise<{ data: DailyProfit }>((resolve) => { finishOld = resolve })
+  const earlier = '2026-11-29'
+  http.get.mockImplementation((path: string, opts) => {
+    if (path.endsWith('/daily-profit') && opts.params.day === day) return old
+    return original(path, opts)
+  })
+  http.post.mockResolvedValueOnce({ data: { items: [{ channel_id: 4, applied: true }] } })
+  const w = await render()
+  const date = w.get<HTMLInputElement>('[data-profit-overview] [data-profit-date]')
+  await date.setValue(day)
+  expect(w.get('[data-channel-profit="4"] [data-profit-field=site_spend]').text()).not.toContain('3.10')
+  await date.setValue(earlier)
+  await flushPromises()
+  finishOld({ data: profitFixture(day) })
+  await flushPromises()
+
+  await w.findAll('button').find((b) => b.text().includes(copy.allRefresh))!.trigger('click')
+  await flushPromises()
+  expect(date.element.value).toBe(earlier)
+  expect((w.get('[data-spend] select').element as HTMLSelectElement).value).toBe(earlier)
+  expect(profitReads().map(([, { params }]) => params)).toEqual([{}, { day }, { day: earlier }, { day: earlier }])
+})
+
+it('站点跨日时跟随今日，历史日期固定且可重新回到今日', async () => {
+  const original = http.get.getMockImplementation()!
+  let siteToday = today
+  http.get.mockImplementation((path: string, opts) => {
+    if (path.endsWith('/daily-profit')) return Promise.resolve({ data: profitFixture(opts.params.day || siteToday, siteToday) })
+    return original(path, opts)
+  })
+  http.post.mockResolvedValue({ data: { items: [{ channel_id: 4, applied: true }] } })
+  const w = await render()
+  const date = w.get<HTMLInputElement>('[data-profit-overview] [data-profit-date]')
+  const refresh = w.findAll('button').find((b) => b.text().includes(copy.allRefresh))!
+  siteToday = '2026-12-02'
+  await refresh.trigger('click')
+  await flushPromises()
+  expect(date.element.value).toBe(siteToday)
+  expect(date.attributes('max')).toBe(siteToday)
+
+  await date.setValue(day)
+  await flushPromises()
+  siteToday = '2026-12-03'
+  await refresh.trigger('click')
+  await flushPromises()
+  expect(date.element.value).toBe(day)
+  expect(date.attributes('max')).toBe(siteToday)
+  await w.get('[data-profit-overview] [data-profit-today]').trigger('click')
+  await flushPromises()
+  expect(date.element.value).toBe(siteToday)
+  expect(profitReads().map(([, { params }]) => params)).toEqual([{}, {}, { day }, { day }, {}])
+})
+
+it('日报读取失败时，历史图和余额可用，重试读取所选日期', async () => {
+  const original = http.get.getMockImplementation()!
+  let available = false
+  http.get.mockImplementation((path: string, opts) => {
+    if (path.endsWith('/daily-profit') && !available) return Promise.reject({ status: 503 })
+    return original(path, opts)
+  })
+  const w = await render()
+  const report = w.get('[data-profit-overview]')
+  expect(report.get('[role=alert]').text()).toBe(copy.profit.failed)
+  expect(w.get('[data-balances]').text()).toContain('USD 0.00')
+  expect(report.get<HTMLInputElement>('[data-profit-date]').element.value).toBe(today)
+
+  await w.get('[data-spend] select').setValue(day)
+  await flushPromises()
+  expect(w.get('[data-spend]').text()).toContain('USD 7.25')
+  expect(report.get('[role=alert]').text()).toBe(copy.profit.failed)
+  available = true
+  await report.get('[role=alert] + button').trigger('click')
+  await flushPromises()
+  expect(report.find('[role=alert]').exists()).toBe(false)
+  expect(report.get('[data-profit-field=site_spend]').text()).toBe('USD 4.00')
+  expect(profitReads().map(([, { params }]) => params)).toEqual([{}, { day }, { day }])
 })
 it('O04 单值余额合计标明覆盖渠道，真零和未知分开', async () => {
   const w = await render()

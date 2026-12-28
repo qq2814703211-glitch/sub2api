@@ -286,10 +286,9 @@ func (a *UpMonAdminRepositoryAdapter) ChannelBindingStats(ctx context.Context, c
 		CoverageEnd:        stats.CoverageEnd,
 	}
 	var windowCosts map[int64]UpmonBindingWindowCost
+	var windowCostErr error
 	if a.Account != nil && len(stats.Rows) > 0 {
-		if costs, costErr := a.Account.BindingWindowCosts(ctx, channelID, todayStart, todayEnd, dayStart, dayEnd, today); costErr == nil {
-			windowCosts = costs
-		}
+		windowCosts, windowCostErr = a.Account.BindingWindowCosts(ctx, channelID, todayStart, todayEnd, dayStart, dayEnd, today)
 	}
 
 	// Count how many active bindings point at each remote key so a shared key
@@ -326,18 +325,21 @@ func (a *UpMonAdminRepositoryAdapter) ChannelBindingStats(ctx context.Context, c
 			UpstreamScope:       "remote_key_daily",
 			UpstreamTotalScope:  "covered_range",
 		}
-		if costs, ok := windowCosts[row.BindingID]; ok {
-			mapped.TodayLocalCost = costs.Today
-			mapped.SelectedLocalCost = costs.Selected
-			mapped.TotalLocalCost = costs.Total
-			mapped.AccountTotalCost = costs.AccountTotal
-			if costs.Unsettled {
-				mapped.LocalNullReason = "account_stats_unsettled"
-			}
+		costs, ok := windowCosts[row.BindingID]
+		unavailable := service.UpMonMoneyNoData
+		if a.Account != nil && (windowCostErr != nil || !ok) {
+			// The active list and the cost batch are separate reads. A rebind
+			// between them can remove this ID from the second snapshot.
+			costs = UpmonBindingWindowCost{}
+			unavailable = upmonLocalCostQueryFailed
 		}
-		if mapped.LocalNullReason == "" && (mapped.TodayLocalCost == nil || mapped.SelectedLocalCost == nil || mapped.TotalLocalCost == nil) {
-			// A window with no requests is unknown, never 0; the shared reason
-			// makes every null local cell explicit on the wire.
+		mapped.TodayLocalCost, mapped.TodayLocalNullReason = costs.Today, localCostNullReason(costs.Today, costs.TodayNullReason, unavailable)
+		mapped.SelectedLocalCost, mapped.SelectedLocalNullReason = costs.Selected, localCostNullReason(costs.Selected, costs.SelectedNullReason, unavailable)
+		mapped.TotalLocalCost, mapped.TotalLocalNullReason = costs.Total, localCostNullReason(costs.Total, costs.TotalNullReason, unavailable)
+		mapped.AccountTotalCost, mapped.AccountTotalNullReason = costs.AccountTotal, localCostNullReason(costs.AccountTotal, costs.AccountTotalNullReason, unavailable)
+		if costs.Unsettled {
+			mapped.LocalNullReason = upmonLocalCostUnsettled
+		} else if mapped.TodayLocalCost == nil || mapped.SelectedLocalCost == nil || mapped.TotalLocalCost == nil {
 			mapped.LocalNullReason = service.UpMonMoneyNoData
 		}
 		if row.RemoteKeyID != nil {
@@ -385,10 +387,22 @@ func (a *UpMonAdminRepositoryAdapter) ChannelBindingStats(ctx context.Context, c
 		out.Rows = append(out.Rows, mapped)
 	}
 	out.UpstreamSummary = buildUpStreamSummary(out.Rows, businessTZ, stats.Currency, keyUsers)
-	if history, histErr := a.bindingHistory(ctx, channelID); histErr == nil {
-		out.History = history
+	history, err := a.bindingHistory(ctx, channelID)
+	if err != nil {
+		return nil, err
 	}
+	out.History = history
 	return out, nil
+}
+
+func localCostNullReason(amount *decimal.Decimal, reason, fallback string) string {
+	if amount != nil {
+		return ""
+	}
+	if reason == "" {
+		return fallback
+	}
+	return reason
 }
 
 // keyDayCell reads one (key, day) cell of the remote-key daily picture.
@@ -531,12 +545,13 @@ func (a *UpMonAdminRepositoryAdapter) ChannelTimezone(ctx context.Context, chann
 func (a *UpMonAdminRepositoryAdapter) ChannelRemoteKeyDaily(ctx context.Context, channelID int64, timezoneName string) (map[int64]map[string]service.UpMonAdminRemoteKeyDay, error) {
 	out := map[int64]map[string]service.UpMonAdminRemoteKeyDay{}
 	rows, err := a.Upmon.db.QueryContext(ctx, `
-		SELECT remote_key_id, to_char(business_day, 'YYYY-MM-DD'), final_value, latest_value,
-		       null_reason, COALESCE(currency, ''), COALESCE(completeness, '')
-		FROM upmon_daily
-		WHERE channel_id = $1 AND scope = 'remote_key' AND timezone = $2
-		ORDER BY remote_key_id ASC, business_day ASC
-	`, channelID, timezoneName)
+		SELECT d.remote_key_id, to_char(d.business_day, 'YYYY-MM-DD'), d.final_value, d.latest_value,
+		       d.null_reason, COALESCE(d.currency, ''), COALESCE(d.completeness, ''),
+		       d.source = $3 OR (c.type = 'sub2api' AND d.source = $4)
+		FROM upmon_daily d JOIN upmon_channels c ON c.id = d.channel_id
+		WHERE d.channel_id = $1 AND d.scope = 'remote_key' AND d.timezone = $2
+		ORDER BY d.remote_key_id ASC, d.business_day ASC
+	`, channelID, timezoneName, UpmonDailySourceRefreshUnverified, upmonRefreshSource)
 	if err != nil {
 		return nil, err
 	}
@@ -550,13 +565,18 @@ func (a *UpMonAdminRepositoryAdapter) ChannelRemoteKeyDaily(ctx context.Context,
 			nullReason  string
 			currency    string
 			compliance  string
+			unverified  bool
 		)
-		if scanErr := rows.Scan(&keyID, &day, &finalValue, &latestValue, &nullReason, &currency, &compliance); scanErr != nil {
+		if scanErr := rows.Scan(&keyID, &day, &finalValue, &latestValue, &nullReason, &currency, &compliance, &unverified); scanErr != nil {
 			return nil, scanErr
 		}
 		value := finalValue
 		if value == nil {
 			value = latestValue
+		}
+		// Keep legacy wallet units out of both dollar cells and the covered-range sum.
+		if unverified {
+			value, nullReason = nil, service.UpMonMoneyScopeMismatch
 		}
 		cell := service.UpMonAdminRemoteKeyDay{Value: value, Reason: nullReason, Currency: currency, Completeness: compliance}
 		if out[keyID] == nil {
@@ -611,11 +631,12 @@ func (a *UpMonAdminRepositoryAdapter) bindingHistory(ctx context.Context, channe
 		return out, nil
 	}
 	costs, err := a.Account.ClosedBindingCosts(ctx, channelID)
-	if err != nil {
-		return out, nil
-	}
 	for i := range out {
 		row := &out[i]
+		if err != nil {
+			row.LocalNullReason = upmonLocalCostQueryFailed
+			continue
+		}
 		value, ok := costs[row.BindingID]
 		if !ok {
 			continue
@@ -623,7 +644,7 @@ func (a *UpMonAdminRepositoryAdapter) bindingHistory(ctx context.Context, channe
 		row.LocalCost = value
 		row.LocalNullReason = ""
 		if value == nil {
-			row.LocalNullReason = "account_stats_unsettled"
+			row.LocalNullReason = upmonLocalCostUnsettled
 		}
 	}
 	return out, nil

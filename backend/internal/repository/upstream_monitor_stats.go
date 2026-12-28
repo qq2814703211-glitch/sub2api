@@ -32,6 +32,11 @@ const (
 	UpmonMoneyUnavailableUnsupported   = "unsupported"
 	UpmonMoneyUnavailableScope         = "scope_mismatch"
 
+	upmonLocalCostNoRequests    = "no_requests"
+	upmonLocalCostBeforeBinding = "before_binding"
+	upmonLocalCostUnsettled     = "account_stats_unsettled"
+	upmonLocalCostQueryFailed   = "query_failed"
+
 	upmonDayLayout = "2006-01-02"
 )
 
@@ -356,16 +361,18 @@ func (r *accountRepository) BindingLocalCostInBindingInterval(ctx context.Contex
 	return &value, count, nil
 }
 
-// UpmonBindingWindowCost is one binding's local cost in the three windows the
-// admin bindings table shows. A nil pointer means "no request in that window"
-// (unknown), never zero; the same formula and the binding-interval clipping as
-// BindingLocalCost / BindingLocalCostInBindingInterval are used.
+// UpmonBindingWindowCost holds the amount or unavailability reason for each
+// local-cost window shown by the admin bindings table.
 type UpmonBindingWindowCost struct {
-	Today        *decimal.Decimal
-	Selected     *decimal.Decimal
-	Total        *decimal.Decimal
-	AccountTotal *decimal.Decimal
-	Unsettled    bool
+	Today                  *decimal.Decimal
+	Selected               *decimal.Decimal
+	Total                  *decimal.Decimal
+	AccountTotal           *decimal.Decimal
+	TodayNullReason        string
+	SelectedNullReason     string
+	TotalNullReason        string
+	AccountTotalNullReason string
+	Unsettled              bool
 }
 
 func scanWindowCosts(rows *sql.Rows) (map[int64]*decimal.Decimal, error) {
@@ -403,28 +410,34 @@ const upmonUsageLocalCost = `COALESCE(u.account_stats_cost, u.total_cost) * COAL
 // The uncorrelated IN lets PostgreSQL hash unsettled request identities once.
 func (r *accountRepository) BindingWindowCosts(ctx context.Context, channelID int64, todayStart, todayEnd, dayStart, dayEnd, now time.Time) (map[int64]UpmonBindingWindowCost, error) {
 	rows, err := clientFromContext(ctx, r.client).QueryContext(ctx, `
-		SELECT b.id, cost.*
+		SELECT b.id, b.started_at, cost.*
 		FROM upmon_bindings b
 		JOIN accounts acc ON acc.id = b.account_id AND acc.deleted_at IS NULL
 		CROSS JOIN LATERAL (
-			SELECT SUM(`+upmonUsageLocalCost+`) FILTER (WHERE w.today) AS today,
-			       SUM(`+upmonUsageLocalCost+`) FILTER (WHERE w.selected) AS selected,
+			SELECT SUM(`+upmonUsageLocalCost+`) FILTER (WHERE w.today AND w.active) AS today,
+			       SUM(`+upmonUsageLocalCost+`) FILTER (WHERE w.selected AND w.active) AS selected,
 			       SUM(`+upmonUsageLocalCost+`) FILTER (WHERE w.active) AS binding,
 			       SUM(`+upmonUsageLocalCost+`) AS account,
+			       COUNT(*) FILTER (WHERE w.today AND w.active) AS today_requests,
+			       COUNT(*) FILTER (WHERE w.selected AND w.active) AS selected_requests,
+			       COUNT(*) FILTER (WHERE w.active) AS binding_requests,
+			       COUNT(*) AS account_requests,
+			       COUNT(*) FILTER (WHERE w.today AND NOT w.active) > 0 AS today_has_prebinding_requests,
+			       COUNT(*) FILTER (WHERE w.selected AND NOT w.active) > 0 AS selected_has_prebinding_requests,
 			       COALESCE(BIT_OR(CASE WHEN (LEFT(u.request_id, 64), u.account_id, u.api_key_id) IN (
 			           SELECT e.request_id, e.account_id, e.api_key_id
 			           FROM ops_error_logs e
 			           WHERE e.error_type = 'account_stats_unsettled' AND NOT e.resolved
 			       ) THEN
-			           8 | CASE WHEN w.today THEN 1 ELSE 0 END
-			             | CASE WHEN w.selected THEN 2 ELSE 0 END
+			           8 | CASE WHEN w.today AND w.active THEN 1 ELSE 0 END
+			             | CASE WHEN w.selected AND w.active THEN 2 ELSE 0 END
 			             | CASE WHEN w.active THEN 4 ELSE 0 END
 			           ELSE 0 END), 0) AS unsettled_windows
 			FROM usage_logs u
 			CROSS JOIN LATERAL (SELECT
-				COALESCE(u.pricing_at, u.created_at) >= GREATEST(b.started_at, $2::timestamptz)
+				COALESCE(u.pricing_at, u.created_at) >= $2::timestamptz
 				  AND COALESCE(u.pricing_at, u.created_at) < $3::timestamptz AS today,
-				COALESCE(u.pricing_at, u.created_at) >= GREATEST(b.started_at, $4::timestamptz)
+				COALESCE(u.pricing_at, u.created_at) >= $4::timestamptz
 				  AND COALESCE(u.pricing_at, u.created_at) < $5::timestamptz AS selected,
 				COALESCE(u.pricing_at, u.created_at) >= b.started_at AS active
 			) w
@@ -439,22 +452,41 @@ func (r *accountRepository) BindingWindowCosts(ctx context.Context, channelID in
 	out := map[int64]UpmonBindingWindowCost{}
 	for rows.Next() {
 		var id int64
+		var startedAt time.Time
 		var costs UpmonBindingWindowCost
+		var todayRequests, selectedRequests, bindingRequests, accountRequests int64
+		var todayPrebinding, selectedPrebinding bool
 		var unsettled int
-		if err := rows.Scan(&id, &costs.Today, &costs.Selected, &costs.Total, &costs.AccountTotal, &unsettled); err != nil {
+		if err := rows.Scan(&id, &startedAt, &costs.Today, &costs.Selected, &costs.Total, &costs.AccountTotal,
+			&todayRequests, &selectedRequests, &bindingRequests, &accountRequests,
+			&todayPrebinding, &selectedPrebinding, &unsettled); err != nil {
 			return nil, err
 		}
 		// The SQL sets one bit per window and evaluates the unsettled lookup
 		// only once per usage row, even when it falls in several windows.
 		costs.Unsettled = unsettled != 0
-		for i, value := range []**decimal.Decimal{&costs.Today, &costs.Selected, &costs.Total, &costs.AccountTotal} {
-			if unsettled&(1<<i) != 0 {
-				*value = nil
-			}
-		}
+		costs.Today, costs.TodayNullReason = bindingWindowAmount(costs.Today, todayRequests, todayPrebinding || !startedAt.Before(todayEnd), unsettled&1 != 0)
+		costs.Selected, costs.SelectedNullReason = bindingWindowAmount(costs.Selected, selectedRequests, selectedPrebinding || !startedAt.Before(dayEnd), unsettled&2 != 0)
+		costs.Total, costs.TotalNullReason = bindingWindowAmount(costs.Total, bindingRequests, false, unsettled&4 != 0)
+		costs.AccountTotal, costs.AccountTotalNullReason = bindingWindowAmount(costs.AccountTotal, accountRequests, false, unsettled&8 != 0)
 		out[id] = costs
 	}
 	return out, rows.Err()
+}
+
+func bindingWindowAmount(amount *decimal.Decimal, requests int64, beforeBinding, unsettled bool) (*decimal.Decimal, string) {
+	switch {
+	case unsettled:
+		return nil, upmonLocalCostUnsettled
+	case amount != nil:
+		return amount, ""
+	case requests > 0:
+		return nil, UpmonMoneyUnavailableNoData
+	case beforeBinding:
+		return nil, upmonLocalCostBeforeBinding
+	default:
+		return nil, upmonLocalCostNoRequests
+	}
 }
 
 // ClosedBindingCosts returns the interval-local cost of every closed binding of

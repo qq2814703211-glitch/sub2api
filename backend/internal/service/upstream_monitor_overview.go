@@ -176,6 +176,11 @@ type UpMonAdminBindingRow struct {
 	SelectedLocalCost *decimal.Decimal `json:"selected_local_cost"`
 	TotalLocalCost    *decimal.Decimal `json:"total_local_cost"`
 	AccountTotalCost  *decimal.Decimal `json:"account_total_cost"`
+	// Each reason is only present when its corresponding amount is unavailable.
+	TodayLocalNullReason    string `json:"today_local_null_reason,omitempty"`
+	SelectedLocalNullReason string `json:"selected_local_null_reason,omitempty"`
+	TotalLocalNullReason    string `json:"total_local_null_reason,omitempty"`
+	AccountTotalNullReason  string `json:"account_total_null_reason,omitempty"`
 	// UpstreamDebit is the selected-day upstream debit (the original field,
 	// kept so existing consumers keep working). The three explicit windows
 	// below carry the same upstream figure per window; they are only filled
@@ -206,7 +211,7 @@ type UpMonAdminBindingRow struct {
 	// read once, never multiplied by the number of accounts.
 	UpstreamShared             bool   `json:"upstream_shared"`
 	UpstreamSharedAccountCount int    `json:"upstream_shared_account_count"`
-	LocalNullReason            string `json:"local_null_reason,omitempty"`
+	LocalNullReason            string `json:"local_null_reason,omitempty"` // Legacy row-wide reason.
 	UpstreamNullReason         string `json:"upstream_null_reason,omitempty"`
 	UpstreamTodayNullReason    string `json:"upstream_today_null_reason,omitempty"`
 	UpstreamSelectedNullReason string `json:"upstream_selected_null_reason,omitempty"`

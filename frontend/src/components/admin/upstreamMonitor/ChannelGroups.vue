@@ -6,7 +6,7 @@
       </p>
       <div
         data-group-list
-        :class="{ 'max-h-36 overflow-y-auto pr-1 [scrollbar-gutter:stable] focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-600': scrollable }"
+        :class="{ 'max-h-64 overflow-y-auto pr-1 [scrollbar-gutter:stable] focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-600': scrollable }"
         :tabindex="scrollable ? 0 : undefined"
         :role="scrollable ? 'region' : undefined"
         :aria-label="scrollable ? label('groupRates') + ' · ' + channelName : undefined"
@@ -16,7 +16,7 @@
             v-for="group in orderedGroups"
             :key="group.group_id"
             :data-group-id="group.group_id"
-            class="grid grid-cols-[minmax(0,1fr)_fit-content(42%)] items-baseline gap-x-2 py-1"
+            class="grid grid-cols-[minmax(0,1fr)_fit-content(42%)] items-baseline gap-x-2 gap-y-1 py-1.5"
           >
             <div class="min-w-0">
               <p class="text-sm font-medium leading-snug text-gray-900 [overflow-wrap:anywhere] dark:text-gray-100">
@@ -33,6 +33,12 @@
             <span v-else class="min-w-0 text-right text-xs text-gray-600 [overflow-wrap:anywhere] dark:text-gray-300">
               {{ label('rate_missing') }}
             </span>
+            <ProfitMetrics
+              class="col-span-2"
+              :metric="profit?.[group.group_id]"
+              :loading="profitLoading"
+              :error="profitError"
+            />
           </li>
         </ul>
       </div>
@@ -56,11 +62,18 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { ChannelGroup } from '@/api/admin/upstreamMonitor'
+import type { ChannelGroup, ProfitMetric } from '@/api/admin/upstreamMonitor'
 import Icon from '@/components/icons/Icon.vue'
+import ProfitMetrics from './ProfitMetrics.vue'
 import { useMonitorText } from './presentation'
 
-const props = defineProps<{ groups?: ChannelGroup[]; channelName: string }>()
+const props = defineProps<{
+  groups?: ChannelGroup[]
+  channelName: string
+  profit?: Record<string, ProfitMetric>
+  profitLoading?: boolean
+  profitError?: boolean
+}>()
 const emit = defineEmits<{ manage: [] }>()
 const { label } = useMonitorText()
 

@@ -1,8 +1,44 @@
 <template>
   <AppLayout>
     <div class="min-w-0 space-y-6">
-      <BalanceOverview :version="version" @interval="scheduleReads" />
+      <BalanceOverview
+        :version="version"
+        :day="profitDay"
+        :today="siteToday"
+        :ready="!!profitDay || profitError"
+        @calendar="overviewToday = $event"
+        @interval="scheduleReads"
+        @select="selectProfitDay"
+      />
       <MonitorActivity :version="version" />
+      <section data-profit-overview class="card min-w-0" aria-labelledby="upmon-profit-title">
+        <header class="flex flex-wrap items-end justify-between gap-x-6 gap-y-3 border-b border-gray-200 px-4 py-3 dark:border-dark-700 sm:px-5">
+          <div>
+            <h2 id="upmon-profit-title" class="text-sm font-semibold text-gray-900 dark:text-gray-100">{{ label('profit.title') }}</h2>
+            <p v-if="profit?.timezone" class="mt-1 text-xs text-gray-600 dark:text-gray-300">
+              {{ label('timezone') }} {{ profit.timezone }}
+            </p>
+          </div>
+          <ProfitDayInput :day="profitDay" :today="siteToday" @change="selectProfitDay" />
+        </header>
+        <div class="min-w-0 px-4 py-3 sm:px-5" :aria-busy="profitLoading">
+          <ProfitMetrics overview :metric="dayReport?.total" :loading="dayLoading" :error="profitError" />
+          <p v-if="dayReport?.total.partial" class="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-gray-600 dark:text-gray-300">
+            <span>{{ label('profit.coverage', { observed: dayReport.observed_channels, total: dayReport.total_channels }) }}</span>
+            <span v-if="dayReport.key_only_channels > 0" data-profit-key-coverage>
+              {{ label('profit.keyOnlyCoverage', { count: dayReport.key_only_channels }) }}
+            </span>
+            <span class="tabular-nums [overflow-wrap:anywhere]">
+              {{ label('profit.unattributed', { amount: amount(dayReport.unattributed_spend, dayReport.currency) }) }}
+            </span>
+          </p>
+          <p v-if="dayLoading" role="status" class="mt-2 text-xs text-gray-600 dark:text-gray-300">{{ label('profit.loading') }}</p>
+          <div v-if="profitError" class="mt-2 flex flex-wrap items-center gap-2 text-xs text-red-700 dark:text-red-300">
+            <p role="alert">{{ label(dayReport ? 'profit.refreshFailed' : 'profit.failed') }}</p>
+            <button type="button" class="btn btn-secondary btn-sm min-h-11 sm:min-h-8" @click="loadProfit">{{ label('retry') }}</button>
+          </div>
+        </div>
+      </section>
       <section aria-labelledby="upmon-channels-title" class="min-w-0 space-y-4">
         <header class="flex flex-wrap items-center justify-between gap-3">
           <h2 id="upmon-channels-title" class="text-lg font-semibold text-gray-900 dark:text-white">
@@ -57,6 +93,9 @@
           </ul>
         </section>
         <p v-if="loading && !items.length" role="status" class="sr-only">{{ t('common.loading') }}</p>
+        <p v-if="visible.some(row => row.groups?.length)" class="text-xs text-gray-600 dark:text-gray-300">
+          {{ label('profit.groupBasis') }}
+        </p>
         <div class="channel-table card min-w-0 md:overflow-hidden">
           <DataTable
             :columns="columns"
@@ -86,6 +125,9 @@
               <ChannelGroups
                 :groups="row.groups"
                 :channel-name="row.display_name || row.name"
+                :profit="dayReport?.groups"
+                :profit-loading="dayLoading"
+                :profit-error="profitError"
                 @manage="openDetails(row, 'groups')"
               />
             </template>
@@ -94,9 +136,18 @@
               <time v-if="row.balance_observed_at" :datetime="row.balance_observed_at" :aria-label="label('balanceObservedAt') + ' ' + time(row.balance_observed_at)" class="block text-xs tabular-nums text-gray-600 dark:text-gray-300">
                 {{ time(row.balance_observed_at) }}
               </time>
+              <p class="mt-2 text-xs tabular-nums text-gray-600 dark:text-gray-300">
+                <span class="block">{{ label('today') }}</span>
+                <span>{{ money(row.today_spent) }}</span>
+              </p>
             </template>
-            <template #cell-today_spent="{ row }">
-              <span class="tabular-nums text-gray-700 dark:text-gray-200">{{ money(row.today_spent) }}</span>
+            <template #cell-profit="{ row }">
+              <ProfitMetrics
+                :data-channel-profit="row.id"
+                :metric="dayReport?.channels[row.id]"
+                :loading="dayLoading"
+                :error="profitError"
+              />
             </template>
             <template #cell-refresh_status="{ row }">
               <div class="whitespace-normal md:max-w-[15rem]">
@@ -155,12 +206,17 @@
         :initial-section="initialDetailSection"
         :version="detailVersion"
         :busy="busy"
+        :profit="profit"
+        :profit-day="profitDay"
+        :profit-loading="profitLoading"
+        :profit-error="profitError"
         :action-error="operationError && label('operationErrorAt', { issue: operationError, time: time(operationFailedAt) })"
         @close="selected = undefined"
         @edit="openForm($event)"
         @toggle="toggle"
         @remove="removing = $event"
         @groups-changed="list"
+        @profit-day-change="selectProfitDay"
       />
       <ChannelForm :show="editing" :id="editId" @close="editing = false" @saved="onSaved" />
       <ConfirmDialog
@@ -188,10 +244,12 @@ import MonitorActivity from '@/components/admin/upstreamMonitor/MonitorActivity.
 import ChannelDetails from '@/components/admin/upstreamMonitor/ChannelDetails.vue'
 import ChannelForm from '@/components/admin/upstreamMonitor/ChannelForm.vue'
 import ChannelGroups from '@/components/admin/upstreamMonitor/ChannelGroups.vue'
+import ProfitDayInput from '@/components/admin/upstreamMonitor/ProfitDayInput.vue'
+import ProfitMetrics from '@/components/admin/upstreamMonitor/ProfitMetrics.vue'
 import { channelFailureKinds, checkStatus, refreshFailureKinds, statusKeys, useMonitorText } from '@/components/admin/upstreamMonitor/presentation'
-import { monitor, type Summary } from '@/api/admin/upstreamMonitor'
+import { monitor, type DailyProfit, type Summary } from '@/api/admin/upstreamMonitor'
 
-const { label, t, money, problem, time, interval, refreshIssue } = useMonitorText()
+const { label, t, amount, money, problem, time, interval, refreshIssue } = useMonitorText()
 const statusOptions = [
   { value: 'all', label: 'all' },
   { value: 'enabled', label: 'enabled' },
@@ -209,7 +267,7 @@ const columns = computed(() => [
   { key: 'name', label: label('channel'), class: 'channel-name' },
   { key: 'groups', label: label('groupRates'), class: 'channel-groups' },
   { key: 'balance', label: label('current'), class: 'channel-balance' },
-  { key: 'today_spent', label: label('today'), class: 'channel-spend' },
+  { key: 'profit', label: label('profit.daily'), class: 'channel-profit' },
   { key: 'refresh_status', label: label('checked'), class: 'channel-status' },
   { key: 'next_refresh_at', label: label('nextRefresh'), class: 'channel-next-check' },
   { key: 'actions', label: label('actions'), class: 'channel-actions' }
@@ -232,6 +290,15 @@ const refreshingAll = ref(false)
 const refreshingId = ref<number>()
 const version = ref(0)
 const detailVersion = ref(0)
+const profit = ref<DailyProfit | null>(null)
+const overviewToday = ref('')
+const chosenProfitDay = ref('') // Empty follows the site's current business day.
+const profitLoading = ref(true)
+const profitError = ref(false)
+const siteToday = computed(() => profit.value?.today || overviewToday.value)
+const profitDay = computed(() => chosenProfitDay.value || siteToday.value)
+const dayReport = computed(() => profit.value?.day === profitDay.value ? profit.value : null)
+const dayLoading = computed(() => profitLoading.value && !dayReport.value)
 const search = ref('')
 const status = ref('all')
 const failureKind = ref('')
@@ -266,6 +333,7 @@ const visible = computed(() => {
   return showing
 })
 let seq = 0
+let profitSeq = 0
 let readTimer: number | undefined
 let readInterval = 0
 let nextReadAt = 0
@@ -281,10 +349,12 @@ watch([search, status, failureKind, sort], () => {
 watch([page, pageSize], () => void list())
 onMounted(() => {
   void list()
+  void loadProfit()
   document.addEventListener('visibilitychange', readIfDue)
 })
 onBeforeUnmount(() => {
   seq++
+  profitSeq++
   window.clearTimeout(readTimer)
   document.removeEventListener('visibilitychange', readIfDue)
 })
@@ -303,6 +373,7 @@ function readIfDue() {
     nextReadAt = Date.now() + readInterval
     version.value++
     void list()
+    void loadProfit()
   }
   // A pending read resumes when the edit, confirmation, or request finishes.
   if (Date.now() < nextReadAt) queueRead()
@@ -315,6 +386,26 @@ function scheduleReads(seconds: number) {
   queueRead()
 }
 watch([busy, loading, editing, removing], readIfDue)
+function selectProfitDay(day: string) {
+  const requested = day === siteToday.value ? '' : day
+  if (requested === chosenProfitDay.value && (profitLoading.value || (requested && !profitError.value))) return
+  chosenProfitDay.value = requested
+  void loadProfit()
+}
+async function loadProfit() {
+  const n = ++profitSeq
+  profitLoading.value = true
+  profitError.value = false
+  try {
+    const data = await monitor.dailyProfit(chosenProfitDay.value)
+    if (n !== profitSeq) return
+    profit.value = data
+  } catch {
+    if (n === profitSeq) profitError.value = true
+  } finally {
+    if (n === profitSeq) profitLoading.value = false
+  }
+}
 async function list() {
   const n = ++seq
   loading.value = true
@@ -364,6 +455,7 @@ function reload() {
   messages.value = []
   savedNotice.value = false
   operationError.value = ''
+  void loadProfit()
   return list()
 }
 async function perform(work: () => Promise<unknown>) {
@@ -377,6 +469,7 @@ async function perform(work: () => Promise<unknown>) {
     if (readInterval) nextReadAt = Date.now() + readInterval
     version.value++
     detailVersion.value++
+    void loadProfit()
     await list()
   } catch (e) {
     operationError.value = problem(e)
@@ -398,6 +491,7 @@ function refresh(id?: number, afterSave = false) {
       if (afterSave) {
         version.value++
         detailVersion.value++
+        void loadProfit()
         await list()
       }
       const status = (e as { status?: number })?.status
@@ -465,12 +559,12 @@ function remove() {
   }
 
   .channel-table :deep(td) { vertical-align: top; }
-  .channel-table :deep(th.channel-name) { width: 15%; }
-  .channel-table :deep(th.channel-groups) { width: 28%; }
-  .channel-table :deep(th.channel-balance) { width: 11%; }
-  .channel-table :deep(th.channel-spend) { width: 9%; }
-  .channel-table :deep(th.channel-status) { width: 15%; }
-  .channel-table :deep(th.channel-next-check) { width: 12%; }
+  .channel-table :deep(th.channel-name) { width: 12%; }
+  .channel-table :deep(th.channel-groups) { width: 24%; }
+  .channel-table :deep(th.channel-balance) { width: 10%; }
+  .channel-table :deep(th.channel-profit) { width: 20%; }
+  .channel-table :deep(th.channel-status) { width: 13%; }
+  .channel-table :deep(th.channel-next-check) { width: 11%; }
   .channel-table :deep(th.channel-actions) { width: 10%; }
   .channel-table :deep(.channel-actions .btn) {
     min-width: 0;
@@ -510,13 +604,13 @@ function remove() {
     max-width: 40%;
   }
 
-  .channel-table :deep([data-field='groups']) {
+  .channel-table :deep(:is([data-field='groups'], [data-field='profit'])) {
     display: block;
     border-block: 1px solid;
     @apply border-gray-200 py-2 dark:border-dark-700;
   }
 
-  .channel-table :deep([data-field='groups'] > div) {
+  .channel-table :deep(:is([data-field='groups'], [data-field='profit']) > div) {
     margin-top: 0.25rem;
     text-align: left;
   }

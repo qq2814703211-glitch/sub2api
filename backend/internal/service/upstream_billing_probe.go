@@ -356,7 +356,7 @@ func (s *UpstreamBillingProbeService) runLoop() {
 	}
 }
 
-// RunDue executes at most one bounded batch of due accounts.
+// RunDue executes bounded batches of due billing and monitor probes.
 func (s *UpstreamBillingProbeService) RunDue(ctx context.Context) error {
 	if s == nil || s.accountRepo == nil {
 		return nil
@@ -391,6 +391,13 @@ func (s *UpstreamBillingProbeService) RunDue(ctx context.Context) error {
 	defer releaseUpstreamBillingProbeLeaderLock(cadenceRelease, lockNow.Truncate(upstreamBillingProbeCycleInterval).Add(upstreamBillingProbeCycleInterval))
 
 	now := s.currentTime()
+	monitorDone := make(chan struct{})
+	go func() {
+		defer close(monitorDone)
+		s.runDueUpMonKeyProbes(ctx, now, lockNow.Add(upstreamBillingProbeCycleInterval))
+	}()
+	defer func() { <-monitorDone }()
+
 	accounts, err := s.listDueAccounts(ctx, now)
 	if err != nil {
 		return fmt.Errorf("list enabled upstream billing probes: %w", err)
@@ -427,10 +434,20 @@ func (s *UpstreamBillingProbeService) RunDue(ctx context.Context) error {
 		due = due[:upstreamBillingProbeMaxPerCycle]
 	}
 
+	// Leave one shared slot for the monitor while it runs. The regular batch
+	// can use all slots again as soon as the monitor finishes.
+	regularSlots := make(chan struct{}, upstreamBillingProbeConcurrency-1)
 	var group errgroup.Group
 	for i := range due {
 		accountID := due[i].ID
 		group.Go(func() error {
+			select {
+			case <-monitorDone:
+			case regularSlots <- struct{}{}:
+				defer func() { <-regularSlots }()
+			case <-ctx.Done():
+				return nil
+			}
 			if _, probeErr := s.probeScheduledAccount(ctx, accountID, settings.IntervalMinutes); probeErr != nil {
 				logger.LegacyPrintf("service.upstream_billing_probe", "probe_due_failed: account_id=%d err=%v", accountID, probeErr)
 			}
@@ -632,6 +649,21 @@ type upstreamBillingReply struct {
 var errBillingUnsupported = errors.New("unsupported")
 
 func (s *UpstreamBillingProbeService) fetchBilling(ctx context.Context, account *Account, includeGroup bool, now time.Time) (upstreamBillingReply, error) {
+	var query url.Values
+	if includeGroup {
+		query = url.Values{"include": {"group"}}
+	}
+	return s.fetchUpstreamBillingEndpoint(ctx, account, "/v1/sub2api/billing", query, now)
+}
+
+func upstreamBillingProbeBaseURL(account *Account) string {
+	if account.RoutesProtocolByInbound() && account.IsAdaptiveAPIProtocol() {
+		return account.GetCNProtocolBaseURL(APIProtocolChatCompletions)
+	}
+	return account.GetCredential("base_url")
+}
+
+func (s *UpstreamBillingProbeService) fetchUpstreamBillingEndpoint(ctx context.Context, account *Account, path string, query url.Values, now time.Time) (upstreamBillingReply, error) {
 	var result upstreamBillingReply
 	if s.accountTestService == nil || s.accountTestService.httpUpstream == nil {
 		return result, errors.New("transport_unavailable")
@@ -642,10 +674,7 @@ func (s *UpstreamBillingProbeService) fetchBilling(ctx context.Context, account 
 	if apiKey == "" {
 		return result, errors.New("missing_api_key")
 	}
-	baseURL := account.GetCredential("base_url")
-	if account.RoutesProtocolByInbound() && account.IsAdaptiveAPIProtocol() {
-		baseURL = account.GetCNProtocolBaseURL(APIProtocolChatCompletions)
-	}
+	baseURL := upstreamBillingProbeBaseURL(account)
 	if account.Platform == PlatformOpenAI {
 		if baseURL == "" {
 			// 保持官方语义：OpenAI 账号无自定义 base 时探官方域（404 → unsupported）。
@@ -672,17 +701,19 @@ func (s *UpstreamBillingProbeService) fetchBilling(ctx context.Context, account 
 		}
 		proxyURL = account.Proxy.URL()
 	}
-	probeURL := buildOpenAIEndpointURL(normalizedBaseURL, "/v1/sub2api/billing")
+	probeURL := buildOpenAIEndpointURL(normalizedBaseURL, path)
 	probeCtx, cancel := context.WithTimeout(ctx, upstreamBillingProbeRequestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL, nil)
 	if err != nil {
 		return result, errors.New("request_build_failed")
 	}
-	if includeGroup {
-		query := req.URL.Query()
-		query.Set("include", "group")
-		req.URL.RawQuery = query.Encode()
+	if len(query) != 0 {
+		params := req.URL.Query()
+		for key, values := range query {
+			params[key] = values
+		}
+		req.URL.RawQuery = params.Encode()
 	}
 	// OpenAI 账号保持官方 openai 传输画像；其他平台探测走默认画像。
 	profile := HTTPUpstreamProfileDefault

@@ -49,8 +49,16 @@
         </p>
         <ChannelActivity v-if="detail" :key="detail.ID" :detail="detail" @changed="load" />
       </section>
-      <section v-if="activeSection === 'groups'" :aria-label="label('groups')">
+      <section v-if="activeSection === 'groups'" data-detail-groups :aria-label="label('groups')">
+        <div class="mb-3" data-detail-profit-date>
+          <ProfitDayInput :day="inputDay" :today="profit?.today" @change="changeDay" />
+        </div>
+        <p v-if="profitError" role="status" class="mb-2 text-xs text-red-700 dark:text-red-300">{{ profitErrorText }}</p>
+        <p v-else-if="profitPending" role="status" class="mb-2 text-xs text-gray-600 dark:text-gray-300">{{ label('profit.loading') }}</p>
         <p class="mb-2 text-gray-600 dark:text-gray-300">{{ label('groupBindingHint') }}</p>
+        <p v-if="groups.length && showProfit" class="mb-2 text-xs text-gray-600 dark:text-gray-300">
+          {{ label('profit.groupBasis') }}
+        </p>
         <p v-if="groupsLoading" role="status">{{ t('common.loading') }}</p>
         <p v-if="groupError" role="alert" class="mb-2 flex flex-wrap items-center gap-2 text-red-700 dark:text-red-300">
           {{ label('operationErrorAt', { issue: groupError, time: time(groupErrorAt) }) }}
@@ -59,7 +67,8 @@
         <div
           v-for="g in groups"
           :key="g.group_id"
-          class="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 py-3 dark:border-dark-700"
+          :data-group-id="g.group_id"
+          class="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2 border-b border-gray-200 py-3 dark:border-dark-700"
         >
           <div class="min-w-0">
             <p class="font-semibold text-gray-900 dark:text-white">{{ g.name }}</p>
@@ -81,6 +90,14 @@
           >
             {{ label(g.pinned ? 'unpinned' : 'pin') }}
           </button>
+          <ProfitMetrics
+            v-if="showProfit"
+            class="col-span-2"
+            inline
+            :metric="profitReport?.groups?.[g.group_id]"
+            :loading="profitPending"
+            :error="profitError"
+          />
         </div>
         <p v-if="!groups.length && !groupError && !groupsLoading">{{ label('groupsEmpty') }}</p>
       </section>
@@ -89,11 +106,12 @@
           <h3 class="font-semibold">
             {{ stats ? label('bindings', { count: stats.active_account_count }) : label('accountBindings') }}
           </h3>
-          <label class="flex min-w-0 flex-wrap items-center gap-2">
-            {{ label('selected') }}
-            <input v-model="day" class="input w-auto" type="date" @change="query" />
-          </label>
+          <div data-detail-profit-date>
+            <ProfitDayInput :day="inputDay" :today="profit?.today" @change="changeDay" />
+          </div>
         </header>
+        <p v-if="profitError" role="status" class="text-xs text-red-700 dark:text-red-300">{{ profitErrorText }}</p>
+        <p v-else-if="profitPending" role="status" class="text-xs text-gray-600 dark:text-gray-300">{{ label('profit.loading') }}</p>
         <p class="text-xs text-gray-600 dark:text-gray-300">{{ label('accountBindingHint') }}</p>
         <RouterLink :to="{ name: 'AdminAccounts' }" class="inline-flex min-h-11 items-center text-sm font-medium text-primary-700 underline focus-visible:outline-primary-600 dark:text-primary-300">
           {{ label('goToAccounts') }}
@@ -104,8 +122,8 @@
         </p>
         <p v-if="waiting" role="status">{{ t('common.loading') }}</p>
         <template v-if="stats">
-          <p class="text-gray-600 dark:text-gray-300">
-            {{ stats.selected_day }} · {{ stats.business_timezone || stats.timezone }}
+          <p v-if="inputDay" class="text-gray-600 dark:text-gray-300">
+            {{ label('selected') }} · {{ inputDay }} · {{ stats.business_timezone || stats.timezone }}
           </p>
           <p v-if="!stats.rows.length">{{ label('noActiveBindings') }}</p>
           <div
@@ -122,17 +140,20 @@
             <dl class="grid grid-cols-3 gap-2 tabular-nums">
               <div v-for="period in periods" :key="period">
                 <dt>{{ label(period === 'today' ? 'todayDay' : period) }}</dt>
-                <dd>
-                  {{
-                    amount(
-                      stats.upstream_summary[period],
-                      stats.upstream_summary[`${period}_currency`] ||
-                        stats.upstream_summary.currency
-                    )
-                  }}
-                  <small v-if="stats.upstream_summary[period] == null" class="block">{{
-                    reason(stats.upstream_summary[`${period}_reason`])
-                  }}</small>
+                <dd :data-key-summary-period="period">
+                  <template v-if="period === 'selected' && !selectedBindingDayReady">—</template>
+                  <template v-else>
+                    {{
+                      amount(
+                        stats.upstream_summary[period],
+                        stats.upstream_summary[`${period}_currency`] ||
+                          stats.upstream_summary.currency
+                      )
+                    }}
+                    <small v-if="stats.upstream_summary[period] == null" class="block">{{
+                      reason(stats.upstream_summary[`${period}_reason`])
+                    }}</small>
+                  </template>
                 </dd>
               </div>
             </dl>
@@ -144,12 +165,21 @@
           <div
             v-for="row in stats.rows"
             :key="row.binding_id"
+            :data-binding-id="row.binding_id"
             class="space-y-2 border-b border-gray-200 pb-3 dark:border-dark-700"
           >
             <h4 class="font-semibold">{{ row.account_name }}</h4>
             <p class="text-xs text-gray-600 dark:text-gray-300">
               {{ row.group_name }}<template v-if="row.remote_key_masked"> · {{ row.remote_key_masked }}</template>
             </p>
+            <ProfitMetrics
+              v-if="showProfit"
+              binding
+              inline
+              :metric="profitReport?.bindings?.[row.binding_id]"
+              :loading="profitPending"
+              :error="profitError"
+            />
             <p class="text-xs text-gray-600 dark:text-gray-300">
               {{ label('bindingTerm') }} · {{ time(row.local_coverage_start) }} – {{ time(row.local_coverage_end) }}
             </p>
@@ -167,27 +197,37 @@
               <tbody>
                 <tr v-for="period in periods" :key="period">
                   <th scope="row" class="text-left font-medium">{{ label(period === 'today' ? 'todayDay' : period) }}</th>
-                  <td class="break-all">{{ amount(row[`${period}_local_cost`], '') }}</td>
-                  <td class="break-all">
-                    {{
-                      amount(
-                        row[`upstream_${period}_debit`],
-                        row[`upstream_${period}_currency`] ||
-                          row.upstream_currency ||
-                          stats.currency
-                      )
-                    }}
-                    <small v-if="row[`upstream_${period}_debit`] == null" class="block">{{
-                      reason(row[`upstream_${period}_null_reason`])
-                    }}</small>
+                  <td :data-local-cost-period="period" class="px-1">
+                    <template v-if="period === 'selected' && !selectedBindingDayReady">—</template>
+                    <template v-else>{{ localCost(row[`${period}_local_cost`], row[`${period}_local_null_reason`]) }}</template>
+                  </td>
+                  <td :data-upstream-cost-period="period" class="break-all">
+                    <template v-if="period === 'selected' && !selectedBindingDayReady">—</template>
+                    <template v-else>
+                      {{
+                        amount(
+                          row[`upstream_${period}_debit`],
+                          row[`upstream_${period}_currency`] ||
+                            row.upstream_currency ||
+                            stats.currency
+                        )
+                      }}
+                      <small v-if="row[`upstream_${period}_debit`] == null" class="block">{{
+                        reason(row[`upstream_${period}_null_reason`])
+                      }}</small>
+                    </template>
                   </td>
                 </tr>
               </tbody>
             </table>
-            <p v-if="row.account_total_cost != null" class="text-xs">
-              {{ label('accountTotal') }} · {{ amount(row.account_total_cost, 'USD') }}
+            <p
+              v-if="row.account_total_cost != null || row.account_total_null_reason"
+              data-local-cost-period="account_total"
+              class="text-xs"
+            >
+              {{ label('accountTotal') }} · {{ localCost(row.account_total_cost, row.account_total_null_reason, 'USD') }}
             </p>
-            <p v-if="row.local_null_reason === 'account_stats_unsettled'" class="text-xs">
+            <p v-if="selectedBindingDayReady && legacyUnsettled(row)" class="text-xs">
               {{ reason(row.local_null_reason) }}
             </p>
             <p v-if="row.remote_key_id" class="text-xs">
@@ -200,17 +240,25 @@
           </div>
           <details v-if="stats.history?.length">
             <summary class="cursor-pointer py-2 font-semibold focus-visible:outline-primary-600">{{ label('history') }}</summary>
+            <p v-if="hasHistoricalAccountSpend" class="mb-2 text-xs text-gray-600 dark:text-gray-300">
+              {{ label('profit.historyAccountSpendScope') }}
+            </p>
             <div
               v-for="r in stats.history"
               :key="r.binding_id"
+              :data-binding-history-id="r.binding_id"
               class="flex flex-wrap justify-between gap-2"
             >
               <span>{{ r.account_name }} · {{ r.group_name }} {{ r.remote_key_masked }}</span>
               <span>{{ time(r.started_at) }} – {{ time(r.ended_at) }}</span>
-              <span
-                >{{ label('local') }} {{ amount(r.local_cost, 'USD') }}
-                {{ reason(r.local_null_reason) }}</span
-              >
+              <span>{{ label('local') }} · {{ localCost(r.local_cost, r.local_null_reason, 'USD') }}</span>
+              <ProfitMetrics
+                v-if="profitReport?.bindings?.[r.binding_id]"
+                class="basis-full"
+                binding
+                inline
+                :metric="profitReport.bindings[r.binding_id]"
+              />
             </div>
           </details>
 
@@ -223,19 +271,39 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { checkStatus, statusKeys, useMonitorText } from './presentation'
 import ChannelActivity from './ChannelActivity.vue'
+import ProfitDayInput from './ProfitDayInput.vue'
+import ProfitMetrics from './ProfitMetrics.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
-import { monitor, type Detail, type Summary, type ChannelGroup, type Bindings } from '@/api/admin/upstreamMonitor'
+import { monitor, type Detail, type Summary, type ChannelGroup, type Bindings, type DailyProfit } from '@/api/admin/upstreamMonitor'
 
 const sections = ['diagnostics', 'groups', 'bindings'] as const
 type Section = (typeof sections)[number]
-const props = defineProps<{ item?: Summary; version: number; busy: boolean; actionError?: string; initialSection?: Section }>()
-const emit = defineEmits<{ close: []; edit: [id: number]; toggle: [item: Summary]; remove: [item: Summary]; 'groups-changed': [] }>()
+const props = defineProps<{
+  item?: Summary
+  version: number
+  busy: boolean
+  actionError?: string
+  initialSection?: Section
+  profit?: DailyProfit | null
+  profitDay?: string
+  profitLoading?: boolean
+  profitError?: boolean
+}>()
+const emit = defineEmits<{
+  close: []
+  edit: [id: number]
+  toggle: [item: Summary]
+  remove: [item: Summary]
+  'groups-changed': []
+  profitDayChange: [day: string]
+}>()
 const { t, label, amount, money, time, interval, problem, refreshIssue } = useMonitorText()
 const activeSection = ref<Section>('diagnostics')
 const detail = ref<Detail>()
 const groups = ref<ChannelGroup[]>([])
 const day = ref('')
 const stats = ref<Bindings>()
+const statsRequestDay = ref<string>()
 const error = ref('')
 const errorAt = ref('')
 const queryError = ref('')
@@ -247,6 +315,19 @@ const waiting = ref(false)
 const groupsLoading = ref(false)
 const pinning = ref(false)
 const loadedGroups = ref(false)
+const bindingDay = computed(() => (props.profitDay ?? day.value) || props.profit?.today || '')
+const selectedBindingDayReady = computed(() => !!stats.value && (
+  bindingDay.value ? stats.value.selected_day === bindingDay.value : statsRequestDay.value === ''
+))
+const inputDay = computed(() => bindingDay.value || (selectedBindingDayReady.value ? stats.value?.selected_day : '') || '')
+const showProfit = computed(() => props.profitDay !== undefined || !!(props.profit || props.profitLoading || props.profitError))
+const profitReport = computed(() => props.profit?.day === bindingDay.value ? props.profit : undefined)
+const profitPending = computed(() => props.profitLoading && !profitReport.value)
+const profitErrorText = computed(() => label(profitReport.value ? 'profit.refreshFailed' : 'profit.failed'))
+const hasHistoricalAccountSpend = computed(() => stats.value?.history?.some(({ binding_id }) => {
+  const metric = profitReport.value?.bindings?.[binding_id]
+  return metric?.shared && metric.account_spend != null
+}))
 const refreshError = computed(() => props.item?.last_error ?? detail.value?.LastError)
 const fields = computed(() => {
   const row = props.item
@@ -276,23 +357,35 @@ const knownReasons = ['window_truncated', 'scope_mismatch', 'unsupported', 'curr
 function reason(code?: string) {
   return code && knownReasons.includes(code) ? label(code) : ''
 }
+const localCostReasons = ['no_requests', 'before_binding', 'account_stats_unsettled', 'query_failed', 'no_data']
+function localCost(value: string | null | undefined, code?: string, currency = '') {
+  if (value == null && code && localCostReasons.includes(code)) return label('localCostReasons.' + code)
+  return amount(value, currency)
+}
+function legacyUnsettled(row: Bindings['rows'][number]) {
+  return row.local_null_reason === 'account_stats_unsettled' && !row.account_total_null_reason &&
+    !periods.some((period) => row[`${period}_local_null_reason`])
+}
 let detailRequest = 0
 let bindingRequest = 0
 let groupRequest = 0
+let lastBindingDay: string | undefined
 onBeforeUnmount(() => { detailRequest++; bindingRequest++; groupRequest++ })
 
 async function query() {
   const id = props.item?.id
   if (!id) return
   const request = ++bindingRequest
+  const requestedDay = bindingDay.value
+  lastBindingDay = requestedDay
   queryError.value = ''
   waiting.value = true
   try {
-    const selected = await monitor.bindings(id, day.value)
+    const selected = await monitor.bindings(id, requestedDay)
     if (request !== bindingRequest) return
     // Older servers serialize a nil slice as null for channels without bindings.
     stats.value = { ...selected, rows: selected.rows ?? [] }
-    day.value = selected.selected_day
+    statsRequestDay.value = requestedDay
   } catch (e) {
     if (request !== bindingRequest) return
     queryError.value = problem(e)
@@ -300,6 +393,10 @@ async function query() {
   } finally {
     if (request === bindingRequest) waiting.value = false
   }
+}
+function changeDay(next: string) {
+  if (props.profitDay === undefined) day.value = next
+  emit('profitDayChange', next)
 }
 async function load() {
   const id = props.item?.id
@@ -356,7 +453,7 @@ async function togglePin(g: ChannelGroup) {
 function showSection(section: Section) {
   activeSection.value = section
   if (section === 'groups' && !loadedGroups.value && !groupsLoading.value) void loadGroups()
-  if (section === 'bindings' && !stats.value && !waiting.value) void query()
+  if (section === 'bindings' && (lastBindingDay !== bindingDay.value || (!stats.value && !waiting.value))) void query()
 }
 watch(() => props.item?.id, (id) => {
   detailRequest++
@@ -367,7 +464,9 @@ watch(() => props.item?.id, (id) => {
   error.value = ''
   loading.value = false
   day.value = ''
+  lastBindingDay = undefined
   stats.value = undefined
+  statsRequestDay.value = undefined
   waiting.value = false
   queryError.value = ''
   groups.value = []
@@ -378,6 +477,15 @@ watch(() => props.item?.id, (id) => {
     void load()
     showSection(props.initialSection ?? 'diagnostics')
   }
+}, { immediate: true })
+watch(bindingDay, (next) => {
+  if (activeSection.value !== 'bindings' || lastBindingDay === next) return
+  if (lastBindingDay === '' && stats.value?.selected_day === next && !waiting.value && !queryError.value) {
+    // The first report can supply the same explicit date as the default query.
+    lastBindingDay = next
+    return
+  }
+  void query()
 })
 watch(() => props.version, () => {
   if (!props.item) return
@@ -388,6 +496,7 @@ watch(() => props.version, () => {
   else {
     bindingRequest++
     stats.value = undefined
+    statsRequestDay.value = undefined
     waiting.value = false
     queryError.value = ''
   }

@@ -224,6 +224,81 @@ func TestGC320R13BindingReadbackListDetailQuickRefresh(t *testing.T) {
 	require.Equal(t, "1.23", l10Num(t, unbindData["rate_multiplier"]))
 }
 
+func TestUpstreamMonitorBindingOnlyIfUnboundHTTP(t *testing.T) {
+	h := mTestHarness(t)
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	upmon := repository.NewUpstreamMonitorRepository(h.db)
+	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, h.db)))
+	adminAccounts := repository.NewAdminAccountRepository(client, h.db, nil)
+	channelID := h.mCreateChannel(t, "bind-if-unbound-"+suffix)
+	first := l10CreateGroup(t, upmon, channelID, "first-"+suffix, "0.25")
+	second := l10CreateGroup(t, upmon, channelID, "second-"+suffix, "0.75")
+	accountID := l10CreateAccount(t, client, "bind-if-unbound-"+suffix)
+	adminSvc := service.NewAdminService(&config.Config{}, nil, nil, adminAccounts, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, client, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	accountHandler := NewAccountHandler(adminSvc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.PUT("/api/v1/admin/accounts/:id", accountHandler.Update)
+
+	put := func(groupID, revision int64, guarded bool) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"upstream_monitor_binding":{"group_id":%d,"revision":%d,"only_if_unbound":%t}}`, groupID, revision, guarded)
+		req := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/v1/admin/accounts/%d", accountID), strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+	assertConflict := func(rec *httptest.ResponseRecorder) {
+		t.Helper()
+		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		require.Equal(t, "UPSTREAM_MONITOR_ACCOUNT_ALREADY_BOUND", mDecode(t, rec)["reason"])
+	}
+
+	start := make(chan struct{})
+	responses := make(chan *httptest.ResponseRecorder, 2)
+	for _, group := range []*repository.UpmonGroup{first, second} {
+		go func() {
+			<-start
+			responses <- put(group.ID, group.Revision, true)
+		}()
+	}
+	close(start)
+	one, two := <-responses, <-responses
+	if one.Code == http.StatusConflict {
+		one, two = two, one
+	}
+	require.Equal(t, http.StatusOK, one.Code, one.Body.String())
+	assertConflict(two)
+	winner, err := upmon.GetActiveBinding(ctx, accountID)
+	require.NoError(t, err)
+	var replacement *repository.UpmonGroup
+	var expectedRate float64
+	switch winner.GroupID {
+	case first.ID:
+		replacement, expectedRate = second, 0.25
+	case second.ID:
+		replacement, expectedRate = first, 0.75
+	default:
+		t.Fatalf("unexpected active binding group %d", winner.GroupID)
+	}
+	assertConflict(put(winner.GroupID, 0, true))
+	stillActive, err := upmon.GetActiveBinding(ctx, accountID)
+	require.NoError(t, err)
+	require.Equal(t, winner, stillActive)
+	require.Equal(t, expectedRate, l10LoadAccount(t, adminAccounts, accountID).BillingRateMultiplier())
+	history, err := upmon.ListBindingHistory(ctx, accountID)
+	require.NoError(t, err)
+	require.Len(t, history, 1)
+
+	rec := put(replacement.ID, replacement.Revision, false)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	active, err := upmon.GetActiveBinding(ctx, accountID)
+	require.NoError(t, err)
+	require.Equal(t, replacement.ID, active.GroupID)
+}
+
 // TestGC320R13RefreshWritesDailyAndChannelsSpend pins the first operator
 // counter-example: after a real refresh the channel list must answer today's
 // spend (value + currency) from upmon_daily, and upmon_samples/upmon_daily must
@@ -481,4 +556,59 @@ func TestGC320R13ChannelSettingsPatch(t *testing.T) {
 	require.Nil(t, ch.BalanceThreshold, "explicit null must clear balance_threshold")
 	require.NotNil(t, ch.RechargeMultiplier, "omitted recharge_multiplier must be kept")
 	require.Equal(t, []string{"prod", "vip"}, ch.Tags, "omitted tags must be kept")
+}
+
+func TestUpstreamMonitorProbeBindingBulkCredentialHTTP(t *testing.T) {
+	h := mTestHarness(t)
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, h.db)))
+	adminAccounts := repository.NewAdminAccountRepository(client, h.db, nil)
+	channelID := h.mCreateChannel(t, "bulk-probe-binding-"+suffix)
+	group := l10CreateGroup(t, repository.NewUpstreamMonitorRepository(h.db), channelID, "bulk-"+suffix, "0.25")
+	protectedID := l10CreateAccount(t, client, "bulk-protected-"+suffix)
+	ordinaryID := l10CreateAccount(t, client, "bulk-ordinary-"+suffix)
+	// An already verified probe binding exercises the public batch guard.
+	_, err := h.db.ExecContext(ctx, `
+		INSERT INTO upmon_bindings (account_id, channel_id, group_id, started_at, base_rate_source)
+		VALUES ($1, $2, $3, NOW(), $4)
+	`, protectedID, channelID, group.ID, service.UpMonProbeSource)
+	require.NoError(t, err)
+	protected := l10LoadAccount(t, adminAccounts, protectedID)
+	ordinary := l10LoadAccount(t, adminAccounts, ordinaryID)
+	adminSvc := service.NewAdminService(&config.Config{}, nil, nil, adminAccounts, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, client, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	handler := NewAccountHandler(adminSvc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/api/v1/admin/accounts/bulk-update", handler.BulkUpdate)
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/bulk-update", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+	for _, field := range []string{"api_key", "base_url"} {
+		t.Run(field, func(t *testing.T) {
+			rec := post(fmt.Sprintf(`{"account_ids":[%d,%d],"name":"must-roll-back","credentials":{%q:"https://wrong.example.test"}}`,
+				ordinaryID, protectedID, field))
+			require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+			require.Equal(t, "UPSTREAM_MONITOR_PROBE_BINDING_IDENTITY_CHANGED", mDecode(t, rec)["reason"])
+			for _, before := range []*service.Account{protected, ordinary} {
+				after := l10LoadAccount(t, adminAccounts, before.ID)
+				require.Equal(t, before.Name, after.Name)
+				require.Equal(t, before.Credentials, after.Credentials)
+			}
+		})
+	}
+
+	rec := post(fmt.Sprintf(`{"account_ids":[%d],"name":"allowed","credentials":{"base_url":%q,"model_mapping":{"test":"test"}}}`,
+		protectedID, protected.GetCredential("base_url")+"/v1"))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, "allowed", l10LoadAccount(t, adminAccounts, protectedID).Name)
+	rec = post(fmt.Sprintf(`{"account_ids":[%d],"credentials":{"api_key":"rotated-ordinary-key","base_url":"https://other.example.test"}}`,
+		ordinaryID))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, "rotated-ordinary-key", l10LoadAccount(t, adminAccounts, ordinaryID).GetCredential("api_key"))
 }

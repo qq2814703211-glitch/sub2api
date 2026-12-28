@@ -44,7 +44,7 @@
             <input
               type="date"
               v-model="localStartDate" :aria-label="t('dates.startDate')"
-              :max="localEndDate || tomorrow()"
+              :max="localEndDate || latestDay()"
               class="date-picker-input"
               @change="onDateChange"
             />
@@ -58,7 +58,7 @@
               type="date"
               v-model="localEndDate" :aria-label="t('dates.endDate')"
               :min="localStartDate"
-              :max="tomorrow()"
+              :max="latestDay()"
               class="date-picker-input"
               @change="onDateChange"
             />
@@ -91,6 +91,7 @@ interface Props {
   disabled?: boolean
   startDate: string
   endDate: string
+  calendarDay?: string
 }
 
 interface Emits {
@@ -110,11 +111,15 @@ const localStartDate = ref(props.startDate)
 const localEndDate = ref(props.endDate)
 const activePreset = ref<string | null>('last24Hours')
 
-const today = () => formatDateToString(new Date())
+// A supplied business date is a calendar label. Local noon keeps date arithmetic
+// away from offset changes near midnight without shifting it into another day.
+const calendarNow = () => props.calendarDay ? new Date(props.calendarDay + 'T12:00:00') : new Date()
+const today = () => formatDateToString(calendarNow())
 
 // Tomorrow's date - used for max date to handle timezone differences
 // When user is in a timezone behind the server, "today" on server might be "tomorrow" locally
-const tomorrow = () => {
+const latestDay = () => {
+  if (props.calendarDay) return props.calendarDay
   const d = new Date()
   d.setDate(d.getDate() + 1)
   return formatDateToString(d)
@@ -141,7 +146,7 @@ const presets: DatePreset[] = [
     labelKey: 'dates.yesterday',
     value: 'yesterday',
     getRange: () => {
-      const d = new Date()
+      const d = calendarNow()
       d.setDate(d.getDate() - 1)
       const yesterday = formatDateToString(d)
       return { start: yesterday, end: yesterday }
@@ -151,7 +156,7 @@ const presets: DatePreset[] = [
     labelKey: 'dates.last24Hours',
     value: 'last24Hours',
     getRange: () => {
-      const end = new Date()
+      const end = calendarNow()
       const start = new Date(end.getTime() - 24 * 60 * 60 * 1000)
       return {
         start: formatDateToString(start),
@@ -164,7 +169,7 @@ const presets: DatePreset[] = [
     value: '7days',
     getRange: () => {
       const end = today()
-      const d = new Date()
+      const d = calendarNow()
       d.setDate(d.getDate() - 6)
       const start = formatDateToString(d)
       return { start, end }
@@ -175,7 +180,7 @@ const presets: DatePreset[] = [
     value: '14days',
     getRange: () => {
       const end = today()
-      const d = new Date()
+      const d = calendarNow()
       d.setDate(d.getDate() - 13)
       const start = formatDateToString(d)
       return { start, end }
@@ -186,7 +191,7 @@ const presets: DatePreset[] = [
     value: '30days',
     getRange: () => {
       const end = today()
-      const d = new Date()
+      const d = calendarNow()
       d.setDate(d.getDate() - 29)
       const start = formatDateToString(d)
       return { start, end }
@@ -196,7 +201,7 @@ const presets: DatePreset[] = [
     labelKey: 'dates.thisMonth',
     value: 'thisMonth',
     getRange: () => {
-      const now = new Date()
+      const now = calendarNow()
       const start = formatDateToString(new Date(now.getFullYear(), now.getMonth(), 1))
       return { start, end: today() }
     }
@@ -205,7 +210,7 @@ const presets: DatePreset[] = [
     labelKey: 'dates.lastMonth',
     value: 'lastMonth',
     getRange: () => {
-      const now = new Date()
+      const now = calendarNow()
       const start = formatDateToString(new Date(now.getFullYear(), now.getMonth() - 1, 1))
       const end = formatDateToString(new Date(now.getFullYear(), now.getMonth(), 0))
       return { start, end }
@@ -262,7 +267,7 @@ const trigger = ref<HTMLButtonElement>()
 const popup = ref<HTMLElement>()
 const popupStyle = ref({})
 const canApply = computed(() => !props.disabled && !!localStartDate.value && !!localEndDate.value &&
-  localStartDate.value <= localEndDate.value && localEndDate.value <= tomorrow())
+  localStartDate.value <= localEndDate.value && localEndDate.value <= latestDay())
 function positionPopup() {
   if (!isOpen.value || !containerRef.value || !popup.value) return
   const rect = containerRef.value.getBoundingClientRect()
@@ -276,6 +281,7 @@ function positionPopup() {
   }
 }
 watch(() => props.disabled, disabled => { if (disabled) isOpen.value = false })
+watch(() => props.calendarDay, onDateChange)
 watch(isOpen, positionPopup, { flush: 'post' })
 const toggle = () => {
   if (props.disabled) return

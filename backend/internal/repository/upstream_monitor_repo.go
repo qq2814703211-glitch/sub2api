@@ -13,6 +13,8 @@ import (
 
 	"github.com/lib/pq"
 	"github.com/shopspring/decimal"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 // Upstream monitor store (GloryCode 0.3.20, lane up-store).
@@ -48,6 +50,8 @@ const (
 	UpmonDailyCompletenessPartial  = "partial"
 	UpmonDailyCompletenessMissing  = "missing"
 	UpmonDailyCompletenessUnknown  = "unknown"
+
+	UpmonDailySourceRefreshNormalized = "upstream_refresh_normalized"
 )
 
 type upmonDBTX interface {
@@ -1151,12 +1155,14 @@ func (r *UpstreamMonitorRepository) listVisibleGroups(ctx context.Context, chann
 	return r.queryGroups(ctx, `SELECT `+upmonGroupColumns+` FROM upmon_groups
 		WHERE channel_id=ANY($1::bigint[]) AND EXISTS (
 			SELECT 1 FROM upmon_channels c WHERE c.id=upmon_groups.channel_id AND
-			(NOT c.only_created_key_groups_enabled OR c.key_group_keys IS NULL OR upmon_groups.stable_key=ANY(c.key_group_keys)))
-		ORDER BY channel_id, pinned DESC, id ASC`, pqInt64Array(channelIDs))
+			(NOT c.only_created_key_groups_enabled OR c.key_group_keys IS NULL OR upmon_groups.stable_key=ANY(c.key_group_keys) OR
+			 (upmon_groups.rate_source=$2 AND EXISTS (SELECT 1 FROM upmon_bindings b
+			  WHERE b.channel_id=c.id AND b.group_id=upmon_groups.id AND b.ended_at IS NULL AND b.base_rate_source=$2))))
+		ORDER BY channel_id, pinned DESC, id ASC`, pqInt64Array(channelIDs), service.UpMonProbeSource)
 }
 
-func (r *UpstreamMonitorRepository) queryGroups(ctx context.Context, query string, arg any) ([]UpmonGroup, error) {
-	rows, err := r.db.QueryContext(ctx, query, arg)
+func (r *UpstreamMonitorRepository) queryGroups(ctx context.Context, query string, args ...any) ([]UpmonGroup, error) {
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1199,8 +1205,8 @@ func (r *UpstreamMonitorRepository) SetGroupPinned(ctx context.Context, groupID 
 
 // MarkStaleGroups flags name-keyed groups that disappeared from a fresh
 // observation as needs_review (never auto-rebound by name), and marks
-// previously seen id-keyed rows as missing. Currently active pinned groups are
-// untouched but flagged only via status.
+// previously seen id-keyed rows as missing. Local billing probe groups do not
+// depend on a remote catalog for their presence.
 func (r *UpstreamMonitorRepository) MarkStaleGroups(ctx context.Context, channelID int64, seenStableKeys []string, now time.Time) (int, error) {
 	if seenStableKeys == nil {
 		seenStableKeys = []string{}
@@ -1210,8 +1216,9 @@ func (r *UpstreamMonitorRepository) MarkStaleGroups(ctx context.Context, channel
 		status_reason = 'not present in latest remote observation',
 		revision = revision + 1, updated_at = NOW()
 		WHERE channel_id = $1 AND NOT (stable_key = ANY($2)) AND status <> 'missing'
+		  AND rate_source <> $3
 		  AND NOT (remote_group_id IS NULL AND status = 'needs_review')`,
-		channelID, pq.Array(seenStableKeys))
+		channelID, pq.Array(seenStableKeys), service.UpMonProbeSource)
 	if err != nil {
 		return 0, err
 	}
@@ -1649,6 +1656,11 @@ func (r *UpstreamMonitorRepository) recordDaily(ctx context.Context, in UpmonDai
 	if in.BusinessDay == "" || in.Timezone == "" {
 		return nil, errors.New("upmon: business_day and timezone are required")
 	}
+	if in.ObservedThrough != nil {
+		// Compare at PostgreSQL's timestamp precision so retrying the same observation is idempotent.
+		observed := in.ObservedThrough.Round(time.Microsecond)
+		in.ObservedThrough = &observed
+	}
 	completeness := in.Completeness
 	if completeness == "" {
 		completeness = UpmonDailyCompletenessPartial
@@ -1689,26 +1701,28 @@ func (r *UpstreamMonitorRepository) recordDaily(ctx context.Context, in UpmonDai
 		if existing.ObservedThrough != nil && in.ObservedThrough != nil && in.ObservedThrough.Before(*existing.ObservedThrough) {
 			accept = false
 		}
+		if in.Source == UpmonDailySourceRefreshUnverified && existing.Source != UpmonDailySourceRefreshUnverified && existing.Source != upmonRefreshSource &&
+			(existing.LatestValue != nil || existing.FinalValue != nil) {
+			// An observation without a verified multiplier cannot replace a trusted debit.
+			accept = false
+		}
 		if accept {
 			newLatest := pickDailyValue(existing.LatestValue, in.LatestValue)
 			newFinal := pickDailyValue(existing.FinalValue, in.FinalValue)
 			newCum := pickDailyValue(existing.CumulativeValue, in.CumulativeValue)
 			newClosing := pickDailyValue(existing.ClosingBalance, in.ClosingBalance)
 			obs := existing.ObservedThrough
-			if in.ObservedThrough != nil && (obs == nil || in.ObservedThrough.After(*obs)) {
+			observationAdvanced := in.ObservedThrough != nil && (obs == nil || in.ObservedThrough.After(*obs))
+			if observationAdvanced {
 				obs = in.ObservedThrough
 			}
 			cur := in.Currency
 			if cur == "" {
 				cur = existing.Currency
 			}
-			comp := completeness
-			if existing.ObservedThrough != nil && in.ObservedThrough != nil && in.ObservedThrough.Before(*existing.ObservedThrough) {
-				comp = existing.Completeness
-			}
 			changed := !equalDecimalPtr(existing.LatestValue, newLatest) || !equalDecimalPtr(existing.FinalValue, newFinal) ||
 				!equalDecimalPtr(existing.CumulativeValue, newCum) || !equalDecimalPtr(existing.ClosingBalance, newClosing) ||
-				existing.Completeness != comp || existing.Currency != cur || existing.NullReason != in.NullReason ||
+				existing.Completeness != completeness || existing.Currency != cur || existing.NullReason != in.NullReason || observationAdvanced ||
 				(existing.FinalizedAt == nil && in.FinalizedAt != nil) || existing.Source != in.Source
 			if changed {
 				_, err = tx.ExecContext(ctx, `UPDATE upmon_daily SET
@@ -1716,7 +1730,7 @@ func (r *UpstreamMonitorRepository) recordDaily(ctx context.Context, in UpmonDai
 					completeness=$7, null_reason=$8, observed_through=$9, finalized_at=COALESCE($10, finalized_at),
 					source=$11, revision=revision+1, updated_at=NOW() WHERE id=$1`,
 					id, cur, nullableDecimal(newLatest), nullableDecimal(newFinal), nullableDecimal(newCum), nullableDecimal(newClosing),
-					comp, in.NullReason, obs, in.FinalizedAt, in.Source)
+					completeness, in.NullReason, obs, in.FinalizedAt, in.Source)
 				if err != nil {
 					return nil, err
 				}

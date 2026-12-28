@@ -30,4 +30,16 @@ describe('date presets after midnight', () => {
     const w = await reopenNextDay()
     expect(w.findAll('input[type="date"]')[1].attributes('max')).toBe('2026-10-02')
   })
+
+  it('uses a supplied business day for presets and the maximum selectable date', async () => {
+    const w = mount(DateRangePicker, {
+      props: { startDate: '2026-09-25', endDate: '2026-10-01', calendarDay: '2026-10-01' },
+      global: { stubs: { Icon: true } }
+    })
+    await w.get('.date-picker-trigger').trigger('click')
+    expect(w.findAll('input[type="date"]')[1].attributes('max')).toBe('2026-10-01')
+    await w.findAll('.date-picker-preset').find(b => b.text() === 'dates.today')!.trigger('click')
+    await w.get('.date-picker-apply').trigger('click')
+    expect(w.emitted('change')?.[0]?.[0]).toMatchObject({ startDate: '2026-10-01', endDate: '2026-10-01' })
+  })
 })

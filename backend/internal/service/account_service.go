@@ -165,6 +165,8 @@ type UpstreamMonitorBindingTarget struct {
 	// Revision is the group revision the caller saw. Zero skips the check;
 	// a stale non-zero revision must be refused rather than silently re-read.
 	Revision int64
+	// OnlyIfUnbound makes an existing active binding a conflict.
+	OnlyIfUnbound bool
 }
 
 // UpstreamMonitorBindingState describes the relation actually in force after a
@@ -224,6 +226,8 @@ type AccountBulkUpdate struct {
 	// EnsureCodexFingerprintSeed asks the repository to atomically preserve an
 	// existing valid Codex fingerprint seed or create one for eligible rows.
 	EnsureCodexFingerprintSeed bool
+	// ProtectUpstreamMonitorProbeBinding applies the admin credential guard to the batch.
+	ProtectUpstreamMonitorProbeBinding bool
 }
 
 // CreateAccountRequest 创建账号请求

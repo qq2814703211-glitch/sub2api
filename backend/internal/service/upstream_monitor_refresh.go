@@ -12,11 +12,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
 )
 
 // UpMonRefreshChannel 是刷新器从存储层读取一个渠道所需的最小状态。
 type UpMonRefreshChannel struct {
 	BoundRemoteIDs      []int64
+	AttemptedAt         time.Time // The instant used to select the channel's business day and bound keys.
 	IgnoreAnnouncements bool
 	SubscriptionEnabled bool
 	Config              UpMonChannelConfig
@@ -39,6 +41,10 @@ type UpMonRefreshStore interface {
 	ListDueForRefresh(ctx context.Context) ([]UpMonRefreshChannel, error)
 	LoadRefreshChannel(ctx context.Context, channelID uint, dueOnly bool) (*UpMonRefreshChannel, error)
 	PersistRefresh(ctx context.Context, result *UpMonRefreshResult, expectedGeneration int64) (applied bool, storedGeneration int64, err error)
+}
+
+type upMonRefreshStoreAt interface {
+	LoadRefreshChannelAt(ctx context.Context, channelID uint, dueOnly bool, attemptedAt time.Time) (*UpMonRefreshChannel, error)
 }
 
 // UpMonCredentialRotator keeps the configuration and lease current while an
@@ -94,7 +100,7 @@ func (l *upMonMemoryLease) Release(_ context.Context, channelID uint, owner stri
 // 只有会话阶段（登录/刷新）失败会导致后续分项全部跳过并统一归入 login_failed。
 type UpMonRefreshResult struct {
 	KeyReferences []UpMonKeyReference
-	KeyDebits     []*UpMonKeyDebit
+	KeyDebits     []*UpMonKeyDebit // Daily amounts on the same basis as Costs.
 	ChannelID     uint
 	// ChannelType 便于日志与事件归类；不落凭据。
 	ChannelType string
@@ -417,13 +423,20 @@ func (s *UpMonRefreshService) refreshChannelState(ctx context.Context, channelID
 			slog.Warn("upstream_monitor_refresh_release_failed", "channel_id", channelID)
 		}
 	}()
-	target, err := s.Store.LoadRefreshChannel(leaseCtx, channelID, dueOnly)
+	attemptedAt := s.now()
+	var target *UpMonRefreshChannel
+	if store, ok := s.Store.(upMonRefreshStoreAt); ok {
+		target, err = store.LoadRefreshChannelAt(leaseCtx, channelID, dueOnly, attemptedAt)
+	} else {
+		target, err = s.Store.LoadRefreshChannel(leaseCtx, channelID, dueOnly)
+	}
 	if err != nil || target == nil || !target.Enabled {
 		return nil, false, err
 	}
 	if generation > 0 {
 		target.Generation = generation
 	}
+	target.AttemptedAt = attemptedAt
 	return s.refreshWithLease(leaseCtx, target, owner)
 }
 
@@ -431,14 +444,19 @@ func (s *UpMonRefreshService) refreshChannelState(ctx context.Context, channelID
 func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshChannel, owner string) *UpMonRefreshResult {
 	ctx = withUpMonReads(ctx)
 	cfg := target.Config
+	attemptedAt := target.AttemptedAt
+	if attemptedAt.IsZero() {
+		attemptedAt = s.now()
+	}
 	result := &UpMonRefreshResult{
 		ChannelID:       cfg.ID,
 		ChannelType:     string(cfg.Type),
 		LeaseOwner:      owner,
 		Generation:      target.Generation,
 		ChannelRevision: target.ChannelRevision,
-		AttemptedAt:     s.now(),
+		AttemptedAt:     attemptedAt,
 	}
+	cfg.Timezone = strings.TrimSpace(cfg.Timezone)
 	if _, err := time.LoadLocation(cfg.Timezone); cfg.Timezone == "" || err != nil {
 		cfg.Timezone = "UTC"
 	}
@@ -493,18 +511,40 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 			}
 			// Optional read capability: a failed enumeration keeps prior references.
 			refs, err := reader.listKeyReferences(ctx, &cfg, session)
-			if err != nil {
-				return
+			if err == nil {
+				result.KeyReferences = refs
 			}
-			result.KeyReferences = refs
 			day := cfg.BusinessDay
+			var multiplier *decimal.Decimal
+			if cfg.Type == UpMonTypeSub2API && len(target.BoundRemoteIDs) > 0 {
+				multiplier = upMonSub2CostMultiplier(ctx, &cfg, session)
+			}
 			for _, remoteID := range target.BoundRemoteIDs {
 				if ctx.Err() != nil {
 					return
 				}
 				debit, err := conn.GetKeyDebit(ctx, &cfg, session, remoteID, day, day, cfg.Timezone)
-				if err != nil || debit == nil || debit.Amount == nil || debit.RemoteKeyID != remoteID || debit.Scope != UpMonKeyScopeRange || strings.TrimSpace(debit.Currency) == "" || debit.StartDate != day || debit.EndDate != day || debit.Timezone != cfg.Timezone {
+				if err != nil || debit == nil || !upMonValidAmount(debit.Amount) || debit.RemoteKeyID != remoteID || debit.Scope != UpMonKeyScopeRange || strings.TrimSpace(debit.Currency) == "" || debit.StartDate != day || debit.EndDate != day || debit.Timezone != cfg.Timezone {
 					continue
+				}
+				if cfg.Type == UpMonTypeSub2API {
+					amount := debit.AmountDecimal
+					if amount == nil {
+						value := decimal.NewFromFloat(*debit.Amount)
+						amount = &value
+					}
+					normalized := *debit
+					normalized.Unverified = multiplier == nil
+					if normalized.Unverified {
+						normalized.Currency = "quota"
+					}
+					normalized.AmountDecimal = UpMonNormalizeSub2Cost(amount, multiplier, cfg.RechargeMultiplierMode)
+					var conversionErr *UpMonError
+					normalized.Amount, conversionErr = upMonSub2CostFloat(normalized.AmountDecimal, nil)
+					if conversionErr != nil {
+						continue
+					}
+					debit = &normalized
 				}
 				result.KeyDebits = append(result.KeyDebits, debit)
 			}
@@ -547,12 +587,14 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 				result.TodayCostError = upMonAmountErrorMessage(copy.TodayKind, copy.TodayReason)
 				copy.TodayReason = result.TodayCostError
 				copy.TodayCost = nil
+				copy.TodayCostDecimal = nil
 			}
 			if !upMonValidAmount(copy.TotalCost) {
 				copy.TotalKind = upMonAmountErrorKind(copy.TotalCost, copy.TotalKind)
 				result.TotalCostError = upMonAmountErrorMessage(copy.TotalKind, copy.TotalReason)
 				copy.TotalReason = result.TotalCostError
 				copy.TotalCost = nil
+				copy.TotalCostDecimal = nil
 			}
 			result.Costs = &copy
 		},

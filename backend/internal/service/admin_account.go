@@ -1369,10 +1369,11 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 
 	// Prepare bulk updates for columns and JSONB fields.
 	repoUpdates := AccountBulkUpdate{
-		Credentials:                input.Credentials,
-		Extra:                      input.Extra,
-		ProbeEnabled:               input.ProbeEnabled,
-		EnsureCodexFingerprintSeed: ShouldEnsureCodexFingerprintSeedForExtraUpdates(input.Extra),
+		Credentials:                        input.Credentials,
+		Extra:                              input.Extra,
+		ProbeEnabled:                       input.ProbeEnabled,
+		EnsureCodexFingerprintSeed:         ShouldEnsureCodexFingerprintSeedForExtraUpdates(input.Extra),
+		ProtectUpstreamMonitorProbeBinding: true,
 	}
 	if input.ProbeEnabled != nil {
 		if repoUpdates.Extra == nil {

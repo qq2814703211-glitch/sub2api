@@ -450,7 +450,7 @@ func (r *accountRepository) Update(ctx context.Context, account *service.Account
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.Update(ctx, account)
 	}
-	return r.updateAccount(ctx, account, service.AccountBillingSettingsUpdate{RateMultiplier: account.RateMultiplier, SetName: true, SetNotes: true})
+	return r.updateAccount(ctx, account, service.AccountBillingSettingsUpdate{RateMultiplier: account.RateMultiplier, SetName: true, SetNotes: true}, false)
 }
 
 // UpdateWithAccountBillingSettings applies an admin account edit while
@@ -461,13 +461,14 @@ func (r *accountRepository) UpdateWithAccountBillingSettings(
 	account *service.Account,
 	settings service.AccountBillingSettingsUpdate,
 ) error {
-	return r.updateAccount(ctx, account, settings)
+	return r.updateAccount(ctx, account, settings, settings.Binding == nil)
 }
 
 func (r *accountRepository) updateAccount(
 	ctx context.Context,
 	account *service.Account,
 	settings service.AccountBillingSettingsUpdate,
+	checkProbeBindingIdentity bool,
 ) error {
 	if account == nil {
 		return nil
@@ -497,6 +498,7 @@ func (r *accountRepository) updateAccount(
 		client,
 		account,
 		settings,
+		checkProbeBindingIdentity,
 	)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
@@ -524,12 +526,18 @@ func (r *accountRepository) updateLockedAccount(
 	client *dbent.Client,
 	account *service.Account,
 	settings service.AccountBillingSettingsUpdate,
+	checkProbeBindingIdentity bool,
 ) (*dbent.Account, error) {
 	extra, err := lockAndMergeAccountProbeExtra(ctx, client, account, settings)
 	if err != nil {
 		return nil, err
 	}
 	account.Extra = extra
+	if checkProbeBindingIdentity {
+		if err := checkUpmonProbeBindingIdentity(ctx, client, account); err != nil {
+			return nil, err
+		}
+	}
 
 	// Resolve the upstream-monitor binding intent inside the same transaction.
 	// While a binding is in force it owns accounts.rate_multiplier, so the rate
@@ -3437,21 +3445,15 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	}
 	// JSONB 需要合并而非覆盖，使用 raw SQL 保持旧行为。
 	credentialPlaceholder := ""
+	var credentialPayload []byte
 	if len(updates.Credentials) > 0 {
 		payload, err := json.Marshal(updates.Credentials)
 		if err != nil {
 			return 0, err
 		}
 		credentialPlaceholder = "$" + itoa(idx)
-		credExpr := "COALESCE(credentials, '{}'::jsonb) || " + credentialPlaceholder + "::jsonb"
-		if rawBase, hasBase := updates.Credentials["base_url"].(string); hasBase && strings.TrimSpace(rawBase) != "" {
-			if _, hasAPIBaseURLs := updates.Credentials["api_base_urls"]; !hasAPIBaseURLs {
-				baseExpr := "btrim(" + credentialPlaceholder + "::jsonb ->> 'base_url')"
-				anthropicBaseExpr := "COALESCE(NULLIF(regexp_replace(" + baseExpr + ", '/v1/?$', ''), ''), " + baseExpr + ")"
-				credExpr = "CASE WHEN platform = 'ollama_cloud' AND jsonb_typeof(credentials -> 'api_base_urls') = 'object' THEN (" + credExpr + ") || jsonb_build_object('api_base_urls', jsonb_build_object('chat_completions', " + baseExpr + ", 'responses', " + baseExpr + ", 'anthropic', " + anthropicBaseExpr + ")) ELSE " + credExpr + " END"
-			}
-		}
-		setClauses = append(setClauses, "credentials = "+credExpr)
+		credentialPayload = payload
+		setClauses = append(setClauses, "credentials = "+bulkAccountCredentialsSQL(updates.Credentials, credentialPlaceholder))
 		args = append(args, payload)
 		idx++
 	}
@@ -3631,6 +3633,11 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 	}
 
+	if updates.ProtectUpstreamMonitorProbeBinding && upmonProbeCredentialsMayChange(updates.Credentials) {
+		if err := checkBulkUpmonProbeBindingIdentity(ctx, exec, ids, updates.Credentials, credentialPayload); err != nil {
+			return 0, err
+		}
+	}
 	result, err := exec.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, err
@@ -3677,6 +3684,18 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 	}
 	return rows, nil
+}
+
+func bulkAccountCredentialsSQL(updates map[string]any, placeholder string) string {
+	merged := "COALESCE(credentials, '{}'::jsonb) || " + placeholder + "::jsonb"
+	baseURL, _ := updates["base_url"].(string)
+	_, explicitProtocolURLs := updates["api_base_urls"]
+	if strings.TrimSpace(baseURL) == "" || explicitProtocolURLs {
+		return merged
+	}
+	base := "btrim(" + placeholder + "::jsonb ->> 'base_url')"
+	antBase := "COALESCE(NULLIF(regexp_replace(" + base + ", '/v1/?$', ''), ''), " + base + ")"
+	return "CASE WHEN platform = 'ollama_cloud' AND jsonb_typeof(credentials -> 'api_base_urls') = 'object' THEN (" + merged + ") || jsonb_build_object('api_base_urls', jsonb_build_object('chat_completions', " + base + ", 'responses', " + base + ", 'anthropic', " + antBase + ")) ELSE " + merged + " END"
 }
 
 type accountGroupQueryOptions struct {

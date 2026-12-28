@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
-import type { Bindings, Summary } from '@/api/admin/upstreamMonitor'
+import type { Bindings, DailyProfit, Summary } from '@/api/admin/upstreamMonitor'
 import zh from '@/i18n/locales/zh/admin/upstreamMonitor'
 import ChannelDetails from '../ChannelDetails.vue'
 
@@ -50,19 +50,45 @@ const linked: Bindings = {
   history
 }
 const getBindings = vi.fn()
+const currentProfit: DailyProfit = {
+  day: currentDay,
+  today: currentDay,
+  timezone: 'Asia/Shanghai',
+  as_of: '2026-12-28T09:00:00Z',
+  currency: 'USD',
+  total: { site_spend: '5.6', upstream_cost: '2.1', profit: '3.5' },
+  observed_channels: 1,
+  total_channels: 1,
+  key_only_channels: 0,
+  unattributed_spend: null,
+  channels: { 4: { site_spend: '5.6', upstream_cost: '2.1', profit: '3.5' } },
+  groups: {
+    5: { site_spend: '5.6', upstream_cost: '2.1', profit: '3.5' },
+    6: { site_spend: '0', upstream_cost: null, profit: null, reason: 'missing_cost' }
+  },
+  bindings: { 4: { site_spend: '5.6', upstream_cost: '2.1', profit: '3.5', shared: true, account_spend: '1.4' } },
+  keys: {}
+}
 
 enableAutoUnmount(afterEach)
 beforeEach(() => {
   getBindings.mockReset().mockResolvedValue({ data: empty })
-  http.get.mockReset().mockImplementation((path, options) =>
-    path.endsWith('/bindings') ? getBindings(path, options) : Promise.resolve({ data: { ID: 4 } })
-  )
+  http.get.mockReset().mockImplementation((path: string, options: unknown) => {
+    if (path.endsWith('/bindings')) return getBindings(path, options)
+    if (path.endsWith('/groups')) {
+      return Promise.resolve({ data: { items: [
+        { group_id: 5, name: 'Silver', status: 'active', stable_key: 'silver', pinned: true },
+        { group_id: 6, name: 'Gold', status: 'active', stable_key: 'gold', pinned: false }
+      ] } })
+    }
+    return Promise.resolve({ data: { ID: 4 } })
+  })
 })
 
-function render() {
+function render(props: Partial<InstanceType<typeof ChannelDetails>['$props']> = {}) {
   const errorHandler = vi.fn()
   const wrapper = mount(ChannelDetails, {
-    props: { item: channel, version: 0, busy: false },
+    props: { item: channel, version: 0, busy: false, ...props },
     global: {
       config: { errorHandler },
       plugins: [createI18n({
@@ -89,21 +115,47 @@ describe('ChannelDetails account bindings', () => {
     expect(wrapper.get('[data-bindings] details').text()).toContain('Former account')
   })
 
-  it('shows active binding rows and preserves the previous date result when retrying an error', async () => {
-    getBindings.mockResolvedValueOnce({ data: linked })
-      .mockRejectedValueOnce({ status: 503, message: '服务暂不可用' })
-      .mockResolvedValueOnce({ data: { ...empty, selected_day: previousDay } })
-    const { wrapper } = render()
+  it.each(['dialog', 'parent'])('keeps binding rows visible and hides stale amounts during a slow or failed change of the %s date', async (dateOwner) => {
+    let rejectSelected!: (reason: unknown) => void
+    const upstreamSummary = { today: '0.10', selected: '8.31', total: '0.75', currency: 'USD', key_count: 1, shared_key_count: 1 }
+    const firstDay: Bindings = {
+      ...linked,
+      rows: [{ ...linked.rows[0], selected_local_cost: '7.14', upstream_selected_debit: '6.23' }],
+      upstream_summary: upstreamSummary
+    }
+    const secondDay: Bindings = {
+      ...firstDay,
+      selected_day: previousDay,
+      rows: [{ ...firstDay.rows[0], selected_local_cost: '1.18', upstream_selected_debit: '2.19' }],
+      upstream_summary: { ...upstreamSummary, selected: '3.16' }
+    }
+    getBindings.mockResolvedValueOnce({ data: firstDay })
+      .mockReturnValueOnce(new Promise((_, reject) => { rejectSelected = reject }))
+      .mockResolvedValueOnce({ data: secondDay })
+    const { wrapper } = render(dateOwner === 'parent' ? { profitDay: currentDay } : {})
     await wrapper.get('[data-section=bindings]').trigger('click')
     await flushPromises()
     const section = () => wrapper.get('[data-bindings]')
+    const local = () => section().get('[data-local-cost-period="selected"]').text()
+    const debit = () => section().get('[data-upstream-cost-period="selected"]').text()
+    const summary = () => section().get('[data-key-summary-period="selected"]').text()
     expect(section().get('h4').text()).toBe('Current account')
     expect(section().text()).toContain('1.25')
+    expect(local()).toBe('7.14')
+    expect(debit()).toBe('USD 6.23')
+    expect(summary()).toBe('USD 8.31')
 
     await section().get('input').setValue(previousDay)
+    if (dateOwner === 'parent') await wrapper.setProps({ profitDay: previousDay })
+    expect(section().get('[role=status]').text()).toBe('加载中')
+    expect([local(), debit(), summary()]).toEqual(['—', '—', '—'])
+    rejectSelected({ status: 503, message: '服务暂不可用' })
     await flushPromises()
     expect(section().get('[role=alert]').text()).toContain('服务暂不可用')
-    expect(section().text()).toContain(currentDay)
+    expect(section().text()).toContain(previousDay)
+    expect([local(), debit(), summary()]).toEqual(['—', '—', '—'])
+    expect(section().get('[data-local-cost-period="today"]').text()).toBe('1.25')
+    expect(section().get('[data-upstream-cost-period="total"]').text()).toBe('USD 0.75')
     expect(section().get('h4').text()).toBe('Current account')
     expect(section().get('input').element.value).toBe(previousDay)
 
@@ -111,8 +163,7 @@ describe('ChannelDetails account bindings', () => {
     await flushPromises()
     expect(getBindings).toHaveBeenLastCalledWith(bindingPath, { params: { day: previousDay, timezone: expect.any(String) } })
     expect(section().find('[role=alert]').exists()).toBe(false)
-    expect(section().text()).toContain(zh.upstreamMonitor.noActiveBindings)
-    expect(section().text()).toContain(previousDay)
+    expect([local(), debit(), summary()]).toEqual(['1.18', 'USD 2.19', 'USD 3.16'])
   })
 
   it('keeps the tab and dialog controls usable during a slow read and ignores its late result', async () => {
@@ -138,5 +189,108 @@ describe('ChannelDetails account bindings', () => {
     expect(wrapper.get('[data-bindings]').text()).not.toContain('Current account')
     await wrapper.get('[aria-label="Close modal"]').trigger('click')
     expect(wrapper.emitted('close')).toHaveLength(1)
+  })
+
+  it('displays each local cost reason in its own period and keeps a real zero', async () => {
+    getBindings.mockResolvedValueOnce({ data: {
+      ...linked,
+      rows: [{
+        ...linked.rows[0],
+        today_local_cost: null,
+        today_local_null_reason: 'no_requests',
+        selected_local_cost: null,
+        selected_local_null_reason: 'before_binding',
+        total_local_cost: null,
+        total_local_null_reason: 'account_stats_unsettled',
+        account_total_cost: null,
+        account_total_null_reason: 'query_failed',
+        local_null_reason: 'account_stats_unsettled'
+      }, {
+        ...linked.rows[0],
+        binding_id: 5,
+        today_local_cost: null,
+        today_local_null_reason: 'no_data',
+        selected_local_cost: '0',
+        account_total_cost: '0'
+      }]
+    } })
+    const { wrapper } = render({ initialSection: 'bindings' })
+    await flushPromises()
+
+    const local = (id: number, period: string) => wrapper.get(
+      '[data-binding-id="' + id + '"] [data-local-cost-period="' + period + '"]'
+    ).text()
+    const copy = zh.upstreamMonitor
+    expect(local(4, 'today')).toBe(copy.localCostReasons.no_requests)
+    expect(local(4, 'selected')).toBe(copy.localCostReasons.before_binding)
+    expect(local(4, 'total')).toBe(copy.localCostReasons.account_stats_unsettled)
+    expect(local(4, 'account_total')).toContain(copy.localCostReasons.query_failed)
+    expect(wrapper.get('[data-binding-id="4"]').text()).not.toContain(copy.account_stats_unsettled)
+    expect(local(5, 'today')).toBe(copy.localCostReasons.no_data)
+    expect(local(5, 'selected')).toBe('0.00')
+    expect(local(5, 'account_total')).toContain('USD 0.00')
+  })
+
+  it('uses a shared selected date and reads the metrics by group and binding ID', async () => {
+    const { wrapper } = render({ initialSection: 'groups', profitDay: '', profit: currentProfit })
+    await flushPromises()
+    const groupValue = (group: number, field: string) => wrapper.get(
+      '[data-detail-groups] [data-group-id="' + group + '"] [data-profit-field="' + field + '"]'
+    ).text()
+    const date = () => wrapper.get<HTMLInputElement>('[data-detail-profit-date] [data-profit-date]')
+    expect(date().element.value).toBe(currentDay)
+    expect(groupValue(5, 'profit')).toBe('USD 3.50')
+    expect(groupValue(6, 'site_spend')).toBe('USD 0.00')
+    expect(wrapper.get('[data-group-id="6"] [data-profit-reason]').text()).toBe(zh.upstreamMonitor.profit.reasons.missing_cost)
+    expect(getBindings).not.toHaveBeenCalled()
+
+    await date().setValue(previousDay)
+    expect(wrapper.emitted('profitDayChange')).toEqual([[previousDay]])
+    await wrapper.setProps({ profitDay: previousDay, profitLoading: true })
+    expect(groupValue(5, 'profit')).not.toContain('3.50')
+    const previousProfit = {
+      ...currentProfit,
+      day: previousDay,
+      bindings: { 4: { ...currentProfit.bindings[4], site_spend: '4.6', account_spend: '1.1', profit: '2.5' } }
+    }
+    await wrapper.setProps({ profit: previousProfit, profitLoading: false })
+    getBindings.mockResolvedValueOnce({ data: { ...linked, selected_day: previousDay } })
+    await wrapper.get('[data-section=bindings]').trigger('click')
+    await flushPromises()
+    expect(getBindings).toHaveBeenCalledTimes(1)
+    expect(getBindings).toHaveBeenLastCalledWith(bindingPath, { params: { day: previousDay, timezone: expect.any(String) } })
+    expect(date().element.value).toBe(previousDay)
+    const row = wrapper.get('[data-binding-id="4"]')
+    expect(row.get('[data-profit-field="site_spend"]').text()).toBe('USD 4.60')
+    expect(row.get('[data-profit-field="account_spend"]').text()).toBe('USD 1.10')
+    expect(row.get('[data-profit-field="upstream_cost"]').text()).toBe('USD 2.10')
+    expect(row.get('[data-profit-field="profit"]').text()).toBe('USD 2.50')
+    expect(row.text()).toContain(zh.upstreamMonitor.profit.sharedKeyTotal)
+
+    await wrapper.get('[data-detail-profit-date] [data-profit-today]').trigger('click')
+    expect(wrapper.emitted('profitDayChange')).toEqual([[previousDay], ['']])
+    await wrapper.setProps({ profitDay: currentDay, profitLoading: true })
+    await flushPromises()
+    expect(getBindings).toHaveBeenLastCalledWith(bindingPath, { params: { day: currentDay, timezone: expect.any(String) } })
+    expect(date().element.value).toBe(currentDay)
+  })
+
+  it('labels the historical account spend interval and keeps the shared key total distinct', async () => {
+    getBindings.mockResolvedValueOnce({ data: linked })
+    const { wrapper } = render({ initialSection: 'bindings', profitDay: currentDay, profit: {
+      ...currentProfit,
+      bindings: {
+        ...currentProfit.bindings,
+        3: { ...currentProfit.bindings[4], account_spend: '0.75' }
+      }
+    } })
+    await flushPromises()
+
+    const historical = wrapper.get('[data-binding-history-id="3"]')
+    expect(historical.get('[data-profit-field="account_spend"]').text()).toBe('USD 0.75')
+    expect(historical.get('[data-profit-field="site_spend"]').text()).toBe('USD 5.60')
+    expect(wrapper.get('[data-binding-id="4"] [data-profit-field="account_spend"]').text()).toBe('USD 1.40')
+    expect(wrapper.get('details').text()).toContain(zh.upstreamMonitor.profit.historyAccountSpendScope)
+    expect(wrapper.get('[data-binding-id="4"]').text()).not.toContain(zh.upstreamMonitor.profit.historyAccountSpendScope)
   })
 })

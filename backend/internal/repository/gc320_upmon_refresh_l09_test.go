@@ -314,6 +314,241 @@ func TestGC320L09BalanceAndSpendKeepTheirObservedUnits(t *testing.T) {
 	require.Equal(t, checked.Add(6*time.Minute), item.NextRefreshAt.UTC())
 }
 
+func TestGC320L09Sub2APIRefreshReplacesLegacyKeyDailyObservation(t *testing.T) {
+	ctx := context.Background()
+	repo := NewUpstreamMonitorRepository(integrationDB)
+	store := NewUpMonRefreshStore(repo, nil, nil)
+	lease := NewUpMonRepoLease(repo)
+	channel, err := repo.CreateChannel(ctx, UpmonChannelInput{
+		Name: t.Name(), Type: "sub2api", Timezone: "UTC", MonitorEnabled: true,
+		SiteURL: "https://key-daily-" + fmt.Sprint(time.Now().UnixNano()) + ".example.invalid",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = repo.DeleteChannel(ctx, channel.ID) })
+	key, err := repo.UpsertRemoteKey(ctx, UpmonRemoteKeyInput{ChannelID: channel.ID, RemoteKeyID: "42", SourceKey: "remote:42", Status: "active"})
+	require.NoError(t, err)
+
+	const today, yesterday = "2026-12-28", "2026-12-27"
+	at := time.Date(2026, 12, 28, 10, 0, 0, 111, time.UTC)
+	legacyAmount := decimal.NewFromFloat(4.2)
+	for _, day := range []string{yesterday, today} {
+		checked, err := time.Parse("2006-01-02", day)
+		require.NoError(t, err)
+		input := UpmonDailyInput{
+			ChannelID: channel.ID, BusinessDay: day, Timezone: "UTC", Currency: "USD",
+			LatestValue: &legacyAmount, ObservedThrough: &checked, Source: "upstream_refresh",
+		}
+		_, err = repo.RecordDaily(ctx, input)
+		require.NoError(t, err)
+		input.RemoteKeyID = &key.ID
+		_, err = repo.RecordDaily(ctx, input)
+		require.NoError(t, err)
+	}
+	persist := func(observed time.Time, cost string, unverified bool) (UpmonDaily, UpmonDaily) {
+		t.Helper()
+		exact, err := decimal.NewFromString(cost)
+		require.NoError(t, err)
+		amount, _ := exact.Float64()
+		currency := "USD"
+		if unverified {
+			currency = "quota"
+		}
+		const owner = "key-daily-test"
+		gen, acquired, err := lease.Acquire(ctx, uint(channel.ID), owner, time.Minute)
+		require.NoError(t, err)
+		require.True(t, acquired)
+		applied, _, err := store.PersistRefresh(ctx, &service.UpMonRefreshResult{
+			ChannelID: uint(channel.ID), ChannelType: string(service.UpMonTypeSub2API), ChannelRevision: channel.Revision,
+			LeaseOwner: owner, AttemptedAt: observed,
+			Costs: &service.UpMonCostResult{TodayCost: &amount, TodayCostDecimal: &exact, Currency: currency, Unverified: unverified},
+			KeyDebits: []*service.UpMonKeyDebit{{
+				RemoteKeyID: 42, StartDate: today, Timezone: "UTC", Currency: currency, Amount: &amount, AmountDecimal: &exact, Unverified: unverified,
+			}},
+		}, gen)
+		require.NoError(t, err)
+		require.True(t, applied)
+		require.NoError(t, lease.Release(ctx, uint(channel.ID), owner))
+		rows, err := repo.ListDailyByChannel(ctx, channel.ID, yesterday, today, "UTC")
+		require.NoError(t, err)
+		require.Len(t, rows, 4)
+		for _, row := range rows[:2] {
+			require.Equal(t, yesterday, row.BusinessDay)
+			require.Equal(t, "upstream_refresh", row.Source)
+			require.Equal(t, "4.2", row.LatestValue.String())
+		}
+		return rows[2], rows[3]
+	}
+
+	rawChannel, rawKey := persist(at, "4.2", true)
+	for _, row := range []UpmonDaily{rawChannel, rawKey} {
+		require.Equal(t, UpmonDailySourceRefreshUnverified, row.Source)
+		require.Equal(t, "quota", row.Currency)
+		require.Equal(t, "unverified_cost", row.NullReason)
+		require.Equal(t, at.Round(time.Microsecond), row.ObservedThrough.UTC())
+	}
+	const normalizedCost = "0.000040000000000123456"
+	convertedChannel, convertedKey := persist(at.Add(time.Minute), normalizedCost, false)
+	for _, row := range []UpmonDaily{convertedChannel, convertedKey} {
+		require.Equal(t, UpmonDailySourceRefreshNormalized, row.Source)
+		require.Equal(t, today, row.BusinessDay)
+		require.Equal(t, "USD", row.Currency)
+		require.Equal(t, normalizedCost, row.FinalValue.String())
+	}
+	newer := at.Add(2 * time.Minute)
+	retainedChannel, retainedKey := persist(newer, "9.2", true)
+	for _, row := range []UpmonDaily{retainedChannel, retainedKey} {
+		require.Equal(t, UpmonDailySourceRefreshNormalized, row.Source)
+		require.Equal(t, normalizedCost, row.FinalValue.String())
+		require.Equal(t, at.Add(time.Minute).Round(time.Microsecond), row.ObservedThrough.UTC())
+	}
+	storedChannel, err := repo.GetChannel(ctx, channel.ID)
+	require.NoError(t, err)
+	require.Equal(t, normalizedCost, storedChannel.LastTodayCost.String())
+	var latestRaw, latestNormalized *decimal.Decimal
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT today_cost_raw, today_cost_normalized
+		FROM upmon_samples WHERE channel_id=$1 AND source_table=$2 ORDER BY sampled_at DESC LIMIT 1`,
+		channel.ID, UpmonDailySourceRefreshUnverified).Scan(&latestRaw, &latestNormalized))
+	require.Equal(t, "9.2", latestRaw.String())
+	require.Nil(t, latestNormalized)
+
+	_, sameAmount := persist(newer, normalizedCost, false)
+	require.Equal(t, convertedKey.ID, sameAmount.ID)
+	require.Equal(t, newer.Round(time.Microsecond), sameAmount.ObservedThrough.UTC())
+	_, retry := persist(newer, normalizedCost, false)
+	require.Equal(t, sameAmount.Revision, retry.Revision)
+	clearedChannel, clearedKey := persist(newer.Add(time.Minute), "0", false)
+	require.True(t, clearedChannel.FinalValue.IsZero())
+	require.True(t, clearedKey.FinalValue.IsZero())
+}
+
+func TestGC320L09RefreshLoadsKeysOverlappingBusinessDay(t *testing.T) {
+	ctx := context.Background()
+	repo := NewUpstreamMonitorRepository(integrationDB)
+	store := NewUpMonRefreshStore(repo, nil, nil)
+	suffix := fmt.Sprint(time.Now().UnixNano())
+	channel, err := repo.CreateChannel(ctx, UpmonChannelInput{
+		Name: t.Name(), Type: "sub2api", Timezone: "America/New_York", MonitorEnabled: true,
+		SiteURL: "https://key-window-" + suffix + ".example.invalid",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = repo.DeleteChannel(ctx, channel.ID) })
+	group := upmonBindingTestGroup(t, repo, channel.ID, "key-window-"+suffix, "1", false)
+	account := upmonBindingTestAccount(t, testEntClient(t), "key-window-"+suffix, 1, nil)
+
+	// The DST spring transition makes this business day 23 hours long.
+	start := time.Date(2026, 3, 8, 5, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 3, 9, 4, 0, 0, 0, time.UTC)
+	addBinding := func(remoteID, status string, from time.Time, to *time.Time) {
+		t.Helper()
+		key, err := repo.UpsertRemoteKey(ctx, UpmonRemoteKeyInput{
+			ChannelID: channel.ID, RemoteKeyID: remoteID, SourceKey: "remote:" + remoteID, Status: status,
+		})
+		require.NoError(t, err)
+		_, err = integrationDB.ExecContext(ctx, `INSERT INTO upmon_bindings
+			(account_id, channel_id, group_id, remote_key_id, started_at, ended_at)
+			VALUES ($1,$2,$3,$4,$5,$6)`, account.ID, channel.ID, group.ID, key.ID, from, to)
+		require.NoError(t, err)
+	}
+	morning, afternoon := start.Add(time.Hour), start.Add(3*time.Hour)
+	addBinding("11", "active", start.Add(-time.Hour), &start)
+	addBinding("12", "removed", start.Add(-time.Hour), &morning)
+	addBinding("12", "removed", morning, &afternoon)
+	addBinding("13", "active", morning, &morning)
+	addBinding("14", "active", end, &end)
+	afterEnd := end.Add(time.Hour)
+	addBinding("15", "active", end, &afterEnd)
+	addBinding("16", "active", afternoon, nil)
+	target, err := store.LoadRefreshChannelAt(ctx, uint(channel.ID), false, morning)
+	require.NoError(t, err)
+	require.Equal(t, []int64{12, 16}, target.BoundRemoteIDs)
+}
+
+func TestGC320L09PanelRefreshPreservesBillingProbeBinding(t *testing.T) {
+	f := newKeyProbeTestFixture(t)
+	f.exec(t, `UPDATE upmon_channels SET only_created_key_groups_enabled=true WHERE id=$1`, f.ids.ChannelID)
+	stale := upmonBindingTestGroup(t, f.upmon, f.ids.ChannelID, f.name+"-stale", "1", false)
+	staleKey, err := f.upmon.UpsertRemoteKey(f.ctx, UpmonRemoteKeyInput{
+		ChannelID: f.ids.ChannelID, RemoteKeyID: "99", SourceKey: "remote:99", ObservedAt: &f.at,
+	})
+	require.NoError(t, err)
+	store := NewUpMonRefreshStore(f.upmon, nil, nil)
+	lease := NewUpMonRepoLease(f.upmon)
+	channelID := uint(f.ids.ChannelID)
+	today := "2026-12-28"
+	days := map[string]decimal.Decimal{"2026-12-27": decimal.Zero, today: decimal.RequireFromString("0.62525")}
+	require.NoError(t, f.repo.RecordUpMonKeyProbe(f.ctx, f.ids, f.at, days))
+
+	persist := func(at time.Time, groupID int64, keyID int64) {
+		t.Helper()
+		const owner = "probe-catalog-test"
+		gen, acquired, err := lease.Acquire(f.ctx, channelID, owner, time.Minute)
+		require.NoError(t, err)
+		require.True(t, acquired)
+		rate, cost := 0.9, 99.0
+		result := &service.UpMonRefreshResult{
+			ChannelID: channelID, ChannelType: string(service.UpMonTypeSub2API), ChannelRevision: f.ids.ChannelRevision,
+			LeaseOwner: owner, AttemptedAt: at,
+			Rates: &service.UpMonGroupRatesResult{Groups: []service.UpMonGroupRate{{
+				RemoteGroupID: groupID, Name: f.ids.GroupName, BaseRate: &rate, EffectiveRate: &rate,
+				RateSource: service.UpMonRateSourceBaseDefault,
+			}}},
+			KeyReferences: []service.UpMonKeyReference{{ID: keyID, Name: "panel key", MaskedRef: "***panel", Status: "active", GroupKey: "rid:7"}},
+			KeyDebits:     []*service.UpMonKeyDebit{{RemoteKeyID: keyID, Currency: "USD", Timezone: f.ids.Timezone, StartDate: today, Amount: &cost}},
+		}
+		applied, _, err := store.PersistRefresh(f.ctx, result, gen)
+		require.NoError(t, err)
+		require.True(t, applied)
+		require.Empty(t, result.Rates.Groups[0].ChangeDedupKey)
+		require.NoError(t, lease.Release(f.ctx, channelID, owner))
+	}
+
+	// A real remote group may share the display name and still has its own stable ID.
+	persist(f.at.Add(time.Minute), 7, 88)
+	probe, err := f.upmon.GetGroup(f.ctx, f.ids.GroupID)
+	require.NoError(t, err)
+	require.Equal(t, UpmonGroupStatusActive, probe.Status)
+	require.Equal(t, service.UpMonProbeSource, probe.RateSource)
+	require.True(t, f.ids.Rate.Equal(*probe.EffectiveBaseRatio))
+	visible, err := f.upmon.listVisibleGroups(f.ctx, []int64{f.ids.ChannelID})
+	require.NoError(t, err)
+	require.Len(t, visible, 2)
+	require.Equal(t, probe.ID, visible[0].ID)
+	require.Equal(t, "rid:7", visible[1].StableKey)
+	missing, err := f.upmon.GetGroup(f.ctx, stale.ID)
+	require.NoError(t, err)
+	require.Equal(t, UpmonGroupStatusMissing, missing.Status)
+	removed, err := f.upmon.getRemoteKeyByID(f.ctx, staleKey.ID)
+	require.NoError(t, err)
+	require.Equal(t, "removed", removed.Status)
+	require.NoError(t, f.repo.RecordUpMonKeyProbe(f.ctx, f.ids, f.at.Add(2*time.Minute), days))
+
+	// A colliding numeric ID on the probe key must never let panel costs or references adopt it.
+	f.exec(t, `UPDATE upmon_remote_keys SET remote_key_id='87' WHERE id=$1`, f.ids.KeyID)
+	persist(f.at.Add(3*time.Minute), 7, 87)
+	target, err := store.LoadRefreshChannelAt(f.ctx, channelID, false, f.at.Add(4*time.Minute))
+	require.NoError(t, err)
+	require.Empty(t, target.BoundRemoteIDs)
+	key, err := f.upmon.getRemoteKeyByID(f.ctx, f.ids.KeyID)
+	require.NoError(t, err)
+	require.Equal(t, f.ids.KeySource, key.SourceKey)
+	require.Equal(t, f.ids.GroupName, key.Name)
+	require.Equal(t, "Key · #lead", key.MaskedRef)
+	require.Equal(t, "active", key.Status)
+	amount, _, err := f.upmon.RemoteKeyDailyStats(f.ctx, f.ids.ChannelID, f.ids.KeyID, f.ids.Timezone, today)
+	require.NoError(t, err)
+	require.True(t, days[today].Equal(*amount))
+
+	// An actual stable-key collision requires review and stops future probes.
+	f.exec(t, `UPDATE upmon_remote_keys SET remote_key_id='' WHERE id=$1`, f.ids.KeyID)
+	persist(f.at.Add(5*time.Minute), 0, 88)
+	conflict, err := f.upmon.GetGroup(f.ctx, f.ids.GroupID)
+	require.NoError(t, err)
+	require.Equal(t, UpmonGroupStatusNeedsReview, conflict.Status)
+	require.Equal(t, service.UpMonProbeSource, conflict.RateSource)
+	require.True(t, f.ids.Rate.Equal(*conflict.EffectiveBaseRatio))
+	require.ErrorIs(t, f.repo.RecordUpMonKeyProbe(f.ctx, f.ids, f.at.Add(6*time.Minute), days), errUpmonKeyProbeChanged)
+}
+
 func (c *upmonRefreshTestCache) SetAccount(_ context.Context, account *service.Account) error {
 	if account == nil {
 		return nil

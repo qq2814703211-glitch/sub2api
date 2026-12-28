@@ -97,6 +97,20 @@ func TestGC320L08SameDayRebindAttribution(t *testing.T) {
 		`UPDATE upmon_bindings SET started_at = $2 WHERE id = $1`, bBindingID, anchor)
 	require.NoError(t, err)
 
+	// The account has a request today, but it belongs to the earlier binding.
+	before, err := adapter.ChannelBindingStats(ctx, channel.ID, "UTC", day, anchor.Add(time.Minute))
+	require.NoError(t, err)
+	require.Len(t, before.Rows, 1)
+	require.Nil(t, before.Rows[0].TodayLocalCost)
+	require.Equal(t, "before_binding", before.Rows[0].TodayLocalNullReason)
+	require.Equal(t, "before_binding", before.Rows[0].SelectedLocalNullReason)
+	require.Equal(t, "no_requests", before.Rows[0].TotalLocalNullReason)
+	require.Equal(t, "0.5", before.Rows[0].AccountTotalCost.String())
+	priorDay, err := adapter.ChannelBindingStats(ctx, channel.ID, "UTC", "2026-03-14", anchor.Add(time.Minute))
+	require.NoError(t, err)
+	require.Len(t, priorDay.Rows, 1)
+	require.Equal(t, "before_binding", priorDay.Rows[0].SelectedLocalNullReason)
+
 	// Request 2 priced while bound to B: base 2 x 0.75 = 1.50.
 	rateB := 0.75
 	_, err = usageRepo.Create(ctx, &service.UsageLog{
@@ -175,6 +189,7 @@ func TestGC320L08SameDayRebindAttribution(t *testing.T) {
 	}
 	next := read()
 	require.Nil(t, next.TodayLocalCost)
+	require.Equal(t, "no_requests", next.TodayLocalNullReason)
 	require.NotNil(t, next.SelectedLocalCost)
 	require.Equal(t, "4.5", next.SelectedLocalCost.String())
 	err = usageRepo.RecordTariffIssue(ctx, &service.OpsInsertErrorLogInput{
@@ -186,10 +201,25 @@ func TestGC320L08SameDayRebindAttribution(t *testing.T) {
 	require.Nil(t, pending.SelectedLocalCost)
 	require.Nil(t, pending.TotalLocalCost)
 	require.Nil(t, pending.AccountTotalCost)
+	require.Equal(t, "no_requests", pending.TodayLocalNullReason)
+	require.Equal(t, "account_stats_unsettled", pending.SelectedLocalNullReason)
+	require.Equal(t, "account_stats_unsettled", pending.TotalLocalNullReason)
+	require.Equal(t, "account_stats_unsettled", pending.AccountTotalNullReason)
 	require.Equal(t, "account_stats_unsettled", pending.LocalNullReason)
 	_, err = integrationDB.ExecContext(ctx, "UPDATE ops_error_logs SET resolved=true WHERE request_id=$1", stream.RequestID)
 	require.NoError(t, err)
 	require.Equal(t, "4.5", read().SelectedLocalCost.String())
+
+	_, err = usageRepo.Create(ctx, &service.UsageLog{
+		UserID: user.ID, APIKeyID: key, AccountID: account.ID, RequestID: "l08-free-" + suffix,
+		Model: "claude-sonnet", RateMultiplier: 1, AccountRateMultiplier: &rateB,
+		CreatedAt: midnight.Add(2 * time.Minute),
+	})
+	require.NoError(t, err)
+	free := read()
+	require.NotNil(t, free.TodayLocalCost)
+	require.True(t, free.TodayLocalCost.IsZero())
+	require.Empty(t, free.TodayLocalNullReason)
 }
 
 func TestGC320M05MixedUnits(t *testing.T) {

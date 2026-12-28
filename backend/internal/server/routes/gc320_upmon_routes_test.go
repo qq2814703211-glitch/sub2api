@@ -36,6 +36,7 @@ func TestGC320M01RouteTableRegistration(t *testing.T) {
 
 	expected := []string{
 		"GET /api/v1/admin/upstream-monitor/overview",
+		"GET /api/v1/admin/upstream-monitor/daily-profit",
 		"GET /api/v1/admin/upstream-monitor/announcements",
 		"GET /api/v1/admin/upstream-monitor/rate-changes",
 		"GET /api/v1/admin/upstream-monitor/channels",
