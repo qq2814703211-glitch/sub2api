@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, useTemplateRef, nextTick, useId } from 'vue'
+import { nextTick, ref, useId, useTemplateRef, watch } from 'vue'
 import { getTooltipPosition } from '@/utils/floatingPanel'
 
 const props = withDefaults(defineProps<{
@@ -7,6 +7,7 @@ const props = withDefaults(defineProps<{
   trigger?: 'hover' | 'click' | 'auto'
   widthClass?: string
   label?: string
+  inline?: boolean
 }>(), {
   trigger: 'hover',
   widthClass: 'w-64',
@@ -83,6 +84,7 @@ function onDocumentClick(event: MouseEvent) {
 function onDocumentKeydown(event: KeyboardEvent) {
   if (props.trigger === 'hover') return
   if (event.key === 'Escape') {
+    if (props.inline) event.stopPropagation()
     closeTooltip()
   }
 }
@@ -109,18 +111,19 @@ function updatePosition() {
   tooltipStyle.value = { top: `${top}px`, left: `${left}px` }
 }
 
-onMounted(() => {
+// Tables can contain many triggers. Only open tooltips need global listeners.
+watch(show, (visible, _, onCleanup) => {
+  if (!visible) return
   document.addEventListener('click', onDocumentClick, true)
-  document.addEventListener('keydown', onDocumentKeydown)
+  document.addEventListener('keydown', onDocumentKeydown, props.inline)
   window.addEventListener('resize', onViewportChange)
   window.addEventListener('scroll', onViewportChange, true)
-})
-
-onBeforeUnmount(() => {
-  document.removeEventListener('click', onDocumentClick, true)
-  document.removeEventListener('keydown', onDocumentKeydown)
-  window.removeEventListener('resize', onViewportChange)
-  window.removeEventListener('scroll', onViewportChange, true)
+  onCleanup(() => {
+    document.removeEventListener('click', onDocumentClick, true)
+    document.removeEventListener('keydown', onDocumentKeydown, props.inline)
+    window.removeEventListener('resize', onViewportChange)
+    window.removeEventListener('scroll', onViewportChange, true)
+  })
 })
 </script>
 
@@ -128,11 +131,14 @@ onBeforeUnmount(() => {
   <component
     :is="props.trigger === 'auto' ? 'button' : 'div'"
     ref="trigger"
-    class="group relative ml-1 inline-flex items-center align-middle"
-    :class="props.trigger === 'auto' ? 'h-8 w-8 shrink-0 justify-center rounded focus-visible:outline-primary-600 md:h-6 md:w-6' : undefined"
+    :class="[
+      props.inline ? 'max-w-full cursor-help text-inherit [overflow-wrap:anywhere]' : 'group relative ml-1 inline-flex items-center align-middle',
+      props.trigger === 'auto' && 'rounded focus-visible:outline-primary-600',
+      props.trigger === 'auto' && !props.inline && 'h-8 w-8 shrink-0 justify-center md:h-6 md:w-6'
+    ]"
     :type="props.trigger === 'auto' ? 'button' : undefined"
     :aria-label="props.label"
-    :aria-describedby="props.trigger === 'auto' ? tooltipId : undefined"
+    :aria-describedby="props.trigger === 'auto' && (!props.inline || show) ? tooltipId : undefined"
     @mouseenter="onEnter"
     @mouseleave="onLeave"
     @click="onClick"
@@ -157,7 +163,7 @@ onBeforeUnmount(() => {
     </slot>
 
     <!-- Teleport to body to escape modal overflow clipping -->
-    <Teleport to="body">
+    <Teleport v-if="!props.inline || show" to="body">
       <!-- before: 伪元素朝触发图标延伸一段透明区域，盖住提示框与图标之间的空隙，让指针能连续移入提示框。 -->
       <div
         :id="tooltipId"

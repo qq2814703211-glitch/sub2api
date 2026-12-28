@@ -61,7 +61,13 @@
             >
               <dt class="break-all">{{ i.channel_name }}</dt>
               <dd class="tabular-nums">
-                {{ info.selected_day === selectedDay ? money(i.spent) : (loading ? t('common.loading') : label('noData')) }}
+                <MonitorAmount
+                  v-if="info.selected_day === selectedDay"
+                  :value="i.spent.value"
+                  :currency="i.spent.currency"
+                  :estimated="i.spent.estimated"
+                />
+                <template v-else>{{ loading ? t('common.loading') : label('noData') }}</template>
               </dd>
             </div>
           </dl>
@@ -78,9 +84,10 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { currentBalance, useMonitorText } from './presentation'
 import { monitor, type Overview } from '@/api/admin/upstreamMonitor'
 import DateRangePicker from '@/components/common/DateRangePicker.vue'
+import MonitorAmount from './MonitorAmount.vue'
 import SpendHistoryChart from './SpendHistoryChart.vue'
 const props = defineProps<{ version: number; day: string; today?: string; ready: boolean }>()
-const { label, t, amount, money, problem, time, interval } = useMonitorText()
+const { label, t, amount, problem, time, interval } = useMonitorText()
 const emit = defineEmits<{ interval: [seconds: number]; select: [day: string]; calendar: [today: string] }>()
 const info = ref<Overview>()
 const customRange = ref<{ startDate: string; endDate: string }>()

@@ -1,6 +1,7 @@
 import { apiClient } from '../client'
 export interface Money {
   value: string | null
+  estimated?: boolean
   currency: string
   reason?: string
   timezone: string
@@ -162,6 +163,8 @@ export interface Overview {
 export type ProfitReason = 'missing_cost' | 'no_key' | 'shared_group' | 'unverified_cost' |
   'history_unavailable' | 'no_binding' | 'currency_mismatch' | 'timezone_mismatch' | 'unverified_rate'
 
+export type ProfitCostSource = 'account' | 'account_key' | 'newapi_key' | 'api_key' | 'snapshot' | 'historical_rate' | 'mixed'
+
 export interface ProfitMetric {
   site_spend: string | null
   upstream_cost: string | null
@@ -169,7 +172,11 @@ export interface ProfitMetric {
   reason?: ProfitReason
   partial?: boolean
   key_only?: boolean
+  cost_estimated?: boolean
+  cost_source?: ProfitCostSource
+  missing_costs?: boolean
   inferred?: boolean
+  account_inferred?: boolean
   shared?: boolean
   account_spend?: string | null
 }
@@ -215,6 +222,9 @@ export interface Bindings {
     today: string | null
     selected: string | null
     total: string | null
+    today_estimated?: boolean
+    selected_estimated?: boolean
+    total_estimated?: boolean
     today_currency?: string
     selected_currency?: string
     total_currency?: string
@@ -244,6 +254,9 @@ export interface Bindings {
     upstream_today_debit: string | null
     upstream_selected_debit: string | null
     upstream_total_debit: string | null
+    upstream_today_estimated?: boolean
+    upstream_selected_estimated?: boolean
+    upstream_total_estimated?: boolean
     upstream_today_null_reason?: string
     upstream_selected_null_reason?: string
     upstream_total_null_reason?: string

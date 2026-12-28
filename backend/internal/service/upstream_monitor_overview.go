@@ -144,16 +144,17 @@ type UpMonAdminRemoteKey struct {
 // cumulative amount (never the sum of every sample). A day the upstream never
 // observed is absent from SpentByDay and present in NullReasonBy instead.
 type UpMonAdminDailyStats struct {
-	ChannelID     int64
-	Currency      string
-	Timezone      string
-	FromDay       string
-	ToDay         string
-	SpentByDay    map[string]*decimal.Decimal
-	CurrencyByDay map[string]string
-	NullReasonBy  map[string]string
-	CoverageStart time.Time
-	CoverageEnd   time.Time
+	ChannelID      int64
+	Currency       string
+	Timezone       string
+	FromDay        string
+	ToDay          string
+	SpentByDay     map[string]*decimal.Decimal
+	CurrencyByDay  map[string]string
+	EstimatedByDay map[string]bool
+	NullReasonBy   map[string]string
+	CoverageStart  time.Time
+	CoverageEnd    time.Time
 }
 
 // UpMonAdminBindingRow is one account's contribution while bound to a group.
@@ -187,11 +188,15 @@ type UpMonAdminBindingRow struct {
 	// from real remote-key daily rows, never copied from the channel total.
 	UpstreamDebit *decimal.Decimal `json:"upstream_debit"`
 	// UpstreamTodayDebit / UpstreamSelectedDebit / UpstreamTotalDebit are the
-	// real upstream debits of this row's remote key for today, the selected
+	// upstream debits of this row's remote key for today, the selected
 	// natural day and the covered range. nil means unknown (never 0).
 	UpstreamTodayDebit    *decimal.Decimal `json:"upstream_today_debit"`
 	UpstreamSelectedDebit *decimal.Decimal `json:"upstream_selected_debit"`
 	UpstreamTotalDebit    *decimal.Decimal `json:"upstream_total_debit"`
+	// Each flag describes whether its returned debit includes an estimate.
+	UpstreamTodayEstimated    bool `json:"upstream_today_estimated,omitempty"`
+	UpstreamSelectedEstimated bool `json:"upstream_selected_estimated,omitempty"`
+	UpstreamTotalEstimated    bool `json:"upstream_total_estimated,omitempty"`
 	// UpstreamScope names the data basis of the upstream figures
 	// (remote_key_daily) and UpstreamTotalScope the basis of the total
 	// (covered_range: the natural days that actually have a remote-key row).
@@ -231,23 +236,26 @@ type UpMonAdminBindingRow struct {
 // accounts is counted ONCE, and SharedKeyCount tells the caller how many keys
 // are shared so the UI can flag them instead of adding them up per account.
 type UpMonAdminBindingUpstreamSummary struct {
-	TodayCurrency    string           `json:"today_currency,omitempty"`
-	SelectedCurrency string           `json:"selected_currency,omitempty"`
-	TotalCurrency    string           `json:"total_currency,omitempty"`
-	Today            *decimal.Decimal `json:"today"`
-	Selected         *decimal.Decimal `json:"selected"`
-	Total            *decimal.Decimal `json:"total"`
-	Currency         string           `json:"currency"`
-	Timezone         string           `json:"timezone"`
-	Scope            string           `json:"scope"`
-	TotalScope       string           `json:"total_scope"`
-	CoverageStart    *time.Time       `json:"coverage_start,omitempty"`
-	CoverageEnd      *time.Time       `json:"coverage_end,omitempty"`
-	KeyCount         int              `json:"key_count"`
-	SharedKeyCount   int              `json:"shared_key_count"`
-	TodayReason      string           `json:"today_reason,omitempty"`
-	SelectedReason   string           `json:"selected_reason,omitempty"`
-	TotalReason      string           `json:"total_reason,omitempty"`
+	TodayCurrency     string           `json:"today_currency,omitempty"`
+	SelectedCurrency  string           `json:"selected_currency,omitempty"`
+	TotalCurrency     string           `json:"total_currency,omitempty"`
+	Today             *decimal.Decimal `json:"today"`
+	Selected          *decimal.Decimal `json:"selected"`
+	Total             *decimal.Decimal `json:"total"`
+	TodayEstimated    bool             `json:"today_estimated,omitempty"`
+	SelectedEstimated bool             `json:"selected_estimated,omitempty"`
+	TotalEstimated    bool             `json:"total_estimated,omitempty"`
+	Currency          string           `json:"currency"`
+	Timezone          string           `json:"timezone"`
+	Scope             string           `json:"scope"`
+	TotalScope        string           `json:"total_scope"`
+	CoverageStart     *time.Time       `json:"coverage_start,omitempty"`
+	CoverageEnd       *time.Time       `json:"coverage_end,omitempty"`
+	KeyCount          int              `json:"key_count"`
+	SharedKeyCount    int              `json:"shared_key_count"`
+	TodayReason       string           `json:"today_reason,omitempty"`
+	SelectedReason    string           `json:"selected_reason,omitempty"`
+	TotalReason       string           `json:"total_reason,omitempty"`
 }
 
 // UpMonAdminBindingHistoryRow is one closed binding interval with its own
@@ -323,13 +331,14 @@ type UpMonAdminRepository interface {
 	ChannelRemoteKeyDaily(ctx context.Context, channelID int64, timezoneName string) (map[int64]map[string]UpMonAdminRemoteKeyDay, error)
 }
 
-// UpMonAdminRemoteKeyDay is one remote-key-scope daily cell: the key's real
+// UpMonAdminRemoteKeyDay is one remote-key-scope daily cell: the key's
 // upstream debit on one natural day. A missing cell means unknown (never 0).
 type UpMonAdminRemoteKeyDay struct {
 	Value        *decimal.Decimal
 	Reason       string
 	Currency     string
 	Completeness string
+	Estimated    bool
 }
 
 // UpMonAdminService is the admin-facing facade.
@@ -575,6 +584,7 @@ func upMonDisplayRefreshError(stored string) string {
 type UpMonMoney struct {
 	Value         *decimal.Decimal `json:"value"`
 	Currency      string           `json:"currency"`
+	Estimated     bool             `json:"estimated,omitempty"`
 	CoverageStart *time.Time       `json:"coverage_start,omitempty"`
 	CoverageEnd   *time.Time       `json:"coverage_end,omitempty"`
 	Timezone      string           `json:"timezone"`
@@ -591,6 +601,7 @@ func upMonMoneyFromDay(stats *UpMonAdminDailyStats, day string) UpMonMoney {
 	if value, ok := stats.SpentByDay[day]; ok && value != nil {
 		copied := *value
 		money.Value = &copied
+		money.Estimated = stats.EstimatedByDay[day]
 		return money
 	}
 	money.Reason = stats.NullReasonBy[day]
@@ -980,7 +991,11 @@ func (s *UpMonAdminService) Overview(ctx context.Context, timezoneName, fromDay,
 			return nil, err
 		}
 	}
-	spendByCurrency := map[string]map[string]*decimal.Decimal{}
+	type dailySpend struct {
+		amount    decimal.Decimal
+		estimated bool
+	}
+	spendByCurrency := map[string]map[string]dailySpend{}
 	ids := make([]int64, 0, len(channels))
 	for _, ch := range channels {
 		ids = append(ids, ch.ID)
@@ -1000,16 +1015,16 @@ func (s *UpMonAdminService) Overview(ctx context.Context, timezoneName, fromDay,
 			}
 			byDay := spendByCurrency[cur]
 			if byDay == nil {
-				byDay = map[string]*decimal.Decimal{}
+				byDay = map[string]dailySpend{}
 				spendByCurrency[cur] = byDay
 			}
+			amount := *value
+			estimated := stats.EstimatedByDay[dayKey]
 			if existing, ok := byDay[dayKey]; ok {
-				sum := existing.Add(*value)
-				byDay[dayKey] = &sum
-				continue
+				amount = existing.amount.Add(*value)
+				estimated = existing.estimated || estimated
 			}
-			copied := *value
-			byDay[dayKey] = &copied
+			byDay[dayKey] = dailySpend{amount: amount, estimated: estimated}
 		}
 	}
 	currencies := make([]string, 0, len(spendByCurrency))
@@ -1032,9 +1047,9 @@ func (s *UpMonAdminService) Overview(ctx context.Context, timezoneName, fromDay,
 					CoverageEnd:   upMonTimePtr(end),
 				},
 			}
-			if value, ok := byDay[key]; ok && value != nil {
-				copied := *value
-				point.Amount.Value = &copied
+			if spend, ok := byDay[key]; ok {
+				point.Amount.Value = &spend.amount
+				point.Amount.Estimated = spend.estimated
 			} else {
 				point.Amount.Reason = UpMonMoneyNoData
 			}

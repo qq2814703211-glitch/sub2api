@@ -170,15 +170,16 @@ func (a *UpMonAdminRepositoryAdapter) ChannelDailyStats(ctx context.Context, cha
 		return nil, err
 	}
 	return &service.UpMonAdminDailyStats{
-		ChannelID:     stats.ChannelID,
-		Currency:      stats.Currency,
-		Timezone:      stats.Timezone,
-		FromDay:       stats.FromDay,
-		ToDay:         stats.ToDay,
-		SpentByDay:    stats.SpentByDay,
-		NullReasonBy:  stats.NullReasonBy,
-		CoverageStart: stats.CoverageStart,
-		CoverageEnd:   stats.CoverageEnd,
+		ChannelID:      stats.ChannelID,
+		Currency:       stats.Currency,
+		Timezone:       stats.Timezone,
+		FromDay:        stats.FromDay,
+		ToDay:          stats.ToDay,
+		SpentByDay:     stats.SpentByDay,
+		EstimatedByDay: stats.EstimatedByDay,
+		NullReasonBy:   stats.NullReasonBy,
+		CoverageStart:  stats.CoverageStart,
+		CoverageEnd:    stats.CoverageEnd,
 	}, nil
 }
 
@@ -344,13 +345,13 @@ func (a *UpMonAdminRepositoryAdapter) ChannelBindingStats(ctx context.Context, c
 				mapped.UpstreamSharedAccountCount = keyUsers[keyID]
 			}
 			days := keyDaily[keyID]
-			mapped.UpstreamSelectedDebit, mapped.UpstreamSelectedNullReason = keyDayCell(keyDaily, keyID, stats.SelectedDay)
+			mapped.UpstreamSelectedDebit, mapped.UpstreamSelectedNullReason, mapped.UpstreamSelectedEstimated = keyDayCell(days[stats.SelectedDay])
 			mapped.UpstreamDebit = mapped.UpstreamSelectedDebit
 			mapped.UpstreamNullReason = mapped.UpstreamSelectedNullReason
-			mapped.UpstreamTodayDebit, mapped.UpstreamTodayNullReason = keyDayCell(keyDaily, keyID, todayDay)
+			mapped.UpstreamTodayDebit, mapped.UpstreamTodayNullReason, mapped.UpstreamTodayEstimated = keyDayCell(days[todayDay])
 			mapped.UpstreamSelectedCurrency = days[stats.SelectedDay].Currency
 			mapped.UpstreamTodayCurrency = days[todayDay].Currency
-			total, reason, from, to, unit := keyRangeSum(keyDaily, keyID)
+			total, reason, from, to, unit, estimated := keyRangeSum(days)
 			mapped.UpstreamTotalCurrency = unit
 			for _, currency := range []string{mapped.UpstreamSelectedCurrency, mapped.UpstreamTodayCurrency, unit} {
 				if currency != "" {
@@ -360,6 +361,7 @@ func (a *UpMonAdminRepositoryAdapter) ChannelBindingStats(ctx context.Context, c
 			}
 			mapped.UpstreamTotalDebit = total
 			mapped.UpstreamTotalNullReason = reason
+			mapped.UpstreamTotalEstimated = estimated
 			mapped.UpstreamCoverageFrom = from
 			mapped.UpstreamCoverageTo = to
 			if from != "" {
@@ -400,40 +402,29 @@ func localCostNullReason(amount *decimal.Decimal, reason, fallback string) strin
 	return reason
 }
 
-// keyDayCell reads one (key, day) cell of the remote-key daily picture.
-func keyDayCell(keyDaily map[int64]map[string]service.UpMonAdminRemoteKeyDay, keyID int64, day string) (*decimal.Decimal, string) {
-	if keyDaily == nil {
-		return nil, service.UpMonMoneyNoData
-	}
-	days, ok := keyDaily[keyID]
-	if !ok {
-		return nil, service.UpMonMoneyNoData
-	}
-	cell, ok := days[day]
-	if !ok {
-		return nil, service.UpMonMoneyNoData
-	}
+// keyDayCell returns the debit or the reason it is unavailable.
+func keyDayCell(cell service.UpMonAdminRemoteKeyDay) (*decimal.Decimal, string, bool) {
 	if cell.Value == nil {
 		reason := cell.Reason
 		if reason == "" {
 			reason = service.UpMonMoneyNoData
 		}
-		return nil, reason
+		return nil, reason, false
 	}
 	copied := *cell.Value
-	return &copied, ""
+	return &copied, "", cell.Estimated
 }
 
 // keyRangeSum sums a key's own daily cells over every natural day that has a
 // row, and reports the covered range (first and last day).
-func keyRangeSum(keyDaily map[int64]map[string]service.UpMonAdminRemoteKeyDay, keyID int64) (*decimal.Decimal, string, string, string, string) {
+func keyRangeSum(days map[string]service.UpMonAdminRemoteKeyDay) (*decimal.Decimal, string, string, string, string, bool) {
 	var sum upmonMoneySum
 	first, last := "", ""
-	for day, cell := range keyDaily[keyID] {
+	for day, cell := range days {
 		if cell.Value == nil {
 			continue
 		}
-		sum.add(cell.Value, cell.Currency, "")
+		sum.add(cell.Value, cell.Currency, "", cell.Estimated)
 		if first == "" || day < first {
 			first = day
 		}
@@ -441,19 +432,20 @@ func keyRangeSum(keyDaily map[int64]map[string]service.UpMonAdminRemoteKeyDay, k
 			last = day
 		}
 	}
-	value, reason, unit := sum.result()
-	return value, reason, first, last, unit
+	value, reason, unit, estimated := sum.result()
+	return value, reason, first, last, unit, estimated
 }
 
 // A missing conversion factor can change a NewAPI observation from USD to
 // raw quota. Never combine these, even for a single key across several days.
 type upmonMoneySum struct {
-	value    decimal.Decimal
-	currency string
-	mixed    bool
+	value     decimal.Decimal
+	currency  string
+	mixed     bool
+	estimated bool
 }
 
-func (s *upmonMoneySum) add(value *decimal.Decimal, currency, reason string) {
+func (s *upmonMoneySum) add(value *decimal.Decimal, currency, reason string, estimated bool) {
 	if reason == "currency_mismatch" {
 		s.mixed = true
 	}
@@ -466,15 +458,16 @@ func (s *upmonMoneySum) add(value *decimal.Decimal, currency, reason string) {
 	}
 	s.currency = currency
 	s.value = s.value.Add(*value)
+	s.estimated = s.estimated || estimated
 }
-func (s *upmonMoneySum) result() (*decimal.Decimal, string, string) {
+func (s *upmonMoneySum) result() (*decimal.Decimal, string, string, bool) {
 	if s.mixed {
-		return nil, "currency_mismatch", ""
+		return nil, "currency_mismatch", "", false
 	}
 	if s.currency == "" {
-		return nil, service.UpMonMoneyNoData, ""
+		return nil, service.UpMonMoneyNoData, "", false
 	}
-	return &s.value, "", s.currency
+	return &s.value, "", s.currency, s.estimated
 }
 
 // buildUpStreamSummary dedupes the upstream debit by remote key: a key bound to
@@ -501,9 +494,9 @@ func buildUpStreamSummary(rows []service.UpMonAdminBindingRow, timezoneName, cur
 		if keyUsers[*row.RemoteKeyID] > 1 {
 			summary.SharedKeyCount++
 		}
-		today.add(row.UpstreamTodayDebit, row.UpstreamTodayCurrency, row.UpstreamTodayNullReason)
-		selected.add(row.UpstreamSelectedDebit, row.UpstreamSelectedCurrency, row.UpstreamSelectedNullReason)
-		total.add(row.UpstreamTotalDebit, row.UpstreamTotalCurrency, row.UpstreamTotalNullReason)
+		today.add(row.UpstreamTodayDebit, row.UpstreamTodayCurrency, row.UpstreamTodayNullReason, row.UpstreamTodayEstimated)
+		selected.add(row.UpstreamSelectedDebit, row.UpstreamSelectedCurrency, row.UpstreamSelectedNullReason, row.UpstreamSelectedEstimated)
+		total.add(row.UpstreamTotalDebit, row.UpstreamTotalCurrency, row.UpstreamTotalNullReason, row.UpstreamTotalEstimated)
 		if row.UpstreamTotalDebit != nil {
 			if row.UpstreamCoverageStart != nil && (summary.CoverageStart == nil || row.UpstreamCoverageStart.Before(*summary.CoverageStart)) {
 				summary.CoverageStart = row.UpstreamCoverageStart
@@ -513,9 +506,9 @@ func buildUpStreamSummary(rows []service.UpMonAdminBindingRow, timezoneName, cur
 			}
 		}
 	}
-	summary.Today, summary.TodayReason, summary.TodayCurrency = today.result()
-	summary.Selected, summary.SelectedReason, summary.SelectedCurrency = selected.result()
-	summary.Total, summary.TotalReason, summary.TotalCurrency = total.result()
+	summary.Today, summary.TodayReason, summary.TodayCurrency, summary.TodayEstimated = today.result()
+	summary.Selected, summary.SelectedReason, summary.SelectedCurrency, summary.SelectedEstimated = selected.result()
+	summary.Total, summary.TotalReason, summary.TotalCurrency, summary.TotalEstimated = total.result()
 	for _, unit := range []string{summary.SelectedCurrency, summary.TodayCurrency, summary.TotalCurrency} {
 		if unit != "" {
 			summary.Currency = unit
@@ -541,7 +534,7 @@ func (a *UpMonAdminRepositoryAdapter) ChannelRemoteKeyDaily(ctx context.Context,
 	out := map[int64]map[string]service.UpMonAdminRemoteKeyDay{}
 	rows, err := a.Upmon.db.QueryContext(ctx, `
 		SELECT d.remote_key_id, to_char(d.business_day, 'YYYY-MM-DD'), d.final_value, d.latest_value,
-		       d.null_reason, COALESCE(d.currency, ''), COALESCE(d.completeness, ''),
+		       d.null_reason, COALESCE(d.currency, ''), COALESCE(d.completeness, ''), d.source,
 		       d.source = $3 OR (c.type = 'sub2api' AND d.source = $4)
 		FROM upmon_daily d JOIN upmon_channels c ON c.id = d.channel_id
 		WHERE d.channel_id = $1 AND d.scope = 'remote_key' AND d.timezone = $2
@@ -560,9 +553,10 @@ func (a *UpMonAdminRepositoryAdapter) ChannelRemoteKeyDaily(ctx context.Context,
 			nullReason  string
 			currency    string
 			compliance  string
+			source      string
 			unverified  bool
 		)
-		if scanErr := rows.Scan(&keyID, &day, &finalValue, &latestValue, &nullReason, &currency, &compliance, &unverified); scanErr != nil {
+		if scanErr := rows.Scan(&keyID, &day, &finalValue, &latestValue, &nullReason, &currency, &compliance, &source, &unverified); scanErr != nil {
 			return nil, scanErr
 		}
 		value := finalValue
@@ -574,6 +568,9 @@ func (a *UpMonAdminRepositoryAdapter) ChannelRemoteKeyDaily(ctx context.Context,
 			value, nullReason = nil, service.UpMonMoneyScopeMismatch
 		}
 		cell := service.UpMonAdminRemoteKeyDay{Value: value, Reason: nullReason, Currency: currency, Completeness: compliance}
+		if value != nil {
+			_, cell.Estimated = (service.UpMonProfitCost{Source: source, KeyID: keyID, Amount: *value}).CostBasis()
+		}
 		if out[keyID] == nil {
 			out[keyID] = map[string]service.UpMonAdminRemoteKeyDay{}
 		}
@@ -763,7 +760,7 @@ func (a *UpMonAdminRepositoryAdapter) ChannelsDailyStats(ctx context.Context, ch
 	rows, err := a.Upmon.db.QueryContext(ctx, `
 		SELECT DISTINCT ON (channel_id, business_day) channel_id, to_char(business_day, 'YYYY-MM-DD'),
 		       CASE WHEN currency='' AND source='upstream_ops_snapshots' THEN 'USD' ELSE currency END,
-		       final_value, latest_value, null_reason
+		       final_value, latest_value, null_reason, source
 		FROM upmon_daily
 		WHERE channel_id = ANY($1::bigint[])
 		  AND timezone IN ($2, NULLIF($5, ''))
@@ -786,23 +783,25 @@ func (a *UpMonAdminRepositoryAdapter) ChannelsDailyStats(ctx context.Context, ch
 			finalValue  *decimal.Decimal
 			latestValue *decimal.Decimal
 			nullReason  string
+			source      string
 		)
-		if scanErr := rows.Scan(&channelID, &businessDay, &currency, &finalValue, &latestValue, &nullReason); scanErr != nil {
+		if scanErr := rows.Scan(&channelID, &businessDay, &currency, &finalValue, &latestValue, &nullReason, &source); scanErr != nil {
 			return nil, scanErr
 		}
 		entry := out[channelID]
 		if entry == nil {
 			entry = &service.UpMonAdminDailyStats{
-				ChannelID:     channelID,
-				Currency:      currency,
-				Timezone:      timezoneName,
-				FromDay:       fromDay,
-				ToDay:         toDay,
-				SpentByDay:    map[string]*decimal.Decimal{},
-				CurrencyByDay: map[string]string{},
-				NullReasonBy:  map[string]string{},
-				CoverageStart: from,
-				CoverageEnd:   to.AddDate(0, 0, 1),
+				ChannelID:      channelID,
+				Currency:       currency,
+				Timezone:       timezoneName,
+				FromDay:        fromDay,
+				ToDay:          toDay,
+				SpentByDay:     map[string]*decimal.Decimal{},
+				CurrencyByDay:  map[string]string{},
+				EstimatedByDay: map[string]bool{},
+				NullReasonBy:   map[string]string{},
+				CoverageStart:  from,
+				CoverageEnd:    to.AddDate(0, 0, 1),
 			}
 			out[channelID] = entry
 		}
@@ -820,6 +819,7 @@ func (a *UpMonAdminRepositoryAdapter) ChannelsDailyStats(ctx context.Context, ch
 		}
 		copied := *value
 		entry.SpentByDay[businessDay] = &copied
+		_, entry.EstimatedByDay[businessDay] = (service.UpMonProfitCost{Source: source, Amount: copied}).CostBasis()
 	}
 	return out, rows.Err()
 }

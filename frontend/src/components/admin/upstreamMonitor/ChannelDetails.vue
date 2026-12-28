@@ -41,7 +41,10 @@
         <dl class="grid grid-cols-2 gap-x-4 gap-y-3 rounded-md bg-gray-50 p-3 dark:bg-dark-800 sm:grid-cols-3">
           <div v-for="[key, value] in fields" :key="key" class="min-w-0">
             <dt class="text-xs text-gray-600 dark:text-gray-300">{{ label(key) }}</dt>
-            <dd class="mt-1 font-medium tabular-nums">{{ value }}</dd>
+            <dd class="mt-1 font-medium tabular-nums">
+              <template v-if="typeof value === 'string'">{{ value }}</template>
+              <MonitorAmount v-else :value="value.value" :currency="value.currency" :estimated="value.estimated" />
+            </dd>
           </div>
         </dl>
         <p v-if="refreshError" role="status" class="rounded-md bg-red-50 p-3 text-red-700 dark:bg-red-900/25 dark:text-red-300">
@@ -143,13 +146,12 @@
                 <dd :data-key-summary-period="period">
                   <template v-if="period === 'selected' && !selectedBindingDayReady">—</template>
                   <template v-else>
-                    {{
-                      amount(
-                        stats.upstream_summary[period],
-                        stats.upstream_summary[`${period}_currency`] ||
-                          stats.upstream_summary.currency
-                      )
-                    }}
+                    <MonitorAmount
+                      :value="stats.upstream_summary[period]"
+                      :currency="stats.upstream_summary[`${period}_currency`] || stats.upstream_summary.currency"
+                      :estimated="stats.upstream_summary[`${period}_estimated`]"
+                      :description="stats.upstream_summary[`${period}_estimated`] ? label('profit.estimatedKeyDebit') : ''"
+                    />
                     <small v-if="stats.upstream_summary[period] == null" class="block">{{
                       reason(stats.upstream_summary[`${period}_reason`])
                     }}</small>
@@ -162,6 +164,7 @@
               {{ time(stats.upstream_summary.coverage_end) }}</small
             >
           </div>
+          <p v-if="hasSharedProfit" class="text-xs text-gray-600 dark:text-gray-300">{{ label('profit.sharedKeyScope') }}</p>
           <div
             v-for="row in stats.rows"
             :key="row.binding_id"
@@ -204,14 +207,12 @@
                   <td :data-upstream-cost-period="period" class="break-all">
                     <template v-if="period === 'selected' && !selectedBindingDayReady">—</template>
                     <template v-else>
-                      {{
-                        amount(
-                          row[`upstream_${period}_debit`],
-                          row[`upstream_${period}_currency`] ||
-                            row.upstream_currency ||
-                            stats.currency
-                        )
-                      }}
+                      <MonitorAmount
+                        :value="row[`upstream_${period}_debit`]"
+                        :currency="row[`upstream_${period}_currency`] || row.upstream_currency || stats.currency"
+                        :estimated="row[`upstream_${period}_estimated`]"
+                        :description="row[`upstream_${period}_estimated`] ? label('profit.estimatedKeyDebit') : ''"
+                      />
                       <small v-if="row[`upstream_${period}_debit`] == null" class="block">{{
                         reason(row[`upstream_${period}_null_reason`])
                       }}</small>
@@ -271,6 +272,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { checkStatus, statusKeys, useMonitorText } from './presentation'
 import ChannelActivity from './ChannelActivity.vue'
+import MonitorAmount from './MonitorAmount.vue'
 import ProfitDayInput from './ProfitDayInput.vue'
 import ProfitMetrics from './ProfitMetrics.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -324,6 +326,11 @@ const showProfit = computed(() => props.profitDay !== undefined || !!(props.prof
 const profitReport = computed(() => props.profit?.day === bindingDay.value ? props.profit : undefined)
 const profitPending = computed(() => props.profitLoading && !profitReport.value)
 const profitErrorText = computed(() => label(profitReport.value ? 'profit.refreshFailed' : 'profit.failed'))
+const hasSharedProfit = computed(() => {
+  const bindings = profitReport.value?.bindings
+  return !!bindings && [...(stats.value?.rows ?? []), ...(stats.value?.history ?? [])]
+    .some(({ binding_id }) => bindings[binding_id]?.shared)
+})
 const hasHistoricalAccountSpend = computed(() => stats.value?.history?.some(({ binding_id }) => {
   const metric = profitReport.value?.bindings?.[binding_id]
   return metric?.shared && metric.account_spend != null
@@ -341,7 +348,7 @@ const fields = computed(() => {
   return [
     ['current', money(row.balance)],
     ['balanceObservedAt', time(row.balance_observed_at ?? d?.BalanceObservedAt)],
-    ['today', money(row.today_spent)],
+    ['today', row.today_spent],
     ['monitorStatus', label(row.monitor_enabled ? statusKeys[state] : 'paused')],
     ['checked', time(row.last_checked_at ?? d?.LastCheckedAt)],
     ['last', time(row.last_success_at ?? d?.LastSuccessAt)],
@@ -350,7 +357,7 @@ const fields = computed(() => {
     ['timezone', d?.Timezone || row.business_timezone || label('noData')],
     ...(d?.Tags?.length ? [['channelTags', d.Tags.join(', ')]] : []),
     ...(d?.Notes ? [['notes', d.Notes]] : [])
-  ]
+  ] as const
 })
 const periods = ['today', 'selected', 'total'] as const
 const knownReasons = ['window_truncated', 'scope_mismatch', 'unsupported', 'currency_mismatch', 'account_stats_unsettled']

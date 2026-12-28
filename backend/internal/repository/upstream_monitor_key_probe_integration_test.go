@@ -211,6 +211,53 @@ func TestUpmonKeyProbeRecordDaily(t *testing.T) {
 	require.Equal(t, "0", rows[0].LatestValue.String())
 }
 
+func TestUpmonKeyProbeHistoricalRateSource(t *testing.T) {
+	const yesterday, today = "2026-12-27", "2026-12-28"
+	for _, tc := range []struct {
+		name, multiplier, mode, debit, want string
+		estimated                           bool
+	}{
+		{"divide", "2", "divide", "3", "1.5", true},
+		{"multiply", "2", "multiply", "3", "6", true},
+		{"unit multiplier", "1.00", "divide", "3", "3", false},
+		{"rounded to zero", "2", "divide", "0.00000000000000001", "0", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newKeyProbeTestFixture(t)
+			f.exec(t,
+				`UPDATE upmon_channels SET recharge_multiplier=$2,recharge_multiplier_mode=$3 WHERE id=$1`,
+				f.ids.ChannelID, decimal.RequireFromString(tc.multiplier), tc.mode)
+			debit := decimal.RequireFromString(tc.debit)
+			days := map[string]decimal.Decimal{yesterday: debit, today: debit}
+			require.NoError(t, f.repo.RecordUpMonKeyProbe(f.ctx, f.ids, f.at, days))
+
+			nextAt := f.at.Add(2 * time.Minute)
+			targets, err := f.repo.ListDueUpMonKeyProbes(f.ctx, nextAt, 20)
+			require.NoError(t, err)
+			require.Len(t, targets, 1)
+			require.Equal(t, f.ids.KeyID, targets[0].KeyID)
+			require.NoError(t, f.repo.RecordUpMonKeyProbe(f.ctx, targets[0], nextAt, days))
+
+			rows, err := f.upmon.ListDailyByChannel(f.ctx, f.ids.ChannelID, yesterday, today, f.ids.Timezone)
+			require.NoError(t, err)
+			require.Len(t, rows, 2)
+			for _, row := range rows {
+				require.Equal(t, tc.want, row.LatestValue.String())
+				require.True(t, nextAt.Equal(*row.ObservedThrough))
+				estimated := row.BusinessDay == yesterday && tc.estimated
+				wantSource := service.UpMonProbeSource
+				if estimated {
+					wantSource = service.UpMonProbeHistoricalRate
+				}
+				require.Equal(t, wantSource, row.Source)
+				basis, isEstimate := (service.UpMonProfitCost{Amount: *row.LatestValue, Source: row.Source}).CostBasis()
+				require.Equal(t, "api_key", basis)
+				require.Equal(t, estimated, isEstimate)
+			}
+		})
+	}
+}
+
 func TestUpmonKeyProbeRejectsChangedTarget(t *testing.T) {
 	const yesterday, today = "2026-12-27", "2026-12-28"
 	days := map[string]decimal.Decimal{yesterday: decimal.Zero, today: decimal.NewFromInt(1)}
@@ -272,5 +319,6 @@ func TestUpmonKeyProbeRecordsTodayWithoutYesterday(t *testing.T) {
 	require.Len(t, rows, 2)
 	require.Equal(t, yesterday, rows[0].BusinessDay)
 	require.Equal(t, "3", rows[0].LatestValue.String())
+	require.Equal(t, service.UpMonProbeSource, rows[0].Source)
 	require.Equal(t, int64(1), rows[0].Revision)
 }

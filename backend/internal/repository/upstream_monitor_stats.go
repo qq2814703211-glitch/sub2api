@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/shopspring/decimal"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 // Upstream-monitor statistics (GloryCode 0.3.20, lane up-bind, segment M).
@@ -76,8 +78,9 @@ type UpmonChannelDailyStats struct {
 	ToDay     string
 	// SpentByDay is the final spend per natural day (last valid cumulative
 	// value, never a sum of every sample). Missing days are absent.
-	SpentByDay   map[string]*decimal.Decimal
-	NullReasonBy map[string]string
+	SpentByDay     map[string]*decimal.Decimal
+	EstimatedByDay map[string]bool
+	NullReasonBy   map[string]string
 	// CoverageStart/CoverageEnd are the half-open bounds actually read.
 	CoverageStart time.Time
 	CoverageEnd   time.Time
@@ -186,14 +189,15 @@ func (r *UpstreamMonitorRepository) ChannelDailyStats(ctx context.Context, chann
 		return nil, err
 	}
 	out := &UpmonChannelDailyStats{
-		ChannelID:     channelID,
-		Timezone:      timezoneName,
-		FromDay:       fromDay,
-		ToDay:         toDay,
-		SpentByDay:    map[string]*decimal.Decimal{},
-		NullReasonBy:  map[string]string{},
-		CoverageStart: from,
-		CoverageEnd:   to.AddDate(0, 0, 1),
+		ChannelID:      channelID,
+		Timezone:       timezoneName,
+		FromDay:        fromDay,
+		ToDay:          toDay,
+		SpentByDay:     map[string]*decimal.Decimal{},
+		EstimatedByDay: map[string]bool{},
+		NullReasonBy:   map[string]string{},
+		CoverageStart:  from,
+		CoverageEnd:    to.AddDate(0, 0, 1),
 	}
 	for _, row := range rows {
 		if row.Scope != "channel" {
@@ -220,6 +224,7 @@ func (r *UpstreamMonitorRepository) ChannelDailyStats(ctx context.Context, chann
 		}
 		copied := *value
 		out.SpentByDay[row.BusinessDay] = &copied
+		_, out.EstimatedByDay[row.BusinessDay] = (service.UpMonProfitCost{Source: row.Source, Amount: copied}).CostBasis()
 	}
 	return out, nil
 }

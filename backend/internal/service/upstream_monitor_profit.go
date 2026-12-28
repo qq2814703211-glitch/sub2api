@@ -57,10 +57,15 @@ type UpMonProfitMetric struct {
 	Profit       *decimal.Decimal `json:"profit"`
 	AccountSpend *decimal.Decimal `json:"account_spend,omitempty"`
 	Reason       string           `json:"reason,omitempty"`
-	Partial      bool             `json:"partial,omitempty"`
-	Inferred     bool             `json:"inferred,omitempty"`
-	Shared       bool             `json:"shared,omitempty"`
-	KeyOnly      bool             `json:"key_only,omitempty"`
+	// Partial describes time or key coverage. Direct debits can have partial coverage.
+	Partial         bool   `json:"partial,omitempty"`
+	CostSource      string `json:"cost_source,omitempty"`
+	CostEstimated   bool   `json:"cost_estimated,omitempty"`
+	MissingCosts    bool   `json:"missing_costs,omitempty"`
+	Inferred        bool   `json:"inferred,omitempty"`
+	AccountInferred bool   `json:"account_inferred,omitempty"`
+	Shared          bool   `json:"shared,omitempty"`
+	KeyOnly         bool   `json:"key_only,omitempty"`
 }
 
 type UpMonDailyProfit struct {
@@ -120,18 +125,51 @@ func (b UpMonProfitBinding) accountKey() upMonProfitAccount {
 type upMonProfitBucket struct {
 	spend                      decimal.Decimal
 	cost                       *decimal.Decimal
+	costSource                 string
+	costEstimated              bool
+	missingCosts               bool
 	inferred, partial, keyOnly bool
 	reason                     string
 }
 
 func (b *upMonProfitBucket) addSpend(spend UpMonProfitSpend) {
 	b.spend = b.spend.Add(spend.Amount)
-	b.inferred = b.inferred || spend.Inferred
+	if spend.Inferred && !spend.Amount.IsZero() {
+		b.inferred = true
+	}
+}
+
+// UpMonProbeHistoricalRate marks a prior day's debit converted using a later rate.
+const UpMonProbeHistoricalRate = "billing_probe_historical_rate"
+
+// CostBasis describes the debit for both the daily report and the binding table.
+func (row UpMonProfitCost) CostBasis() (source string, estimated bool) {
+	switch row.Source {
+	case UpMonProbeSource:
+		return "api_key", false
+	case UpMonProbeHistoricalRate:
+		return "api_key", !row.Amount.IsZero()
+	case "upstream_ops_snapshots":
+		// The final sample stands in for the day's bill in the imported ledger.
+		return "snapshot", true
+	case "sub2api_closed_day_estimate", "newapi_closed_day_estimate":
+		// Backfills used the multiplier at recovery time. Zero debits are
+		// independent of that multiplier and are confirmed by the upstream.
+		if !row.Amount.IsZero() {
+			return "historical_rate", true
+		}
+		fallthrough
+	case "upstream_refresh", "upstream_refresh_normalized":
+		if row.KeyID == 0 {
+			return "account", false
+		}
+		return "account_key", false
+	}
+	return "", false
 }
 
 func (b *upMonProfitBucket) setCost(row UpMonProfitCost, kind string) {
-	// The imported monitor kept only converted amounts and the last sample
-	// may predate midnight. Keep those snapshots visibly estimated.
+	// The imported monitor kept only converted amounts without a currency label.
 	imported := row.Source == "upstream_ops_snapshots" && row.KeyID == 0
 	switch {
 	case row.Source == "upstream_refresh_unverified":
@@ -145,7 +183,11 @@ func (b *upMonProfitBucket) setCost(row UpMonProfitCost, kind string) {
 		b.reason = "unverified_cost"
 	default:
 		b.cost = &row.Amount
-		b.keyOnly = row.Source == UpMonProbeSource
+		b.costSource, b.costEstimated = row.CostBasis()
+		if b.costSource == "account_key" && kind == string(UpMonTypeNewAPI) {
+			b.costSource = "newapi_key"
+		}
+		b.keyOnly = b.costSource == "api_key"
 		b.partial = row.Partial || imported || b.keyOnly
 	}
 }
@@ -153,23 +195,33 @@ func (b *upMonProfitBucket) setCost(row UpMonProfitCost, kind string) {
 func (b *upMonProfitBucket) addCost(item *upMonProfitBucket) {
 	if item.cost == nil {
 		b.partial = true
+		b.missingCosts = true
 		if b.reason == "" {
 			b.reason = item.reason
 		}
 		return
 	}
 	sum := *item.cost
-	if b.cost != nil {
+	if b.cost == nil {
+		b.costSource = item.costSource
+	} else {
 		sum = b.cost.Add(sum)
+		if b.costSource != item.costSource {
+			b.costSource = "mixed"
+		}
 	}
 	b.cost = &sum
+	b.costEstimated = b.costEstimated || item.costEstimated
+	b.missingCosts = b.missingCosts || item.missingCosts
 	b.keyOnly = b.keyOnly || item.keyOnly
 	b.partial = b.partial || item.partial
 }
 
 func (b *upMonProfitBucket) metric(historyUnavailable bool) UpMonProfitMetric {
 	m := UpMonProfitMetric{
-		UpstreamCost: b.cost, Reason: b.reason, Partial: b.partial, Inferred: b.inferred, KeyOnly: b.keyOnly,
+		UpstreamCost: b.cost, CostSource: b.costSource, CostEstimated: b.costEstimated,
+		MissingCosts: b.missingCosts && b.cost != nil,
+		Reason:       b.reason, Partial: b.partial, KeyOnly: b.keyOnly,
 	}
 	if historyUnavailable {
 		m.Reason = "history_unavailable"
@@ -179,6 +231,7 @@ func (b *upMonProfitBucket) metric(historyUnavailable bool) UpMonProfitMetric {
 		return m
 	}
 	m.SiteSpend = &b.spend
+	m.Inferred = b.inferred
 	if m.UpstreamCost != nil {
 		profit := b.spend.Sub(*m.UpstreamCost)
 		m.Profit = &profit
@@ -268,6 +321,8 @@ func (l *upMonProfitLedger) bind(b UpMonProfitBinding) {
 			group.reason = "no_key"
 		}
 		group.partial = true
+		group.missingCosts = true
+		channel.keyDebits.missingCosts = true
 		return
 	}
 	key := l.keys[b.KeyID]
@@ -275,6 +330,7 @@ func (l *upMonProfitLedger) bind(b UpMonProfitBinding) {
 		l.keys[b.KeyID] = &upMonProfitKey{channelID: b.ChannelID, groupID: b.GroupID}
 		return
 	}
+	// One daily debit can cover multiple binding intervals of the same account.
 	key.shared = true
 	if key.groupID != b.GroupID {
 		l.groups[key.groupID].reason, group.reason = "shared_group", "shared_group"
@@ -282,7 +338,8 @@ func (l *upMonProfitLedger) bind(b UpMonProfitBinding) {
 }
 
 func (l *upMonProfitLedger) addSpend(row UpMonProfitSpend) {
-	l.total.addSpend(row)
+	// Reconstructing which channel a debit belongs to never changes site revenue.
+	l.total.spend = l.total.spend.Add(row.Amount)
 	b, ok := l.bindings[row.BindingID]
 	if !ok {
 		l.unattributed = l.unattributed.Add(row.Amount)
@@ -341,6 +398,7 @@ func (d *UpMonDailyProfitData) aggregate() *UpMonDailyProfit {
 		}
 		if !d.HistoryUnavailable {
 			m.AccountSpend = &own.spend
+			m.AccountInferred = own.inferred
 		}
 		report.Bindings[id] = m
 	}
@@ -354,7 +412,7 @@ func (l *upMonProfitLedger) writeTotals(report *UpMonDailyProfit, data *UpMonDai
 		if data.MismatchedChannels[id] && channel.reason != "no_binding" {
 			channel.reason = "timezone_mismatch"
 		} else if channel.cost == nil && channel.keyDebits.cost != nil {
-			channel.cost = channel.keyDebits.cost
+			channel.addCost(&channel.keyDebits)
 			channel.partial, channel.keyOnly = true, true
 			report.KeyOnlyChannels++
 		}

@@ -18,6 +18,7 @@ type upMonChannelFilterRepo struct {
 	groupReads [][]int64
 	balances   map[int64]UpMonChannelBalanceValue
 	groups     map[int64][]UpMonAdminGroup
+	dailyStats map[int64]*UpMonAdminDailyStats
 }
 
 func (r *upMonChannelFilterRepo) ListChannels(context.Context) ([]UpMonAdminChannel, error) {
@@ -25,7 +26,7 @@ func (r *upMonChannelFilterRepo) ListChannels(context.Context) ([]UpMonAdminChan
 }
 
 func (r *upMonChannelFilterRepo) ChannelsDailyStats(context.Context, []int64, string, string, string) (map[int64]*UpMonAdminDailyStats, error) {
-	return nil, nil
+	return r.dailyStats, nil
 }
 
 func (r *upMonChannelFilterRepo) ChannelBalances(_ context.Context, ids []int64) (map[int64]UpMonChannelBalanceValue, error) {
@@ -110,4 +111,63 @@ func TestUpMonChannelPageGroupsAfterAmountSort(t *testing.T) {
 	require.Len(t, result.Items, 1)
 	require.Equal(t, int64(3), result.Items[0].ID)
 	require.Equal(t, repo.groups[3], result.Items[0].Groups)
+}
+
+func TestUpMonOverviewMarksOnlySpendWithAnEstimate(t *testing.T) {
+	const selected = "2026-12-28"
+	const next = "2026-12-29"
+	const missing = "2026-12-30"
+	zero := decimal.Zero
+	actual := decimal.NewFromInt(3)
+	estimate := decimal.NewFromInt(5)
+	repo := &upMonChannelFilterRepo{
+		channels: []UpMonAdminChannel{
+			{ID: 1, Currency: "USD"}, {ID: 2, Currency: "USD"}, {ID: 3, Currency: "CNY"},
+		},
+		balances: map[int64]UpMonChannelBalanceValue{1: {Value: &zero, Currency: "USD"}},
+		dailyStats: map[int64]*UpMonAdminDailyStats{
+			1: {
+				Currency:       "USD",
+				SpentByDay:     map[string]*decimal.Decimal{selected: &estimate, next: &zero},
+				EstimatedByDay: map[string]bool{selected: true, missing: true},
+			},
+			2: {Currency: "USD", SpentByDay: map[string]*decimal.Decimal{selected: &actual}},
+			3: {Currency: "CNY", SpentByDay: map[string]*decimal.Decimal{selected: &zero}},
+		},
+	}
+	svc := &UpMonAdminService{Repo: repo}
+	ctx := context.Background()
+	overview, err := svc.Overview(ctx, "UTC", selected, missing, selected)
+	require.NoError(t, err)
+	require.Equal(t, []string{"CNY", "USD"}, overview.Currencies)
+	require.Len(t, overview.Series, 6)
+	for _, point := range overview.Series {
+		switch {
+		case point.Currency == "USD" && point.Day == selected:
+			require.True(t, point.Amount.Estimated)
+			require.Equal(t, "8", point.Amount.Value.String())
+		case point.Currency == "USD" && point.Day == next, point.Currency == "CNY" && point.Day == selected:
+			require.False(t, point.Amount.Estimated)
+			require.Equal(t, "0", point.Amount.Value.String())
+		default:
+			require.False(t, point.Amount.Estimated)
+			require.Nil(t, point.Amount.Value)
+			require.Equal(t, UpMonMoneyNoData, point.Amount.Reason)
+		}
+	}
+	require.Len(t, overview.SelectedSpend, 3)
+	for _, spend := range overview.SelectedSpend {
+		require.Equal(t, spend.ChannelID == 1, spend.Spent.Estimated)
+	}
+	require.Len(t, overview.CurrentBalances, 3)
+	for _, balance := range overview.CurrentBalances {
+		require.False(t, balance.Balance.Estimated)
+	}
+	rows, err := svc.ListChannels(ctx, "UTC", selected)
+	require.NoError(t, err)
+	require.Len(t, rows, 3)
+	for _, row := range rows {
+		require.Equal(t, row.ID == 1, row.TodaySpent.Estimated)
+		require.False(t, row.Balance.Estimated)
+	}
 }

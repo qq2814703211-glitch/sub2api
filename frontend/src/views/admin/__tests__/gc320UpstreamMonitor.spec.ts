@@ -107,7 +107,7 @@ const profitFixture = (selectedDay = today, reportToday = today): DailyProfit =>
   total_channels: 2,
   key_only_channels: 0,
   unattributed_spend: '0.000000001',
-  channels: { 4: { site_spend: selectedDay === today ? '3.1' : '6', upstream_cost: '4', profit: '-0.9', inferred: true } },
+  channels: { 4: { site_spend: selectedDay === today ? '3.1' : '6', upstream_cost: '4', profit: '-0.9', inferred: true, cost_source: 'account' } },
   groups: { 8: { site_spend: '1.02', upstream_cost: null, profit: null, reason: 'shared_group' } },
   bindings: {},
   keys: {}
@@ -270,9 +270,12 @@ it('共享站点业务日与单日报表，精确显示总计、渠道和行内�
   expect(report.text()).toContain('已采集成本的渠道 1/2')
   expect(report.text()).toContain('未归属站内消费 USD 0.000000001')
   const channelProfit = w.get('[data-channel-profit="4"]')
-  expect(channelProfit.text()).not.toContain(copy.profit.inferred)
+  expect(channelProfit.findAll('p')).toHaveLength(0)
   expect(channelProfit.get('[data-profit-field=site_spend] [data-profit-estimate]').exists()).toBe(true)
+  expect(channelProfit.get('[data-profit-field=profit] [data-profit-estimate]').exists()).toBe(true)
   expect(channelProfit.find('[data-profit-field=upstream_cost] [data-profit-estimate]').exists()).toBe(false)
+  expect(channelProfit.get('[data-profit-field=site_spend] button[data-profit-source]').attributes('data-profit-source')).toBe(copy.profit.inferred)
+  expect(channelProfit.get('[data-profit-field=upstream_cost] button[data-profit-source]').attributes('data-profit-source')).toBe(copy.profit.costSources.account)
   const metrics = w.get('[data-group-id="8"]')
   expect(metrics.get('[data-profit-field=site_spend]').text()).toBe('USD 1.02')
   expect(metrics.get('[data-profit-reason=shared_group]').text()).toBe(copy.profit.reasons.shared_group)
@@ -294,41 +297,92 @@ it('共享站点业务日与单日报表，精确显示总计、渠道和行内�
   expect(overviewQueries()).toEqual(['from=2026-11-25&to=2026-12-01&day=2026-12-01', 'from=2026-11-25&to=2026-12-01&day=2026-11-30'])
 })
 
-it.each(['zh', 'en'] as const)('说明 Key 实扣覆盖并区分日界与倍率原因 (%s)', async (locale) => {
+it.each(['zh', 'en'] as const)('分别展示成本覆盖、成本来源和估算，切日同步更新 (%s)', async (locale) => {
   const original = http.get.getMockImplementation()!
   http.get.mockImplementation(async (path: string, opts) => {
     if (!path.endsWith('/daily-profit')) return original(path, opts)
     const report = profitFixture(opts.params.day)
-    if (report.day !== today) return { data: report }
-    report.observed_channels = 17
-    report.total_channels = 26
-    report.key_only_channels = 6
-    report.channels[4] = { ...report.channels[4], partial: true, key_only: true }
-    report.channels[5] = { site_spend: '2', upstream_cost: null, profit: null, reason: 'timezone_mismatch' }
-    report.groups[8] = { site_spend: '1.02', upstream_cost: null, profit: null, reason: 'unverified_rate' }
+    if (report.day === today) {
+      report.observed_channels = 17
+      report.total_channels = 26
+      report.key_only_channels = 6
+      report.total.cost_source = 'mixed'
+      report.total.missing_costs = true
+      report.channels[4] = { ...report.channels[4], inferred: false, partial: true, key_only: true, cost_source: 'api_key' }
+      report.channels[5] = { site_spend: '2', upstream_cost: '1', profit: '1', partial: true, cost_source: 'account' }
+      report.groups[8] = { site_spend: '1.02', upstream_cost: null, profit: null, reason: 'unverified_rate' }
+    } else {
+      report.total = { ...report.total, cost_estimated: true, cost_source: 'mixed' }
+      report.channels[4] = { ...report.channels[4], inferred: false, cost_estimated: true, cost_source: 'snapshot' }
+      report.channels[5] = { site_spend: '2', upstream_cost: null, profit: null, cost_estimated: true, reason: 'timezone_mismatch' }
+      report.groups[8] = { site_spend: '1.02', upstream_cost: '0.12', profit: '0.90', cost_source: 'account_key', partial: true }
+    }
     return { data: report }
   })
   const strings = (locale === 'zh' ? zh : en).upstreamMonitor.profit
   const w = await render(locale)
   const report = w.get('[data-profit-overview]')
   expect(report.text()).toContain('17/26')
-  expect(report.text()).toContain(strings.partial)
   expect(report.get('[data-profit-key-coverage]').text()).toBe(strings.keyOnlyCoverage.replace('{count}', '6'))
   expect(report.text()).toContain(strings.unattributed.replace('{amount}', 'USD 0.000000001'))
   const channel = w.get('[data-channel-profit="4"]')
+  const otherChannel = w.get('[data-channel-profit="5"]')
+  const group = w.get('[data-group-id="8"]')
   expect(channel.get('[data-profit-key-only]').text()).toBe(strings.keyOnly)
-  expect(channel.text()).not.toContain(strings.partial)
-  expect(channel.text()).not.toContain(strings.inferred)
-  const upstreamCost = channel.get('[data-profit-field=upstream_cost]')
-  expect(upstreamCost.text()).toContain('USD 4.00')
-  expect(upstreamCost.get('[data-profit-estimate]').text()).toContain('*')
-  expect(w.get('[data-channel-profit="5"] [data-profit-reason=timezone_mismatch]').text()).toBe(strings.reasons.timezone_mismatch)
-  expect(w.get('[data-group-id="8"] [data-profit-reason=unverified_rate]').text()).toBe(strings.reasons.unverified_rate)
+  expect(report.text()).toContain(strings.knownProfit)
+  const source = channel.get('[data-profit-field=upstream_cost] button[data-profit-source]')
+  expect(source.text()).toBe('USD 4.00')
+  expect(source.attributes('data-profit-source')).toBe(strings.costSources.api_key)
+  expect(source.find('[role=tooltip]').exists()).toBe(false)
+  for (const event of ['mouseenter', 'focus', 'click']) {
+    await source.trigger(event)
+    const tooltip = source.get('[role=tooltip]')
+    expect(tooltip.text()).toBe(strings.costSources.api_key)
+    expect(tooltip.attributes('id')).toBe(source.attributes('aria-describedby'))
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await nextTick()
+    expect(source.find('[role=tooltip]').exists()).toBe(false)
+  }
+  expect(otherChannel.get('[data-profit-field=upstream_cost] button').attributes('data-profit-source')).toBe(strings.costSources.account)
+  expect(report.get('[data-profit-field=upstream_cost] button').attributes('data-profit-source')).toBe(strings.costSources.mixed)
+  expect(w.findAll('[data-profit-estimate]')).toHaveLength(0)
+  expect(group.get('[data-profit-reason=unverified_rate]').text()).toBe(strings.reasons.unverified_rate)
 
   await report.get('[data-profit-date]').setValue(day)
   await flushPromises()
   expect(report.find('[data-profit-key-coverage]').exists()).toBe(false)
   expect(channel.find('[data-profit-key-only]').exists()).toBe(false)
+  expect(otherChannel.get('[data-profit-reason=timezone_mismatch]').text()).toBe(strings.reasons.timezone_mismatch)
+  expect(otherChannel.findAll('[data-profit-estimate]')).toHaveLength(0)
+  expect(group.findAll('[data-profit-estimate]')).toHaveLength(0)
+  expect(group.get('[data-profit-field=upstream_cost] button[data-profit-source]').attributes('data-profit-source')).toBe(strings.costSources.account_key)
+  for (const [scope, description] of [[report, strings.mixedEstimatedCost], [channel, strings.costSources.snapshot]] as const) {
+    expect(scope.find('[data-profit-field=site_spend] [data-profit-estimate]').exists()).toBe(false)
+    for (const field of ['upstream_cost', 'profit']) {
+      const value = scope.get(`[data-profit-field=${field}]`)
+      expect(value.get('button').attributes('data-profit-source')).toBe(description)
+      expect(value.get('[data-profit-estimate]').text()).toBe('*')
+    }
+  }
+})
+
+it('区分登录后按名称查询、按倍率补录和漏采的 Key', async () => {
+  const original = http.get.getMockImplementation()!
+  http.get.mockImplementation(async (path: string, opts) => {
+    if (!path.endsWith('/daily-profit')) return original(path, opts)
+    const report = profitFixture()
+    report.channels[4] = { site_spend: '5', upstream_cost: '4', profit: '1', cost_source: 'newapi_key', missing_costs: true, key_only: true }
+    report.groups[8] = { site_spend: '5', upstream_cost: '4', profit: '1', cost_source: 'api_key', cost_estimated: true }
+    return { data: report }
+  })
+  const w = await render()
+  const channel = w.get('[data-channel-profit="4"]')
+  expect(channel.get('[data-profit-missing-keys]').text()).toBe(copy.profit.missingKeys)
+  expect(channel.find('[data-profit-estimate]').exists()).toBe(false)
+  expect(channel.get('[data-profit-field=upstream_cost] button').attributes('data-profit-source')).toBe(copy.profit.costSources.newapi_key)
+  const group = w.get('[data-group-id="8"]')
+  expect(group.findAll('[data-profit-estimate]')).toHaveLength(2)
+  expect(group.get('[data-profit-field=upstream_cost] button').attributes('data-profit-source')).toBe(copy.profit.estimatedKeyProbe)
 })
 
 it.each([true, false])('仅在渠道列名旁提供估算说明 (桌面 %s)', async (desktop) => {
@@ -347,19 +401,26 @@ it.each([true, false])('仅在渠道列名旁提供估算说明 (桌面 %s)', as
   try {
     const w = await render()
     const channels = w.get('[aria-labelledby=upmon-channels-title]')
-    expect(channels.findAllComponents(HelpTooltip)).toHaveLength(2)
+    const headers = channels.findAllComponents(HelpTooltip).filter(tooltip => !tooltip.props('inline'))
+    expect(headers).toHaveLength(2)
     expect(channels.findAll('th button')).toHaveLength(desktop ? 2 : 0)
     expect(channels.get('[data-group-id="8"] [data-profit-field=site_spend] [data-profit-estimate]').exists()).toBe(true)
     for (const row of channels.findAll('[data-channel-profit]')) {
-      expect(row.text()).not.toContain(copy.profit.partial)
-      expect(row.text()).not.toContain(copy.profit.inferred)
+      expect(row.findAll('p')).toHaveLength(0)
     }
-    const button = channels.getComponent(HelpTooltip).get('button')
-    expect(channels.get(`[id="${button.attributes('aria-describedby')}"]`).isVisible()).toBe(false)
-    await button.trigger(desktop ? 'mouseenter' : 'click')
-    const tooltip = channels.get(`[id="${button.attributes('aria-describedby')}"]`)
-    expect(tooltip.isVisible()).toBe(true)
-    expect(tooltip.text()).toContain(copy.profit.inferred)
+    const buttons = headers.map(tooltip => tooltip.get('button'))
+    for (const [index, basis] of [copy.profit.groupBasis, copy.profit.channelBasis].entries()) {
+      const button = buttons[index]
+      const tooltip = () => channels.get(`[id="${button.attributes('aria-describedby')}"]`)
+      expect(tooltip().isVisible()).toBe(false)
+      await button.trigger(desktop ? 'focus' : 'click')
+      expect(tooltip().isVisible()).toBe(true)
+      expect(tooltip().text()).toContain(basis)
+      expect(tooltip().text()).toContain(copy.profit.estimateNote)
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+      await nextTick()
+      expect(tooltip().isVisible()).toBe(false)
+    }
     w.unmount()
   } finally {
     viewport.mockRestore()

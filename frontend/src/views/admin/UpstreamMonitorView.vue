@@ -97,8 +97,8 @@
           <div v-for="column in profitNotes" :key="column.key" class="inline-flex items-center">
             <span>{{ column.title }}</span>
             <HelpTooltip trigger="auto" :label="column.helpLabel" width-class="w-64 max-w-[calc(100vw-1rem)]">
-              <p v-if="column.basis" class="mb-1.5">{{ column.basis }}</p>
-              <p>{{ label('profit.estimateNote') }} {{ label('profit.inferred') }}</p>
+              <p class="mb-1.5">{{ column.basis }}</p>
+              <p>{{ label('profit.estimateNote') }}</p>
             </HelpTooltip>
           </div>
         </div>
@@ -115,8 +115,8 @@
             <template v-for="column in profitNotes" :key="column.key" #[`header-${column.key}`]>
               <span>{{ column.title }}</span>
               <HelpTooltip trigger="auto" :label="column.helpLabel" width-class="w-64 max-w-[calc(100vw-1rem)]">
-                <p v-if="column.basis" class="mb-1.5">{{ column.basis }}</p>
-                <p>{{ label('profit.estimateNote') }} {{ label('profit.inferred') }}</p>
+                <p class="mb-1.5">{{ column.basis }}</p>
+                <p>{{ label('profit.estimateNote') }}</p>
               </HelpTooltip>
             </template>
             <template #cell-name="{ row }">
@@ -151,7 +151,7 @@
               </time>
               <p class="mt-2 text-xs tabular-nums text-gray-600 dark:text-gray-300">
                 <span class="block">{{ label('today') }}</span>
-                <span>{{ money(row.today_spent) }}</span>
+                <MonitorAmount :value="row.today_spent.value" :currency="row.today_spent.currency" :estimated="row.today_spent.estimated" />
               </p>
             </template>
             <template #cell-profit="{ row }">
@@ -160,7 +160,6 @@
                 :metric="dayReport?.channels[row.id]"
                 :loading="dayLoading"
                 :error="profitError"
-                estimate-markers
               />
             </template>
             <template #cell-refresh_status="{ row }">
@@ -257,6 +256,7 @@ import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
 import BalanceOverview from '@/components/admin/upstreamMonitor/BalanceOverview.vue'
 import MonitorActivity from '@/components/admin/upstreamMonitor/MonitorActivity.vue'
+import MonitorAmount from '@/components/admin/upstreamMonitor/MonitorAmount.vue'
 import ChannelDetails from '@/components/admin/upstreamMonitor/ChannelDetails.vue'
 import ChannelForm from '@/components/admin/upstreamMonitor/ChannelForm.vue'
 import ChannelGroups from '@/components/admin/upstreamMonitor/ChannelGroups.vue'
@@ -291,7 +291,7 @@ const columns = computed(() => [
 const isDesktopViewport = useMediaQuery('(min-width: 768px)')
 const profitNotes = computed(() => [
   { key: 'groups', title: label('groupRates'), basis: label('profit.groupBasis') },
-  { key: 'profit', title: label('profit.daily') }
+  { key: 'profit', title: label('profit.daily'), basis: label('profit.channelBasis') }
 ].map(column => ({ ...column, helpLabel: label('profit.columnHelp', { column: column.title }) })))
 const items = ref<Summary[]>([])
 const selected = ref<Summary>()

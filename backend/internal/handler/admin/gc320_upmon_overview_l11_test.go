@@ -87,14 +87,18 @@ func TestGC320M08OverviewTwoCurrenciesAndBalances(t *testing.T) {
 		tz     string
 		cur    string
 		amount string
-	}{{usdID, "America/New_York", "USD", "2.00"}, {cnyID, "Asia/Tokyo", "CNY", "9.00"}} {
+		source string
+	}{{usdID, "America/New_York", "USD", "2.00", "newapi_closed_day_estimate"}, {cnyID, "Asia/Tokyo", "CNY", "9.00", "upstream_refresh"}} {
 		_, err := upmon.RecordDaily(ctx, repository.UpmonDailyInput{
 			ChannelID: seed.id, BusinessDay: day, Timezone: seed.tz, Currency: seed.cur,
 			CumulativeValue: dec(seed.amount), LatestValue: dec(seed.amount), FinalValue: dec(seed.amount),
-			Completeness: "complete", Source: "test",
+			Completeness: "complete", Source: seed.source,
 		})
 		require.NoError(t, err)
 	}
+	stats, err := adapter.ChannelDailyStats(ctx, usdID, "America/New_York", day, day)
+	require.NoError(t, err)
+	require.True(t, stats.EstimatedByDay[day])
 	// Balances: USD is a real 0, CNY has an observation older than the window.
 	sampled := anchor.Add(-72 * time.Hour)
 	_, err = h.db.ExecContext(ctx, `
@@ -127,11 +131,26 @@ func TestGC320M08OverviewTwoCurrenciesAndBalances(t *testing.T) {
 		cur, _ := point["currency"].(string)
 		require.Equal(t, day, point["day"])
 		require.Equal(t, cur, amount["currency"])
+		if cur == "USD" {
+			require.Equal(t, true, amount["estimated"])
+		} else {
+			require.NotContains(t, amount, "estimated")
+		}
 		byCur[cur] = l10Num(t, amount["value"])
 	}
 	require.Equal(t, "2", byCur["USD"], "USD spend is its own 2.00, not mixed with CNY")
 	require.Equal(t, "9", byCur["CNY"], "CNY spend is its own 9.00, not mixed with USD")
 	require.Len(t, overview["currencies"].([]any), 2)
+	for _, raw := range overview["selected_spend"].([]any) {
+		row := raw.(map[string]any)
+		spent := row["spent"].(map[string]any)
+		switch int64(row["channel_id"].(float64)) {
+		case usdID:
+			require.Equal(t, true, spent["estimated"])
+		case cnyID:
+			require.NotContains(t, spent, "estimated")
+		}
+	}
 
 	// Current balances: real 0 is 0; an observation outside the chart window
 	// still answers; a channel with no observation is null with a reason.
@@ -150,6 +169,7 @@ func TestGC320M08OverviewTwoCurrenciesAndBalances(t *testing.T) {
 	require.NotNil(t, usdBal["value"], "a real zero balance is 0, not null: %v", usdBal)
 	require.Equal(t, "0", l10Num(t, usdBal["value"]))
 	require.Equal(t, "USD", usdBal["currency"])
+	require.NotContains(t, usdBal, "estimated")
 	cnyBal, _ := got[cnyID]["balance"].(map[string]any)
 	require.Equal(t, "55.5", l10Num(t, cnyBal["value"]), "balance is the latest valid observation, independent of the window")
 	require.Equal(t, "CNY", cnyBal["currency"])
@@ -180,9 +200,11 @@ func TestGC320M08OverviewTwoCurrenciesAndBalances(t *testing.T) {
 		}
 		if id == usdID {
 			require.Equal(t, "0", l10Num(t, bal["value"]))
+			require.Equal(t, true, row["today_spent"].(map[string]any)["estimated"])
 		}
 		if id == cnyID {
 			require.Equal(t, "55.5", l10Num(t, bal["value"]))
+			require.NotContains(t, row["today_spent"].(map[string]any), "estimated")
 		}
 	}
 

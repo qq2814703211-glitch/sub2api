@@ -11,7 +11,12 @@
             {{ label('dailySpendIn', { currency: plot.currency || label('unknownSpendCurrency') }) }}
           </span>
           <span class="tabular-nums text-gray-700 dark:text-gray-300">
-            <time :datetime="selectedDay">{{ selectedDay }}</time> · {{ amount(plot.values[selectedIndex], plot.currency) }}
+            <time :datetime="selectedDay">{{ selectedDay }}</time> ·
+            <MonitorAmount
+              :value="plot.values[selectedIndex]?.value"
+              :currency="plot.currency"
+              :estimated="plot.values[selectedIndex]?.estimated"
+            />
           </span>
         </figcaption>
         <div class="mt-1 h-32 sm:h-36">
@@ -28,9 +33,10 @@ import { useI18n } from 'vue-i18n'
 import { useMutationObserver } from '@vueuse/core'
 import { BarElement, CategoryScale, Chart as ChartJS, LinearScale, Tooltip, type ChartOptions, type Plugin } from 'chart.js'
 import { Bar } from 'vue-chartjs'
-import type { Overview } from '@/api/admin/upstreamMonitor'
+import type { Money, Overview } from '@/api/admin/upstreamMonitor'
 import { isDarkSurface } from '@/features/universe/theme'
 import { useMonitorText } from './presentation'
+import MonitorAmount from './MonitorAmount.vue'
 
 ChartJS.register(BarElement, CategoryScale, LinearScale, Tooltip)
 
@@ -58,11 +64,11 @@ const compactAxisNumber = computed(() => new Intl.NumberFormat(locale.value, {
   notation: 'scientific', maximumSignificantDigits: 2
 }))
 const plots = computed(() => {
-  const byCurrency = new Map<string, Map<string, string>>()
+  const byCurrency = new Map<string, Map<string, Money>>()
   for (const { currency, day, amount } of props.series) {
-    if (amount.value === null) continue
-    const values = byCurrency.get(currency) ?? new Map<string, string>()
-    values.set(day, amount.value)
+    if (amount.value == null) continue
+    const values = byCurrency.get(currency) ?? new Map<string, Money>()
+    values.set(day, amount)
     byCurrency.set(currency, values)
   }
   return [...byCurrency.keys()].sort().map((currency) => {
@@ -74,7 +80,7 @@ const plots = computed(() => {
         labels: props.days,
         datasets: [{
           label: currency,
-          data: values.map((value) => value === null ? null : Number(value)),
+          data: values.map((point) => point?.value == null ? null : Number(point.value)),
           backgroundColor: values.map((_, index) => index === selectedIndex.value ? colors.value.active : colors.value.bar),
           maxBarThickness: 26
         }]
@@ -100,10 +106,11 @@ const options = computed<ChartOptions<'bar'>>(() => ({
     tooltip: {
       displayColors: false,
       callbacks: {
-        label: ({ dataset, dataIndex }) => amount(
-          plots.value.find(({ currency }) => currency === dataset.label)?.values[dataIndex],
-          dataset.label ?? ''
-        )
+        label: ({ dataset, dataIndex }) => {
+          const point = plots.value.find(({ currency }) => currency === dataset.label)?.values[dataIndex]
+          const value = amount(point?.value, dataset.label ?? '')
+          return point?.estimated ? value + '*' : value
+        }
       }
     }
   },

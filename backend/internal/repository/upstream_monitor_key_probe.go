@@ -168,10 +168,16 @@ func (r *accountRepository) RecordUpMonKeyProbe(ctx context.Context, target serv
 		if multiplier.Valid && multiplier.Decimal.IsPositive() {
 			configuredMultiplier = &multiplier.Decimal
 		}
+		appliesMultiplier := configuredMultiplier != nil && !configuredMultiplier.Equal(decimal.NewFromInt(1))
 		for _, day := range businessDays {
 			amount := days[day]
 			normalized := service.UpMonNormalizeSub2Cost(&amount, configuredMultiplier, mode)
-			if err := repo.recordKeyProbeDay(ctx, current, day, observedAt, *normalized); err != nil {
+			source := service.UpMonProbeSource
+			// The channel configuration gives us the observation's multiplier only.
+			if day == yesterdayDay && appliesMultiplier && !normalized.IsZero() {
+				source = service.UpMonProbeHistoricalRate
+			}
+			if err := repo.recordKeyProbeDay(ctx, current, day, observedAt, *normalized, source); err != nil {
 				return err
 			}
 		}
@@ -180,7 +186,7 @@ func (r *accountRepository) RecordUpMonKeyProbe(ctx context.Context, target serv
 	})
 }
 
-func (r *UpstreamMonitorRepository) recordKeyProbeDay(ctx context.Context, target service.UpMonProbeTarget, day string, at time.Time, amount decimal.Decimal) error {
+func (r *UpstreamMonitorRepository) recordKeyProbeDay(ctx context.Context, target service.UpMonProbeTarget, day string, at time.Time, amount decimal.Decimal, source string) error {
 	var protected bool
 	var observed sql.NullTime
 	err := r.db.QueryRowContext(ctx, `
@@ -201,7 +207,7 @@ func (r *UpstreamMonitorRepository) recordKeyProbeDay(ctx context.Context, targe
 	_, err = r.recordDaily(ctx, UpmonDailyInput{
 		ChannelID: target.ChannelID, RemoteKeyID: &target.KeyID, BusinessDay: day, Timezone: target.Timezone,
 		Currency: "USD", LatestValue: &amount, Completeness: UpmonDailyCompletenessPartial,
-		ObservedThrough: &at, Source: service.UpMonProbeSource,
+		ObservedThrough: &at, Source: source,
 	})
 	return err
 }

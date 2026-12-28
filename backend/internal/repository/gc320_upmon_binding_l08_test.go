@@ -13,6 +13,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -222,21 +223,134 @@ func TestGC320L08SameDayRebindAttribution(t *testing.T) {
 	require.Empty(t, free.TodayLocalNullReason)
 }
 
+func TestUpMonBindingUpstreamDebitEstimates(t *testing.T) {
+	ctx := context.Background()
+	upmon := NewUpstreamMonitorRepository(integrationDB)
+	adapter := NewUpMonAdminRepositoryAdapter(upmon, nil)
+	client := testEntClient(t)
+	suffix := fmt.Sprintf("binding-estimates-%d", time.Now().UnixNano())
+	channel := upmonBindingTestChannel(t, upmon, suffix)
+	group := upmonBindingTestGroup(t, upmon, channel.ID, "group", "1", true)
+	loc, err := time.LoadLocation(channel.Timezone)
+	require.NoError(t, err)
+	now := time.Date(2026, 3, 16, 1, 0, 0, 0, loc)
+
+	makeKey := func(name string) int64 {
+		t.Helper()
+		key, err := upmon.UpsertRemoteKey(ctx, UpmonRemoteKeyInput{ChannelID: channel.ID, SourceKey: name, Name: name})
+		require.NoError(t, err)
+		return key.ID
+	}
+	sharedKey, zeroKey := makeKey("shared"), makeKey("zero")
+	for i, keyID := range []int64{sharedKey, sharedKey, zeroKey} {
+		account := upmonBindingTestAccount(t, client, fmt.Sprintf("%s-%d", suffix, i), 1, nil)
+		_, err := integrationDB.ExecContext(ctx, `
+			INSERT INTO upmon_bindings (account_id, channel_id, group_id, remote_key_id, started_at)
+			VALUES ($1,$2,$3,$4,$5)`, account.ID, channel.ID, group.ID, keyID, now.AddDate(0, 0, -2))
+		require.NoError(t, err)
+	}
+	amount := func(value int64) *decimal.Decimal {
+		d := decimal.NewFromInt(value)
+		return &d
+	}
+	record := func(keyID int64, day, source string, latest, final *decimal.Decimal, reason string) {
+		t.Helper()
+		_, err := upmon.RecordDaily(ctx, UpmonDailyInput{
+			ChannelID: channel.ID, RemoteKeyID: &keyID, BusinessDay: day, Timezone: channel.Timezone, Currency: "USD",
+			LatestValue: latest, FinalValue: final, Source: source, NullReason: reason,
+		})
+		require.NoError(t, err)
+	}
+	record(sharedKey, "2026-03-12", "sub2api_closed_day_estimate", nil, nil, "upstream_unavailable")
+	record(sharedKey, "2026-03-13", service.UpMonProbeHistoricalRate, nil, amount(4), "")
+	record(sharedKey, "2026-03-15", "sub2api_closed_day_estimate", amount(8), amount(2), "")
+	record(sharedKey, "2026-03-16", UpmonDailySourceRefreshNormalized, amount(3), nil, "")
+	record(zeroKey, "2026-03-15", "sub2api_closed_day_estimate", amount(8), amount(0), "")
+	record(zeroKey, "2026-03-16", upmonRefreshSource, amount(11), nil, "")
+
+	stats, err := adapter.ChannelBindingStats(ctx, channel.ID, "UTC", "2026-03-15", now)
+	require.NoError(t, err)
+	require.Len(t, stats.Rows, 3)
+	for _, row := range stats.Rows[:2] {
+		require.Equal(t, sharedKey, *row.RemoteKeyID)
+		require.Equal(t, 2, row.UpstreamSharedAccountCount)
+		require.Equal(t, "3", row.UpstreamTodayDebit.String())
+		require.False(t, row.UpstreamTodayEstimated)
+		require.Equal(t, "2", row.UpstreamSelectedDebit.String())
+		require.True(t, row.UpstreamSelectedEstimated)
+		require.Equal(t, "9", row.UpstreamTotalDebit.String())
+		require.True(t, row.UpstreamTotalEstimated)
+		require.Equal(t, "2026-03-13", row.UpstreamCoverageFrom)
+		require.Equal(t, "2026-03-16", row.UpstreamCoverageTo)
+	}
+	zeroRow := stats.Rows[2]
+	require.Equal(t, zeroKey, *zeroRow.RemoteKeyID)
+	require.Equal(t, "0", zeroRow.UpstreamSelectedDebit.String())
+	require.False(t, zeroRow.UpstreamSelectedEstimated)
+	require.Nil(t, zeroRow.UpstreamTodayDebit)
+	require.Equal(t, service.UpMonMoneyScopeMismatch, zeroRow.UpstreamTodayNullReason)
+	require.False(t, zeroRow.UpstreamTodayEstimated)
+	require.Equal(t, "0", zeroRow.UpstreamTotalDebit.String())
+	require.False(t, zeroRow.UpstreamTotalEstimated)
+
+	summary := stats.UpstreamSummary
+	require.Equal(t, 2, summary.KeyCount)
+	require.Equal(t, 1, summary.SharedKeyCount)
+	require.Equal(t, "3", summary.Today.String())
+	require.False(t, summary.TodayEstimated)
+	require.Equal(t, "2", summary.Selected.String())
+	require.True(t, summary.SelectedEstimated)
+	require.Equal(t, "9", summary.Total.String())
+	require.True(t, summary.TotalEstimated)
+	require.Equal(t, "2026-03-13", summary.CoverageStart.In(loc).Format(upmonDayLayout))
+	require.Equal(t, "2026-03-17", summary.CoverageEnd.In(loc).Format(upmonDayLayout))
+	body, err := json.Marshal(stats)
+	require.NoError(t, err)
+	for _, field := range []string{"selected_estimated", "total_estimated", "upstream_selected_estimated", "upstream_total_estimated"} {
+		require.Contains(t, string(body), fmt.Sprintf(`%q:true`, field))
+	}
+	require.NotContains(t, string(body), `"today_estimated"`)
+	require.NotContains(t, string(body), `"upstream_today_estimated"`)
+
+	prior, err := adapter.ChannelBindingStats(ctx, channel.ID, "UTC", "2026-03-12", now.AddDate(0, 0, -1))
+	require.NoError(t, err)
+	require.Nil(t, prior.Rows[0].UpstreamSelectedDebit)
+	require.Equal(t, "upstream_unavailable", prior.Rows[0].UpstreamSelectedNullReason)
+	require.False(t, prior.Rows[0].UpstreamSelectedEstimated)
+	require.Nil(t, prior.UpstreamSummary.Selected)
+	require.False(t, prior.UpstreamSummary.SelectedEstimated)
+	body, err = json.Marshal(prior)
+	require.NoError(t, err)
+	require.Contains(t, string(body), `"upstream_today_estimated":true`)
+	require.Contains(t, string(body), `"today_estimated":true`)
+	require.NotContains(t, string(body), `"upstream_selected_estimated"`)
+	require.NotContains(t, string(body), `"selected_estimated"`)
+}
+
 func TestGC320M05MixedUnits(t *testing.T) {
 	money := decimal.NewFromInt(7)
-	days := map[int64]map[string]service.UpMonAdminRemoteKeyDay{7: {"2026-12-28": {Value: &money, Currency: "quota"}, "2026-12-29": {Value: &money, Currency: "USD"}}}
-	value, reason, _, _, _ := keyRangeSum(days, 7)
+	days := map[string]service.UpMonAdminRemoteKeyDay{
+		"2026-12-28": {Value: &money, Currency: "quota"},
+		"2026-12-29": {Value: &money, Currency: "USD", Estimated: true},
+	}
+	value, reason, _, _, _, estimated := keyRangeSum(days)
 	require.Nil(t, value)
 	require.Equal(t, "currency_mismatch", reason)
+	require.False(t, estimated)
 	first, second := int64(7), int64(8)
 	rows := []service.UpMonAdminBindingRow{
 		{RemoteKeyID: &first, UpstreamTodayDebit: &money, UpstreamTodayCurrency: "quota", UpstreamTotalNullReason: reason},
-		{RemoteKeyID: &second, UpstreamTodayDebit: &money, UpstreamTodayCurrency: "USD", UpstreamSelectedDebit: &money, UpstreamSelectedCurrency: "USD"},
+		{RemoteKeyID: &second, UpstreamTodayDebit: &money, UpstreamTodayCurrency: "USD", UpstreamTodayEstimated: true,
+			UpstreamSelectedDebit: &money, UpstreamSelectedCurrency: "USD", UpstreamTotalDebit: &money, UpstreamTotalCurrency: "USD", UpstreamTotalEstimated: true},
 	}
 	totals := buildUpStreamSummary(rows, "UTC", "", map[int64]int{first: 1, second: 1})
 	require.Nil(t, totals.Today)
 	require.Equal(t, "currency_mismatch", totals.TodayReason)
+	require.False(t, totals.TodayEstimated)
+	require.Nil(t, totals.Total)
 	require.Equal(t, "currency_mismatch", totals.TotalReason)
+	require.False(t, totals.TotalEstimated)
 	require.Equal(t, "USD", totals.SelectedCurrency)
 	require.Equal(t, "7", totals.Selected.String())
+	require.False(t, totals.SelectedEstimated)
 }
