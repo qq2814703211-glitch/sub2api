@@ -108,6 +108,8 @@ import ProfitMetrics from './ProfitMetrics.vue'
 import SpendHistoryChart from './SpendHistoryChart.vue'
 
 type DateRange = { startDate: string; endDate: string }
+// A successful range read makes the day selectable even when its point is absent.
+type BillingSnapshot = { point: BillingSeriesPoint | null; asOf: string; historyLoaded: boolean }
 
 const props = defineProps<{
   version: number
@@ -134,8 +136,7 @@ const loading = ref(true)
 const historyLoading = ref(false)
 const historyTimezone = ref('')
 const historyFailures = ref<DateRange[]>([])
-// A null entry records that the server successfully returned no point for this date.
-const history = shallowRef(new Map<string, BillingSeriesPoint | null>())
+const history = shallowRef(new Map<string, BillingSnapshot>())
 const calendarDay = computed(() => props.today || '')
 const from = computed(() => customRange.value?.startDate || addDays(calendarDay.value, 1 - historyBlockDays))
 const to = computed(() => customRange.value?.endDate || calendarDay.value)
@@ -143,18 +144,20 @@ const selectedDay = computed(() => props.day || info.value?.selected_day || cale
 const balance = computed(() => currentBalance(info.value?.current_balances ?? []))
 const calendarTimezone = computed(() => historyTimezone.value || props.dayReport?.timezone || info.value?.timezone)
 const totalDays = computed(() => countDays(from.value, to.value))
-const days = computed(() => [...history.value.keys()].filter(day => day >= from.value && day <= to.value).sort())
+const days = computed(() => [...history.value].filter(([day, snapshot]) =>
+  snapshot.historyLoaded && day >= from.value && day <= to.value).map(([day]) => day).sort())
 const loadedCount = computed(() => days.value.length)
 const selectableDays = computed(() => [...new Set([...days.value, selectedDay.value])].filter(Boolean).sort())
 const report = computed(() => props.dayReport?.day === selectedDay.value ? props.dayReport : null)
 const billingSeries = computed(() => {
-  const points = days.value.flatMap(day => history.value.get(day) ?? [])
-  const current = report.value
-  if (!current) return points
-  return [...points.filter(point => point.day !== current.day), current].sort((a, b) => a.day.localeCompare(b.day))
+  return selectableDays.value.flatMap(day => {
+    const snapshot = history.value.get(day)
+    if (snapshot) return snapshot.point ?? []
+    return report.value?.day === day ? report.value : []
+  })
 })
 const showHistory = computed(() => loadedCount.value === totalDays.value || billingSeries.value.some(point =>
-  history.value.has(point.day) && point.day >= from.value && point.day <= to.value &&
+  history.value.get(point.day)?.historyLoaded && point.day >= from.value && point.day <= to.value &&
   (point.total.site_spend != null || point.total.upstream_cost != null)))
 const billingChannels = computed(() => {
   const names = new Map((info.value?.current_balances ?? []).map(({ channel_id, channel_name }) => [String(channel_id), channel_name]))
@@ -184,6 +187,14 @@ function addDays(day: string, delta: number) {
 
 function countDays(start: string, end: string) {
   return (Date.parse(end) - Date.parse(start)) / dayMilliseconds + 1
+}
+
+function saveBillingSnapshot(next: Map<string, BillingSnapshot>, day: string, point: BillingSeriesPoint | null, timestamp: string, historyLoaded: boolean) {
+  // Both endpoints send UTC timestamps with up to nine fractional digits.
+  const asOf = timestamp.replace(/(?:\.(\d+))?Z$/, (_, fraction: string = '') => `.${fraction.padEnd(9, '0')}Z`)
+  const previous = next.get(day)
+  const latest = previous && (previous.asOf > asOf || (previous.asOf === asOf && historyLoaded)) ? previous : { point, asOf }
+  next.set(day, { ...latest, historyLoaded: historyLoaded || previous?.historyLoaded === true })
 }
 
 async function loadOverview() {
@@ -235,7 +246,7 @@ async function loadHistory(blocks: DateRange[], failures: DateRange[] = []) {
       const points = new Map(result.billing_series.map(point => [point.day, point]))
       const next = new Map(history.value)
       for (let day = block.startDate; day <= block.endDate; day = addDays(day, 1)) {
-        next.set(day, points.get(day) ?? null)
+        saveBillingSnapshot(next, day, points.get(day) ?? null, result.as_of, true)
       }
       history.value = next
     } catch {
@@ -283,6 +294,12 @@ watch([from, to, () => props.version, () => props.manualVersion], ([start, end, 
     endDate: block.endDate < first ? block.endDate : addDays(first, -1)
   }] : [])
   void loadHistory(rangeBlocks(first, end), priorFailures)
+}, { immediate: true })
+watch([report, from, to], ([current, start, end]) => {
+  if (!current || current.day < start || current.day > end) return
+  const next = new Map(history.value)
+  saveBillingSnapshot(next, current.day, current, current.as_of, false)
+  history.value = next
 }, { immediate: true })
 </script>
 

@@ -243,6 +243,11 @@ func cacheableUpmonProfitSpends(history upmonProfitHistory, days []upmonProfitDa
 	if !history.enabled.Bool || !history.closedBefore.Valid || !history.timezone.Valid || !history.epoch.Valid {
 		return nil
 	}
+	// Rollup triggers check the earliest timestamp in a write batch. While
+	// pre-retention logs exist, a batch spanning the cutoff can bypass them.
+	if !history.retained.Valid || (history.first.Valid && history.first.Time.Before(history.retained.Time)) {
+		return nil
+	}
 	loc, err := time.LoadLocation(history.timezone.String)
 	if err != nil {
 		return nil

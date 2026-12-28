@@ -47,4 +47,8 @@ func TestUpmonProfitSpendCacheTracksLedgerInputs(t *testing.T) {
 	cacheable := cacheableUpmonProfitSpends(history, []upmonProfitDay{day, open}, nil, out, now)
 	require.Contains(t, cacheable, day, "empty closed days are cached too")
 	require.NotContains(t, cacheable, open, "unclosed days always use raw data")
+	history.first = sql.NullTime{Time: start.Add(-time.Second), Valid: true}
+	require.Empty(t, cacheableUpmonProfitSpends(history, days, nil, out, now), "a mixed batch could begin before the retention cutoff")
+	history.first.Time = start
+	require.Contains(t, cacheableUpmonProfitSpends(history, days, nil, out, now), day)
 }

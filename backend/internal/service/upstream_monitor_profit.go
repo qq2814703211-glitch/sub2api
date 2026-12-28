@@ -334,8 +334,9 @@ type upMonProfitKey struct {
 
 type upMonProfitChannel struct {
 	upMonProfitBucket
-	kind      string
-	keyDebits upMonProfitBucket
+	kind            string
+	keyDebits       upMonProfitBucket
+	coveredKeySpend decimal.Decimal
 }
 
 // A key belongs to one channel. It may pay for several accounts, or move
@@ -488,7 +489,11 @@ func (l *upMonProfitLedger) addKeyDebits(data *UpMonDailyProfitData, keys map[in
 		if data.MismatchedChannels[key.channelID] {
 			key.reason = "timezone_mismatch"
 		}
-		l.channels[key.channelID].keyDebits.addCost(&key.upMonProfitBucket)
+		channel := l.channels[key.channelID]
+		channel.keyDebits.addCost(&key.upMonProfitBucket)
+		if key.cost != nil {
+			channel.coveredKeySpend = channel.coveredKeySpend.Add(key.spend)
+		}
 		if keys == nil {
 			continue
 		}
@@ -517,6 +522,7 @@ func (l *upMonProfitLedger) billingPoint(data *UpMonDailyProfitData, channels ma
 			channel.addCost(&channel.keyDebits)
 			channel.partial, channel.keyOnly = true, true
 			point.KeyOnlyChannels++
+			unresolved = unresolved.Add(channel.spend.Sub(channel.coveredKeySpend))
 		}
 		if channel.cost != nil {
 			point.ObservedChannels++

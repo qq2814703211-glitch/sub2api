@@ -54,7 +54,7 @@ import { createI18n } from 'vue-i18n'
 import { defineComponent, nextTick } from 'vue'
 import zh from '@/i18n/locales/zh/admin/upstreamMonitor'
 import en from '@/i18n/locales/en/admin/upstreamMonitor'
-import type { DailyProfit } from '@/api/admin/upstreamMonitor'
+import type { BillingSeriesPoint, DailyProfit } from '@/api/admin/upstreamMonitor'
 import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import SpendHistoryChart from '@/components/admin/upstreamMonitor/SpendHistoryChart.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
@@ -286,7 +286,7 @@ it('O03 余额、全站每日利润和默认展开的历史账单在同一分区
   await flushPromises()
   expect(chart.props('selectedDay')).toBe(day)
   expect(chart.props('billingSeries').find(point => point.day === day)?.total).toEqual(profitFixture(day).total)
-  expect(chart.props('billingSeries').find(point => point.day === today)?.total.site_spend).toBe('7.25')
+  expect(chart.props('billingSeries').find(point => point.day === today)?.total).toEqual(profitFixture().total)
   expect(w.get('[data-billing-channel="4"] [data-profit-field=site_spend]').text()).toBe('USD 6.00*')
   expect(w.get('[data-billing-channel="4"] [data-profit-field=upstream_cost]').text()).toBe('USD 4.00')
   expect(w.get('[data-billing-channel="4"] [data-profit-field=profit]').text()).toBe('USD -0.90*')
@@ -516,6 +516,61 @@ it('快速切日忽略迟到日报，各处不显示上一日金额，刷新保�
   expect(profitReads().map(([, { params }]) => params)).toEqual([{}, { day }, { day: earlier }, { day: earlier }])
   expect(overviewQueries()).toEqual(['', 'day=2026-11-30', 'day=2026-11-22', 'day=2026-11-22'])
   expect(historyReads()).toHaveLength(2)
+})
+
+it('切走后历史柱保留同日更新的日报金额', async () => {
+  const original = http.get.getMockImplementation()!
+  http.get.mockImplementation(async (path: string, opts) => {
+    if (path.endsWith('/daily-profit') && opts.params.day === day) {
+      const report = profitFixture(day)
+      report.as_of = '2026-12-01T10:00:00.000000001Z'
+      report.total.site_spend = '12'
+      return { data: report }
+    }
+    return original(path, opts)
+  })
+  const w = await render()
+  const chart = w.getComponent(SpendHistoryChart)
+  const sale = () => chart.props('billingSeries').find(point => point.day === day)?.total.site_spend
+  const date = w.get<HTMLInputElement>('[data-profit-overview] [data-profit-date]')
+  expect(sale()).toBe('7.25')
+  await date.setValue(day)
+  await flushPromises()
+  expect(sale()).toBe('12')
+  await date.setValue(today)
+  await flushPromises()
+  expect(sale()).toBe('12')
+  expect(historyReads()).toHaveLength(1)
+})
+
+it('历史账单刷新后，迟到的旧日报不会覆盖同日新账单', async () => {
+  const original = http.get.getMockImplementation()!
+  let finishDailyProfit!: (response: { data: DailyProfit }) => void
+  const pendingDailyProfit = new Promise<{ data: DailyProfit }>(resolve => { finishDailyProfit = resolve })
+  let refreshing = false
+  http.get.mockImplementation(async (path: string, opts) => {
+    if (refreshing && path.endsWith('/daily-profit')) return pendingDailyProfit
+    const response = await original(path, opts)
+    if (refreshing && path.endsWith('/billing-history')) {
+      response.data.as_of = '2026-12-01T10:00:00.100000001Z'
+      response.data.billing_series.find((point: BillingSeriesPoint) => point.day === today).total.site_spend = '12'
+    }
+    return response
+  })
+  http.post.mockResolvedValueOnce({ data: { items: [{ channel_id: 4, applied: true }] } })
+  const w = await render()
+  const chart = w.getComponent(SpendHistoryChart)
+  const sale = () => chart.props('billingSeries').find(point => point.day === today)?.total.site_spend
+  expect(sale()).toBe(profitFixture().total.site_spend)
+  refreshing = true
+  await w.findAll('button').find(button => button.text().includes(copy.allRefresh))!.trigger('click')
+  await flushPromises()
+  expect(sale()).toBe('12')
+  const oldReport = profitFixture()
+  oldReport.as_of = '2026-12-01T10:00:00.1Z'
+  finishDailyProfit({ data: oldReport })
+  await flushPromises()
+  expect(sale()).toBe('12')
 })
 
 it('自定义范围联动选日，旧范围的迟到回包不会替换最新图表', async () => {

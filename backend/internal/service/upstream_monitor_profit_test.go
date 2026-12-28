@@ -256,6 +256,41 @@ func TestUpMonDailyProfitStandaloneKeyDebitWithoutSiteSales(t *testing.T) {
 	require.Zero(t, report.ObservedChannels)
 }
 
+func TestUpMonDailyProfitKeyDebitsCoverOnlySalesOnObservedKeys(t *testing.T) {
+	d := decimal.RequireFromString
+	data := UpMonDailyProfitData{
+		Channels: []UpMonProfitChannel{{ID: 1, Kind: "sub2api"}},
+		Groups:   []UpMonProfitGroup{{ID: 10, ChannelID: 1}},
+		Bindings: []UpMonProfitBinding{
+			{ID: 1, AccountID: 71, ChannelID: 1, GroupID: 10, KeyID: 101},
+			{ID: 2, AccountID: 72, ChannelID: 1, GroupID: 10, KeyID: 101},
+			{ID: 3, AccountID: 73, ChannelID: 1, GroupID: 10, KeyID: 102},
+			{ID: 4, AccountID: 74, ChannelID: 1, GroupID: 10},
+		},
+		Spends: []UpMonProfitSpend{
+			{BindingID: 1, Amount: d("0.1000000001")}, {BindingID: 2, Amount: d("0.2")},
+			{BindingID: 3, Amount: d("1.23")}, {BindingID: 4, Amount: d("0.01")}, {Amount: d("0.05")},
+		},
+		Costs: []UpMonProfitCost{
+			{ChannelID: 1, KeyID: 101, Amount: d("0.02"), Currency: "USD", Source: UpMonProbeSource},
+			{ChannelID: 1, KeyID: 103, Amount: d("0.4"), Currency: "USD", Source: UpMonProbeSource},
+		},
+	}
+	report := data.aggregate()
+	require.Equal(t, "1.5900000001", report.Total.SiteSpend.String())
+	require.Equal(t, "0.05", report.UnattributedSpend.String())
+	require.Equal(t, "1.24", report.UnresolvedSpend.String())
+	require.Equal(t, "0.42", report.Total.UpstreamCost.String())
+	covered := report.Total.SiteSpend.Sub(*report.UnattributedSpend).Sub(*report.UnresolvedSpend)
+	require.Equal(t, "-0.1199999999", covered.Sub(*report.Total.UpstreamCost).String())
+
+	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 1, Amount: d("2.5"), Currency: "USD", Source: "upstream_refresh_normalized"})
+	report = data.aggregate()
+	require.Equal(t, "0", report.UnresolvedSpend.String())
+	require.Equal(t, "2.5", report.Total.UpstreamCost.String())
+	require.Equal(t, "-0.9099999999", report.Total.Profit.String())
+}
+
 func TestUpMonDailyProfitSharedKeysAndRebinding(t *testing.T) {
 	d := decimal.RequireFromString
 	data := UpMonDailyProfitData{
