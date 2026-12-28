@@ -1,9 +1,9 @@
 <template>
-  <div ref="root" class="table-page-layout" :class="{ 'mobile-mode': isMobile }">
+  <div class="table-page-layout" :class="{ 'mobile-mode': isMobile }">
     <!-- 固定区域：操作按钮 -->
-    <ConsolePrimaryAction v-if="$slots.actions">
-      <div class="layout-section-fixed console-primary-actions"><slot name="actions" /></div>
-    </ConsolePrimaryAction>
+    <div v-if="$slots.actions" class="layout-section-fixed">
+      <slot name="actions" />
+    </div>
 
     <!-- 固定区域：搜索和过滤器 -->
     <div v-if="$slots.filters" class="layout-section-fixed">
@@ -25,20 +25,15 @@
 </template>
 
 <script setup lang="ts">
-import ConsolePrimaryAction from './ConsolePrimaryAction.vue'
-import { computed, provide, ref, onMounted, onUnmounted } from 'vue'
+import { ref, onMounted, onUnmounted } from 'vue'
 
-const root = ref<HTMLElement>()
-const actionHost = ref<HTMLElement | null>()
 const isMobile = ref(false)
-provide('consoleActionHost', computed(() => isMobile.value ? null : actionHost.value))
 
 const checkMobile = () => {
   isMobile.value = window.innerWidth < 1024
 }
 
 onMounted(() => {
-  actionHost.value = root.value?.closest('.console-shell')?.querySelector<HTMLElement>('#console-actions')
   checkMobile()
   window.addEventListener('resize', checkMobile)
 })

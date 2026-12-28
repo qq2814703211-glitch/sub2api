@@ -30,12 +30,10 @@
             >
               <Icon name="refresh" size="md" :class="loading ? 'animate-spin' : ''" />
             </button>
-            <ConsolePrimaryAction>
-              <button @click="openCreateDialog" class="btn btn-primary">
-                <Icon name="plus" size="md" class="mr-1" />
-                {{ t('admin.announcements.createAnnouncement') }}
-              </button>
-            </ConsolePrimaryAction>
+            <button @click="openCreateDialog" class="btn btn-primary">
+              <Icon name="plus" size="md" class="mr-1" />
+              {{ t('admin.announcements.createAnnouncement') }}
+            </button>
           </div>
         </div>
       </template>
@@ -316,7 +314,6 @@ import type {
 import type { Column } from '@/components/common/types'
 
 import AppLayout from '@/components/layout/AppLayout.vue'
-import ConsolePrimaryAction from '@/components/layout/ConsolePrimaryAction.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import Pagination from '@/components/common/Pagination.vue'

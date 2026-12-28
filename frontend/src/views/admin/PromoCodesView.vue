@@ -30,12 +30,10 @@
             >
               <Icon name="refresh" size="md" :class="loading ? 'animate-spin' : ''" />
             </button>
-            <ConsolePrimaryAction>
-              <button @click="showCreateDialog = true" class="btn btn-primary">
-                <Icon name="plus" size="md" class="mr-1" />
-                {{ t('admin.promo.createCode') }}
-              </button>
-            </ConsolePrimaryAction>
+            <button @click="showCreateDialog = true" class="btn btn-primary">
+              <Icon name="plus" size="md" class="mr-1" />
+              {{ t('admin.promo.createCode') }}
+            </button>
           </div>
         </div>
       </template>
@@ -398,7 +396,6 @@ import { formatDateTime, formatDateTimeLocalInput } from '@/utils/format'
 import type { PromoCode, PromoCodeUsage } from '@/types'
 import type { Column } from '@/components/common/types'
 import AppLayout from '@/components/layout/AppLayout.vue'
-import ConsolePrimaryAction from '@/components/layout/ConsolePrimaryAction.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import Pagination from '@/components/common/Pagination.vue'

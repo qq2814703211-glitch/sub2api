@@ -947,7 +947,7 @@ html:has(.console-shell .drawer-scrim, .console-palette[open]) { overflow: hidde
 }
 
 .console-shell .table-scroll-container.card { border-radius: 18px; }
-.console-shell :is(.layout-section-fixed, #console-actions) .btn:not(.btn-sm),
+.console-shell .layout-section-fixed .btn:not(.btn-sm),
 .console-shell :is(input.input:not([type='checkbox'], [type='radio']), .select-trigger, .date-picker-trigger),
 body:has(.console-shell) .modal-content :is(input.input, .select-trigger, .date-picker-trigger) {
   min-height: var(--console-control-height, 36px); padding-block: var(--console-control-pad, 6px);
@@ -962,12 +962,12 @@ body:has(.console-shell) .modal-content :is(input.input, .select-trigger, .date-
 }
 .console-shell .layout-section-fixed .btn > svg { margin-right: 0; }
 .console-shell .btn:disabled { cursor: not-allowed; opacity: .5; }
-.console-shell :is(#console-actions, .table-page-layout) .btn-primary, body:has(.console-shell) .modal-content .btn-primary {
+.console-shell .table-page-layout .btn-primary, body:has(.console-shell) .modal-content .btn-primary {
   background-color: #b84400; color: white;
 }
-.console-shell :is(#console-actions, .table-page-layout) .btn-primary:hover:enabled, body:has(.console-shell) .modal-content .btn-primary:hover:enabled { background-color: #a63b00; }
+.console-shell .table-page-layout .btn-primary:hover:enabled, body:has(.console-shell) .modal-content .btn-primary:hover:enabled { background-color: #a63b00; }
 @media (min-width: 1024px) and (max-width: 1199px) {
-  .console-tools > a span, #console-actions .btn-secondary span { display: none; }
+  .console-tools > a span { display: none; }
 }
 
 /* Chart.js keeps the previous inline width for one debounce after a breakpoint. */

@@ -27,12 +27,11 @@
         </div>
       </div>
 
-      <!-- Right: Page Actions + Custom Buttons + Announcements + Resources + Account -->
+      <!-- Right: Custom Buttons + Announcements + Resources + Account -->
       <div
         class="console-tools flex items-center justify-end gap-1 sm:gap-2"
         :class="hasCustomHeaderButtons ? 'min-w-min flex-1' : 'shrink-0'"
       >
-        <div id="console-actions" class="shrink-0 empty:hidden"></div>
         <CustomHeaderButtons v-if="hasCustomHeaderButtons" :buttons="customHeaderButtons" />
         <!-- Announcement Bell -->
         <AnnouncementBell v-if="user" class="shrink-0" />

@@ -263,12 +263,10 @@
               {{ t('admin.users.bulkDelete.action', { count: selectedCount }) }}
             </button>
 
-            <ConsolePrimaryAction>
-              <button @click="showCreateModal = true" class="btn btn-primary flex-1 whitespace-nowrap md:flex-initial">
-                <Icon name="plus" size="md" class="mr-2 shrink-0" />
-                {{ t('admin.users.createUser') }}
-              </button>
-            </ConsolePrimaryAction>
+            <button @click="showCreateModal = true" class="btn btn-primary flex-1 whitespace-nowrap md:flex-initial">
+              <Icon name="plus" size="md" class="mr-2 shrink-0" />
+              {{ t('admin.users.createUser') }}
+            </button>
           </div>
         </div>
       </template>
@@ -814,7 +812,6 @@ import type { PlatformQuotaItem } from '@/api/admin/users'
 import type { Column } from '@/components/common/types'
 import type { SelectOption } from '@/components/common/Select.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
-import ConsolePrimaryAction from '@/components/layout/ConsolePrimaryAction.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import Pagination from '@/components/common/Pagination.vue'

@@ -41,7 +41,6 @@ function renderView() {
     global: {
       stubs: {
         TablePageLayout: { template: '<div><slot name="filters" /><slot name="table" /></div>' },
-        ConsolePrimaryAction: { template: '<div><slot /></div>' },
         DataTable: {
           props: ['data'],
           inheritAttrs: false,

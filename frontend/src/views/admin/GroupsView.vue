@@ -102,16 +102,14 @@
               <Icon name="arrowsUpDown" size="md" class="mr-2" />
               {{ t("admin.groups.sortOrder") }}
             </button>
-            <ConsolePrimaryAction>
-              <button
-                @click="openCreateModal"
-                class="btn btn-primary"
-                data-tour="groups-create-btn"
-              >
-                <Icon name="plus" size="md" class="mr-2" />
-                {{ t("admin.groups.createGroup") }}
-              </button>
-            </ConsolePrimaryAction>
+            <button
+              @click="openCreateModal"
+              class="btn btn-primary"
+              data-tour="groups-create-btn"
+            >
+              <Icon name="plus" size="md" class="mr-2" />
+              {{ t("admin.groups.createGroup") }}
+            </button>
           </div>
         </div>
       </template>
@@ -4371,7 +4369,6 @@ import {
 } from "@/constants/platforms";
 import type { Column } from "@/components/common/types";
 import AppLayout from "@/components/layout/AppLayout.vue";
-import ConsolePrimaryAction from '@/components/layout/ConsolePrimaryAction.vue'
 import TablePageLayout from "@/components/layout/TablePageLayout.vue";
 import DataTable from "@/components/common/DataTable.vue";
 import Pagination from "@/components/common/Pagination.vue";

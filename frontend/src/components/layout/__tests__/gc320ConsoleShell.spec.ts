@@ -109,19 +109,23 @@ it('X04 opens a full mobile drawer independently of the rail and closes on Escap
   expect(app.mobileOpen).toBe(false)
   expect(wrapper.get('aside').attributes('inert')).toBeDefined()
 })
-it('X05 docks table actions by the title on wide screens and puts them back before filters on narrow screens', async () => {
+it('X05 keeps table actions before the filters at every width', async () => {
   const host = document.body.appendChild(document.createElement('div'))
   host.className = 'console-shell'
-  host.innerHTML = '<header><div id="console-actions"></div></header>'
+  host.innerHTML = '<header></header>'
   vi.stubGlobal('innerWidth', 1440)
   const wrapper = mount(TablePageLayout, { attachTo: host, slots: { actions: '<button>Create</button>', filters: '<input />' } })
   await flushPromises()
-  expect(host.querySelector('header button')?.textContent).toBe('Create')
-  vi.stubGlobal('innerWidth', 390)
-  window.dispatchEvent(new Event('resize'))
-  await flushPromises()
-  expect(wrapper.find('button').text()).toBe('Create')
-  expect(host.querySelectorAll('button')).toHaveLength(1)
+  const create = wrapper.get('button').element
+  for (const width of [1440, 390, 1024]) {
+    vi.stubGlobal('innerWidth', width)
+    window.dispatchEvent(new Event('resize'))
+    await flushPromises()
+    expect(host.querySelector('header button')).toBeNull()
+    expect(wrapper.get('.layout-section-fixed:first-child button').element).toBe(create)
+    expect(wrapper.find('.layout-section-fixed:nth-child(2) input').exists()).toBe(true)
+    expect(host.querySelectorAll('button')).toHaveLength(1)
+  }
   wrapper.unmount()
   host.remove()
 })
