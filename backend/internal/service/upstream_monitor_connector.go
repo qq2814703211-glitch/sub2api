@@ -666,9 +666,56 @@ type UpMonCostResult struct {
 	TodayReason      string
 	TotalReason      string
 	Currency         string
-	TodayCostDecimal *decimal.Decimal `json:"-"`
-	TotalCostDecimal *decimal.Decimal `json:"-"`
-	Unverified       bool             `json:"-"` // Sub2API cost in wallet units without a verified multiplier.
+	TodayCostDecimal *decimal.Decimal     `json:"-"`
+	TotalCostDecimal *decimal.Decimal     `json:"-"`
+	TodayRaw         *decimal.Decimal     `json:"-"`
+	TotalRaw         *decimal.Decimal     `json:"-"`
+	Conversion       *UpMonCostConversion `json:"-"`
+	Unverified       bool                 `json:"-"` // Sub2API cost in wallet units without a verified multiplier.
+}
+
+// UpMonCostConversion captures the observed basis for converting raw upstream costs.
+type UpMonCostConversion struct {
+	Multiplier   decimal.Decimal  `json:"multiplier"`
+	Mode         string           `json:"mode"`
+	QuotaPerUnit *decimal.Decimal `json:"quota_per_unit,omitempty"`
+}
+
+// Normalize applies the recorded basis. A nil conversion preserves the upstream units.
+func (c *UpMonCostConversion) Normalize(raw *decimal.Decimal) *decimal.Decimal {
+	if c == nil || raw == nil {
+		return raw
+	}
+	one := decimal.NewFromInt(1)
+	denominator := one
+	if c.QuotaPerUnit != nil && c.QuotaPerUnit.IsPositive() {
+		denominator = *c.QuotaPerUnit
+	}
+	if c.Multiplier.IsPositive() && !c.Multiplier.Equal(one) {
+		if upMonNormalizeRechargeMultiplierMode(c.Mode) == upMonRechargeMultiplierModeMultiply {
+			product := raw.Mul(c.Multiplier)
+			raw = &product
+		} else {
+			denominator = denominator.Mul(c.Multiplier)
+		}
+	}
+	if denominator.Equal(one) {
+		return raw
+	}
+	// Combine both factors before division to round only once.
+	normalized := raw.DivRound(denominator, 16)
+	return &normalized
+}
+
+func (c *UpMonChannelConfig) configuredCostMultiplier() *decimal.Decimal {
+	if c.RechargeMultiplierDecimal != nil && c.RechargeMultiplierDecimal.IsPositive() {
+		return c.RechargeMultiplierDecimal
+	}
+	if upMonValidAmount(c.RechargeMultiplier) && *c.RechargeMultiplier > 0 {
+		multiplier := decimal.NewFromFloat(*c.RechargeMultiplier)
+		return &multiplier
+	}
+	return nil
 }
 
 func upMonReadAmount(raw json.RawMessage, field string) (*float64, *UpMonError) {
@@ -1039,8 +1086,11 @@ type UpMonKeyDebit struct {
 	Currency      string
 	Amount        *float64 // nil = 无数据/被拒，Reason 说明原因；真实 0 必须为非 nil 的 0
 	Reason        string
-	AmountDecimal *decimal.Decimal `json:"-"`
-	Unverified    bool             `json:"-"` // Refresh debit in Sub2API wallet units without a verified multiplier.
+	AmountDecimal *decimal.Decimal     `json:"-"`
+	RawAmount     *decimal.Decimal     `json:"-"`
+	Conversion    *UpMonCostConversion `json:"-"`
+	TokenName     string               `json:"-"`
+	Unverified    bool                 `json:"-"` // Refresh debit in Sub2API wallet units without a verified multiplier.
 	// Cumulative 标明 Amount 是否为全历史累计；滚动窗口与指定区间均为 false，
 	// 严禁把批量接口 total_actual_cost（最近 30 天滚动窗）标成累计。
 	Cumulative bool

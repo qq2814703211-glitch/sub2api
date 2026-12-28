@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 
 // UpMonRefreshChannel 是刷新器从存储层读取一个渠道所需的最小状态。
 type UpMonRefreshChannel struct {
+	DayChecks           []UpMonDayCheck `json:"-"`
 	BoundRemoteIDs      []int64
 	AttemptedAt         time.Time // The instant used to select the channel's business day and bound keys.
 	IgnoreAnnouncements bool
@@ -99,6 +101,8 @@ func (l *upMonMemoryLease) Release(_ context.Context, channelID uint, owner stri
 // UpMonRefreshResult 是一次渠道刷新的分项结果。各分项错误相互独立；
 // 只有会话阶段（登录/刷新）失败会导致后续分项全部跳过并统一归入 login_failed。
 type UpMonRefreshResult struct {
+	DayCheckIDs   []int64            `json:"-"`
+	ClosedDebits  []UpMonClosedDebit `json:"-"`
 	KeyReferences []UpMonKeyReference
 	KeyDebits     []*UpMonKeyDebit // Daily amounts on the same basis as Costs.
 	ChannelID     uint
@@ -460,6 +464,9 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 		AttemptedAt:     attemptedAt,
 		notifySecrets:   []string{cfg.Password, cfg.TurnstileToken},
 	}
+	for _, check := range target.DayChecks {
+		result.DayCheckIDs = append(result.DayCheckIDs, check.ID)
+	}
 	tz, loc := UpMonChannelBusinessTimezone(cfg.Timezone)
 	cfg.Timezone = tz
 	cfg.BusinessDay = result.AttemptedAt.In(loc).Format("2006-01-02")
@@ -510,6 +517,7 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 	if compConc <= 0 {
 		compConc = 4
 	}
+	var keyRateLimited bool
 	type component func()
 	components := []component{
 		func() {
@@ -519,6 +527,10 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 			}
 			// Optional read capability: a failed enumeration keeps prior references.
 			refs, err := reader.listKeyReferences(ctx, &cfg, session)
+			if UpMonErrorKindOf(err) == UpMonErrRateLimited {
+				keyRateLimited = true
+				return
+			}
 			if err == nil {
 				result.KeyReferences = refs
 			}
@@ -532,7 +544,11 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 					return
 				}
 				debit, err := conn.GetKeyDebit(ctx, &cfg, session, remoteID, day, day, cfg.Timezone)
-				if err != nil || debit == nil || !upMonValidAmount(debit.Amount) || debit.RemoteKeyID != remoteID || debit.Scope != UpMonKeyScopeRange || strings.TrimSpace(debit.Currency) == "" || debit.StartDate != day || debit.EndDate != day || debit.Timezone != cfg.Timezone {
+				if UpMonErrorKindOf(err) == UpMonErrRateLimited {
+					keyRateLimited = true
+					return
+				}
+				if err != nil || !debit.matchesDay(remoteID, day, cfg.Timezone) {
 					continue
 				}
 				if cfg.Type == UpMonTypeSub2API {
@@ -545,8 +561,10 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 					normalized.Unverified = multiplier == nil
 					if normalized.Unverified {
 						normalized.Currency = "quota"
+					} else {
+						normalized.Conversion = &UpMonCostConversion{Multiplier: *multiplier, Mode: upMonNormalizeRechargeMultiplierMode(cfg.RechargeMultiplierMode)}
 					}
-					normalized.AmountDecimal = UpMonNormalizeSub2Cost(amount, multiplier, cfg.RechargeMultiplierMode)
+					normalized.AmountDecimal = normalized.Conversion.Normalize(amount)
 					var conversionErr *UpMonError
 					normalized.Amount, conversionErr = upMonSub2CostFloat(normalized.AmountDecimal, nil)
 					if conversionErr != nil {
@@ -708,6 +726,9 @@ compLoop:
 		}
 	}
 	inheritUpMonKeyGroups(ctx, &cfg, session, result.KeyReferences)
+	if len(target.DayChecks) != 0 && !keyRateLimited && !slices.Contains(kinds, UpMonErrRateLimited) {
+		result.checkPreviousDay(ctx, conn, &cfg, session, target.DayChecks)
+	}
 	return result
 }
 

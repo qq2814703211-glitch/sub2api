@@ -326,28 +326,32 @@ type UpmonDailyInput struct {
 	ObservedThrough *time.Time
 	FinalizedAt     *time.Time
 	Source          string
+	debitBasis      *string // JSON from an adopted login refresh's daily debit.
+	newAPIKey       bool
 }
 
 type UpmonDaily struct {
-	ID              int64
-	ChannelID       int64
-	Scope           string
-	RemoteKeyID     *int64
-	BusinessDay     string
-	Timezone        string
-	Currency        string
-	LatestValue     *decimal.Decimal
-	FinalValue      *decimal.Decimal
-	CumulativeValue *decimal.Decimal
-	ClosingBalance  *decimal.Decimal
-	Completeness    string
-	NullReason      string
-	ObservedThrough *time.Time
-	FinalizedAt     *time.Time
-	Source          string
-	Revision        int64
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	ID                int64
+	ChannelID         int64
+	Scope             string
+	RemoteKeyID       *int64
+	BusinessDay       string
+	Timezone          string
+	Currency          string
+	LatestValue       *decimal.Decimal
+	FinalValue        *decimal.Decimal
+	CumulativeValue   *decimal.Decimal
+	ClosingBalance    *decimal.Decimal
+	Completeness      string
+	NullReason        string
+	ObservedThrough   *time.Time
+	FinalizedAt       *time.Time
+	Source            string
+	Revision          int64
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+	tokenNameChanged  bool
+	hasTokenNameBasis bool
 }
 
 type UpmonEventInput struct {
@@ -1607,7 +1611,8 @@ func (r *UpstreamMonitorRepository) RecordSample(ctx context.Context, in UpmonSa
 
 const upmonDailyColumns = `id, channel_id, scope, remote_key_id, business_day, timezone, currency, latest_value,
 	final_value, cumulative_value, closing_balance, completeness, null_reason, observed_through, finalized_at,
-	source, revision, created_at, updated_at`
+	source, revision, created_at, updated_at, debit_basis->'token_name_changed' IS NOT DISTINCT FROM 'true'::jsonb,
+	debit_basis->>'token_name_hash' IS NOT NULL`
 
 func scanUpmonDaily(sc interface{ Scan(dest ...any) error }) (*UpmonDaily, error) {
 	var d UpmonDaily
@@ -1616,7 +1621,7 @@ func scanUpmonDaily(sc interface{ Scan(dest ...any) error }) (*UpmonDaily, error
 	var observedThrough, finalizedAt sql.NullTime
 	err := sc.Scan(&d.ID, &d.ChannelID, &d.Scope, &d.RemoteKeyID, &day, &d.Timezone, &d.Currency, &latest,
 		&final, &cum, &closing, &d.Completeness, &d.NullReason, &observedThrough, &finalizedAt,
-		&d.Source, &d.Revision, &d.CreatedAt, &d.UpdatedAt)
+		&d.Source, &d.Revision, &d.CreatedAt, &d.UpdatedAt, &d.tokenNameChanged, &d.hasTokenNameBasis)
 	if err != nil {
 		return nil, err
 	}
@@ -1687,11 +1692,11 @@ func (r *UpstreamMonitorRepository) recordDaily(ctx context.Context, in UpmonDai
 	case nil:
 		err = tx.QueryRowContext(ctx, `INSERT INTO upmon_daily
 			(channel_id, scope, remote_key_id, business_day, timezone, currency, latest_value, final_value,
-			 cumulative_value, closing_balance, completeness, null_reason, observed_through, finalized_at, source)
-			VALUES ($1,$2,$3,$4::date,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
+			 cumulative_value, closing_balance, completeness, null_reason, observed_through, finalized_at, source, debit_basis)
+			VALUES ($1,$2,$3,$4::date,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
 			in.ChannelID, scope, in.RemoteKeyID, in.BusinessDay, in.Timezone, in.Currency,
 			nullableDecimal(in.LatestValue), nullableDecimal(in.FinalValue), nullableDecimal(in.CumulativeValue),
-			nullableDecimal(in.ClosingBalance), completeness, in.NullReason, in.ObservedThrough, in.FinalizedAt, in.Source).Scan(&id)
+			nullableDecimal(in.ClosingBalance), completeness, in.NullReason, in.ObservedThrough, in.FinalizedAt, in.Source, in.debitBasis).Scan(&id)
 		if err != nil {
 			return nil, err
 		}
@@ -1706,9 +1711,22 @@ func (r *UpstreamMonitorRepository) recordDaily(ctx context.Context, in UpmonDai
 			// An observation without a verified multiplier cannot replace a trusted debit.
 			accept = false
 		}
+		if in.newAPIKey && (existing.FinalizedAt != nil || existing.Completeness == UpmonDailyCompletenessComplete ||
+			(existing.Currency == "USD" && in.Currency == "quota" && (existing.FinalValue != nil || existing.hasTokenNameBasis))) {
+			// The raw quota cannot replace an established payable amount or relabel its unit.
+			accept = false
+		}
+		if existing.tokenNameChanged {
+			// The retained debit is the last trustworthy observation before a detected rename.
+			accept = false
+		}
 		if accept {
 			newLatest := pickDailyValue(existing.LatestValue, in.LatestValue)
 			newFinal := pickDailyValue(existing.FinalValue, in.FinalValue)
+			if in.newAPIKey && in.LatestValue != nil {
+				// Partial NewAPI observations always use latest_value, including after a rollout that wrote final_value.
+				newFinal = nil
+			}
 			newCum := pickDailyValue(existing.CumulativeValue, in.CumulativeValue)
 			newClosing := pickDailyValue(existing.ClosingBalance, in.ClosingBalance)
 			obs := existing.ObservedThrough
@@ -1724,13 +1742,16 @@ func (r *UpstreamMonitorRepository) recordDaily(ctx context.Context, in UpmonDai
 				!equalDecimalPtr(existing.CumulativeValue, newCum) || !equalDecimalPtr(existing.ClosingBalance, newClosing) ||
 				existing.Completeness != completeness || existing.Currency != cur || existing.NullReason != in.NullReason || observationAdvanced ||
 				(existing.FinalizedAt == nil && in.FinalizedAt != nil) || existing.Source != in.Source
-			if changed {
+			replacesAmount := in.LatestValue != nil || in.FinalValue != nil
+			if changed || replacesAmount {
 				_, err = tx.ExecContext(ctx, `UPDATE upmon_daily SET
 					currency=$2, latest_value=$3, final_value=$4, cumulative_value=$5, closing_balance=$6,
 					completeness=$7, null_reason=$8, observed_through=$9, finalized_at=COALESCE($10, finalized_at),
-					source=$11, revision=revision+1, updated_at=NOW() WHERE id=$1`,
+					source=$11, debit_basis=CASE WHEN $13 THEN $12::jsonb ELSE debit_basis END,
+					revision=revision+1, updated_at=NOW()
+					WHERE id=$1 AND ($14 OR ($13 AND debit_basis IS DISTINCT FROM $12::jsonb))`,
 					id, cur, nullableDecimal(newLatest), nullableDecimal(newFinal), nullableDecimal(newCum), nullableDecimal(newClosing),
-					completeness, in.NullReason, obs, in.FinalizedAt, in.Source)
+					completeness, in.NullReason, obs, in.FinalizedAt, in.Source, in.debitBasis, replacesAmount, changed)
 				if err != nil {
 					return nil, err
 				}

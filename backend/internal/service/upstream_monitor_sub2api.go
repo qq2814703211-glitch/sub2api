@@ -222,12 +222,8 @@ func upMonSub2RechargeMultiplier(ctx context.Context, cfg *UpMonChannelConfig, s
 }
 
 func upMonSub2CostMultiplier(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) *decimal.Decimal {
-	if cfg.RechargeMultiplierDecimal != nil && cfg.RechargeMultiplierDecimal.IsPositive() {
-		return cfg.RechargeMultiplierDecimal
-	}
-	if upMonValidAmount(cfg.RechargeMultiplier) && *cfg.RechargeMultiplier > 0 {
-		multiplier := decimal.NewFromFloat(*cfg.RechargeMultiplier)
-		return &multiplier
+	if multiplier := cfg.configuredCostMultiplier(); multiplier != nil {
+		return multiplier
 	}
 	data, err := upMonSub2Get(ctx, upMonHTTPClient(cfg), cfg.siteURL(), upMonSub2CheckoutInfoPath, session)
 	if err != nil {
@@ -247,16 +243,10 @@ func upMonSub2CostMultiplier(ctx context.Context, cfg *UpMonChannelConfig, sessi
 // UpMonNormalizeSub2Cost converts a wallet amount with a verified positive multiplier.
 // Without one, it returns the raw observation for callers to label as unverified.
 func UpMonNormalizeSub2Cost(amount, multiplier *decimal.Decimal, mode string) *decimal.Decimal {
-	if amount == nil || multiplier == nil || !multiplier.IsPositive() || multiplier.Equal(decimal.NewFromInt(1)) {
+	if multiplier == nil {
 		return amount
 	}
-	if upMonNormalizeRechargeMultiplierMode(mode) == upMonRechargeMultiplierModeMultiply {
-		normalized := amount.Mul(*multiplier)
-		return &normalized
-	}
-	// The ledger uses unconstrained NUMERIC. Round only the result of division.
-	normalized := amount.DivRound(*multiplier, 16)
-	return &normalized
+	return (&UpMonCostConversion{Multiplier: *multiplier, Mode: mode}).Normalize(amount)
 }
 
 func upMonSub2CostFloat(amount *decimal.Decimal, err *UpMonError) (*float64, *UpMonError) {
@@ -302,39 +292,57 @@ func (c *upMonSub2APIConnector) GetCosts(ctx context.Context, cfg *UpMonChannelC
 	}
 	res := &UpMonCostResult{Currency: "USD"}
 	if dashboardErr == nil {
-		res.TotalCostDecimal, dashboardErr = upMonReadDecimalAmount(dashboard["total_actual_cost"], "total_actual_cost")
+		res.TotalRaw, dashboardErr = upMonReadDecimalAmount(dashboard["total_actual_cost"], "total_actual_cost")
 	}
 	var dayErr *UpMonError
 	if cfg.BusinessDay == "" {
-		res.TodayCostDecimal, dayErr = upMonReadDecimalAmount(dashboard["today_actual_cost"], "today_actual_cost")
+		res.TodayRaw, dayErr = upMonReadDecimalAmount(dashboard["today_actual_cost"], "today_actual_cost")
 	} else {
 		// Only a bounded response can be recorded against the channel's day.
-		q := url.Values{"start_date": {cfg.BusinessDay}, "end_date": {cfg.BusinessDay}, "timezone": {cfg.Timezone}}
-		var daily []byte
-		daily, dayErr = upMonSub2Get(ctx, client, site, "/api/v1/usage/stats?"+q.Encode(), session)
-		if dayErr != nil && UpMonIsLoginFailure(dayErr) && res.TotalCostDecimal == nil {
+		res.TodayRaw, dayErr = c.rawDayCost(ctx, cfg, session, cfg.BusinessDay)
+		if dayErr != nil && UpMonIsLoginFailure(dayErr) && res.TotalRaw == nil {
 			return nil, dayErr
 		}
-		var fields map[string]json.RawMessage
-		if dayErr == nil {
-			fields, dayErr = upMonReadAmounts(daily)
-		}
-		if dayErr == nil {
-			res.TodayCostDecimal, dayErr = upMonReadDecimalAmount(fields["total_actual_cost"], "total_actual_cost")
-		}
 	}
-	if res.TodayCostDecimal != nil || res.TotalCostDecimal != nil {
+	if res.TodayRaw != nil || res.TotalRaw != nil {
 		multiplier := upMonSub2CostMultiplier(ctx, cfg, session)
 		res.Unverified = multiplier == nil
 		if res.Unverified {
 			res.Currency = "quota"
+		} else {
+			res.Conversion = &UpMonCostConversion{Multiplier: *multiplier, Mode: upMonNormalizeRechargeMultiplierMode(cfg.RechargeMultiplierMode)}
 		}
-		res.TodayCostDecimal = UpMonNormalizeSub2Cost(res.TodayCostDecimal, multiplier, cfg.RechargeMultiplierMode)
-		res.TotalCostDecimal = UpMonNormalizeSub2Cost(res.TotalCostDecimal, multiplier, cfg.RechargeMultiplierMode)
 	}
+	res.TodayCostDecimal = res.Conversion.Normalize(res.TodayRaw)
+	res.TotalCostDecimal = res.Conversion.Normalize(res.TotalRaw)
 	res.setToday(upMonSub2CostFloat(res.TodayCostDecimal, dayErr))
 	res.setTotal(upMonSub2CostFloat(res.TotalCostDecimal, dashboardErr))
 	return res, nil
+}
+
+// RawDayCost reads one business day in the original wallet units.
+func (c *upMonSub2APIConnector) RawDayCost(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession, day string) (*decimal.Decimal, error) {
+	amount, err := c.rawDayCost(ctx, cfg, session, day)
+	if err != nil {
+		return nil, err
+	}
+	return amount, nil
+}
+
+func (c *upMonSub2APIConnector) rawDayCost(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession, day string) (*decimal.Decimal, *UpMonError) {
+	if _, err := time.Parse(time.DateOnly, day); err != nil {
+		return nil, newUpMonError(UpMonErrOutOfRange, 0, "invalid business day (want YYYY-MM-DD)")
+	}
+	q := url.Values{"start_date": {day}, "end_date": {day}, "timezone": {cfg.Timezone}}
+	data, err := upMonSub2Get(ctx, upMonHTTPClient(cfg), cfg.siteURL(), "/api/v1/usage/stats?"+q.Encode(), session)
+	if err != nil {
+		return nil, err
+	}
+	fields, err := upMonReadAmounts(data)
+	if err != nil {
+		return nil, err
+	}
+	return upMonReadDecimalAmount(fields["total_actual_cost"], "total_actual_cost")
 }
 
 // upMonSub2AvailableGroup 对应 GET /api/v1/groups/available 的 dto.Group 子集。
@@ -708,7 +716,8 @@ func (c *upMonSub2APIConnector) GetKeyDebit(ctx context.Context, cfg *UpMonChann
 		out.Reason = err.Error()
 		return out, nil
 	}
-	out.AmountDecimal, err = upMonReadDecimalAmount(fields["total_actual_cost"], "total_actual_cost")
+	out.RawAmount, err = upMonReadDecimalAmount(fields["total_actual_cost"], "total_actual_cost")
+	out.AmountDecimal = out.RawAmount
 	out.Amount, err = upMonSub2CostFloat(out.AmountDecimal, err)
 	if err != nil {
 		out.Reason = err.Error()

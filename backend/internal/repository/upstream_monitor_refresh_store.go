@@ -19,10 +19,12 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
@@ -104,13 +106,13 @@ func (s *UpMonRefreshStore) ListDueForRefresh(ctx context.Context) ([]service.Up
 }
 
 const upmonDueForRefresh = `NOT (` + upmonAutoRefreshPaused + `) AND (last_checked_at IS NULL OR
-	last_checked_at + COALESCE(NULLIF(GREATEST(refresh_interval_seconds, 0), 0), $1) * INTERVAL '1 second' <= NOW())`
+	last_checked_at + COALESCE(NULLIF(GREATEST(refresh_interval_seconds, 0), 0), $1) * INTERVAL '1 second' <= %s)`
 
 func (s *UpMonRefreshStore) listForRefresh(ctx context.Context, dueOnly bool) ([]service.UpMonRefreshChannel, error) {
 	query := `SELECT id FROM upmon_channels WHERE monitor_enabled`
 	var args []any
 	if dueOnly {
-		query += ` AND ` + upmonDueForRefresh
+		query += ` AND ` + fmt.Sprintf(upmonDueForRefresh, "NOW()")
 		args = append(args, service.UpMonDefaultRefreshIntervalSeconds)
 	}
 	rows, err := s.repo.db.QueryContext(ctx, query+` ORDER BY sort_order DESC, id ASC`, args...)
@@ -135,8 +137,9 @@ func (s *UpMonRefreshStore) LoadRefreshChannel(ctx context.Context, channelID ui
 }
 
 func (s *UpMonRefreshStore) LoadRefreshChannelAt(ctx context.Context, channelID uint, dueOnly bool, attemptedAt time.Time) (*service.UpMonRefreshChannel, error) {
-	query := `SELECT ` + upmonChannelColumns + ` FROM upmon_channels WHERE id=$2 AND monitor_enabled AND (NOT $3::boolean OR (` + upmonDueForRefresh + `))`
-	ch, err := scanUpmonChannel(s.repo.db.QueryRowContext(ctx, query, service.UpMonDefaultRefreshIntervalSeconds, channelID, dueOnly))
+	query := `SELECT ` + upmonChannelColumns + ` FROM upmon_channels WHERE id=$2 AND monitor_enabled AND (NOT $3::boolean OR (` +
+		fmt.Sprintf(upmonDueForRefresh, "$4::timestamptz") + `))`
+	ch, err := scanUpmonChannel(s.repo.db.QueryRowContext(ctx, query, service.UpMonDefaultRefreshIntervalSeconds, channelID, dueOnly, attemptedAt))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -151,10 +154,11 @@ func (s *UpMonRefreshStore) LoadRefreshChannelAt(ctx context.Context, channelID 
 	if err != nil {
 		return nil, err
 	}
-	_, loc := service.UpMonChannelBusinessTimezone(cfg.Timezone)
+	tz, loc := service.UpMonChannelBusinessTimezone(cfg.Timezone)
 	day := attemptedAt.In(loc)
-	start := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, loc)
-	end := start.AddDate(0, 0, 1)
+	calendarDay := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.UTC)
+	start := service.UpMonBusinessDayStart(calendarDay, loc)
+	end := service.UpMonBusinessDayStart(calendarDay.AddDate(0, 0, 1), loc)
 	// A shared key is queried once if any of its bindings overlaps this business day.
 	rows, err := s.repo.db.QueryContext(ctx, `SELECT DISTINCT k.remote_key_id
 		FROM upmon_remote_keys k
@@ -180,10 +184,29 @@ func (s *UpMonRefreshStore) LoadRefreshChannelAt(ctx context.Context, channelID 
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	var dayChecks []service.UpMonDayCheck
+	if dueOnly && supportsUpmonDayClose(cfg.Timezone, tz) {
+		firstCheck := start.Add(30 * time.Minute)
+		if !attemptedAt.Before(firstCheck) {
+			windowStart := firstCheck.Add(attemptedAt.Sub(firstCheck).Truncate(time.Hour))
+			yesterday := calendarDay.AddDate(0, 0, -1)
+			checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			dayChecks, err = s.loadDayChecks(checkCtx, ch, tz, yesterday.Format(time.DateOnly), service.UpMonBusinessDayStart(yesterday, loc), start, windowStart)
+			cancel()
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				dayChecks = nil
+				slog.Warn("upstream_monitor_day_checks_unavailable", "channel_id", ch.ID)
+			}
+		}
+	}
 	return &service.UpMonRefreshChannel{
 		Config:              *cfg,
 		CredentialState:     state,
 		BoundRemoteIDs:      bound,
+		DayChecks:           dayChecks,
 		IgnoreAnnouncements: ch.IgnoreAnnouncements,
 		SubscriptionEnabled: ch.SubscriptionEnabled,
 		Override:            override,
@@ -443,13 +466,24 @@ func (s *UpMonRefreshStore) PersistRefresh(ctx context.Context, result *service.
 	// Without this a successful refresh updated only last_balance/last_today_cost
 	// and left upmon_samples/upmon_daily empty, so /channels reported unknown
 	// today_spent forever (t_a078a4f0 #2456).
-	if err := recordRefreshObservationTx(ctx, tx, channelID, storedGen, result, attempted); err != nil {
+	var timezoneName, currency string
+	if err := tx.QueryRowContext(ctx, `SELECT timezone, currency FROM upmon_channels WHERE id=$1`, channelID).Scan(&timezoneName, &currency); err != nil {
+		return false, storedGen, err
+	}
+	bizTZ, loc := service.UpMonChannelBusinessTimezone(timezoneName)
+	day := attempted.In(loc)
+	if err := recordRefreshObservationTx(ctx, tx, channelID, storedGen, result, attempted, bizTZ, day.Format(time.DateOnly), currency); err != nil {
 		return false, storedGen, err
 	}
 
 	txRepo := s.repo.withDB(tx)
 	if result.KeyReferences != nil || len(result.KeyDebits) > 0 {
-		if err := txRepo.recordKeyObservations(ctx, channelID, result, attempted); err != nil {
+		if err := txRepo.recordKeyObservations(ctx, channelID, result, attempted, bizTZ, day.Format(time.DateOnly)); err != nil {
+			return false, storedGen, err
+		}
+	}
+	if (len(result.DayCheckIDs) > 0 || len(result.ClosedDebits) > 0) && result.ChannelRevision > 0 && supportsUpmonDayClose(timezoneName, bizTZ) {
+		if err := txRepo.recordClosedDebits(ctx, channelID, result, attempted, bizTZ, loc); err != nil {
 			return false, storedGen, err
 		}
 	}
@@ -719,7 +753,16 @@ func applyRefreshChannelFields(ctx context.Context, tx *sql.Tx, channelID int64,
 
 // Use the channel-local key row for all daily data. A missing or incomplete
 // upstream page cannot invalidate the last successful list.
-func (r *UpstreamMonitorRepository) recordKeyObservations(ctx context.Context, channelID int64, result *service.UpMonRefreshResult, at time.Time) error {
+func (r *UpstreamMonitorRepository) recordKeyObservations(ctx context.Context, channelID int64, result *service.UpMonRefreshResult, at time.Time, bizTZ, businessDay string) error {
+	newAPI := result.ChannelType == string(service.UpMonTypeNewAPI)
+	var namedKeys []int64
+	var observedHashes []string
+	observeName := func(localID int64, name string) {
+		if newAPI && strings.TrimSpace(name) != "" {
+			namedKeys = append(namedKeys, localID)
+			observedHashes = append(observedHashes, fmt.Sprintf("%x", sha256.Sum256([]byte(name))))
+		}
+	}
 	rows, err := r.db.QueryContext(ctx, "SELECT id,remote_key_id,source_key FROM upmon_remote_keys WHERE channel_id=$1", channelID)
 	if err != nil {
 		return err
@@ -768,9 +811,35 @@ func (r *UpstreamMonitorRepository) recordKeyObservations(ctx context.Context, c
 				return err
 			}
 			localIDs[remote] = key.ID
+			observeName(key.ID, ref.Name)
 		}
 		if _, err := r.db.ExecContext(ctx, "UPDATE upmon_remote_keys SET status='removed',updated_at=NOW() WHERE channel_id=$1 AND status='active' AND starts_with(source_key, 'remote:') AND last_seen_at<$2", channelID, at); err != nil {
 			return err
+		}
+	}
+	if newAPI {
+		for _, debit := range result.KeyDebits {
+			if debit == nil || debit.StartDate != businessDay || debit.Timezone != bizTZ {
+				continue
+			}
+			if local, ok := localIDs[strconv.FormatInt(debit.RemoteKeyID, 10)]; ok {
+				observeName(local, debit.TokenName)
+			}
+		}
+		if len(namedKeys) != 0 {
+			// A name observed in the catalog can change even when the debit read fails.
+			_, err := r.db.ExecContext(ctx, `UPDATE upmon_daily d
+				SET debit_basis=jsonb_set(d.debit_basis, '{token_name_changed}', 'true'), revision=d.revision+1, updated_at=NOW()
+				WHERE d.channel_id=$1 AND d.business_day=$2::date AND d.timezone=$3 AND d.scope='remote_key'
+				  AND d.currency='USD' AND d.completeness='partial' AND d.finalized_at IS NULL
+				  AND (d.observed_through IS NULL OR d.observed_through <= $4)
+				  AND d.debit_basis->'token_name_changed' IS DISTINCT FROM 'true'::jsonb
+				  AND EXISTS (SELECT 1 FROM unnest($5::bigint[], $6::text[]) AS observed(id, name_hash)
+				    WHERE observed.id=d.remote_key_id AND observed.name_hash <> d.debit_basis->>'token_name_hash')`,
+				channelID, businessDay, bizTZ, at.Round(time.Microsecond), pq.Array(namedKeys), pq.Array(observedHashes))
+			if err != nil {
+				return err
+			}
 		}
 	}
 	for _, debit := range result.KeyDebits {
@@ -787,14 +856,22 @@ func (r *UpstreamMonitorRepository) recordKeyObservations(ctx context.Context, c
 		if debit.Unverified {
 			nullReason = upmonUnverifiedCostReason
 		}
+		var basis *string
+		if debit.StartDate == businessDay && debit.Timezone == bizTZ && debit.Currency == "USD" && !debit.Unverified {
+			basis, err = marshalUpmonDebitBasis(result.KeyDebitBasis(debit))
+			if err != nil {
+				return err
+			}
+		}
 		var final *decimal.Decimal
-		if dailySource != upmonRefreshSource {
+		if !newAPI && dailySource != upmonRefreshSource {
 			// Daily readers prefer final_value when it is present.
 			final = amount
 		}
 		if _, err := r.recordDaily(ctx, UpmonDailyInput{
 			ChannelID: channelID, RemoteKeyID: &local, BusinessDay: debit.StartDate, Timezone: debit.Timezone,
 			Currency: debit.Currency, LatestValue: amount, FinalValue: final, ObservedThrough: &at, Source: dailySource, NullReason: nullReason,
+			debitBasis: basis, newAPIKey: newAPI,
 		}); err != nil {
 			return err
 		}
@@ -904,14 +981,7 @@ func pqTextArray(values []string) string {
 // channel's last_* fields. Both are keyed by the refresh generation so a
 // duplicate result cannot double-write, and the daily row is keyed by the
 // channel's own timezone natural day (never the server's).
-func recordRefreshObservationTx(ctx context.Context, tx *sql.Tx, channelID, generation int64, result *service.UpMonRefreshResult, attempted time.Time) error {
-	var timezoneName, currency string
-	if err := tx.QueryRowContext(ctx, `SELECT timezone, currency FROM upmon_channels WHERE id = $1`, channelID).Scan(&timezoneName, &currency); err != nil {
-		return err
-	}
-	bizTZ, loc := service.UpMonChannelBusinessTimezone(timezoneName)
-	businessDay := attempted.In(loc).Format("2006-01-02")
-
+func recordRefreshObservationTx(ctx context.Context, tx *sql.Tx, channelID, generation int64, result *service.UpMonRefreshResult, attempted time.Time, bizTZ, businessDay, currency string) error {
 	balanceOK := result.Balance != nil && result.BalanceError == "" && result.Balance.Balance != nil
 	costsOK := result.Costs != nil && result.CostsError == "" && (result.Costs.TodayCost != nil || result.Costs.TotalCost != nil)
 	if !balanceOK && !costsOK {
@@ -991,12 +1061,20 @@ func recordRefreshObservationTx(ctx context.Context, tx *sql.Tx, channelID, gene
 	if todayCost == nil && totalCost == nil {
 		dailyCurrency = ""
 	}
+	var basis *string
+	if todayCost != nil && dailyCurrency == "USD" && !dailyUnverified {
+		var err error
+		basis, err = marshalUpmonDebitBasis(result.ChannelDebitBasis())
+		if err != nil {
+			return err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO upmon_daily
 		(channel_id, scope, remote_key_id, business_day, timezone, currency, latest_value, final_value,
-		 cumulative_value, closing_balance, completeness, null_reason, observed_through, source)
-		VALUES ($1,'channel',NULL,$2::date,$3,$4,$5,$6,$7,$8,'partial',$9,$10,$11)
+		 cumulative_value, closing_balance, completeness, null_reason, observed_through, source, debit_basis)
+		VALUES ($1,'channel',NULL,$2::date,$3,$4,$5,$6,$7,$8,'partial',$9,$10,$11,$14)
 		ON CONFLICT (channel_id, business_day, timezone) WHERE scope = 'channel' DO UPDATE SET
-			(currency, latest_value, final_value, cumulative_value, closing_balance, null_reason, observed_through, source) = (
+			(currency, latest_value, final_value, cumulative_value, closing_balance, null_reason, observed_through, source, debit_basis) = (
 				SELECT
 					CASE WHEN keep_daily THEN upmon_daily.currency
 						WHEN EXCLUDED.latest_value IS NOT NULL OR (missing_day AND EXCLUDED.cumulative_value IS NOT NULL)
@@ -1015,14 +1093,15 @@ func recordRefreshObservationTx(ctx context.Context, tx *sql.Tx, channelID, gene
 					CASE WHEN keep_daily THEN upmon_daily.observed_through ELSE GREATEST(upmon_daily.observed_through, EXCLUDED.observed_through) END,
 					CASE WHEN keep_daily THEN upmon_daily.source
 						WHEN EXCLUDED.latest_value IS NOT NULL OR EXCLUDED.source = $12 OR (missing_day AND EXCLUDED.cumulative_value IS NOT NULL)
-						THEN EXCLUDED.source ELSE upmon_daily.source END
+						THEN EXCLUDED.source ELSE upmon_daily.source END,
+					CASE WHEN keep_daily OR EXCLUDED.latest_value IS NULL THEN upmon_daily.debit_basis ELSE EXCLUDED.debit_basis END
 				FROM (VALUES (upmon_daily.latest_value IS NULL AND upmon_daily.final_value IS NULL)) AS current_amount(missing_day)
 				CROSS JOIN LATERAL (VALUES (EXCLUDED.source = $12 AND upmon_daily.source NOT IN ($12,$13) AND NOT missing_day)) AS decision(keep_daily)
 			), revision = upmon_daily.revision + 1, updated_at = NOW()
 		WHERE upmon_daily.observed_through IS NULL OR EXCLUDED.observed_through >= upmon_daily.observed_through`,
 		channelID, businessDay, bizTZ, dailyCurrency,
 		nullableDecimal(todayCost), nullableDecimal(todayCost), nullableDecimal(totalCost),
-		nullableDecimal(closing), nullReason, observedThrough, dailySource, UpmonDailySourceRefreshUnverified, upmonRefreshSource); err != nil {
+		nullableDecimal(closing), nullReason, observedThrough, dailySource, UpmonDailySourceRefreshUnverified, upmonRefreshSource, basis); err != nil {
 		return err
 	}
 	return nil

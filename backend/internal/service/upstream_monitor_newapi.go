@@ -305,29 +305,27 @@ func (s *upMonNewAPIStatus) convert(quota float64, cfg *UpMonChannelConfig) (*fl
 	return upMonFiniteAmount(amount)
 }
 
-func (s *upMonNewAPIStatus) convertCost(quota *decimal.Decimal, cfg *UpMonChannelConfig) *decimal.Decimal {
-	if quota == nil || s.currency() == "quota" {
-		return quota
+func (s *upMonNewAPIStatus) costConversion(cfg *UpMonChannelConfig) *UpMonCostConversion {
+	if s.currency() == "quota" {
+		return nil
 	}
-	// Apply the manual multiplier or reciprocal price before dividing to round only once.
-	numerator, denominator := *quota, *s.quotaPerUnitExact
-	multiply := upMonNormalizeRechargeMultiplierMode(cfg.RechargeMultiplierMode) == upMonRechargeMultiplierModeMultiply
-	multiplier := cfg.RechargeMultiplierDecimal
-	if (multiplier == nil || !multiplier.IsPositive()) && upMonValidAmount(cfg.RechargeMultiplier) && *cfg.RechargeMultiplier > 0 {
-		value := decimal.NewFromFloat(*cfg.RechargeMultiplier)
-		multiplier = &value
+	conversion := &UpMonCostConversion{
+		Multiplier:   decimal.NewFromInt(1),
+		Mode:         upMonNormalizeRechargeMultiplierMode(cfg.RechargeMultiplierMode),
+		QuotaPerUnit: s.quotaPerUnitExact,
 	}
-	switch {
-	case multiplier != nil && multiplier.IsPositive() && multiply:
-		numerator = numerator.Mul(*multiplier)
-	case multiplier != nil && multiplier.IsPositive():
-		denominator = denominator.Mul(*multiplier)
-	case s.Price > 0 && multiply:
-		denominator = denominator.Mul(*s.priceExact)
-	case s.Price > 0:
-		numerator = numerator.Mul(*s.priceExact)
+	if multiplier := cfg.configuredCostMultiplier(); multiplier != nil {
+		conversion.Multiplier = *multiplier
+	} else if s.Price > 0 {
+		// The automatic multiplier is 1/price. Reverse the operation to keep price exact.
+		conversion.Multiplier = *s.priceExact
+		if conversion.Mode == upMonRechargeMultiplierModeMultiply {
+			conversion.Mode = upMonRechargeMultiplierModeDivide
+		} else {
+			conversion.Mode = upMonRechargeMultiplierModeMultiply
+		}
 	}
-	return UpMonNormalizeSub2Cost(&numerator, &denominator, upMonRechargeMultiplierModeDivide)
+	return conversion
 }
 
 func (c *upMonNewAPIConnector) GetBalance(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) (*UpMonBalanceResult, error) {
@@ -361,13 +359,12 @@ func (c *upMonNewAPIConnector) GetCosts(ctx context.Context, cfg *UpMonChannelCo
 	}
 	now := cfg.now()
 	loc := upMonLocation(cfg.Timezone)
-	localNow := now.In(loc)
-	start := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc).Unix()
+	start := UpMonBusinessDayStart(now.In(loc), loc).Unix()
 	end := now.Unix()
 
 	quotaToday, statErr := c.selfStatQuota(ctx, httpClient, site, session, 0, start, end, "")
-	res := &UpMonCostResult{Currency: status.currency()}
-	res.TodayCostDecimal = status.convertCost(quotaToday, cfg)
+	res := &UpMonCostResult{Currency: status.currency(), TodayRaw: quotaToday, Conversion: status.costConversion(cfg)}
+	res.TodayCostDecimal = res.Conversion.Normalize(res.TodayRaw)
 	res.setToday(upMonSub2CostFloat(res.TodayCostDecimal, statErr))
 
 	data, selfErr := upMonNewAPIGetJSON(ctx, httpClient, site, "/api/user/self", session)
@@ -383,10 +380,29 @@ func (c *upMonNewAPIConnector) GetCosts(ctx context.Context, cfg *UpMonChannelCo
 		res.setTotal(nil, totalErr)
 		return res, nil
 	}
-	quotaTotal, totalErr := upMonReadDecimalAmount(fields["used_quota"], "used_quota")
-	res.TotalCostDecimal = status.convertCost(quotaTotal, cfg)
+	res.TotalRaw, totalErr = upMonReadDecimalAmount(fields["used_quota"], "used_quota")
+	res.TotalCostDecimal = res.Conversion.Normalize(res.TotalRaw)
 	res.setTotal(upMonSub2CostFloat(res.TotalCostDecimal, totalErr))
 	return res, nil
+}
+
+// RawDayCost reads one complete business day in the original quota units.
+func (c *upMonNewAPIConnector) RawDayCost(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession, day string) (*decimal.Decimal, error) {
+	date, err := time.Parse(time.DateOnly, day)
+	if err != nil {
+		return nil, newUpMonError(UpMonErrOutOfRange, 0, "invalid business day (want YYYY-MM-DD)")
+	}
+	loc := upMonLocation(cfg.Timezone)
+	start := UpMonBusinessDayStart(date, loc)
+	next := UpMonBusinessDayStart(date.AddDate(0, 0, 1), loc)
+	if !next.After(start) {
+		return nil, newUpMonError(UpMonErrOutOfRange, 0, "business day does not exist in the configured timezone")
+	}
+	amount, statErr := c.selfStatQuota(ctx, upMonHTTPClient(cfg), cfg.siteURL(), session, 0, start.Unix(), next.Unix()-1, "")
+	if statErr != nil {
+		return nil, statErr
+	}
+	return amount, nil
 }
 
 func (s *upMonNewAPIStatus) readAmount(data []byte, field string, cfg *UpMonChannelConfig) (*float64, *UpMonError) {
@@ -671,8 +687,12 @@ func (c *upMonNewAPIConnector) GetKeyDebit(ctx context.Context, cfg *UpMonChanne
 	httpClient := upMonHTTPClient(cfg)
 	site := cfg.siteURL()
 	loc := upMonLocation(timezone)
-	startUnix := time.Date(startT.Year(), startT.Month(), startT.Day(), 0, 0, 0, 0, loc).Unix()
-	endUnix := time.Date(endT.Year(), endT.Month(), endT.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, 1).Add(-time.Second).Unix()
+	startUnix := UpMonBusinessDayStart(startT, loc).Unix()
+	endUnix := UpMonBusinessDayStart(endT.AddDate(0, 0, 1), loc).Unix() - 1
+	if endUnix < startUnix {
+		out.Reason = "date range does not exist in the configured timezone"
+		return out, nil
+	}
 
 	name, nameErr := upMonNewAPITokenNameByID(ctx, httpClient, site, session, remoteKeyID)
 	if nameErr != nil {
@@ -702,6 +722,8 @@ func (c *upMonNewAPIConnector) GetKeyDebit(ctx context.Context, cfg *UpMonChanne
 		out.Reason = "newapi per-key stat rejected or out of allowed range: " + statErr.Error()
 		return out, nil
 	}
+	out.RawAmount = quota
+	out.TokenName = name
 	status, statusErr := upMonNewAPIFetchStatus(ctx, httpClient, site)
 	if statusErr != nil {
 		if statusErr.Kind == UpMonErrNetwork || statusErr.Kind == UpMonErrRateLimited || statusErr.Kind == UpMonErrUpstream5xx {
@@ -711,7 +733,8 @@ func (c *upMonNewAPIConnector) GetKeyDebit(ctx context.Context, cfg *UpMonChanne
 		return out, nil
 	}
 	out.Currency = status.currency()
-	converted := status.convertCost(quota, cfg)
+	out.Conversion = status.costConversion(cfg)
+	converted := out.Conversion.Normalize(quota)
 	amount, amountErr := upMonSub2CostFloat(converted, nil)
 	if amountErr != nil {
 		out.Reason = amountErr.Error()
