@@ -154,6 +154,7 @@ func gc320NativeSettings(networkKey, address string) map[string]string {
 		SettingNativeUsdtMaxTailSteps:      "100",
 		SettingNativeUsdtCooldownMinutes:   "15",
 		SettingNativeUsdtQuoteTTLSeconds:   "60",
+		SettingNativeUsdtRPC:               "https://rpc.example.invalid",
 		SettingOrderTimeoutMinutes:         "30",
 		SettingMaxPendingOrders:            "10",
 		SettingNativeUsdtNetworks: fmt.Sprintf(

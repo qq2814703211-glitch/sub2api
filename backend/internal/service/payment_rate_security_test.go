@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestEpusdtRateRejectsRedirectAndDoesNotReachTarget(t *testing.T) {
+func TestNativeUsdtRateRejectsRedirectAndDoesNotReachTarget(t *testing.T) {
 	var hits atomic.Int32
 	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -25,7 +25,7 @@ func TestEpusdtRateRejectsRedirectAndDoesNotReachTarget(t *testing.T) {
 	redirect := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, target.URL, http.StatusFound) }))
 	defer redirect.Close()
 	svc := &PaymentConfigService{rateHTTPClient: redirect.Client()}
-	_, err := svc.fetchEpusdtRate(context.Background(), map[string]string{"currency": "CNY", "apiBase": redirect.URL})
+	_, err := svc.GetNativeUsdtQuote(context.Background(), &NativeUsdtConfig{QuoteURL: redirect.URL + nativeUsdtQuotePath})
 	require.Error(t, err)
 	require.Zero(t, hits.Load())
 }

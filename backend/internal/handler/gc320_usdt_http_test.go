@@ -599,7 +599,7 @@ func TestGC320U01(t *testing.T) {
 		require.Equal(t, int64(8), after.Data.NetworksVersion)
 		require.True(t, after.Data.Enabled)
 		require.Equal(t, 0.0, after.Data.FeeRate)
-		require.Equal(t, "0.0001", after.Data.Step)
+		require.Equal(t, "0.01", after.Data.Step)
 		byKey := map[string]struct {
 			Enabled          bool
 			Status           string

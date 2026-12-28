@@ -85,8 +85,8 @@ type nativeUsdtSlotReservation struct {
 	ReceiveAddressCanonical string
 	BaseRawUnits            string
 	StepRawUnits            string
+	MaxPayableRawUnits      decimal.Decimal
 	MaxSteps                int
-	StartSeed               int
 	CooldownMinutes         int
 	Now                     time.Time
 }
@@ -206,18 +206,32 @@ func updateNativeUsdtIntentAmounts(ctx context.Context, client *dbent.Client, in
 	return nil
 }
 
-func listOccupiedNativeUsdtSlots(ctx context.Context, client *dbent.Client, key nativeUsdtSlotKey) (map[string]bool, error) {
+// The scanner treats an earlier unresolved instruction for the same raw
+// amount as ambiguous, even after the slot's finalized scan has released it.
+func listOccupiedNativeUsdtSlots(ctx context.Context, client *dbent.Client, key nativeUsdtSlotKey, intentID int64, firstRaw, lastRaw string) (map[string]bool, error) {
 	var query string
-	args := []any{key.ChainIdentity, key.AssetContract, key.ReceiveAddressCanonical}
+	args := []any{key.ChainIdentity, key.AssetContract, key.ReceiveAddressCanonical, firstRaw, lastRaw}
 	if nativeUsdtPG(client) {
 		query = `SELECT payable_raw_units::text FROM usdt_amount_slots
 			WHERE chain_identity = $1 AND asset_contract = $2 AND receive_address_canonical = $3
-			  AND status IN ('active','cooldown')`
+			  AND payable_raw_units BETWEEN $4::numeric AND $5::numeric AND status IN ('active','cooldown')
+			UNION ALL
+			SELECT i.payable_raw_units::text FROM usdt_intents i JOIN payment_orders o ON o.id = i.order_id
+			WHERE i.chain_identity = $1 AND i.asset_contract = $2 AND i.receive_address_canonical = $3
+			  AND i.payable_raw_units BETWEEN $4::numeric AND $5::numeric AND i.id <> $6
+			  AND o.status IN ($7, $8, $9)`
 	} else {
 		query = `SELECT CAST(payable_raw_units AS TEXT) FROM usdt_amount_slots
 			WHERE chain_identity = ? AND asset_contract = ? AND receive_address_canonical = ?
-			  AND status IN ('active','cooldown')`
+			  AND payable_raw_units BETWEEN ? AND ? AND status IN ('active','cooldown')
+			UNION ALL
+			SELECT CAST(i.payable_raw_units AS TEXT) FROM usdt_intents i JOIN payment_orders o ON o.id = i.order_id
+			WHERE i.chain_identity = ? AND i.asset_contract = ? AND i.receive_address_canonical = ?
+			  AND i.payable_raw_units BETWEEN ? AND ? AND i.id <> ?
+			  AND o.status IN (?, ?, ?)`
+		args = append(args, key.ChainIdentity, key.AssetContract, key.ReceiveAddressCanonical, firstRaw, lastRaw)
 	}
+	args = append(args, intentID, OrderStatusCancelled, OrderStatusExpired, OrderStatusPending)
 	rows, err := client.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list occupied usdt slots: %w", err)
@@ -229,7 +243,7 @@ func listOccupiedNativeUsdtSlots(ctx context.Context, client *dbent.Client, key 
 		if err := rows.Scan(&raw); err != nil {
 			return nil, fmt.Errorf("scan occupied usdt slot: %w", err)
 		}
-		occupied[strings.TrimSpace(raw)] = true
+		occupied[trimIntegerPadding(raw)] = true
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate occupied usdt slots: %w", err)
@@ -237,8 +251,8 @@ func listOccupiedNativeUsdtSlots(ctx context.Context, client *dbent.Client, key 
 	return occupied, nil
 }
 
-// reserveNativeUsdtSlot converges on the first free tail slot by walking the
-// candidate offsets and inserting with ON CONFLICT DO NOTHING on the global
+// reserveNativeUsdtSlot tries the base and then advances by one cent per
+// conflicting amount, inserting with ON CONFLICT DO NOTHING on the global
 // unique index. A concurrent insert on the same amount is observed as zero
 // rows affected and the allocator moves to the next step; exhaustion returns
 // NATIVE_USDT_SLOTS_EXHAUSTED without ever raising the tail budget.
@@ -247,18 +261,13 @@ func reserveNativeUsdtSlot(ctx context.Context, client *dbent.Client, input nati
 		return nil, fmt.Errorf("reserve usdt slot: nil client")
 	}
 	if input.MaxSteps <= 0 {
-		input.MaxSteps = defaultNativeUsdtMaxTailSteps
+		input.MaxSteps = nativeUsdtMaxTailSteps
 	}
 	now := input.Now.UTC()
 	key := nativeUsdtSlotKey{
 		ChainIdentity:           strings.TrimSpace(input.ChainIdentity),
 		AssetContract:           strings.TrimSpace(input.AssetContract),
 		ReceiveAddressCanonical: strings.TrimSpace(input.ReceiveAddressCanonical),
-	}
-	// Only a completed finalized scan may release the previous instruction.
-	occupied, err := listOccupiedNativeUsdtSlots(ctx, client, key)
-	if err != nil {
-		return nil, err
 	}
 	baseRaw, err := decimal.NewFromString(input.BaseRawUnits)
 	if err != nil {
@@ -268,15 +277,22 @@ func reserveNativeUsdtSlot(ctx context.Context, client *dbent.Client, input nati
 	if err != nil {
 		return nil, fmt.Errorf("parse step raw units: %w", err)
 	}
-	for i := 0; i < input.MaxSteps; i++ {
-		offset := ((input.StartSeed + i) % input.MaxSteps) + 1
+	lastRaw := decimal.Min(baseRaw.Add(stepRaw.Mul(decimal.NewFromInt(int64(input.MaxSteps-1)))), input.MaxPayableRawUnits)
+	occupied, err := listOccupiedNativeUsdtSlots(ctx, client, key, input.IntentID, baseRaw.String(), lastRaw.String())
+	if err != nil {
+		return nil, err
+	}
+	cooldownUntil := now.Add(time.Duration(input.CooldownMinutes) * time.Minute)
+	for offset := 0; offset < input.MaxSteps; offset++ {
 		candidate := baseRaw.Add(stepRaw.Mul(decimal.NewFromInt(int64(offset))))
+		if candidate.GreaterThan(lastRaw) {
+			break
+		}
 		rawKey := candidate.String()
 		if occupied[rawKey] {
 			continue
 		}
 		var insert string
-		cooldownUntil := now.Add(time.Duration(input.CooldownMinutes) * time.Minute)
 		args := []any{input.IntentID, input.OrderID, input.NetworkKey, key.ChainIdentity, key.AssetContract,
 			key.ReceiveAddressCanonical, rawKey, input.BaseRawUnits, offset, input.StepRawUnits, cooldownUntil}
 		if nativeUsdtPG(client) {
@@ -296,10 +312,6 @@ func reserveNativeUsdtSlot(ctx context.Context, client *dbent.Client, input nati
 		}
 		result, execErr := client.ExecContext(ctx, insert, args...)
 		if execErr != nil {
-			if isNativeUsdtUniqueViolation(execErr) {
-				occupied[rawKey] = true
-				continue
-			}
 			return nil, fmt.Errorf("insert usdt slot: %w", execErr)
 		}
 		affected, rowsErr := result.RowsAffected()
@@ -307,7 +319,6 @@ func reserveNativeUsdtSlot(ctx context.Context, client *dbent.Client, input nati
 			return nil, fmt.Errorf("usdt slot rows affected: %w", rowsErr)
 		}
 		if affected == 0 {
-			occupied[rawKey] = true
 			continue
 		}
 		return &nativeUsdtSlotRecord{
@@ -315,7 +326,7 @@ func reserveNativeUsdtSlot(ctx context.Context, client *dbent.Client, input nati
 			ChainIdentity: key.ChainIdentity, AssetContract: key.AssetContract,
 			ReceiveAddressCanonical: key.ReceiveAddressCanonical, PayableRawUnits: rawKey,
 			BaseRawUnits: input.BaseRawUnits, SlotOffset: offset, SlotStep: input.StepRawUnits,
-			Status: "active", CooldownUntil: now.Add(time.Duration(input.CooldownMinutes) * time.Minute),
+			Status: "active", CooldownUntil: cooldownUntil,
 		}, nil
 	}
 	return nil, infraerrors.TooManyRequests("NATIVE_USDT_SLOTS_EXHAUSTED", "no free payment amount is available right now")
@@ -529,7 +540,7 @@ func nativeUsdtAmountsFromRecords(order *dbent.PaymentOrder, intent *NativeUsdtI
 		amounts.BaseRawUnits = slot.BaseRawUnits
 		amounts.PayableRawUnits = slot.PayableRawUnits
 		amounts.TailSteps = slot.SlotOffset
-		amounts.StepUSDT = slot.SlotStep
+		amounts.StepUSDT = slotPayableAmount(slot.SlotStep, intent.AssetDecimals)
 		baseRaw, baseErr := decimal.NewFromString(slot.BaseRawUnits)
 		payableRaw, payErr := decimal.NewFromString(slot.PayableRawUnits)
 		if baseErr == nil && payErr == nil {

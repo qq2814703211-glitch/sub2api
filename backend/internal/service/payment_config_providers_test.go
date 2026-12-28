@@ -8,6 +8,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
+	"maps"
 	"strconv"
 	"testing"
 	"time"
@@ -66,6 +67,14 @@ func TestValidateProviderRequest(t *testing.T) {
 			wantErr:        false,
 		},
 		{
+			name:           "retired epusdt provider",
+			providerKey:    payment.TypeEpusdt,
+			providerName:   "Legacy USDT",
+			supportedTypes: payment.TypeEpusdt,
+			wantErr:        true,
+			errContains:    "invalid provider key",
+		},
+		{
 			name:           "invalid provider key",
 			providerKey:    "invalid",
 			providerName:   "Name",
@@ -112,6 +121,32 @@ func TestValidateProviderRequest(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRetiredEPUSDTProviderStaysAvailableForHistoricalOrders(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	svc := &PaymentConfigService{entClient: client}
+	instance, err := client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeEpusdt).SetName("Historical gateway").SetSupportedTypes(payment.TypeEpusdt).
+		SetConfig(`{"pid":"1000","secretKey":"local-test-only","apiBase":"https://gateway.example.test"}`).SetEnabled(true).Save(ctx)
+	require.NoError(t, err)
+	listed, err := svc.ListProviderInstancesWithConfig(ctx)
+	require.NoError(t, err)
+	require.Empty(t, listed)
+
+	order := createEpusdtManualReviewOrder(t, ctx, client, "historical_instance_lookup", "historical-trade")
+	snapshot := maps.Clone(order.ProviderSnapshot)
+	snapshot["provider_instance_id"] = strconv.FormatInt(instance.ID, 10)
+	order, err = client.PaymentOrder.UpdateOneID(order.ID).
+		SetStatus(OrderStatusExpired).SetProviderSnapshot(snapshot).Save(ctx)
+	require.NoError(t, err)
+	err = svc.DeleteProviderInstance(ctx, instance.ID)
+	require.Equal(t, "HISTORICAL_ORDERS", infraerrors.Reason(err))
+	paymentSvc := &PaymentService{entClient: client}
+	resolved, err := paymentSvc.getOrderProviderInstance(ctx, order)
+	require.NoError(t, err)
+	require.Equal(t, instance.ID, resolved.ID)
 }
 
 func TestValidateEasyPayCustomMethods(t *testing.T) {

@@ -21,14 +21,12 @@ import (
 )
 
 const (
-	epusdtCreatePath      = "/payments/gmpay/v1/order/create-transaction"
 	epusdtStatusPath      = "/pay/check-status/"
 	epusdtHTTPTimeout     = 12 * time.Second
 	epusdtMaxResponseSize = 1 << 20
 )
 
 type EPUSDT struct {
-	instanceID string
 	config     map[string]string
 	httpClient *http.Client
 }
@@ -39,27 +37,14 @@ type epusdtEnvelope struct {
 	Data       json.RawMessage `json:"data"`
 }
 
-type epusdtCreateData struct {
-	TradeID        string  `json:"trade_id"`
-	OrderID        string  `json:"order_id"`
-	Amount         float64 `json:"amount"`
-	Currency       string  `json:"currency"`
-	ActualAmount   float64 `json:"actual_amount"`
-	ReceiveAddress string  `json:"receive_address"`
-	Token          string  `json:"token"`
-	Status         int     `json:"status"`
-	ExpirationTime int64   `json:"expiration_time"`
-	PaymentURL     string  `json:"payment_url"`
-}
-
 type epusdtStatusData struct {
 	TradeID string `json:"trade_id"`
 	Status  int    `json:"status"`
 }
 
-func NewEPUSDT(instanceID string, config map[string]string) (*EPUSDT, error) {
+func NewEPUSDT(_ string, config map[string]string) (*EPUSDT, error) {
 	cfg := cloneStringMap(config)
-	for _, key := range []string{"pid", "secretKey", "apiBase", "notifyUrl", "returnUrl", "token", "currency"} {
+	for _, key := range []string{"pid", "secretKey", "apiBase"} {
 		if strings.TrimSpace(cfg[key]) == "" {
 			return nil, fmt.Errorf("epusdt config missing required key: %s", key)
 		}
@@ -69,17 +54,16 @@ func NewEPUSDT(instanceID string, config map[string]string) (*EPUSDT, error) {
 	if err != nil {
 		return nil, err
 	}
-	notify, err := normalizeEPUSDTURL(cfg["notifyUrl"], "notifyUrl")
-	if err != nil {
-		return nil, err
-	}
-	returnURL, err := normalizeEPUSDTURL(cfg["returnUrl"], "returnUrl")
-	if err != nil {
-		return nil, err
-	}
 	token := strings.ToUpper(strings.TrimSpace(cfg["token"]))
+	if token == "" {
+		token = "USDT"
+	}
 	network := strings.ToLower(strings.TrimSpace(cfg["network"]))
-	currency, err := payment.NormalizePaymentCurrency(cfg["currency"])
+	currencyConfig := strings.TrimSpace(cfg["currency"])
+	if currencyConfig == "" {
+		currencyConfig = "USD"
+	}
+	currency, err := payment.NormalizePaymentCurrency(currencyConfig)
 	if err != nil {
 		return nil, fmt.Errorf("epusdt config currency: %w", err)
 	}
@@ -103,8 +87,6 @@ func NewEPUSDT(instanceID string, config map[string]string) (*EPUSDT, error) {
 	}
 
 	cfg["apiBase"] = base
-	cfg["notifyUrl"] = notify
-	cfg["returnUrl"] = returnURL
 	cfg["pid"] = pid
 	cfg["token"] = token
 	cfg["network"] = network
@@ -112,7 +94,6 @@ func NewEPUSDT(instanceID string, config map[string]string) (*EPUSDT, error) {
 	cfg["currency"] = currency
 
 	return &EPUSDT{
-		instanceID: instanceID,
 		config:     cfg,
 		httpClient: &http.Client{Timeout: epusdtHTTPTimeout},
 	}, nil
@@ -152,30 +133,6 @@ func normalizeEPUSDTNetworks(primary, raw string) ([]string, error) {
 	return networks, nil
 }
 
-func (e *EPUSDT) configuredNetworks() []string {
-	if e == nil {
-		return nil
-	}
-	networks, err := normalizeEPUSDTNetworks(e.config["network"], e.config["networks"])
-	if err != nil {
-		return nil
-	}
-	return networks
-}
-
-func (e *EPUSDT) requestedNetwork(requested string) (string, error) {
-	network := strings.ToLower(strings.TrimSpace(requested))
-	if network == "" {
-		network = strings.ToLower(strings.TrimSpace(e.config["network"]))
-	}
-	for _, allowed := range e.configuredNetworks() {
-		if network == allowed {
-			return network, nil
-		}
-	}
-	return "", fmt.Errorf("epusdt network %q is not configured", network)
-}
-
 func normalizeEPUSDTURL(raw, field string) (string, error) {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
@@ -184,34 +141,6 @@ func normalizeEPUSDTURL(raw, field string) (string, error) {
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
 	parsed.RawPath = ""
 	return strings.TrimRight(parsed.String(), "/"), nil
-}
-
-// normalizeEPUSDTOrderReturnURL validates the per-order redirect URL after the
-// payment service has appended its signed/order-resume query parameters. The
-// configured returnUrl remains strict; only HTTPS URLs on that same host are
-// accepted here.
-func normalizeEPUSDTOrderReturnURL(raw, configured string) (string, error) {
-	parsed, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" {
-		return "", fmt.Errorf("epusdt returnUrl must be an HTTP or HTTPS URL")
-	}
-	base, err := url.Parse(strings.TrimSpace(configured))
-	if err != nil || base.Scheme != "https" || base.Host == "" || base.User != nil {
-		return "", fmt.Errorf("epusdt returnUrl configuration is invalid")
-	}
-	if strings.EqualFold(parsed.Scheme, "http") {
-		// The site can be opened through the legacy HTTP/IP entrypoint. EPUSDT
-		// requires HTTPS, so canonicalize that accepted same-site origin to the
-		// configured HTTPS merchant origin instead of forwarding an HTTP URL.
-		parsed.Scheme = base.Scheme
-		parsed.Host = base.Host
-		parsed.User = nil
-	} else if !strings.EqualFold(parsed.Scheme, base.Scheme) || !strings.EqualFold(parsed.Host, base.Host) {
-		return "", fmt.Errorf("epusdt returnUrl host mismatch")
-	}
-	parsed.Path = strings.TrimRight(parsed.Path, "/")
-	parsed.RawPath = ""
-	return strings.TrimRight(parsed.String(), "?"), nil
 }
 
 func (e *EPUSDT) Name() string { return "EPUSDT" }
@@ -232,112 +161,9 @@ func (e *EPUSDT) MerchantIdentityMetadata() map[string]string {
 	}
 }
 
-func (e *EPUSDT) CreatePayment(ctx context.Context, req payment.CreatePaymentRequest) (*payment.CreatePaymentResponse, error) {
-	amount, err := strconv.ParseFloat(strings.TrimSpace(req.Amount), 64)
-	if err != nil || !isFinitePositive(amount) {
-		return nil, fmt.Errorf("epusdt create payment: invalid amount")
-	}
-	orderID := strings.TrimSpace(req.OrderID)
-	if orderID == "" || len([]byte(orderID)) > 32 {
-		return nil, fmt.Errorf("epusdt create payment: order id must be 1-32 bytes")
-	}
-	selectAtGateway := strings.TrimSpace(req.RequestedNetwork) == ""
-	network := ""
-	if !selectAtGateway {
-		network, err = e.requestedNetwork(req.RequestedNetwork)
-		if err != nil {
-			return nil, fmt.Errorf("epusdt create payment: %w", err)
-		}
-	}
-
-	notifyURL := strings.TrimSpace(req.NotifyURL)
-	if notifyURL == "" {
-		notifyURL = e.config["notifyUrl"]
-	}
-	returnURL := strings.TrimSpace(req.ReturnURL)
-	if returnURL == "" {
-		returnURL = e.config["returnUrl"]
-	}
-	notifyURL, err = normalizeEPUSDTURL(notifyURL, "notifyUrl")
-	if err != nil {
-		return nil, err
-	}
-	// The payment service appends order_id/out_trade_no/status (and, for
-	// resumable flows, a resume token) to the merchant return URL before
-	// invoking the provider. Keep the configured returnUrl strict, but allow
-	// this controlled query string on the per-order redirect URL.
-	returnURL, err = normalizeEPUSDTOrderReturnURL(returnURL, e.config["returnUrl"])
-	if err != nil {
-		return nil, err
-	}
-
-	payload := map[string]any{
-		"pid":          e.config["pid"],
-		"order_id":     orderID,
-		"currency":     e.config["currency"],
-		"amount":       amount,
-		"notify_url":   notifyURL,
-		"redirect_url": returnURL,
-		"name":         strings.TrimSpace(req.Subject),
-	}
-	if !selectAtGateway {
-		payload["token"] = e.config["token"]
-		payload["network"] = network
-	}
-	payload["signature"] = epusdtSign(payload, e.config["secretKey"])
-
-	var data epusdtCreateData
-	if err := e.doJSON(ctx, http.MethodPost, epusdtCreatePath, payload, &data); err != nil {
-		return nil, fmt.Errorf("epusdt create payment: %w", err)
-	}
-	data.TradeID = strings.TrimSpace(data.TradeID)
-	data.OrderID = strings.TrimSpace(data.OrderID)
-	if data.TradeID == "" || strings.TrimSpace(data.PaymentURL) == "" {
-		return nil, fmt.Errorf("epusdt create payment: incomplete response")
-	}
-	if data.OrderID != "" && data.OrderID != orderID {
-		return nil, fmt.Errorf("epusdt create payment: order id mismatch")
-	}
-	if selectAtGateway || strings.EqualFold(e.config["currency"], "CNY") {
-		if data.OrderID != orderID {
-			return nil, fmt.Errorf("epusdt create payment: order id mismatch")
-		}
-		if !selectAtGateway && !isFinitePositive(data.ActualAmount) {
-			return nil, fmt.Errorf("epusdt create payment: missing actual USDT amount")
-		}
-		if !strings.EqualFold(strings.TrimSpace(data.Currency), e.config["currency"]) {
-			return nil, fmt.Errorf("epusdt create payment: currency mismatch")
-		}
-		if selectAtGateway {
-			if data.Status != 4 || strings.TrimSpace(data.Token) != "" || data.ActualAmount != 0 {
-				return nil, fmt.Errorf("epusdt create payment: invalid network-selection checkout")
-			}
-		} else if !strings.EqualFold(strings.TrimSpace(data.Token), "USDT") {
-			return nil, fmt.Errorf("epusdt create payment: token mismatch")
-		}
-		requestedMinor, requestedErr := payment.AmountToMinorUnit(strconv.FormatFloat(amount, 'f', -1, 64), e.config["currency"])
-		responseMinor, responseErr := payment.AmountToMinorUnit(strconv.FormatFloat(data.Amount, 'f', -1, 64), e.config["currency"])
-		if requestedErr != nil || responseErr != nil || requestedMinor != responseMinor {
-			return nil, fmt.Errorf("epusdt create payment: amount mismatch")
-		}
-	}
-	payURL, err := e.normalizePaymentURL(data.PaymentURL)
-	if err != nil {
-		return nil, err
-	}
-
-	checkoutMode := ""
-	if selectAtGateway {
-		checkoutMode = "select_network"
-	}
-	return &payment.CreatePaymentResponse{
-		GatewayCheckoutMode: checkoutMode,
-		TradeNo:             data.TradeID,
-		PayURL:              payURL,
-		Currency:            e.config["currency"],
-		GatewayExpectedUSDT: data.ActualAmount,
-		ResultType:          payment.CreatePaymentResultOrderCreated,
-	}, nil
+// CreatePayment satisfies the Provider interface for the retired gateway.
+func (e *EPUSDT) CreatePayment(context.Context, payment.CreatePaymentRequest) (*payment.CreatePaymentResponse, error) {
+	return nil, fmt.Errorf("epusdt no longer accepts new payments")
 }
 
 func (e *EPUSDT) QueryOrder(ctx context.Context, tradeNo string) (*payment.QueryOrderResponse, error) {
@@ -347,7 +173,7 @@ func (e *EPUSDT) QueryOrder(ctx context.Context, tradeNo string) (*payment.Query
 	}
 
 	var data epusdtStatusData
-	if err := e.doJSON(ctx, http.MethodGet, epusdtStatusPath+url.PathEscape(tradeNo), nil, &data); err != nil {
+	if err := e.getJSON(ctx, epusdtStatusPath+url.PathEscape(tradeNo), &data); err != nil {
 		return nil, fmt.Errorf("epusdt query order: %w", err)
 	}
 
@@ -454,43 +280,10 @@ func (e *EPUSDT) Refund(context.Context, payment.RefundRequest) (*payment.Refund
 	return nil, fmt.Errorf("epusdt refunds are not supported")
 }
 
-func (e *EPUSDT) normalizePaymentURL(raw string) (string, error) {
-	parsed, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || parsed.Scheme == "" && parsed.Host != "" {
-		return "", fmt.Errorf("epusdt payment URL is invalid")
-	}
-	base, err := url.Parse(e.config["apiBase"])
-	if err != nil {
-		return "", fmt.Errorf("epusdt payment URL is invalid")
-	}
-	if !parsed.IsAbs() {
-		parsed = base.ResolveReference(parsed)
-	}
-	if parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
-		return "", fmt.Errorf("epusdt payment URL must be HTTPS")
-	}
-	if !strings.EqualFold(parsed.Host, base.Host) {
-		return "", fmt.Errorf("epusdt payment URL host mismatch")
-	}
-	return parsed.String(), nil
-}
-
-func (e *EPUSDT) doJSON(ctx context.Context, method, path string, payload any, out any) error {
-	var body io.Reader
-	if payload != nil {
-		encoded, err := json.Marshal(payload)
-		if err != nil {
-			return err
-		}
-		body = bytes.NewReader(encoded)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, method, e.config["apiBase"]+path, body)
+func (e *EPUSDT) getJSON(ctx context.Context, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.config["apiBase"]+path, nil)
 	if err != nil {
 		return err
-	}
-	if payload != nil {
-		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := e.httpClient.Do(req)
 	if err != nil {

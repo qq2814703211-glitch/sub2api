@@ -972,65 +972,35 @@ describe("admin SettingsView payment visible method controls", () => {
     wrapper.unmount();
   });
 
-  it("loads and saves independent USDT pricing in payment settings", async () => {
+  it("keeps only in-site USDT configuration and supported providers when loading legacy payment settings", async () => {
     getSettings.mockResolvedValue({
       ...baseSettingsResponse,
+      payment_enabled_types: ["epusdt", "alipay"],
       payment_epusdt_enabled: true,
       payment_epusdt_balance_multiplier: 1.5,
-      payment_epusdt_fee_rate: 2,
-      payment_epusdt_min_amount: 5,
-      payment_epusdt_max_amount: 200,
-      payment_epusdt_daily_limit: 500,
-      payment_epusdt_grace_minutes: 30,
-      payment_epusdt_help_text: "联系客服核对",
     });
+    getProviders.mockResolvedValue({ data: [
+      { id: 9, provider_key: "epusdt", supported_types: ["epusdt"] },
+      { id: 10, provider_key: "alipay", supported_types: ["alipay"] },
+    ] });
     const wrapper = mountView();
     await flushPromises();
     await openPaymentTab(wrapper);
-    const card = wrapper.find('[data-testid="epusdt-settings"]');
-    expect(card.exists()).toBe(true);
-    expect(card.isVisible()).toBe(true);
-    expect(card.get<HTMLInputElement>('[data-testid="epusdt-multiplier"]').element.value).toBe("1.5");
-    await card.get('[data-testid="epusdt-multiplier"]').setValue("1.25");
-    await card.get('[data-testid="epusdt-fee-rate"]').setValue("1");
-    await card.get('[data-testid="epusdt-grace"]').setValue("45");
-    await wrapper.find("form").trigger("submit.prevent");
-    await flushPromises();
-    expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
-      payment_epusdt_enabled: true,
-      payment_epusdt_balance_multiplier: 1.25,
-      payment_epusdt_fee_rate: 1,
-      payment_epusdt_min_amount: 5,
-      payment_epusdt_max_amount: 200,
-      payment_epusdt_daily_limit: 500,
-      payment_epusdt_grace_minutes: 45,
-      payment_epusdt_help_text: "联系客服核对",
-      payment_balance_recharge_multiplier: 1,
-      payment_recharge_fee_rate: 0,
-    }));
-    wrapper.unmount();
-  });
 
-  it("makes EPUSDT provider cards manageable from the independent USDT switch", async () => {
-    getSettings.mockResolvedValue({ ...baseSettingsResponse, payment_enabled_types: [], payment_epusdt_enabled: true });
-    const wrapper = mountView();
-    await flushPromises();
-    await openPaymentTab(wrapper);
-    const list = wrapper.findComponent({ name: "PaymentProviderList" });
-    expect(list.props("enabledPaymentTypes")).toContain("epusdt");
-    expect(list.props("canCreate")).toBe(true);
-    wrapper.unmount();
-  });
+    expect(wrapper.find('[data-testid="native-usdt-settings-stub"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="epusdt-settings"]').exists()).toBe(false);
+    const list = wrapper.getComponent({ name: "PaymentProviderList" });
+    expect(list.props("enabledPaymentTypes")).toEqual(["alipay"]);
+    expect(list.props("providers").map((provider: { id: number }) => provider.id)).toEqual([10]);
+    const dialog = wrapper.getComponent({ name: "PaymentProviderDialog" });
+    expect(dialog.props("allKeyOptions")).not.toContainEqual(expect.objectContaining({ value: "epusdt" }));
+    expect(dialog.props("enabledKeyOptions")).toEqual([expect.objectContaining({ value: "alipay" })]);
 
-  it("offers EPUSDT in the provider creation dialog when enabled", async () => {
-    getSettings.mockResolvedValue({ ...baseSettingsResponse, payment_enabled_types: ["epusdt"] });
-    const wrapper = mountView();
+    await wrapper.get("form").trigger("submit.prevent");
     await flushPromises();
-    await openPaymentTab(wrapper);
-    const dialog = wrapper.findComponent({ name: "PaymentProviderDialog" });
-    expect(dialog.exists()).toBe(true);
-    expect(dialog.props("allKeyOptions")).toEqual(expect.arrayContaining([expect.objectContaining({ value: "epusdt" })]));
-    expect(dialog.props("enabledKeyOptions")).toEqual(expect.arrayContaining([expect.objectContaining({ value: "epusdt" })]));
+    const saved = updateSettings.mock.lastCall?.[0];
+    expect(saved.payment_enabled_types).toEqual(["alipay"]);
+    expect(Object.keys(saved).some(key => key.startsWith("payment_epusdt_"))).toBe(false);
     wrapper.unmount();
   });
 

@@ -41,14 +41,13 @@ func TestValidateOrderInputKeepsBalanceDisabledSwitch(t *testing.T) {
 func TestDailyLimitUsesOrderSeparatesEpusdtBalanceOrders(t *testing.T) {
 	usdtOrder := &dbent.PaymentOrder{OrderType: payment.OrderTypeBalance, PaymentType: payment.TypeEpusdt}
 	alipayOrder := &dbent.PaymentOrder{OrderType: payment.OrderTypeBalance, PaymentType: payment.TypeAlipay}
+	nativeUsdtOrder := &dbent.PaymentOrder{OrderType: payment.OrderTypeBalance, PaymentType: payment.TypeNativeUsdt}
 	subscriptionOrder := &dbent.PaymentOrder{OrderType: payment.OrderTypeSubscription, PaymentType: payment.TypeAlipay}
 
-	require.True(t, dailyLimitUsesOrderInCurrency(usdtOrder, payment.TypeEpusdt, ""))
-	require.False(t, dailyLimitUsesOrderInCurrency(alipayOrder, payment.TypeEpusdt, ""))
-	require.True(t, dailyLimitUsesOrderInCurrency(alipayOrder, payment.TypeAlipay, ""))
-	require.False(t, dailyLimitUsesOrderInCurrency(usdtOrder, payment.TypeAlipay, ""))
-	require.True(t, dailyLimitUsesOrderInCurrency(subscriptionOrder, payment.TypeAlipay, ""))
-	require.False(t, dailyLimitUsesOrderInCurrency(subscriptionOrder, payment.TypeEpusdt, ""))
+	require.False(t, dailyLimitUsesOrder(usdtOrder))
+	require.True(t, dailyLimitUsesOrder(alipayOrder))
+	require.True(t, dailyLimitUsesOrder(nativeUsdtOrder))
+	require.True(t, dailyLimitUsesOrder(subscriptionOrder))
 }
 
 func TestFulfillmentRejectsUnknownOrderType(t *testing.T) {

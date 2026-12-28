@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"errors"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -343,7 +344,7 @@ func TestToPaidEpusdtRetriesFailedFulfillmentWithoutSecondClaim(t *testing.T) {
 	balanceErr = nil
 	// Receipt was accepted before the fixed deadline. A delayed fulfillment
 	// retry must recover it even after the deadline has passed.
-	snap := clonePaymentOrderSnapshot(reloaded.ProviderSnapshot)
+	snap := maps.Clone(reloaded.ProviderSnapshot)
 	snap["auto_credit_deadline"] = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
 	_, err = client.PaymentOrder.UpdateOneID(order.ID).SetProviderSnapshot(snap).Save(ctx)
 	require.NoError(t, err)

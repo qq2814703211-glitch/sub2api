@@ -6,10 +6,11 @@ import { formatPaymentAmount } from '@/components/payment/currency'
 import AmountInput from '@/components/payment/AmountInput.vue'
 import SubscriptionPlanCard from '@/components/payment/SubscriptionPlanCard.vue'
 import PaymentMethodSelector from '@/components/payment/PaymentMethodSelector.vue'
+import PaymentStatusPanel from '@/components/payment/PaymentStatusPanel.vue'
 import NativeUsdtCheckout from '@/components/payment/NativeUsdtCheckout.vue'
 import en from '@/i18n/locales/en'
 import zh from '@/i18n/locales/zh'
-import type { CheckoutInfoResponse, MethodLimit, SubscriptionPlan } from '@/types/payment'
+import type { CheckoutInfoResponse, MethodLimit, NativeUsdtQuotePreview, SubscriptionPlan } from '@/types/payment'
 
 const routeState = vi.hoisted(() => ({
   path: '/purchase',
@@ -26,7 +27,7 @@ const showError = vi.hoisted(() => vi.fn())
 const showInfo = vi.hoisted(() => vi.fn())
 const showWarning = vi.hoisted(() => vi.fn())
 const getCheckoutInfo = vi.hoisted(() => vi.fn())
-const getEpusdtRate = vi.hoisted(() => vi.fn())
+const getNativeUsdtQuote = vi.hoisted(() => vi.fn())
 const bridgeInvoke = vi.hoisted(() => vi.fn())
 const translate = vi.hoisted(() => vi.fn((key: string) => key))
 // Public settings live in a reactive holder so tests can flip feature flags after mount
@@ -102,7 +103,7 @@ vi.mock('@/stores', async () => {
 vi.mock('@/api/payment', () => ({
   paymentAPI: {
     getCheckoutInfo,
-    getEpusdtRate,
+    getNativeUsdtQuote,
   },
 }))
 
@@ -524,6 +525,35 @@ describe('PaymentView payment recovery', () => {
     ;(window as Window & { WeixinJSBridge?: { invoke: typeof bridgeInvoke } }).WeixinJSBridge = undefined
   })
 
+  it.each([['CNY', 'CNY'], [undefined, 'USD']])('restores an in-flight EPUSDT order with currency %s without offering new legacy orders', async (currency, expectedCurrency) => {
+    appStoreState.setPublicSettings({ payment_enabled: true })
+    const { data } = checkoutInfoFixture()
+    getCheckoutInfo.mockResolvedValue({ data: {
+      ...data,
+      methods: { ...data.methods, epusdt: { ...data.methods.wxpay, currency: 'CNY' } },
+      epusdt_enabled: true,
+    } })
+    window.localStorage.setItem(PAYMENT_RECOVERY_STORAGE_KEY, JSON.stringify({
+      orderId: 888, amount: 66, qrCode: '', expiresAt: '2099-01-01T00:10:00.000Z',
+      paymentType: 'epusdt', payUrl: 'https://gateway.example.test/pay/888', outTradeNo: 'sub2_epusdt_888',
+      clientSecret: '', currency, payAmount: 66, orderType: 'balance', paymentMode: 'redirect', resumeToken: '', createdAt: Date.now(),
+    }))
+    const wrapper = shallowMount(PaymentView, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Teleport: true } },
+    })
+    await flushPromises()
+    const panel = wrapper.getComponent(PaymentStatusPanel)
+    expect(panel.props()).toMatchObject({ orderId: 888, paymentType: 'epusdt', currency: expectedCurrency, outTradeNo: 'sub2_epusdt_888', payUrl: 'https://gateway.example.test/pay/888' })
+    panel.vm.$emit('done')
+    await flushPromises()
+    const selector = wrapper.getComponent(PaymentMethodSelector)
+    expect(selector.props('methods').map(method => method.type)).toEqual(['wxpay'])
+    expect(selector.props('selected')).toBe('wxpay')
+    expect(createOrder).not.toHaveBeenCalled()
+    wrapper.unmount()
+    appStoreState.setPublicSettings(undefined)
+  })
+
   it('restores a custom EasyPay method as the selected payment method', async () => {
     getCheckoutInfo.mockResolvedValue(checkoutInfoFixture({
       methods: {
@@ -892,333 +922,6 @@ describe('PaymentView subscription feature flag', () => {
   })
 })
 
-describe('PaymentView unified EPUSDT checkout', () => {
-  const mounted: ReturnType<typeof shallowMount>[] = []
-  const originalLocation = window.location
-
-  beforeEach(() => {
-    vi.useRealTimers()
-    routeState.path = '/purchase'
-    routeState.query = {}
-    appStoreState.setPublicSettings({ payment_enabled: true, subscription_enabled: true })
-    routerReplace.mockReset().mockResolvedValue(undefined)
-    routerPush.mockReset().mockResolvedValue(undefined)
-    createOrder.mockReset().mockResolvedValue({
-      order_id: 321,
-      amount: 20,
-      pay_amount: 20,
-      fee_rate: 0,
-      expires_at: '2099-01-01T00:10:00.000Z',
-      payment_type: 'epusdt',
-      payment_mode: 'redirect',
-      pay_url: 'https://gateway.example.test/pay/321',
-      out_trade_no: 'sub2_epusdt_321',
-    })
-    showError.mockReset()
-    getEpusdtRate.mockReset()
-    fetchActiveSubscriptions.mockReset().mockResolvedValue(undefined)
-    window.localStorage.clear()
-    Object.defineProperty(window, 'location', { configurable: true, value: { origin: 'http://localhost', href: 'http://localhost/purchase' } })
-    vi.spyOn(window, 'open').mockReturnValue({ closed: false } as Window)
-  })
-
-  afterEach(() => {
-    mounted.splice(0).forEach(wrapper => wrapper.unmount())
-    Object.defineProperty(window, 'location', { configurable: true, value: originalLocation })
-    appStoreState.setPublicSettings(undefined)
-    window.localStorage.clear()
-    vi.mocked(window.open).mockRestore()
-  })
-
-  async function mountEpusdt(networks: string[], includeWxpay = true) {
-    const fixture = checkoutInfoWithPlansFixture()
-    fixture.data.methods = {
-      ...(includeWxpay ? fixture.data.methods : {}),
-      epusdt: { ...fixture.data.methods.wxpay, currency: 'USD', networks },
-    }
-    getCheckoutInfo.mockReset().mockResolvedValue({ data: { ...fixture.data, epusdt_enabled: true } })
-    const wrapper = shallowMount(PaymentView, {
-      global: {
-        stubs: {
-          AppLayout: { template: '<div><slot /></div>' },
-          Teleport: true,
-          Transition: false,
-        },
-      },
-    })
-    mounted.push(wrapper)
-    await flushPromises()
-    wrapper.getComponent(AmountInput).vm.$emit('update:modelValue', 20)
-    wrapper.getComponent(PaymentMethodSelector).vm.$emit('select', 'epusdt')
-    await flushPromises()
-    return wrapper
-  }
-
-  function paymentButton(wrapper: ReturnType<typeof shallowMount>) {
-    const button = wrapper.findAll('button').find(item => item.text().includes('payment.createOrder'))
-    expect(button).toBeDefined()
-    return button!
-  }
-
-  it('renders the CNY total and estimates 67 CNY as 10 USDT at the backend rate', async () => {
-    const fixture = checkoutInfoWithPlansFixture()
-    getEpusdtRate.mockReset().mockResolvedValue({ data: {
-      currency: 'CNY',
-      asset: 'USDT',
-      usdt_per_unit: 1 / 6.7,
-      source: 'binance-p2p',
-      fetched_at: '2099-01-01T00:00:00.000Z',
-      expires_at: '2099-01-01T00:05:00.000Z',
-      trade_type: 'BUY',
-    } })
-    getCheckoutInfo.mockReset().mockResolvedValue({ data: {
-      ...fixture.data,
-      methods: { epusdt: { ...fixture.data.methods.wxpay, currency: 'CNY', networks: ['tron'] } },
-      epusdt_enabled: true,
-      epusdt_fee_rate: 0,
-      epusdt_balance_multiplier: 1,
-    } })
-
-    const wrapper = shallowMount(PaymentView, {
-      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Teleport: true, Transition: false } },
-    })
-    mounted.push(wrapper)
-    await flushPromises()
-    wrapper.getComponent(AmountInput).vm.$emit('update:modelValue', 67)
-    wrapper.getComponent(PaymentMethodSelector).vm.$emit('select', 'epusdt')
-    await flushPromises()
-
-    expect(getEpusdtRate).toHaveBeenCalledTimes(1)
-    expect(wrapper.getComponent(AmountInput).props('currency')).toBe('CNY')
-    expect(wrapper.text()).toContain('10.00 USDT')
-    expect(wrapper.text()).toContain('payment.epusdtEstimatedHint')
-    expect(translate).toHaveBeenCalledWith('payment.epusdtRateSourceBinanceP2P')
-    expect(translate).toHaveBeenCalledWith('payment.epusdtRateSource', { source: 'payment.epusdtRateSourceBinanceP2P' })
-  })
-
-  it('estimates USDT from the fee-inclusive CNY total', async () => {
-    const fixture = checkoutInfoWithPlansFixture()
-    getEpusdtRate.mockResolvedValue({ data: {
-      currency: 'CNY',
-      asset: 'USDT',
-      usdt_per_unit: 1 / 6.7,
-      source: 'binance-p2p',
-      fetched_at: '2099-01-01T00:00:00.000Z',
-      expires_at: '2099-01-01T00:05:00.000Z',
-      trade_type: 'BUY',
-    } })
-    getCheckoutInfo.mockResolvedValue({ data: {
-      ...fixture.data,
-      methods: { epusdt: { ...fixture.data.methods.wxpay, currency: 'CNY', networks: ['tron'] } },
-      epusdt_enabled: true,
-      epusdt_fee_rate: 2,
-    } })
-
-    const wrapper = shallowMount(PaymentView, {
-      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Teleport: true, Transition: false } },
-    })
-    mounted.push(wrapper)
-    await flushPromises()
-    wrapper.getComponent(AmountInput).vm.$emit('update:modelValue', 67)
-    wrapper.getComponent(PaymentMethodSelector).vm.$emit('select', 'epusdt')
-    await flushPromises()
-
-    expect(wrapper.text()).toContain(formatPaymentAmount(68.34, 'CNY'))
-    expect(wrapper.text()).toContain('10.20 USDT')
-  })
-
-  it('disables only CNY EPUSDT when its rate request fails', async () => {
-    const fixture = checkoutInfoWithPlansFixture()
-    getEpusdtRate.mockRejectedValue(new Error('rate unavailable'))
-    getCheckoutInfo.mockResolvedValue({ data: {
-      ...fixture.data,
-      methods: {
-        wxpay: fixture.data.methods.wxpay,
-        epusdt: { ...fixture.data.methods.wxpay, currency: 'CNY', networks: ['tron'] },
-      },
-      epusdt_enabled: true,
-    } })
-
-    const wrapper = shallowMount(PaymentView, {
-      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Teleport: true, Transition: false } },
-    })
-    mounted.push(wrapper)
-    await flushPromises()
-    wrapper.getComponent(AmountInput).vm.$emit('update:modelValue', 67)
-    wrapper.getComponent(PaymentMethodSelector).vm.$emit('select', 'epusdt')
-    await flushPromises()
-
-    expect(paymentButton(wrapper).element.disabled).toBe(true)
-    expect(wrapper.find('[data-testid="epusdt-rate-status"]').text()).toContain('payment.epusdtRateError')
-    wrapper.getComponent(PaymentMethodSelector).vm.$emit('select', 'wxpay')
-    await flushPromises()
-    expect(paymentButton(wrapper).element.disabled).toBe(false)
-  })
-
-  it('rejects an already expired CNY quote before checkout', async () => {
-    const fixture = checkoutInfoWithPlansFixture()
-    getEpusdtRate.mockResolvedValue({ data: {
-      currency: 'CNY',
-      asset: 'USDT',
-      usdt_per_unit: 1 / 6.7,
-      source: 'binance-p2p',
-      fetched_at: '2020-01-01T00:00:00.000Z',
-      expires_at: '2020-01-01T00:05:00.000Z',
-      trade_type: 'BUY',
-    } })
-    getCheckoutInfo.mockResolvedValue({ data: {
-      ...fixture.data,
-      methods: { epusdt: { ...fixture.data.methods.wxpay, currency: 'CNY', networks: ['tron'] } },
-      epusdt_enabled: true,
-    } })
-
-    const wrapper = shallowMount(PaymentView, {
-      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Teleport: true, Transition: false } },
-    })
-    mounted.push(wrapper)
-    await flushPromises()
-    wrapper.getComponent(AmountInput).vm.$emit('update:modelValue', 67)
-    wrapper.getComponent(PaymentMethodSelector).vm.$emit('select', 'epusdt')
-    await flushPromises()
-
-    expect(paymentButton(wrapper).element.disabled).toBe(true)
-    expect(wrapper.find('[data-testid="epusdt-rate-status"]').text()).toContain('payment.epusdtRateError')
-  })
-
-  it('rechecks quote expiry when a suspended tab submits before its timer runs', async () => {
-    const now = Date.now()
-    const fixture = checkoutInfoWithPlansFixture()
-    getEpusdtRate.mockResolvedValueOnce({ data: {
-      currency: 'CNY', asset: 'USDT', usdt_per_unit: 1 / 6.7,
-      source: 'binance-p2p', trade_type: 'BUY',
-      fetched_at: new Date(now).toISOString(),
-      expires_at: new Date(now + 60_000).toISOString(),
-    } }).mockRejectedValue(new Error('refresh unavailable'))
-    getCheckoutInfo.mockResolvedValue({ data: {
-      ...fixture.data,
-      methods: { epusdt: { ...fixture.data.methods.wxpay, currency: 'CNY', networks: ['tron'] } },
-      epusdt_enabled: true,
-    } })
-    const wrapper = shallowMount(PaymentView, {
-      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Teleport: true, Transition: false } },
-    })
-    mounted.push(wrapper)
-    await flushPromises()
-    wrapper.getComponent(AmountInput).vm.$emit('update:modelValue', 67)
-    await flushPromises()
-    expect(paymentButton(wrapper).element.disabled).toBe(false)
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_001)
-    try {
-      await paymentButton(wrapper).trigger('click')
-      await flushPromises()
-      expect(createOrder).not.toHaveBeenCalled()
-      expect(getEpusdtRate).toHaveBeenCalledTimes(2)
-      expect(paymentButton(wrapper).element.disabled).toBe(true)
-    } finally {
-      clock.mockRestore()
-    }
-  })
-
-  it('uses independent USD pricing without global bonuses or discounts', async () => {
-    const fixture = checkoutInfoWithPlansFixture()
-    getCheckoutInfo.mockReset().mockResolvedValue({ data: {
-      ...fixture.data,
-      methods: { epusdt: { ...fixture.data.methods.wxpay, currency: 'USD', networks: ['tron'] } },
-      epusdt_enabled: true, epusdt_balance_multiplier: 1.5, epusdt_fee_rate: 2,
-      epusdt_help_text: 'Contact support for network review.',
-      balance_recharge_multiplier: 0.14, recharge_fee_rate: 9,
-      recharge_bonus_tiers: [{ min_amount: 10, bonus_percent: 50 }], recharge_bonus_mode: 'discount', recharge_bonus_notice: 'CNY campaign only',
-    } })
-    const wrapper = shallowMount(PaymentView, {
-      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Teleport: true, Transition: false } },
-    })
-    mounted.push(wrapper)
-    await flushPromises()
-    wrapper.getComponent(AmountInput).vm.$emit('update:modelValue', 20)
-    await flushPromises()
-    const input = wrapper.getComponent(AmountInput)
-    expect(input.props('multiplier')).toBe(1.5)
-    expect(input.props('bonusTiers')).toEqual([])
-    expect(wrapper.find('[data-testid="recharge-discount-row"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="recharge-bonus-notice"]').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="recharge-credited-row"]').text()).toContain('$30.00')
-    expect(paymentButton(wrapper).text()).toContain(formatPaymentAmount(20.4, 'USD'))
-    expect(wrapper.text()).toContain('Contact support for network review.')
-  })
-
-  it.each([false, undefined])('hides USDT unless the independent switch is enabled (%s)', async (enabled) => {
-    const fixture = checkoutInfoFixture()
-    getCheckoutInfo.mockReset().mockResolvedValue({ data: {
-      ...fixture.data,
-      epusdt_enabled: enabled,
-      methods: { epusdt: { ...fixture.data.methods.wxpay, currency: 'USD', networks: ['tron'] } },
-    } })
-    const wrapper = shallowMount(PaymentView, {
-      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Teleport: true, Transition: false } },
-    })
-    mounted.push(wrapper)
-    await flushPromises()
-    expect(wrapper.find('[data-testid="epusdt-network-select"]').exists()).toBe(false)
-    expect(wrapper.findComponent(AmountInput).exists()).toBe(false)
-    expect(createOrder).not.toHaveBeenCalled()
-  })
-
-  it('shows one USDT entry and leaves network selection to the gateway', async () => {
-    const wrapper = await mountEpusdt(['tron', 'bsc'])
-    expect(wrapper.find('[data-testid="epusdt-network-select"]').exists()).toBe(false)
-    expect(paymentButton(wrapper).element.disabled).toBe(false)
-    expect(wrapper.text()).toContain('payment.epusdtNetworkHint')
-  })
-
-  it('creates a unified USDT checkout without a requested network', async () => {
-    const wrapper = await mountEpusdt(['tron', 'bsc'])
-    expect(paymentButton(wrapper).element.disabled).toBe(false)
-    await paymentButton(wrapper).trigger('click')
-    await flushPromises()
-    expect(createOrder).toHaveBeenCalledTimes(1)
-    expect(createOrder).toHaveBeenCalledWith(expect.objectContaining({
-      amount: 20,
-      payment_type: 'epusdt',
-      order_type: 'balance',
-    }))
-  })
-
-  it('does not require Sub2API to duplicate the gateway network list', async () => {
-    const wrapper = await mountEpusdt([])
-    expect(paymentButton(wrapper).element.disabled).toBe(false)
-    await paymentButton(wrapper).trigger('click')
-    await flushPromises()
-    expect(createOrder).toHaveBeenCalledTimes(1)
-    expect(createOrder.mock.calls[0][0]).not.toHaveProperty('requested_network')
-  })
-
-  it('switches away from USDT when opening a subscription', async () => {
-    const wrapper = await mountEpusdt(['tron', 'bsc'])
-    const tab = wrapper.findAll('button').find(item => item.text() === 'payment.tabSubscribe')!
-    await tab.trigger('click')
-    wrapper.getComponent(SubscriptionPlanCard).vm.$emit('select', checkoutInfoWithPlansFixture().data.plans[0])
-    await flushPromises()
-    const selector = wrapper.getComponent(PaymentMethodSelector)
-    expect(selector.props('methods').some((method: { type: string }) => method.type === 'epusdt')).toBe(false)
-    expect(selector.props('selected')).toBe('wxpay')
-    await paymentButton(wrapper).trigger('click')
-    await flushPromises()
-    expect(createOrder).toHaveBeenCalledWith(expect.objectContaining({ payment_type: 'wxpay', order_type: 'subscription' }))
-    expect(createOrder.mock.calls[0][0]).not.toHaveProperty('requested_network')
-  })
-
-  it('cannot submit a subscription when USDT is the only payment method', async () => {
-    const wrapper = await mountEpusdt(['tron'], false)
-    const tab = wrapper.findAll('button').find(item => item.text() === 'payment.tabSubscribe')!
-    await tab.trigger('click')
-    wrapper.getComponent(SubscriptionPlanCard).vm.$emit('select', checkoutInfoWithPlansFixture().data.plans[0])
-    await flushPromises()
-    expect(paymentButton(wrapper).element.disabled).toBe(true)
-    await paymentButton(wrapper).trigger('click')
-    expect(createOrder).not.toHaveBeenCalled()
-  })
-})
-
 describe('PaymentView external card purchase', () => {
   beforeEach(() => {
     routeState.path = '/purchase'
@@ -1340,6 +1043,15 @@ describe('V02 native USDT payment entry', () => {
   ]
   const mounted: Array<ReturnType<typeof shallowMount>> = []
 
+  function quoteFixture(overrides: Partial<NativeUsdtQuotePreview> = {}) {
+    return { data: {
+      source: 'binance-p2p', trade_type: 'BUY', cny_per_usdt: 7,
+      fetched_at: new Date(Date.now()).toISOString(),
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      ...overrides,
+    } }
+  }
+
   beforeEach(() => {
     window.localStorage.clear()
     window.sessionStorage.clear()
@@ -1347,12 +1059,13 @@ describe('V02 native USDT payment entry', () => {
     routerPush.mockReset()
     createOrder.mockReset()
     getCheckoutInfo.mockReset()
-    getEpusdtRate.mockReset()
+    getNativeUsdtQuote.mockReset().mockImplementation(async amount => quoteFixture(amount === undefined ? {} : { pay_cny: '71.40', base_usdt: '10.20' }))
     fetchActiveSubscriptions.mockReset().mockResolvedValue(undefined)
     appStoreState.setPublicSettings(undefined)
   })
   afterEach(() => {
     mounted.splice(0).forEach(wrapper => wrapper.unmount())
+    vi.useRealTimers()
     vi.restoreAllMocks()
     window.localStorage.clear()
     window.sessionStorage.clear()
@@ -1363,7 +1076,8 @@ describe('V02 native USDT payment entry', () => {
     const method = { ...data.methods.wxpay, currency: 'CNY' }
     getCheckoutInfo.mockResolvedValue({ data: {
       ...data, methods: { ...data.methods, alipay: { ...method }, epusdt: { ...method }, native_usdt: { ...method, display_name: 'USDT' } },
-      epusdt_enabled: true, native_usdt_enabled: true, native_usdt_networks: networks, native_usdt_balance_multiplier: 1.5,
+      native_usdt_enabled: true, native_usdt_networks: networks, native_usdt_balance_multiplier: 1.5,
+      native_usdt_max_tail_steps: 8,
     } })
   }
 
@@ -1386,7 +1100,7 @@ describe('V02 native USDT payment entry', () => {
     const options = wrapper.findAll('#native-usdt-network option')
     expect(options.map(option => option.element.value)).toEqual(['', 'binance', 'tron'])
     expect.soft(options.slice(1).map(option => option.text())).toEqual(['BSC', 'TRON'])
-    const button = () => wrapper.findAll('button').find(item => item.text().includes('payment.createOrder'))!
+    const button = () => wrapper.findAll('button').find(item => item.text() === 'payment.nativeUsdt.createOrder')!
     expect(button().attributes('disabled')).toBeDefined()
     await wrapper.get('#native-usdt-network').setValue('tron')
     expect(button().attributes('disabled')).toBeUndefined()
@@ -1402,7 +1116,6 @@ describe('V02 native USDT payment entry', () => {
     expect(createOrder).toHaveBeenCalledTimes(1)
     expect(createOrder).toHaveBeenCalledWith({ amount: 70, order_type: 'balance', payment_type: 'native_usdt', network: 'tron', idempotency_key: expect.any(String) })
     expect(open).not.toHaveBeenCalled()
-    expect(getEpusdtRate).not.toHaveBeenCalled()
     expect(wrapper.getComponent(NativeUsdtCheckout).props('orderId')).toBe(42)
     const restored = await mountCheckout()
     expect(restored.getComponent(NativeUsdtCheckout).props('orderId')).toBe(42)
@@ -1415,7 +1128,7 @@ describe('V02 native USDT payment entry', () => {
     wrapper.getComponent(AmountInput).vm.$emit('update:modelValue', 70)
     wrapper.getComponent(PaymentMethodSelector).vm.$emit('select', 'native_usdt')
     await flushPromises()
-    const button = () => wrapper.findAll('button').find(item => item.text().includes('payment.createOrder'))!
+    const button = () => wrapper.findAll('button').find(item => item.text() === 'payment.nativeUsdt.createOrder')!
     expect(button().attributes('disabled')).toBeDefined()
     await wrapper.get('#native-usdt-network').setValue('binance')
     createOrder.mockRejectedValueOnce({ status: 0, code: 'ECONNABORTED' })
@@ -1426,10 +1139,185 @@ describe('V02 native USDT payment entry', () => {
     const resumed = await mountCheckout()
     expect(resumed.get('#native-usdt-network').element.value).toBe('binance')
     expect(resumed.getComponent(AmountInput).props('modelValue')).toBe(70)
-    await resumed.findAll('button').find(item => item.text().includes('payment.createOrder'))!.trigger('click')
+    await resumed.findAll('button').find(item => item.text() === 'payment.nativeUsdt.createOrder')!.trigger('click')
     await flushPromises()
     expect(createOrder).toHaveBeenCalledTimes(2)
     expect(createOrder.mock.calls[1][0]).toEqual(createOrder.mock.calls[0][0])
     expect(resumed.getComponent(NativeUsdtCheckout).props('orderId')).toBe(43)
+  })
+
+  it('loads a rate only for the selected USDT method and uses the backend fee and cent estimate', async () => {
+    vi.useFakeTimers()
+    setCheckout(networks)
+    getNativeUsdtQuote.mockResolvedValueOnce(quoteFixture({ cny_per_usdt: 7.1264 }))
+    getNativeUsdtQuote.mockResolvedValueOnce(quoteFixture({ cny_per_usdt: 7.1264, pay_cny: '71.51', base_usdt: '10.03' }))
+    const wrapper = await mountCheckout()
+    const selector = wrapper.getComponent(PaymentMethodSelector)
+    expect(getNativeUsdtQuote).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="native-usdt-quote"]').exists()).toBe(false)
+
+    selector.vm.$emit('select', 'native_usdt')
+    await flushPromises()
+    expect(getNativeUsdtQuote).toHaveBeenLastCalledWith(undefined, expect.any(AbortSignal))
+    expect(translate).toHaveBeenCalledWith('payment.nativeUsdt.quoteRate', { rate: '7.1264' })
+    expect(translate).toHaveBeenCalledWith('payment.nativeUsdt.quoteSourceAndTime', {
+      source: 'payment.nativeUsdt.quoteSourceBinance', time: expect.any(String),
+    })
+    expect(wrapper.find('[data-testid="native-usdt-quote-base"]').exists()).toBe(false)
+
+    wrapper.getComponent(AmountInput).vm.$emit('update:modelValue', 70)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(250)
+    expect(getNativeUsdtQuote).toHaveBeenLastCalledWith(70, expect.any(AbortSignal))
+    expect(wrapper.get('[data-testid="native-usdt-quote-base"]').text()).toBe('10.03 USDT')
+    expect(wrapper.text()).toContain('payment.nativeUsdt.createOrder')
+    expect(translate).toHaveBeenCalledWith('payment.nativeUsdt.quoteCnyValue', { amount: '71.51' })
+    expect(wrapper.text()).toContain('payment.nativeUsdt.quoteBasis')
+    expect(translate).toHaveBeenCalledWith('payment.nativeUsdt.quoteTail', { max: '0.07' })
+
+    const signal = getNativeUsdtQuote.mock.lastCall![1] as AbortSignal
+    selector.vm.$emit('select', 'wxpay')
+    await flushPromises()
+    expect(signal.aborted).toBe(true)
+    expect(wrapper.find('[data-testid="native-usdt-quote"]').exists()).toBe(false)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(getNativeUsdtQuote).toHaveBeenCalledTimes(2)
+  })
+
+  it('clears expired values before refreshing and lets the user retry a failed refresh', async () => {
+    vi.useFakeTimers()
+    setCheckout(networks)
+    getNativeUsdtQuote.mockResolvedValueOnce(quoteFixture({
+      pay_cny: '0.01', base_usdt: '0.01', expires_at: new Date(Date.now() + 1_000).toISOString(),
+    }))
+    let failRefresh!: (error: unknown) => void
+    getNativeUsdtQuote.mockImplementationOnce(() => new Promise((_, reject) => { failRefresh = reject }))
+    getNativeUsdtQuote.mockImplementationOnce(async () => quoteFixture({ pay_cny: '0.01', base_usdt: '0.01' }))
+    const wrapper = await mountCheckout()
+    wrapper.getComponent(AmountInput).vm.$emit('update:modelValue', 0.01)
+    wrapper.getComponent(PaymentMethodSelector).vm.$emit('select', 'native_usdt')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="native-usdt-quote-base"]').text()).toBe('0.01 USDT')
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(getNativeUsdtQuote).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-testid="native-usdt-quote-rate"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="native-usdt-quote-base"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('payment.nativeUsdt.quoteExpired')
+
+    failRefresh({ code: 'ERR_NETWORK' })
+    await flushPromises()
+    expect(wrapper.text()).toContain('payment.nativeUsdt.quoteUnavailable')
+    await wrapper.get('[data-testid="native-usdt-quote-refresh"]').trigger('click')
+    await flushPromises()
+    expect(getNativeUsdtQuote).toHaveBeenCalledTimes(3)
+    expect(wrapper.get('[data-testid="native-usdt-quote-base"]').text()).toBe('0.01 USDT')
+    expect(wrapper.text()).not.toContain('payment.nativeUsdt.quoteUnavailable')
+
+    const signal = getNativeUsdtQuote.mock.lastCall![1] as AbortSignal
+    mounted.pop()!.unmount()
+    expect(signal.aborted).toBe(true)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(getNativeUsdtQuote).toHaveBeenCalledTimes(3)
+  })
+
+  it('never displays a quote that was already expired when it arrived', async () => {
+    vi.useFakeTimers()
+    setCheckout(networks)
+    getNativeUsdtQuote.mockResolvedValueOnce(quoteFixture({ expires_at: new Date(Date.now()).toISOString() }))
+    const wrapper = await mountCheckout()
+    wrapper.getComponent(PaymentMethodSelector).vm.$emit('select', 'native_usdt')
+    await flushPromises()
+    expect(wrapper.text()).toContain('payment.nativeUsdt.quoteExpired')
+    expect(wrapper.find('[data-testid="native-usdt-quote-rate"]').exists()).toBe(false)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(getNativeUsdtQuote).toHaveBeenCalledTimes(1)
+  })
+
+  it('refreshes an expired rate on return to the page even before the browser runs the timer', async () => {
+    vi.useFakeTimers()
+    setCheckout(networks)
+    getNativeUsdtQuote.mockResolvedValueOnce(quoteFixture({ cny_per_usdt: 7.12 }))
+    getNativeUsdtQuote.mockImplementationOnce(async () => quoteFixture({ cny_per_usdt: 7.1 }))
+    const wrapper = await mountCheckout()
+    wrapper.getComponent(PaymentMethodSelector).vm.$emit('select', 'native_usdt')
+    await flushPromises()
+
+    translate.mockClear()
+    vi.setSystemTime(Date.now() + 60_000)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(getNativeUsdtQuote).toHaveBeenCalledTimes(2)
+    expect(translate).toHaveBeenCalledWith('payment.nativeUsdt.quoteRate', { rate: '7.10' })
+    expect(translate).not.toHaveBeenCalledWith('payment.nativeUsdt.quoteRate', { rate: '7.12' })
+  })
+
+  it('ignores an out-of-order quote and still creates an order when a newer preview fails', async () => {
+    vi.useFakeTimers()
+    setCheckout(networks)
+    let finishFirstQuote!: (value: ReturnType<typeof quoteFixture>) => void
+    getNativeUsdtQuote.mockImplementationOnce(() => new Promise(resolve => { finishFirstQuote = resolve }))
+    getNativeUsdtQuote.mockResolvedValueOnce(quoteFixture({ pay_cny: '80.00', base_usdt: '11.43' }))
+    getNativeUsdtQuote.mockRejectedValueOnce({ code: 'ERR_NETWORK' })
+    const wrapper = await mountCheckout()
+    const input = wrapper.getComponent(AmountInput)
+    input.vm.$emit('update:modelValue', 70)
+    wrapper.getComponent(PaymentMethodSelector).vm.$emit('select', 'native_usdt')
+    await flushPromises()
+    const firstSignal = getNativeUsdtQuote.mock.lastCall![1] as AbortSignal
+    input.vm.$emit('update:modelValue', 80)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(250)
+    expect(firstSignal.aborted).toBe(true)
+    expect(wrapper.get('[data-testid="native-usdt-quote-base"]').text()).toBe('11.43 USDT')
+
+    finishFirstQuote(quoteFixture({ pay_cny: '70.00', base_usdt: '10.00' }))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="native-usdt-quote-base"]').text()).toBe('11.43 USDT')
+
+    await wrapper.get('[data-testid="native-usdt-quote-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="native-usdt-quote-base"]').exists()).toBe(false)
+    await wrapper.get('#native-usdt-network').setValue('tron')
+    const button = wrapper.findAll('button').find(item => item.text() === 'payment.nativeUsdt.createOrder')!
+    expect(button.attributes('disabled')).toBeUndefined()
+    createOrder.mockResolvedValue({ order_id: 44, payment_type: 'native_usdt', native_usdt: { payable_usdt: '11.45' } })
+    await button.trigger('click')
+    await flushPromises()
+    expect(createOrder).toHaveBeenCalledWith({ amount: 80, order_type: 'balance', payment_type: 'native_usdt', network: 'tron', idempotency_key: expect.any(String) })
+    expect(wrapper.getComponent(NativeUsdtCheckout).props('orderId')).toBe(44)
+    expect(wrapper.find('[data-testid="native-usdt-quote"]').exists()).toBe(false)
+  })
+
+  it('blocks an amount the quote rejected and lets a corrected amount proceed during a network failure', async () => {
+    vi.useFakeTimers()
+    setCheckout(networks)
+    getNativeUsdtQuote.mockRejectedValueOnce({ status: 400, reason: 'INVALID_AMOUNT', message: 'amount exceeds currency precision' })
+    getNativeUsdtQuote.mockRejectedValueOnce({ code: 'ERR_NETWORK' })
+    getNativeUsdtQuote.mockRejectedValueOnce({ code: 'ERR_NETWORK' })
+    const wrapper = await mountCheckout()
+    const input = wrapper.getComponent(AmountInput)
+    input.vm.$emit('update:modelValue', 0.001)
+    wrapper.getComponent(PaymentMethodSelector).vm.$emit('select', 'native_usdt')
+    await flushPromises()
+    await wrapper.get('#native-usdt-network').setValue('tron')
+    const orderButton = () => wrapper.findAll('button').find(item => item.text() === 'payment.nativeUsdt.createOrder')!
+    expect(wrapper.get('[role="alert"]').text()).toBe('payment.nativeUsdt.fiatAmountTooLow')
+    expect(wrapper.text()).not.toContain('payment.nativeUsdt.quoteUnavailable')
+    expect(orderButton().attributes('disabled')).toBeDefined()
+    await orderButton().trigger('click')
+    expect(createOrder).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-testid="native-usdt-quote-refresh"]').trigger('click')
+    await flushPromises()
+    expect(orderButton().attributes('disabled')).toBeDefined()
+
+    input.vm.$emit('update:modelValue', 0.01)
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(orderButton().attributes('disabled')).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(250)
+    expect(getNativeUsdtQuote).toHaveBeenLastCalledWith(0.01, expect.any(AbortSignal))
+    expect(wrapper.text()).toContain('payment.nativeUsdt.quoteUnavailable')
+    expect(orderButton().attributes('disabled')).toBeUndefined()
   })
 })

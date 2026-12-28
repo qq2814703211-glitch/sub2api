@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,16 +14,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/usdt"
-	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
-
-func decimalMustFromString(t *testing.T, raw string) decimal.Decimal {
-	t.Helper()
-	value, err := decimal.NewFromString(raw)
-	require.NoError(t, err)
-	return value
-}
 
 func gc320Q01NetworkRegistry(t *testing.T) {
 	seen := map[string]bool{}
@@ -102,6 +95,7 @@ func gc320Q02FakeAssetClusterAddress(t *testing.T) {
 func gc320Q03States(t *testing.T) {
 	cfg := defaultNativeUsdtConfig()
 	cfg.Enabled = true
+	cfg.rpcURLs = map[string]string{"binance": "https://rpc.example.invalid"}
 	cfg.Networks = []NativeUsdtNetworkConfig{
 		{Key: "binance", Enabled: true, ReceiveAddress: "0x1111111111111111111111111111111111111111"},
 		{Key: "tron", Enabled: true, ReceiveAddress: ""},
@@ -282,26 +276,22 @@ func gc320Q04Quote(t *testing.T) {
 	fwd, err := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
 		Currency: "CNY", BaseAmountFiat: "70.00", PayAmountFiat: "70.00",
 		CreditBaseAmount: "70.00", ExpectedCredit: "70.00",
-		CNYPerUSDT: "7", Step: "0.0001", MaxTailSteps: 100, AssetDecimals: 6,
+		CNYPerUSDT: "7", AssetDecimals: 6,
 		QuoteSource: "binance-p2p", QuoteTradeType: "BUY",
 		QuoteFetchedAt: now.Add(-10 * time.Second).Format(time.RFC3339Nano), QuoteExpiresAt: now.Add(50 * time.Second).Format(time.RFC3339Nano),
 	})
 	require.NoError(t, err)
-	// inverse input: usdt_per_cny = 1/7 truncates the reciprocal to 18 digits
-	// (0.142857142857142857), so 70 * that = 9.99999999999999999 USDT. The
-	// payable is floored at the asset precision: 9.999999 * 10^6 with the
-	// 0.0001 tail step added to the first slot (9.9999 / 10.0000 are the
-	// first two slot candidates). The base itself is never rounded up.
+	// Both quote directions round to the same cent despite the truncated reciprocal.
 	inv, err := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
 		Currency: "CNY", BaseAmountFiat: "70.00", PayAmountFiat: "70.00",
 		CreditBaseAmount: "70.00", ExpectedCredit: "70.00",
-		USDTPerCNY: "0.142857142857142857", Step: "0.0001", MaxTailSteps: 100, AssetDecimals: 6,
+		USDTPerCNY: "0.142857142857142857", AssetDecimals: 6,
 		QuoteSource: "binance-p2p", QuoteTradeType: "BUY",
 		QuoteFetchedAt: now.Add(-10 * time.Second).Format(time.RFC3339Nano), QuoteExpiresAt: now.Add(50 * time.Second).Format(time.RFC3339Nano),
 	})
 	require.NoError(t, err)
-	require.Equal(t, "9.999999", inv.BaseUSDT, "70 * truncated 1/7 floors at 6 decimals")
-	require.Equal(t, "9999999", inv.BaseRawUnits)
+	require.Equal(t, "10", inv.BaseUSDT)
+	require.Equal(t, "10000000", inv.BaseRawUnits)
 	// 70/7 = 10 exactly
 	require.Equal(t, "10", fwd.BaseUSDT)
 	require.Equal(t, "10000000", fwd.BaseRawUnits)
@@ -328,83 +318,24 @@ func gc320Q04Quote(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "https://ai.glorycode.best:19443/rates/cny.json", gotURL)
 
-	// A division that does not terminate is a normal quote: the payable is
-	// floored at the asset's minimal unit. 70/3 = 23.333... -> 23.333333 at
-	// 6 decimals (23333333 raw) and 23.333333333333333333 at 18 decimals
-	// (23333333333333333333 raw). The bracket check inside the helper proves
-	// raw*3 <= 70*10^d < (raw+1)*3.
+	// A repeating conversion rounds to the nearest cent in token units.
 	for _, tc := range []struct {
 		decimals int
 		raw      string
-		usdt     string
 	}{
-		{6, "23333333", "23.333333"},
-		{18, "23333333333333333333", "23.333333333333333333"},
+		{6, "23330000"},
+		{18, "23330000000000000000"},
 	} {
-		floored, floorErr := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
+		amounts, err := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
 			Currency: "CNY", BaseAmountFiat: "70.00", PayAmountFiat: "70.00",
 			CreditBaseAmount: "70.00", ExpectedCredit: "70.00",
-			CNYPerUSDT: "3", Step: "0.0001", MaxTailSteps: 100, AssetDecimals: tc.decimals,
-			QuoteSource: "binance-p2p", QuoteTradeType: "BUY",
-			QuoteFetchedAt: now.Add(-10 * time.Second).Format(time.RFC3339Nano), QuoteExpiresAt: now.Add(50 * time.Second).Format(time.RFC3339Nano),
+			CNYPerUSDT: "3", AssetDecimals: tc.decimals, QuoteSource: "binance-p2p",
 		})
-		require.NoError(t, floorErr, "70/3 must floor, not be refused, at %d decimals", tc.decimals)
-		require.NotNil(t, floored)
-		require.Equal(t, tc.raw, floored.BaseRawUnits, "70/3 floored raw at %d decimals", tc.decimals)
-		require.Equal(t, tc.usdt, floored.BaseUSDT, "70/3 floored decimal at %d decimals", tc.decimals)
-		lower := decimalMustFromString(t, tc.raw).Mul(decimalMustFromString(t, "3"))
-		scaled := decimalMustFromString(t, "70").Shift(int32(tc.decimals))
-		upper := decimalMustFromString(t, tc.raw).Add(decimalMustFromString(t, "1")).Mul(decimalMustFromString(t, "3"))
-		require.True(t, !lower.GreaterThan(scaled) && scaled.LessThan(upper),
-			"bracket raw*3 <= 70*10^%d < (raw+1)*3 must hold", tc.decimals)
+		require.NoError(t, err)
+		require.Equal(t, "23.33", amounts.BaseUSDT)
+		require.Equal(t, tc.raw, amounts.BaseRawUnits)
 	}
 
-	// Production quote regression: cny_per_usdt 6.63 with cny.usdt
-	// 0.15082956259426847 (2026-12-27 live document). 6.63 = 3*13*17 does not
-	// terminate; every amount must floor, never raise INVALID_QUOTE.
-	prod := func(decimals int, fiat string) *NativeUsdtAmounts {
-		out, prodErr := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
-			Currency: "CNY", BaseAmountFiat: fiat, PayAmountFiat: fiat,
-			CreditBaseAmount: fiat, ExpectedCredit: fiat,
-			CNYPerUSDT: "6.63", Step: "0.0001", MaxTailSteps: 100, AssetDecimals: decimals,
-			QuoteSource: "binance-p2p", QuoteTradeType: "BUY",
-			QuoteFetchedAt: now.Add(-10 * time.Second).Format(time.RFC3339Nano), QuoteExpiresAt: now.Add(50 * time.Second).Format(time.RFC3339Nano),
-		})
-		require.NoError(t, prodErr, "production 6.63 quote must floor for %s CNY", fiat)
-		require.NotNil(t, out)
-		return out
-	}
-	for _, tc := range []struct {
-		fiat string
-		raw  string
-		usdt string
-	}{
-		{"10", "1508295", "1.508295"},
-		{"50", "7541478", "7.541478"},
-		{"100", "15082956", "15.082956"},
-		{"0.01", "1508", "0.001508"},
-		{"6.63", "1000000", "1"},
-		{"13.26", "2000000", "2"},
-	} {
-		got := prod(6, tc.fiat)
-		require.Equal(t, tc.raw, got.BaseRawUnits, "%s CNY at 6 decimals", tc.fiat)
-		require.Equal(t, tc.usdt, got.BaseUSDT, "%s CNY decimal at 6 decimals", tc.fiat)
-		// exactness of the floor: raw*6.63 <= fiat*10^6 < (raw+1)*6.63
-		rawDec := decimalMustFromString(t, tc.raw)
-		rate := decimalMustFromString(t, "6.63")
-		fiatDec := decimalMustFromString(t, tc.fiat).Shift(6)
-		require.True(t, !rawDec.Mul(rate).GreaterThan(fiatDec))
-		require.True(t, rawDec.Add(decimalMustFromString(t, "1")).Mul(rate).GreaterThan(fiatDec))
-	}
-	// The boundary 6.63 CNY must be exactly 1 USDT (raw 1000000), never one
-	// unit more or less (this is the off-by-one the 16-digit reciprocal or a
-	// 60-digit DivRound truncation would produce: 999999 raw at 6 decimals,
-	// 999999999999999956 at 18).
-	require.Equal(t, "1000000", prod(6, "6.63").BaseRawUnits, "6.63 CNY is exactly 1 USDT at 6 decimals")
-	require.Equal(t, "1000000000000000000", prod(18, "6.63").BaseRawUnits,
-		"6.63 CNY is exactly 1 USDT at 18 decimals")
-	require.Equal(t, "1508295625942684766", prod(18, "10").BaseRawUnits,
-		"10 CNY at 18 decimals floors to the exact 154-bit raw unit")
 	// The same 6.63 document parsed end-to-end: the exact directions must pick
 	// cny_per_usdt and not the truncated cny.usdt reciprocal.
 	now = time.Date(2026, 12, 27, 13, 52, 0, 0, time.UTC)
@@ -418,55 +349,21 @@ func gc320Q04Quote(t *testing.T) {
 	liveAmounts, err := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
 		Currency: "CNY", BaseAmountFiat: "10.00", PayAmountFiat: "10.00",
 		CreditBaseAmount: "10.00", ExpectedCredit: "10.00",
-		CNYPerUSDT: liveCNY, USDTPerCNY: liveUSDT, Step: "0.0001", MaxTailSteps: 100, AssetDecimals: 6,
+		CNYPerUSDT: liveCNY, USDTPerCNY: liveUSDT, AssetDecimals: 6,
 		QuoteSource: liveQuote.Source, QuoteTradeType: liveQuote.TradeType,
 		QuoteFetchedAt: liveQuote.FetchedAt.UTC().Format(time.RFC3339Nano),
 		QuoteExpiresAt: liveQuote.ExpiresAt.UTC().Format(time.RFC3339Nano),
 	})
 	require.NoError(t, err)
-	require.Equal(t, "1508295", liveAmounts.BaseRawUnits)
+	require.Equal(t, "1510000", liveAmounts.BaseRawUnits)
+	require.Equal(t, "1.51", liveAmounts.BaseUSDT)
 
-	// A payable that floors to zero is refused with INVALID_AMOUNT: the
-	// smallest 0.01 CNY against an absurd quote of 1000000 CNY/USDT is
-	// 1508 raw at 6 decimals (still positive); force zero with a quote large
-	// enough to swallow it.
-	zero, zeroErr := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
-		Currency: "CNY", BaseAmountFiat: "0.01", PayAmountFiat: "0.01",
-		CreditBaseAmount: "0.01", ExpectedCredit: "0.01",
-		CNYPerUSDT: "10000000000", Step: "0.0001", MaxTailSteps: 100, AssetDecimals: 6,
-		QuoteSource: "binance-p2p", QuoteTradeType: "BUY",
-		QuoteFetchedAt: now.Add(-10 * time.Second).Format(time.RFC3339Nano), QuoteExpiresAt: now.Add(50 * time.Second).Format(time.RFC3339Nano),
-	})
-	require.Nil(t, zero)
-	require.Error(t, zeroErr)
-	require.Equal(t, "INVALID_AMOUNT", infraerrors.Reason(zeroErr))
-
-	// A terminating division is still accepted and stays exact.
-	exact, exactErr := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
-		Currency: "CNY", BaseAmountFiat: "70.00", PayAmountFiat: "70.00",
-		CreditBaseAmount: "70.00", ExpectedCredit: "70.00",
-		CNYPerUSDT: "8", Step: "0.0001", MaxTailSteps: 100, AssetDecimals: 18,
-		QuoteSource: "binance-p2p", QuoteTradeType: "BUY",
-		QuoteFetchedAt: now.Add(-10 * time.Second).Format(time.RFC3339Nano), QuoteExpiresAt: now.Add(50 * time.Second).Format(time.RFC3339Nano),
-	})
-	require.NoError(t, exactErr)
-	require.Equal(t, "8.75", exact.BaseUSDT, "70/8 terminates exactly")
-	require.Equal(t, "8750000000000000000", exact.BaseRawUnits)
-	// And 18-decimal precision edges are still exact past int64.
-	edge, edgeErr := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
-		Currency: "CNY", BaseAmountFiat: "70.00", PayAmountFiat: "70.00",
-		CreditBaseAmount: "70.00", ExpectedCredit: "70.00",
-		CNYPerUSDT: "7", Step: "0.0001", MaxTailSteps: 100, AssetDecimals: 18,
-		QuoteSource: "binance-p2p", QuoteTradeType: "BUY",
-		QuoteFetchedAt: now.Add(-10 * time.Second).Format(time.RFC3339Nano), QuoteExpiresAt: now.Add(50 * time.Second).Format(time.RFC3339Nano),
-	})
-	require.NoError(t, edgeErr)
-	require.Equal(t, "10000000000000000000", edge.BaseRawUnits)
 }
 
 func gc320Q05Exposure(t *testing.T) {
 	cfg := defaultNativeUsdtConfig()
 	cfg.Enabled = true
+	cfg.rpcURLs = map[string]string{"*": "https://rpc.example.invalid"}
 	cfg.Networks = []NativeUsdtNetworkConfig{
 		{Key: "binance", Enabled: true, ReceiveAddress: "0x1111111111111111111111111111111111111111"},
 		{Key: "tron", Enabled: true, ReceiveAddress: ""},
@@ -476,7 +373,7 @@ func gc320Q05Exposure(t *testing.T) {
 	limit := svc.NativeUsdtMethodLimits(cfg)
 	require.NotNil(t, limit)
 	require.Equal(t, "native_usdt", limit.PaymentType)
-	require.Equal(t, []string{"binance"}, limit.Networks, "only enum-enabled networks with a valid address are listed")
+	require.Equal(t, []string{"binance"}, limit.Networks)
 	require.Equal(t, "CNY", limit.Currency)
 	require.Equal(t, cfg.FeeRate, limit.FeeRate)
 	require.Equal(t, cfg.MinAmount, limit.SingleMin)
@@ -492,43 +389,51 @@ func gc320Q05Exposure(t *testing.T) {
 	// the limits listed are exactly the networks the order path accepts
 	require.Equal(t, []string{"binance"}, limit.Networks)
 
-	// step must be a plain positive decimal with at most 18 digits
-	for _, bad := range []string{"0", "-0.0001", "1e-4", "0.0000000000000000001", "abc"} {
-		_, err := parseNativeUsdtStep(bad)
-		require.Error(t, err, "step %q must be rejected", bad)
-	}
-	emptyStep, err := parseNativeUsdtStep("")
+	require.Equal(t, "0.01", cfg.Step)
+	rawStep, err := decimalToRawUnits(nativeUsdtPayableStep, 6)
 	require.NoError(t, err)
-	require.Equal(t, "0.0001", emptyStep.String(), "empty step falls back to default")
-	step, err := parseNativeUsdtStep("0.0001")
-	require.NoError(t, err)
-	require.Equal(t, "0.0001", step.String())
-	rawStep, err := decimalToRawUnits(step, 6)
-	require.NoError(t, err)
-	require.Equal(t, "100", rawStep.String(), "0.0001 USDT at 6 decimals = 100 raw units")
+	require.Equal(t, "10000", rawStep.String())
 }
 
 func gc320Q05Validation(t *testing.T) {
-	require.Error(t, validateNativeUsdtSettings(&NativeUsdtConfig{BalanceMultiplier: 0, MaxTailSteps: 100, Step: "0.0001"}))
-	require.Error(t, validateNativeUsdtSettings(&NativeUsdtConfig{BalanceMultiplier: 1, FeeRate: 101, MaxTailSteps: 100, Step: "0.0001"}))
-	require.Error(t, validateNativeUsdtSettings(&NativeUsdtConfig{BalanceMultiplier: 1, MinAmount: 10, MaxAmount: 5, MaxTailSteps: 100, Step: "0.0001"}))
-	require.Error(t, validateNativeUsdtSettings(&NativeUsdtConfig{BalanceMultiplier: 1, MaxTailSteps: 0, Step: "0.0001"}))
-	require.Error(t, validateNativeUsdtSettings(&NativeUsdtConfig{BalanceMultiplier: 1, MaxTailSteps: 100, Step: "1e-4"}))
-	require.Error(t, validateNativeUsdtSettings(&NativeUsdtConfig{BalanceMultiplier: 1, MaxTailSteps: 100, Step: "0.0001", GraceMinutes: 1441}))
+	require.Error(t, validateNativeUsdtSettings(&NativeUsdtConfig{BalanceMultiplier: 0, MaxTailSteps: 100}))
+	require.Error(t, validateNativeUsdtSettings(&NativeUsdtConfig{BalanceMultiplier: 1, FeeRate: 101, MaxTailSteps: 100}))
+	require.Error(t, validateNativeUsdtSettings(&NativeUsdtConfig{BalanceMultiplier: 1, FeeRate: math.NaN(), MaxTailSteps: 100}))
+	require.Error(t, validateNativeUsdtSettings(&NativeUsdtConfig{BalanceMultiplier: 1, MinAmount: 10, MaxAmount: 5, MaxTailSteps: 100}))
+	require.Error(t, validateNativeUsdtSettings(&NativeUsdtConfig{BalanceMultiplier: 1, MaxTailSteps: 0}))
+	require.Error(t, validateNativeUsdtSettings(&NativeUsdtConfig{BalanceMultiplier: 1, MaxTailSteps: 101}))
+	require.Error(t, validateNativeUsdtSettings(&NativeUsdtConfig{BalanceMultiplier: 1, MaxTailSteps: 100, GraceMinutes: 1441}))
 	require.NoError(t, validateNativeUsdtSettings(defaultNativeUsdtConfig()))
 }
 
-// gc320Q05MethodExposure drives the REAL exposure path that checkout-info and
-// /payment/limits use — GetAvailableMethodLimits (reads payment_provider_
-// instances) then FilterVisibleCheckoutMethods (applies the payment config) —
-// across the four switch states, with real provider instances and a real
-// native_usdt config. It also proves the visible set agrees with what
-// CreateOrder actually accepts: when native_usdt takes over, epusdt must be
-// gone from the visible set at the same moment the order path refuses it.
+func gc320Q05LegacyAmountSettings(t *testing.T) {
+	repo := &nativeUsdtSettingRepoStub{}
+	repo.values = map[string]string{
+		SettingNativeUsdtStep:         "0.0001",
+		SettingNativeUsdtMaxTailSteps: "500",
+	}
+	svc := &PaymentConfigService{settingRepo: repo}
+	cfg, err := svc.GetNativeUsdtConfig(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, validateNativeUsdtSettings(cfg))
+	require.Equal(t, "0.01", cfg.Step)
+	require.Equal(t, 100, cfg.MaxTailSteps)
+	require.Equal(t, "0.0001", repo.values[SettingNativeUsdtStep])
+	require.Equal(t, "500", repo.values[SettingNativeUsdtMaxTailSteps])
+
+	repo.values[SettingNativeUsdtMaxTailSteps] = "2"
+	cfg, err = svc.GetNativeUsdtConfig(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, 2, cfg.MaxTailSteps)
+}
+
+// gc320Q05MethodExposure exercises method limits using database provider rows
+// and real native USDT settings. The legacy provider stays outside checkout
+// while the native method requires an enabled channel and a usable network.
 func gc320Q05MethodExposure(t *testing.T) {
 	ctx := context.Background()
 	client := newPaymentConfigServiceTestClient(t)
-	// Two real provider instances, as the admin would configure them.
+	// Keep the enabled legacy instance and its settings in the database.
 	_, err := client.PaymentProviderInstance.Create().
 		SetProviderKey(payment.TypeEpusdt).
 		SetName("epusdt-legacy").
@@ -550,24 +455,23 @@ func gc320Q05MethodExposure(t *testing.T) {
 
 	values := map[string]string{
 		SettingPaymentEnabled:                    "true",
-		SettingEpusdtEnabled:                     "true",
+		"PAYMENT_EPUSDT_ENABLED":                 "true",
 		SettingNativeUsdtEnabled:                 "true",
 		SettingNativeUsdtMinAmount:               "50",
 		SettingNativeUsdtMaxAmount:               "5000",
 		SettingNativeUsdtDailyLimit:              "20000",
 		SettingNativeUsdtFeeRate:                 "1.5",
+		SettingNativeUsdtRPC:                     "https://rpc.example.invalid",
 		SettingNativeUsdtNetworks:                `{"schema_version":1,"version":8,"networks":[{"key":"binance","enabled":true,"receive_address":"0x1111111111111111111111111111111111111111"}]}`,
 		SettingPaymentVisibleMethodAlipayEnabled: "true",
 	}
 	repo := &paymentConfigSettingRepoStub{values: values}
 	svc := &PaymentConfigService{entClient: client, settingRepo: repo}
 
-	visible := func() (*MethodLimitsResponse, *PaymentConfig) {
-		raw, err := svc.GetAvailableMethodLimits(ctx)
+	visible := func() *MethodLimitsResponse {
+		resp, err := svc.GetAvailableMethodLimits(ctx)
 		require.NoError(t, err)
-		cfg, err := svc.GetPaymentConfig(ctx)
-		require.NoError(t, err)
-		return svc.FilterVisibleCheckoutMethods(raw, cfg), cfg
+		return resp
 	}
 	has := func(resp *MethodLimitsResponse, keys ...string) {
 		for _, k := range keys {
@@ -580,10 +484,8 @@ func gc320Q05MethodExposure(t *testing.T) {
 		}
 	}
 
-	// S1 dual-on: legacy instance available AND native enabled with a usable
-	// network. The single USDT entry is native_usdt; epusdt must disappear even
-	// though its provider instance is enabled and its switch is on.
-	resp, _ := visible()
+	// Native USDT is visible with a usable network; the stored legacy switch is ignored.
+	resp := visible()
 	has(resp, payment.TypeAlipay, payment.TypeNativeUsdt)
 	lacks(resp, payment.TypeEpusdt)
 	nl := resp.Methods[payment.TypeNativeUsdt]
@@ -597,31 +499,27 @@ func gc320Q05MethodExposure(t *testing.T) {
 	require.Equal(t, 10.0, resp.GlobalMin)
 	require.Equal(t, 5000.0, resp.GlobalMax)
 
-	// S2 native on but NO usable network: native is not exposed and epusdt is
-	// still hidden because the takeover is driven by the switch, not by
-	// whether a network currently has an address.
+	// A usable network address is required for native checkout.
 	values[SettingNativeUsdtNetworks] = `{"schema_version":1,"version":9,"networks":[{"key":"binance","enabled":true,"receive_address":""}]}`
-	resp2, _ := visible()
+	resp2 := visible()
 	has(resp2, payment.TypeAlipay)
 	lacks(resp2, payment.TypeNativeUsdt, payment.TypeEpusdt)
 	require.Equal(t, 10.0, resp2.GlobalMin, "global min comes from the remaining alipay method")
 	require.Equal(t, 200.0, resp2.GlobalMax)
 
-	// S3 only legacy enabled (native off): epusdt comes back with its own
-	// instance limits [1,1000] and native is gone.
+	// Turning off native checkout leaves no USDT method.
 	values[SettingNativeUsdtEnabled] = "false"
 	values[SettingNativeUsdtNetworks] = `{"schema_version":1,"version":10,"networks":[{"key":"binance","enabled":true,"receive_address":"0x1111111111111111111111111111111111111111"}]}`
-	resp3, _ := visible()
-	has(resp3, payment.TypeAlipay, payment.TypeEpusdt)
-	lacks(resp3, payment.TypeNativeUsdt)
-	require.Equal(t, 1.0, resp3.GlobalMin)
-	require.Equal(t, 1000.0, resp3.GlobalMax)
+	resp3 := visible()
+	has(resp3, payment.TypeAlipay)
+	lacks(resp3, payment.TypeNativeUsdt, payment.TypeEpusdt)
+	require.Equal(t, 10.0, resp3.GlobalMin)
+	require.Equal(t, 200.0, resp3.GlobalMax)
 
-	// S4 native only (legacy switch off): native stays, epusdt stays hidden,
-	// non-USDT alipay untouched.
+	// The stored legacy switch has no effect on native checkout.
 	values[SettingNativeUsdtEnabled] = "true"
-	values[SettingEpusdtEnabled] = "false"
-	resp4, _ := visible()
+	values["PAYMENT_EPUSDT_ENABLED"] = "false"
+	resp4 := visible()
 	has(resp4, payment.TypeAlipay, payment.TypeNativeUsdt)
 	lacks(resp4, payment.TypeEpusdt)
 	require.Equal(t, 10.0, resp4.GlobalMin)
@@ -661,4 +559,5 @@ func TestGC320Q05(t *testing.T) {
 	t.Run("exposure", gc320Q05Exposure)
 	t.Run("method_exposure", gc320Q05MethodExposure)
 	t.Run("validation", gc320Q05Validation)
+	t.Run("legacy_amount_settings", gc320Q05LegacyAmountSettings)
 }

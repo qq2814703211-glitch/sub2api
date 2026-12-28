@@ -100,17 +100,6 @@ func psSnapshotFloatValue(value any) float64 {
 	return 0
 }
 
-func clonePaymentOrderSnapshot(snapshot map[string]any) map[string]any {
-	if len(snapshot) == 0 {
-		return nil
-	}
-	clone := make(map[string]any, len(snapshot))
-	for key, value := range snapshot {
-		clone[key] = value
-	}
-	return clone
-}
-
 func hasPaymentOrderSnapshotKey(snapshot map[string]any, key string) bool {
 	_, ok := snapshot[key]
 	return ok

@@ -50,7 +50,7 @@ func gc320LateSetup(t *testing.T, orderAge, blockAge time.Duration) (db *sql.DB,
 		Now: createdAt,
 	})
 	require.NoError(t, err)
-	require.Equal(t, "10.0001", res.PayableUSDT)
+	require.Equal(t, "10", res.PayableUSDT)
 
 	// Backdate created_at so the chain time (blockTime) falls after the order
 	// was created (and, in the late case, after its payment deadline).

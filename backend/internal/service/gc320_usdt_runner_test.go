@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/payment"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,7 +43,7 @@ func TestGC320B02ScanRunnerAutoDiscover(t *testing.T) {
 		UserID: userID, Amount: 70, NetworkKey: "binance", IdempotencyKey: "b02-1", Now: now,
 	})
 	require.NoError(t, err)
-	require.Equal(t, "10.0001", res1.PayableUSDT)
+	require.Equal(t, "10", res1.PayableUSDT)
 	setNodePayment(t, node, gc320MustBig(t, res1.PayableRawUnits))
 
 	// The synthetic event must occur after the DB assigned the order time,
@@ -124,16 +126,28 @@ func TestGC320B02ScanRunnerFrozenRPC(t *testing.T) {
 	})
 	require.NoError(t, err)
 	setNodePayment(t, node, gc320MustBig(t, order.PayableRawUnits))
-	disabled := false
 	updated, err := cfg.UpdateNativeUsdtSettings(ctx, NativeUsdtSettingsPatch{
-		Enabled: &disabled,
 		Networks: map[string]NativeUsdtNetworkUpdate{
-			"binance": {Enabled: &disabled, ClearRPCURL: true},
+			"binance": {ClearRPCURL: true},
 		},
 	}, "test-admin")
 	require.NoError(t, err)
+	require.True(t, updated.Enabled)
 	require.Empty(t, updated.nativeUsdtRPCURL("binance", updated.NetworksVersion))
 	require.Empty(t, cfg.NativeUsdtAvailableNetworks(updated))
+	require.Nil(t, cfg.NativeUsdtMethodLimits(updated))
+	_, err = cfg.GetNativeUsdtCheckoutQuote(ctx, nil)
+	require.Equal(t, "NATIVE_USDT_QUOTE_UNAVAILABLE", infraerrors.Reason(err))
+	_, err = svc.CreateOrder(ctx, CreateOrderRequest{
+		UserID: userID, Amount: 70, PaymentType: payment.TypeNativeUsdt,
+		RequestedNetwork: "binance", IdempotencyKey: "b02-rpc-cleared",
+	})
+	require.Equal(t, "NATIVE_USDT_NETWORK_UNAVAILABLE", infraerrors.Reason(err))
+	require.Equal(t, NativeUsdtStatusNoRPC, infraerrors.FromError(err).Metadata["status"])
+	view, _, _, err := svc.NativeUsdtOrderViewForOrder(ctx, order.OrderID)
+	require.NoError(t, err)
+	require.Equal(t, order.PayableUSDT, view.PayableUSDT)
+
 	runner := NewNativeUsdtScanRunner(svc, 40*time.Millisecond)
 	runner.Start()
 	defer runner.Stop()

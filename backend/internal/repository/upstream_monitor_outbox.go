@@ -450,6 +450,20 @@ func (s *UpstreamMonitorNotifyStore) EnqueueNotifyEvent(ctx context.Context, in 
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM upmon_mail_outbox WHERE event_id=$1`, eventID).Scan(&existingRows); err != nil {
 			return 0, false, 0, err
 		}
+		if existingRows > 0 && in.EventType == service.UpMonNotifyEventAnnouncement && in.AnnouncementSnapshot != nil {
+			// Only a current, sanitized observation may upgrade an old draft.
+			// Leave claimed, sent and dead rows alone.
+			snapshot, err := json.Marshal(sanitizeTemplateVars(in.AnnouncementSnapshot))
+			if err != nil {
+				return 0, false, 0, err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE upmon_mail_outbox SET template_vars = template_vars || $2::jsonb, updated_at = NOW()
+				WHERE event_id = $1 AND template_key = 'announcement' AND mail_type = 'upstream_monitor'
+				AND status = 'pending' AND (lease_owner = '' OR lease_until < NOW())
+				AND NOT (template_vars ? 'announcement_body')`, eventID, string(snapshot)); err != nil {
+				return 0, false, 0, err
+			}
+		}
 		if existingRows == 0 && len(mails) == 0 && source == "upstream_refresh" {
 			if _, err := tx.ExecContext(ctx, `UPDATE upmon_events SET payload = payload || '{"delivery_status":"undelivered_no_recipients"}'::jsonb WHERE id=$1`, eventID); err != nil {
 				return 0, false, 0, err
@@ -573,5 +587,6 @@ func toServiceMail(m UpmonMailOutbox) service.UpMonNotifyMail {
 	if m.EventID != nil {
 		out.EventID = *m.EventID
 	}
+
 	return out
 }

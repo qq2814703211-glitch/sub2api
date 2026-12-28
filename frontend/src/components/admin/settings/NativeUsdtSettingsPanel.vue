@@ -21,25 +21,35 @@
           <span class="input-label">{{ t('admin.settings.payment.nativeUsdt.' + field.key) }}</span>
           <input v-model.number="draft[field.key]" type="number" :min="field.min" :max="'max' in field ? field.max : undefined" :step="field.step" required class="input mt-1 min-h-10" />
         </label>
-        <label class="block text-sm">
-          <span class="input-label">{{ t('admin.settings.payment.nativeUsdt.step') }}</span>
-          <input v-model="draft.step" type="text" inputmode="decimal" required class="input mt-1 min-h-10 font-mono" />
-        </label>
       </div>
       <div class="grid gap-3 border-t border-gray-200 pt-4 dark:border-dark-700 sm:grid-cols-[minmax(0,1fr)_12rem]">
-        <label class="block min-w-0 text-sm">
-          <span class="input-label">{{ t('admin.settings.payment.nativeUsdt.quoteUrl') }}</span>
-          <input v-model="quoteUrl" :disabled="clearQuoteUrl" type="password" class="input mt-1 min-h-10" :placeholder="quoteConfigured ? t('admin.settings.payment.nativeUsdt.urlConfigured') : ''" autocomplete="new-password" />
-          <span class="mt-1 block text-xs text-gray-500">{{ quoteConfigured ? t('admin.settings.payment.nativeUsdt.configured') : t('admin.settings.payment.nativeUsdt.notConfigured') }}</span>
-        </label>
+        <div>
+          <h4 class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('admin.settings.payment.nativeUsdt.amountPolicy') }}</h4>
+          <p id="native-usdt-amount-policy" class="mt-1 text-sm text-gray-500 dark:text-gray-400">{{ t('admin.settings.payment.nativeUsdt.amountPolicyHint') }}</p>
+        </div>
         <label class="block text-sm">
-          <span class="input-label">{{ t('admin.settings.payment.nativeUsdt.quoteTtlSeconds') }}</span>
-          <input v-model.number="draft.quote_ttl_seconds" type="number" min="1" max="86400" step="1" required class="input mt-1 min-h-10" />
+          <span class="input-label">{{ t('admin.settings.payment.nativeUsdt.maxTailCandidates') }}</span>
+          <input v-model.number="draft.max_tail_steps" type="number" min="1" max="100" step="1" aria-describedby="native-usdt-amount-policy" required class="input mt-1 min-h-10" />
         </label>
-        <label class="flex min-h-10 items-center gap-2 text-sm text-gray-700 dark:text-gray-300 sm:col-span-2">
-          <input v-model="clearQuoteUrl" :disabled="!quoteConfigured" type="checkbox" class="h-4 w-4 rounded border-gray-300" />
-          {{ t('admin.settings.payment.nativeUsdt.clearQuoteUrl') }}
-        </label>
+      </div>
+      <div class="border-t border-gray-200 pt-4 dark:border-dark-700">
+        <h4 class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('admin.settings.payment.nativeUsdt.quoteSource') }}</h4>
+        <p id="native-usdt-quote-policy" class="mt-1 text-sm text-gray-500 dark:text-gray-400">{{ t('admin.settings.payment.nativeUsdt.quotePolicyHint') }}</p>
+        <div class="mt-3 grid gap-3 sm:grid-cols-[minmax(0,1fr)_12rem]">
+          <label class="block min-w-0 text-sm">
+            <span class="input-label">{{ t('admin.settings.payment.nativeUsdt.quoteUrl') }}</span>
+            <input v-model="quoteUrl" :disabled="clearQuoteUrl" type="password" class="input mt-1 min-h-10" :placeholder="quoteConfigured ? t('admin.settings.payment.nativeUsdt.urlConfigured') : ''" autocomplete="new-password" />
+            <span class="mt-1 block text-xs text-gray-500">{{ quoteConfigured ? t('admin.settings.payment.nativeUsdt.configured') : t('admin.settings.payment.nativeUsdt.notConfigured') }}</span>
+          </label>
+          <label class="block text-sm">
+            <span class="input-label">{{ t('admin.settings.payment.nativeUsdt.quoteTtlSeconds') }}</span>
+            <input v-model.number="draft.quote_ttl_seconds" type="number" min="1" max="86400" step="1" aria-describedby="native-usdt-quote-policy" required class="input mt-1 min-h-10" />
+          </label>
+          <label class="flex min-h-10 items-center gap-2 text-sm text-gray-700 dark:text-gray-300 sm:col-span-2">
+            <input v-model="clearQuoteUrl" :disabled="!quoteConfigured" type="checkbox" class="h-4 w-4 rounded border-gray-300" />
+            {{ t('admin.settings.payment.nativeUsdt.clearQuoteUrl') }}
+          </label>
+        </div>
       </div>
       <div class="border-t border-gray-200 pt-4 dark:border-dark-700">
         <h4 class="mb-3 text-sm font-semibold text-gray-900 dark:text-white">{{ t('admin.settings.payment.nativeUsdt.networks') }}</h4>
@@ -52,12 +62,7 @@
             class="border-t pt-4 first:border-t-0 first:pt-0"
           >
             <div class="flex flex-wrap items-start justify-between gap-2">
-              <div class="min-w-0">
-                <h5 class="font-medium text-gray-900 dark:text-white">{{ network.display_name }}</h5>
-                <p class="text-xs text-gray-500 dark:text-gray-400">
-                  {{ t('admin.settings.payment.nativeUsdt.assetDecimals', { decimals: network.asset_decimals }) }}
-                </p>
-              </div>
+              <h5 class="min-w-0 font-medium text-gray-900 dark:text-white">{{ network.display_name }}</h5>
               <label class="flex min-h-10 items-center gap-2 text-sm">
                 <input v-model="network.enabled" type="checkbox" :disabled="!network.adapter_support" class="h-4 w-4 rounded border-gray-300" />
                 {{ t('admin.settings.payment.nativeUsdt.networkEnabled') }}
@@ -110,14 +115,14 @@ import type { NativeUsdtAdminNetwork, NativeUsdtAdminSettings } from '@/types/pa
 import { extractApiErrorCode, extractApiErrorMetadata } from '@/utils/apiError'
 
 interface NetworkDraft extends NativeUsdtAdminNetwork { rpc_url: string; clear_rpc_url: boolean }
-interface SettingsDraft extends Omit<NativeUsdtAdminSettings, 'networks'> { networks: NetworkDraft[] }
+interface SettingsDraft extends Omit<NativeUsdtAdminSettings, 'networks' | 'step'> { networks: NetworkDraft[] }
 const { t } = useI18n()
 const appStore = useAppStore()
 const numberFields = [
   { key: 'balance_multiplier', min: '0', step: 'any' }, { key: 'fee_rate', min: '0', max: '100', step: 'any' },
   { key: 'min_amount', min: '0', step: '0.01' }, { key: 'max_amount', min: '0', step: '0.01' },
   { key: 'daily_limit', min: '0', step: 'any' }, { key: 'grace_minutes', min: '0', max: '1440', step: '1' },
-  { key: 'max_tail_steps', min: '1', max: '10000', step: '1' }, { key: 'cooldown_minutes', min: '0', max: '1440', step: '1' },
+  { key: 'cooldown_minutes', min: '0', max: '1440', step: '1' },
 ] as const
 const loading = ref(true)
 const saving = ref(false)
@@ -139,7 +144,6 @@ const draft = ref<SettingsDraft>({
   max_amount: 0,
   daily_limit: 0,
   grace_minutes: 0,
-  step: '',
   max_tail_steps: 0,
   cooldown_minutes: 0,
   quote_url_configured: false,
@@ -194,7 +198,7 @@ function buildUpdate(): UpdateNativeUsdtSettingsRequest {
     if (draft.value[key] !== previous[key]) request[key] = draft.value[key]
   }
   if (draft.value.enabled !== previous.enabled) request.enabled = draft.value.enabled
-  if (draft.value.step.trim() !== previous.step) request.step = draft.value.step.trim()
+  if (draft.value.max_tail_steps !== previous.max_tail_steps) request.max_tail_steps = draft.value.max_tail_steps
   if (draft.value.quote_ttl_seconds !== previous.quote_ttl_seconds) request.quote_ttl_seconds = draft.value.quote_ttl_seconds
   if (clearQuoteUrl.value) request.clear_quote_url = true
   else if (quoteUrl.value.trim()) request.quote_url = quoteUrl.value.trim()

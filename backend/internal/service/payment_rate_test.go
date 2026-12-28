@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/stretchr/testify/require"
 )
 
@@ -71,37 +70,4 @@ func TestParseEpusdtCNYRateDocumentRejectsDuplicateFields(t *testing.T) {
 	}`), now)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "duplicate")
-}
-
-func TestCalculateEpusdtCNYGatewayAmountUsesNativeCNY(t *testing.T) {
-	quote := EpusdtRateQuote{Currency: "CNY", Asset: "USDT", USDTPerUnit: 1 / 6.7}
-	require.InDelta(t, 10.0, 67*quote.USDTPerUnit, 1e-12)
-}
-
-func TestPaymentProviderConfigCurrencyKeepsEpusdtUSDCompatibility(t *testing.T) {
-	require.Equal(t, "USD", paymentProviderConfigCurrency(payment.TypeEpusdt, map[string]string{}))
-	require.Equal(t, "CNY", paymentProviderConfigCurrency(payment.TypeEpusdt, map[string]string{"currency": "CNY"}))
-}
-
-func TestBuildPaymentOrderProviderSnapshotPersistsCNYQuote(t *testing.T) {
-	fetched := time.Date(2026, 10, 18, 10, 0, 0, 0, time.UTC)
-	expires := fetched.Add(5 * time.Minute)
-	snapshot := buildPaymentOrderProviderSnapshot(&payment.InstanceSelection{
-		InstanceID:  "79",
-		ProviderKey: payment.TypeEpusdt,
-		Config: map[string]string{
-			"currency": "CNY",
-		},
-	}, CreateOrderRequest{
-		PaymentType:      payment.TypeEpusdt,
-		QuoteSource:      "binance-p2p",
-		QuoteUSDTPerUnit: 1 / 6.7,
-		QuoteFetchedAt:   fetched,
-		QuoteExpiresAt:   expires,
-	})
-	require.Equal(t, "CNY", snapshot["currency"])
-	require.Equal(t, "binance-p2p", snapshot["quote_source"])
-	require.InDelta(t, 1/6.7, snapshot["usdt_per_unit"], 1e-15)
-	require.Equal(t, fetched.Format(time.RFC3339Nano), snapshot["fetched_at"])
-	require.Equal(t, expires.Format(time.RFC3339Nano), snapshot["expires_at"])
 }

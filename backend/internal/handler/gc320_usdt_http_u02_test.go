@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -120,7 +121,7 @@ func TestGC320U02(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	f := gc320HTTPOpen(t)
 	quote := gc320HTTPSQuoteServer(t)
-	rawU02, _ := new(big.Int).SetString("10000100000000000000", 10)
+	rawU02, _ := new(big.Int).SetString("10000000000000000000", 10)
 	node := gc320HTTPNewNode(t, "0x"+strings.Repeat("c", 64),
 		"0x55d398326f99059ff775485246999027b3197955",
 		"0x2222222222222222222222222222222222222222",
@@ -128,6 +129,15 @@ func TestGC320U02(t *testing.T) {
 		rawU02, 100, time.Now().Add(5*time.Second))
 	gc320HTTPWire(t, f, node.server(t).URL, quote.URL)
 	f.settings[service.SettingNativeUsdtBalanceMultiplier] = "1.125"
+	f.settings["PAYMENT_EPUSDT_ENABLED"] = "true"
+	_, err := f.client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeEpusdt).
+		SetName("Historical EPUSDT").
+		SetConfig(`{}`).
+		SetSupportedTypes(payment.TypeEpusdt).
+		SetEnabled(true).
+		Save(f.ctx)
+	require.NoError(t, err)
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -138,11 +148,13 @@ func TestGC320U02(t *testing.T) {
 	require.NotContains(t, body, "127.0.0.1", "the rpc url must not leak to the browser")
 	require.NotContains(t, body, quote.URL, "the quote url must not leak to the browser")
 	require.NotContains(t, body, "PAYMENT_NATIVE_USDT_RPC")
+	require.NotContains(t, body, "epusdt")
 
 	var env struct {
 		Data struct {
-			NativeUsdtEnabled           bool    `json:"native_usdt_enabled"`
-			NativeUsdtBalanceMultiplier float64 `json:"native_usdt_balance_multiplier"`
+			Methods                     map[string]service.MethodLimits `json:"methods"`
+			NativeUsdtEnabled           bool                            `json:"native_usdt_enabled"`
+			NativeUsdtBalanceMultiplier float64                         `json:"native_usdt_balance_multiplier"`
 			NativeUsdtNetworks          []struct {
 				Key              string `json:"key"`
 				ChainIdentity    string `json:"chain_identity"`
@@ -155,8 +167,10 @@ func TestGC320U02(t *testing.T) {
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env))
+	require.Contains(t, env.Data.Methods, payment.TypeNativeUsdt)
 	require.True(t, env.Data.NativeUsdtEnabled)
 	require.Equal(t, 1.125, env.Data.NativeUsdtBalanceMultiplier)
+	require.Equal(t, "0.01", env.Data.NativeUsdtStep)
 	require.Len(t, env.Data.NativeUsdtNetworks, 2, "only the two configured networks are payable")
 	keys := map[string]string{}
 	for _, n := range env.Data.NativeUsdtNetworks {
@@ -164,6 +178,7 @@ func TestGC320U02(t *testing.T) {
 		require.NotEmpty(t, n.AssetContract)
 		require.Greater(t, n.AssetDecimals, 0)
 		require.Greater(t, n.MinConfirmations, 0)
+		require.Equal(t, "0.01", n.Step)
 	}
 	require.Equal(t, "evm:56", keys["binance"])
 	require.Equal(t, "evm:137", keys["polygon"])
@@ -184,6 +199,19 @@ func TestGC320U02(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env))
 	require.Empty(t, env.Data.NativeUsdtNetworks, "no payable network may be published with a stale address")
+
+	f.settings[service.SettingNativeUsdtEnabled] = "false"
+	rec = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(rec)
+	c.Request = gc320HTTPJSONRequest(http.MethodGet, "/api/v1/payment/limits", "")
+	f.handler.GetLimits(c)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var limits struct {
+		Data service.MethodLimitsResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &limits))
+	require.NotContains(t, limits.Data.Methods, payment.TypeEpusdt)
+	require.NotContains(t, limits.Data.Methods, payment.TypeNativeUsdt)
 }
 
 // ---------------------------------------------------------------------------
@@ -197,9 +225,9 @@ func TestGC320U03(t *testing.T) {
 	f := gc320HTTPOpen(t)
 	quote := gc320HTTPSQuoteServer(t)
 	txHash := "0x" + strings.Repeat("d", 64)
-	// binance is BSC: USDT there has 18 decimals, so 10.0001 USDT is
-	// 10000100000000000000 raw units (the polygon fixture would be 6).
-	rawUnits, ok := new(big.Int).SetString("10000100000000000000", 10)
+	// binance is BSC: USDT there has 18 decimals, so 10 USDT is
+	// 10000000000000000000 raw units (the polygon fixture would be 6).
+	rawUnits, ok := new(big.Int).SetString("10000000000000000000", 10)
 	require.True(t, ok)
 	// The transfer must land on the frozen receive address (0x1111…) from an
 	// arbitrary sender — a transfer to any other address is not this order's.
@@ -210,11 +238,16 @@ func TestGC320U03(t *testing.T) {
 		rawUnits, 100, time.Now().Add(5*time.Second))
 	gc320HTTPWire(t, f, node.server(t).URL, quote.URL)
 
+	legacy := gc320HTTPDo(t, f.handler, http.MethodPost, "/orders",
+		`{"payment_type":"native_usdt","requested_network":"binance","amount":70}`, f.userID, nil)
+	require.Equal(t, http.StatusBadRequest, legacy.Code, legacy.Body.String())
+	require.Contains(t, legacy.Body.String(), "NATIVE_USDT_NETWORK_REQUIRED")
+
 	created, _ := gc320HTTPCreate(t, f.handler, f.userID,
 		`{"payment_type":"native_usdt","network":"binance","amount":70}`)
 	require.NotNil(t, created.NativeUsdt)
-	require.Equal(t, "10.0001", created.NativeUsdt.PayableUSDT)
-	require.Equal(t, "10000100000000000000", created.NativeUsdt.PayableRawUnits)
+	require.Equal(t, "10", created.NativeUsdt.PayableUSDT)
+	require.Equal(t, "10000000000000000000", created.NativeUsdt.PayableRawUnits)
 	require.Equal(t, "70.00", created.NativeUsdt.CreditAmount)
 	require.Equal(t, "PENDING", created.Status)
 	before, beforeRecharged := gc320HTTPBalance(t, f, f.userID)
@@ -289,8 +322,8 @@ func TestGC320U03(t *testing.T) {
 	require.Equal(t, "COMPLETED", got.Data.Status)
 	require.NotNil(t, got.Data.NativeUsdt)
 	require.Equal(t, "binance", got.Data.NativeUsdt.Network)
-	require.Equal(t, "10.0001", got.Data.NativeUsdt.PayableUSDT)
-	require.Equal(t, "10000100000000000000", got.Data.NativeUsdt.PayableRaw)
+	require.Equal(t, "10", got.Data.NativeUsdt.PayableUSDT)
+	require.Equal(t, "10000000000000000000", got.Data.NativeUsdt.PayableRaw)
 	require.Equal(t, "70.00", got.Data.NativeUsdt.Credit)
 	require.Equal(t, "verified", got.Data.NativeUsdtIntentStatus)
 	require.Equal(t, 20, got.Data.NativeUsdtConfirmations)
@@ -306,7 +339,7 @@ func TestGC320U04(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	f := gc320HTTPOpen(t)
 	quote := gc320HTTPSQuoteServer(t)
-	rawU04, _ := new(big.Int).SetString("10000200000000000000", 10)
+	rawU04, _ := new(big.Int).SetString("10010000000000000000", 10)
 	node := gc320HTTPNewNode(t, "0x"+strings.Repeat("e", 64),
 		"0x55d398326f99059ff775485246999027b3197955",
 		"0x2222222222222222222222222222222222222222",
@@ -317,7 +350,7 @@ func TestGC320U04(t *testing.T) {
 	first, _ := gc320HTTPCreate(t, f.handler, f.userID,
 		`{"payment_type":"native_usdt","network":"binance","amount":70,"idempotency_key":"u04-key-1"}`)
 	require.False(t, first.NativeUsdt.IdempotencyReplayed)
-	require.Equal(t, "10.0001", first.NativeUsdt.PayableUSDT)
+	require.Equal(t, "10", first.NativeUsdt.PayableUSDT)
 
 	// Same key, same payload: same order, flagged as a replay, no new slot.
 	replay, _ := gc320HTTPCreate(t, f.handler, f.userID,
@@ -340,13 +373,13 @@ func TestGC320U04(t *testing.T) {
 		`{"payment_type":"native_usdt","network":"polygon","amount":70,"idempotency_key":"u04-key-1"}`, f.userID, nil)
 	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
 
-	// A different key allocates the next tail slot (10.0002) instead of
+	// A different key allocates the next tail slot (10.01) instead of
 	// reusing the first order's amount.
 	second, _ := gc320HTTPCreate(t, f.handler, f.userID,
 		`{"payment_type":"native_usdt","network":"binance","amount":70,"idempotency_key":"u04-key-2"}`)
 	require.NotEqual(t, first.OrderID, second.OrderID)
-	require.Equal(t, "10.0002", second.NativeUsdt.PayableUSDT)
-	require.Equal(t, "10000200000000000000", second.NativeUsdt.PayableRawUnits)
+	require.Equal(t, "10.01", second.NativeUsdt.PayableUSDT)
+	require.Equal(t, "10010000000000000000", second.NativeUsdt.PayableRawUnits)
 	require.Equal(t, 2, f.count(t, `SELECT count(*) FROM usdt_amount_slots`))
 
 	// Changing current settings affects new requests only. Replays return the

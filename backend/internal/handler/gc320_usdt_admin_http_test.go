@@ -54,7 +54,7 @@ func TestGC320B04AdminRoutes(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	f := gc320HTTPOpen(t)
 	quote := gc320HTTPSQuoteServer(t)
-	rawUnits, _ := new(big.Int).SetString("10000100000000000000", 10)
+	rawUnits, _ := new(big.Int).SetString("10000000000000000000", 10)
 	txHash := "0x" + strings.Repeat("e", 64)
 	node := gc320HTTPNewNode(t, txHash,
 		"0x55d398326f99059ff775485246999027b3197955",
@@ -93,12 +93,13 @@ func TestGC320B04AdminRoutes(t *testing.T) {
 	// --- auth gate: no key -> 401, wrong key -> 401 -------------------------
 	require.Equal(t, http.StatusUnauthorized, do("GET", "/api/v1/admin/payment/native-usdt/scan-status", "", "").Code)
 	require.Equal(t, http.StatusUnauthorized, do("GET", "/api/v1/admin/payment/native-usdt/scan-status", "", "adm_wrong_key").Code)
+	require.Equal(t, http.StatusNotFound, do("GET", "/api/v1/payment/epusdt/rate", "", "").Code)
 
 	// --- open one native order ------------------------------------------------
 	created, _ := gc320HTTPCreate(t, f.handler, f.userID,
 		`{"payment_type":"native_usdt","network":"binance","amount":70}`)
 	require.Equal(t, "PENDING", created.Status)
-	require.Equal(t, "10.0001", created.NativeUsdt.PayableUSDT)
+	require.Equal(t, "10", created.NativeUsdt.PayableUSDT)
 
 	// --- 1) scan-status before any scan: 200, empty list ----------------------
 	w := do("GET", "/api/v1/admin/payment/native-usdt/scan-status", "", adminKey)
@@ -159,7 +160,7 @@ func TestGC320B04AdminRoutes(t *testing.T) {
 	require.Equal(t, created.OrderID, evEnv.Data.OrderID)
 	require.Equal(t, "native_usdt", evEnv.Data.PaymentType)
 	require.Equal(t, "binance", evEnv.Data.Network)
-	require.Equal(t, "10.0001", evEnv.Data.PayableUSDT)
+	require.Equal(t, "10", evEnv.Data.PayableUSDT)
 	require.Len(t, evEnv.Data.Events, 1)
 	require.Equal(t, txHash, evEnv.Data.Events[0].TxHash)
 	require.Len(t, evEnv.Data.Claims, 1)
@@ -299,7 +300,7 @@ func TestGC320B06ScanAdminReadback(t *testing.T) {
 	for _, late := range []bool{true, false} {
 		t.Run(fmt.Sprintf("late_%t", late), func(t *testing.T) {
 			f := gc320HTTPOpen(t)
-			raw, ok := new(big.Int).SetString("10000100000000000000", 10)
+			raw, ok := new(big.Int).SetString("10000000000000000000", 10)
 			require.True(t, ok)
 			txHash := "0x" + strings.Repeat("e", 64)
 			block := time.Now().UTC().Truncate(time.Second)
@@ -408,7 +409,7 @@ func TestGC320V01SettingsConcurrentFirstSave(t *testing.T) {
 
 func TestGC320V01SettingsToFrozenOrder(t *testing.T) {
 	f := gc320HTTPOpen(t)
-	raw, ok := new(big.Int).SetString("10000100000000000000", 10)
+	raw, ok := new(big.Int).SetString("10000000000000000000", 10)
 	require.True(t, ok)
 	txHash := "0x" + strings.Repeat("f", 64)
 	const address = "0x1111111111111111111111111111111111111111"
@@ -420,9 +421,10 @@ func TestGC320V01SettingsToFrozenOrder(t *testing.T) {
 	api := gc320PaymentServer(t, f)
 	const path = "/admin/settings/native-usdt"
 	var view struct {
-		Version  int64 `json:"networks_version"`
-		TTL      int   `json:"quote_ttl_seconds"`
-		Quoted   bool  `json:"quote_url_configured"`
+		Version  int64  `json:"networks_version"`
+		TTL      int    `json:"quote_ttl_seconds"`
+		Quoted   bool   `json:"quote_url_configured"`
+		Step     string `json:"step"`
 		Networks []struct {
 			Key string `json:"key"`
 			RPC bool   `json:"rpc_url_configured"`
@@ -442,6 +444,7 @@ func TestGC320V01SettingsToFrozenOrder(t *testing.T) {
 	require.True(t, view.Quoted)
 	require.True(t, hasRPC("binance"))
 	require.Equal(t, 45, view.TTL)
+	require.Equal(t, "0.01", view.Step)
 	require.Equal(t, int64(1), view.Version)
 	api.request(t, "PUT", path, api.adminToken, `{"expected_version":1,"quote_ttl_seconds":30,"networks":{"binance":{"rpc_url":"bad"}}}`, 400, nil)
 	api.request(t, "PUT", path, api.adminToken, `{"expected_version":1,"quote_url":"  ","networks":{"binance":{"rpc_url":null},"polygon":{"rpc_url":"https://rpc.example.test/private"}}}`, 200, &view)
@@ -463,7 +466,7 @@ func TestGC320V01SettingsToFrozenOrder(t *testing.T) {
 	var order gc320HTTPCreated
 	const create = `{"payment_type":"native_usdt","network":"binance","amount":70,"idempotency_key":"frozen-1"}`
 	api.request(t, "POST", "/payment/orders", api.userToken, create, 200, &order)
-	require.Equal(t, "10.0001", order.NativeUsdt.PayableUSDT)
+	require.Equal(t, "10", order.NativeUsdt.PayableUSDT)
 	require.Equal(t, "105.00", order.NativeUsdt.CreditAmount)
 	require.Equal(t, address, order.NativeUsdt.ReceiveAddress)
 	node.blockTime = time.Now().UTC().Add(time.Second)
@@ -479,7 +482,7 @@ func TestGC320V01SettingsToFrozenOrder(t *testing.T) {
 	require.Equal(t, address, reopened.NativeUsdt.ReceiveAddress)
 	require.Equal(t, "binance", reopened.NativeUsdt.Network)
 	require.Equal(t, raw.String(), reopened.NativeUsdt.PayableRawUnits)
-	require.Equal(t, "10.0001", reopened.NativeUsdt.PayableUSDT)
+	require.Equal(t, "10", reopened.NativeUsdt.PayableUSDT)
 	var verify service.NativeUsdtVerifyResult
 	api.request(t, "POST", detail+"/verify-tx", api.userToken, fmt.Sprintf(`{"tx_hash":%q}`, txHash), 200, &verify)
 	require.True(t, verify.Credited)

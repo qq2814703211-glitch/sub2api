@@ -1162,6 +1162,8 @@ func TestGC320N04DeliversRealMimeToIsolatedSMTP(t *testing.T) {
 		// 主题是 RFC2047 编码的中文，解码后必须指示"登录失败"。
 		require.Contains(t, gc320DecodeSubject(m.Subject), "登录失败", "subject must state login failure, got %q", m.Subject)
 		require.Contains(t, gc320DecodeBody(raw), "N04 投递渠道", "body must name the channel")
+		require.Contains(t, gc320DecodeBody(raw), "账号凭据被上游拒绝")
+		require.Contains(t, gc320DecodeBody(raw), "invalid credentials")
 	}
 	require.Equal(t, map[string]bool{"mime1@example.com": true, "mime2@example.com": true}, got)
 
@@ -1665,6 +1667,13 @@ func TestGC320N02EventMappingAndRuleMatching(t *testing.T) {
 	require.False(t, got["otheronly@example.com"])
 	require.False(t, got["announce@example.com"])
 	require.False(t, got["disabled@example.com"])
+	delivery, err := f.notify.DeliverDue(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 4, delivery.Sent)
+	for _, m := range f.smtp.Mails() {
+		require.Contains(t, gc320DecodeSubject(m.Subject), "余额不足")
+		require.Contains(t, gc320DecodeBody(m.Raw), "当前余额 3.5 USD，低于阈值 5 USD")
+	}
 
 	// 余额高于阈值 → 不产生事件（阈值由渠道/规则决定，不误报）。
 	high := 999.0
@@ -1699,8 +1708,10 @@ func TestGC320N02AnnouncementAndSubscriptionEvents(t *testing.T) {
 			service.UpMonNotifyEventSubExpiring,
 		},
 		"thresholds": map[string]any{
-			"subscription_daily_remaining_percent": 10,
-			"subscription_expiry_hours":            24,
+			"subscription_daily_remaining_percent":   10,
+			"subscription_weekly_remaining_percent":  10,
+			"subscription_monthly_remaining_percent": 10,
+			"subscription_expiry_hours":              24,
 		},
 		"channel_ids": []int64{ch.ID},
 	})
@@ -1721,12 +1732,14 @@ func TestGC320N02AnnouncementAndSubscriptionEvents(t *testing.T) {
 				Daily: &service.UpMonSubscriptionWindow{
 					LimitUSD: 10, UsedUSD: 9.5, RemainingUSD: 0.5, Percentage: 95, ResetsAt: &resetsAt,
 				},
+				Weekly:  &service.UpMonSubscriptionWindow{LimitUSD: 50, UsedUSD: 49, RemainingUSD: 1, Percentage: 98},
+				Monthly: &service.UpMonSubscriptionWindow{LimitUSD: 120, UsedUSD: 114, RemainingUSD: 6, Percentage: 95},
 			},
 		},
 	}
 	summary, err := f.notify.OnRefreshResults(ctx, []*service.UpMonRefreshResult{r})
 	require.NoError(t, err)
-	require.GreaterOrEqual(t, summary.EventsCreated, 2, "announcement + at least one subscription alert")
+	require.Equal(t, 5, summary.EventsCreated)
 
 	// 同代次重复应用不得再发。
 	summary, err = f.notify.OnRefreshResults(ctx, []*service.UpMonRefreshResult{r})
@@ -1747,6 +1760,19 @@ func TestGC320N02AnnouncementAndSubscriptionEvents(t *testing.T) {
 		require.NotContains(t, e, "captcha")
 		require.NotContains(t, e, "monitor_failed")
 	}
+	delivery, err := f.notify.DeliverDue(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 5, delivery.Sent)
+	bySubject := map[string]string{}
+	for _, m := range f.smtp.Mails() {
+		bySubject[gc320DecodeSubject(m.Subject)] = gc320DecodeBody(m.Raw)
+	}
+	require.Contains(t, bySubject[ch.Name+" 上游新公告｜维护公告"], "今晚维护")
+	require.Contains(t, bySubject[ch.Name+" 上游订阅每日剩余额度不足"], "月套餐（每日）已用 $9.5000 / $10.0000，剩余 $0.5000（5.0%），提醒阈值 10.0%")
+	require.Contains(t, bySubject[ch.Name+" 上游订阅每日剩余额度不足"], "重置时间 2026-12-25 08:00:00 (UTC+8)")
+	require.Contains(t, bySubject[ch.Name+" 上游订阅每周剩余额度不足"], "月套餐（每周）已用 $49.0000 / $50.0000，剩余 $1.0000（2.0%）")
+	require.Contains(t, bySubject[ch.Name+" 上游订阅每月剩余额度不足"], "月套餐（每月）已用 $114.0000 / $120.0000，剩余 $6.0000（5.0%）")
+	require.Contains(t, bySubject[ch.Name+" 上游订阅到期提醒"], "订阅 月套餐 将于 2026-12-25 06:00:00 (UTC+8) 到期")
 }
 
 // ---------------------------------------------------------------------------
@@ -2205,8 +2231,8 @@ func TestGC320IXRateEmail(t *testing.T) {
 	require.Equal(t, 1, delivery.Sent)
 	require.Len(t, f.smtp.Mails(), 1)
 	body := gc320DecodeBody(f.smtp.Mails()[0].Raw)
-	require.Contains(t, body, "0.25")
-	require.Contains(t, body, "0.75")
+	require.Contains(t, gc320DecodeSubject(f.smtp.Mails()[0].Subject), "分组倍率变化")
+	require.Contains(t, body, "分组 standard 倍率由 0.25 变为 0.75")
 	require.Equal(t, []string{"rate@example.invalid"}, f.smtp.Mails()[0].To)
 	t.Log("0.25 -> 0.75 -> 0.75, one history event and one isolated SMTP delivery")
 }

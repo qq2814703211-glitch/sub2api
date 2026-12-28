@@ -167,42 +167,12 @@ func (s *PaymentService) createNativeUsdtOrder(ctx context.Context, req NativeUs
 	if err != nil {
 		return nil, err
 	}
-	cnyPerUSDT, usdtPerCNY, err := nativeUsdtQuoteExactDirections(quote, req.Now)
+	amounts, orderAmount, err := priceNativeUsdtCheckout(req.Amount, cfg, quote, req.Now, network.AssetDecimals, network.Family)
 	if err != nil {
 		return nil, err
 	}
 
-	// Fiat pricing reuses the existing balance rules: fee applies to the fiat
-	// payable and the credit is computed from the base amount.
-	orderAmount := calculateCreditedBalance(req.Amount, cfg.BalanceMultiplier)
-	payAmountStr, _, err := calculateCreateOrderPayAmount(req.Amount, cfg.FeeRate, payment.DefaultPaymentCurrency)
-	if err != nil {
-		return nil, err
-	}
-	creditBaseStr := decimal.NewFromFloat(req.Amount).StringFixed(2)
-	expectedCreditStr := decimal.NewFromFloat(orderAmount).StringFixed(2)
-
-	amounts, err := calculateNativeUsdtAmounts(nativeUsdtAmountInput{
-		Currency:         payment.DefaultPaymentCurrency,
-		BaseAmountFiat:   creditBaseStr,
-		PayAmountFiat:    payAmountStr,
-		CreditBaseAmount: creditBaseStr,
-		ExpectedCredit:   expectedCreditStr,
-		CNYPerUSDT:       cnyPerUSDT,
-		USDTPerCNY:       usdtPerCNY,
-		Step:             cfg.Step,
-		MaxTailSteps:     cfg.MaxTailSteps,
-		AssetDecimals:    network.AssetDecimals,
-		QuoteSource:      quote.Source,
-		QuoteTradeType:   quote.TradeType,
-		QuoteFetchedAt:   quote.FetchedAt.UTC().Format(time.RFC3339Nano),
-		QuoteExpiresAt:   quote.ExpiresAt.UTC().Format(time.RFC3339Nano),
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return s.createNativeUsdtOrderInTx(ctx, req, cfg, user, network, state, quote, amounts, orderAmount, payAmountStr)
+	return s.createNativeUsdtOrderInTx(ctx, req, cfg, user, network, state, quote, amounts, orderAmount, amounts.PayAmount)
 }
 
 func (s *PaymentService) nativeUsdtNetworkState(cfg *NativeUsdtConfig, key string) (NativeUsdtNetworkSource, error) {
@@ -341,14 +311,6 @@ func (s *PaymentService) createNativeUsdtOrderInTx(ctx context.Context, req Nati
 	if err != nil {
 		return nil, err
 	}
-	slotStep, err := parseNativeUsdtStep(cfg.Step)
-	if err != nil {
-		return nil, err
-	}
-	stepRaw, err := decimalToRawUnits(slotStep, network.AssetDecimals)
-	if err != nil {
-		return nil, err
-	}
 	// Reserve the slot first against the still-pending intent id=0 (placeholder)
 	// is impossible due to the FK, so the order and intent are inserted first
 	// and then the slot reservation converges on a free amount; if it exhausts,
@@ -407,15 +369,11 @@ func (s *PaymentService) createNativeUsdtOrderInTx(ctx context.Context, req Nati
 		AssetContract:           network.AssetContract,
 		ReceiveAddressCanonical: canonicalAddress,
 		BaseRawUnits:            amounts.BaseRawUnits,
-		StepRawUnits:            stepRaw.String(),
+		StepRawUnits:            amounts.stepRawUnits,
+		MaxPayableRawUnits:      amounts.maxPayableRawUnits,
 		MaxSteps:                cfg.MaxTailSteps,
-		// Always start at offset 1 and take the FIRST free step: a hole freed by
-		// an earlier released cooldown must be refilled before any higher offset,
-		// so the payable amount never drifts upward just because an order id is
-		// larger. The DB unique index still arbitrates concurrent claims.
-		StartSeed:       0,
-		CooldownMinutes: cfg.CooldownMinutes,
-		Now:             now,
+		CooldownMinutes:         cfg.CooldownMinutes,
+		Now:                     now,
 	})
 	if err != nil {
 		// Roll back order, intent and idempotency bind; no orphan slot.
@@ -435,6 +393,11 @@ func (s *PaymentService) createNativeUsdtOrderInTx(ctx context.Context, req Nati
 	snapshot := NativeUsdtIntentSnapshot(intent, network, amounts, cfg.NetworksVersion)
 	if _, err := tx.PaymentOrder.UpdateOneID(order.ID).SetProviderSnapshot(snapshot).Save(ctx); err != nil {
 		return nil, fmt.Errorf("set native usdt snapshot: %w", err)
+	}
+	// A competing order on the same amount may have held the unique slot
+	// check past the quote's expiry. Recheck before publishing the instruction.
+	if err := nativeUsdtRequireFreshQuote(quote, time.Now()); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit native usdt order: %w", err)
@@ -491,7 +454,7 @@ func (s *PaymentService) checkNativeUsdtDailyLimit(ctx context.Context, tx *dben
 	if limit <= 0 {
 		return nil
 	}
-	return s.checkDailyLimit(ctx, tx, userID, payment.TypeNativeUsdt, payment.DefaultPaymentCurrency, amount, limit)
+	return s.checkDailyLimit(ctx, tx, userID, amount, limit)
 }
 
 func slotPayableAmount(rawUnits string, decimals int) string {

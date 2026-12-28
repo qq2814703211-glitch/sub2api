@@ -111,7 +111,7 @@
                 :multiplier="balanceRechargeMultiplier"
                 :currency="selectedCurrency"
               />
-              <p v-if="amountError" class="mt-2 text-xs text-amber-600 dark:text-amber-300">{{ amountError }}</p>
+              <p v-if="amountError" class="mt-2 text-xs text-amber-600 dark:text-amber-300" role="alert">{{ amountError }}</p>
             </div>
             <div v-if="enabledMethods.length >= 1" class="card p-6">
               <PaymentMethodSelector
@@ -129,12 +129,6 @@
                 <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">{{ t('payment.nativeUsdt.networkSelectionHint') }}</p>
               </div>
             </div>
-            <div v-if="selectedMethod === 'epusdt'" class="card p-6">
-              <p class="mt-2 text-xs text-amber-600 dark:text-amber-300">{{ t('payment.epusdtNetworkHint') }}</p>
-              <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">{{ t('payment.epusdtSettlementHint', { currency: epusdtCurrency }) }}</p>
-              <p class="mt-2 text-xs text-green-700 dark:text-green-300">{{ t('payment.epusdtAutoSettlementHint') }}</p>
-              <p v-if="checkout.epusdt_help_text" class="mt-2 whitespace-pre-wrap text-sm text-gray-600 dark:text-gray-300" data-testid="epusdt-help">{{ checkout.epusdt_help_text }}</p>
-            </div>
             <div v-if="validAmount > 0" class="card p-6">
               <div class="space-y-2 text-sm">
                 <div class="flex justify-between">
@@ -145,7 +139,7 @@
                   <span class="text-gray-500 dark:text-gray-400">{{ t('payment.rechargeBonus.discountLabelWithPercent', { percent: formatRechargeBonusNumber(bonusQuote.percent) }) }}</span>
                   <span class="font-medium text-red-600 dark:text-red-400">-{{ formatSelectedPaymentAmount(discountAmount) }}</span>
                 </div>
-                <div v-if="feeRate > 0" class="flex justify-between">
+                <div v-if="feeRate > 0 && !isNativeUsdt" class="flex justify-between">
                   <span class="text-gray-500 dark:text-gray-400">{{ t('payment.fee') }} ({{ feeRate }}%)</span>
                   <span class="text-gray-900 dark:text-white">{{ formatSelectedPaymentAmount(feeAmount) }}</span>
                 </div>
@@ -164,34 +158,49 @@
                 <p v-if="balanceRechargeMultiplier !== 1" class="border-t border-gray-200 pt-2 text-xs text-gray-500 dark:border-dark-600 dark:text-gray-400">
                   {{ t('payment.rechargeRatePreview', { currency: selectedCurrency, usd: formatBalanceRechargeMultiplier(balanceRechargeMultiplier) }) }}
                 </p>
-                <div v-if="isEpusdt && epusdtCurrency === 'CNY'" class="border-t border-gray-200 pt-2 dark:border-dark-600" data-testid="epusdt-rate-status">
-                  <div v-if="epusdtRateLoading" class="text-xs text-gray-500 dark:text-gray-400">{{ t('payment.epusdtRateLoading') }}</div>
-                  <div v-else-if="epusdtRateError" class="flex items-center justify-between gap-3 text-xs text-red-600 dark:text-red-300">
-                    <span>{{ t('payment.epusdtRateError') }}</span>
-                    <button type="button" class="shrink-0 font-medium underline" @click="retryEpusdtRate">{{ t('payment.epusdtRateRetry') }}</button>
-                  </div>
-                  <template v-else-if="epusdtRateReady && epusdtRate">
-                    <div class="flex justify-between text-xs text-gray-500 dark:text-gray-400">
-                      <span>{{ t('payment.epusdtEstimatedUsdt') }}</span>
-                      <span class="font-medium text-gray-900 dark:text-white">{{ estimatedEpusdtUsdt.toFixed(2) }} USDT</span>
-                    </div>
-                    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                      {{ t('payment.epusdtEstimatedHint') }}
-                    </p>
-                    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                      {{ t('payment.epusdtRateSource', { source: epusdtRateSourceLabel }) }}
-                    </p>
-                  </template>
-                  <div v-else class="text-xs text-gray-500 dark:text-gray-400">{{ t('payment.epusdtRateLoading') }}</div>
-                </div>
               </div>
             </div>
+            <section v-if="showNativeUsdtQuote" class="card p-5 sm:p-6" aria-labelledby="native-usdt-quote-title" data-testid="native-usdt-quote">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h2 id="native-usdt-quote-title" class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('payment.nativeUsdt.quotePreview') }}</h2>
+                <button type="button" class="btn btn-secondary min-h-11" :disabled="nativeUsdtQuoteLoading || submitting" data-testid="native-usdt-quote-refresh" @click="nativeUsdtQuoteRevision++">
+                  {{ t('payment.nativeUsdt.quoteRefresh') }}
+                </button>
+              </div>
+              <div aria-live="polite" class="mt-2">
+                <template v-if="nativeUsdtQuote">
+                  <p class="font-medium tabular-nums text-gray-900 dark:text-white" data-testid="native-usdt-quote-rate">{{ t('payment.nativeUsdt.quoteRate', { rate: nativeUsdtQuoteRate }) }}</p>
+                  <p class="mt-1 text-xs text-gray-500 dark:text-gray-400" data-testid="native-usdt-quote-source">
+                    {{ t('payment.nativeUsdt.quoteSourceAndTime', { source: nativeUsdtQuoteSource, time: formatDateTime(nativeUsdtQuote.fetched_at, undefined, localeCode) }) }}
+                  </p>
+                  <dl v-if="nativeUsdtQuote.pay_cny && nativeUsdtQuote.base_usdt" class="mt-3 space-y-2 border-t border-gray-200 pt-3 text-sm dark:border-dark-600">
+                    <div class="flex flex-wrap justify-between gap-x-4 gap-y-1">
+                      <dt class="text-gray-500 dark:text-gray-400">{{ t('payment.nativeUsdt.quotePayCny') }}</dt>
+                      <dd class="tabular-nums text-gray-900 dark:text-white" data-testid="native-usdt-quote-pay-cny">{{ t('payment.nativeUsdt.quoteCnyValue', { amount: nativeUsdtQuote.pay_cny }) }}</dd>
+                    </div>
+                    <div class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+                      <dt class="font-medium text-gray-700 dark:text-gray-300">{{ t('payment.nativeUsdt.quoteBaseUsdt') }}</dt>
+                      <dd class="text-lg font-semibold tabular-nums text-primary-700 dark:text-primary-400" data-testid="native-usdt-quote-base">{{ nativeUsdtQuote.base_usdt }} USDT</dd>
+                    </div>
+                  </dl>
+                </template>
+                <template v-else>
+                  <p v-if="nativeUsdtQuoteIssue" class="text-sm text-amber-700 dark:text-amber-300">{{ t(nativeUsdtQuoteIssue) }}</p>
+                  <p v-if="nativeUsdtQuoteLoading" class="text-sm text-gray-500 dark:text-gray-400">{{ t('payment.nativeUsdt.quoteLoading') }}</p>
+                </template>
+              </div>
+              <p class="mt-3 text-xs leading-relaxed text-gray-500 dark:text-gray-400">
+                {{ t('payment.nativeUsdt.quoteBasis') }}
+                <span v-if="nativeUsdtMaxTail">{{ t('payment.nativeUsdt.quoteTail', { max: nativeUsdtMaxTail }) }}</span>
+              </p>
+            </section>
             <p v-if="isNativeUsdt && errorMessage" class="text-sm text-red-700 dark:text-red-300" role="alert">{{ errorMessage }}</p>
             <button :class="['btn w-full py-3 text-base font-medium', paymentButtonClass]" :disabled="!canSubmit || submitting" @click="handleSubmitRecharge">
               <span v-if="submitting" class="flex items-center justify-center gap-2">
                 <span class="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent"></span>
                 {{ t('common.processing') }}
               </span>
+              <span v-else-if="isNativeUsdt">{{ t('payment.nativeUsdt.createOrder') }}</span>
               <span v-else>{{ t('payment.createOrder') }} {{ formatSelectedPaymentAmount(totalAmount) }}</span>
             </button>
             </template>
@@ -371,11 +380,12 @@ import { useSubscriptionStore } from '@/stores/subscriptions'
 import { useAppStore } from '@/stores'
 import { FeatureFlags, resolveFeatureFlag } from '@/utils/featureFlags'
 import { paymentAPI } from '@/api/payment'
-import { extractApiErrorCode, extractApiErrorMessage, extractI18nErrorMessage } from '@/utils/apiError'
+import { extractApiErrorCode, extractApiErrorMessage, extractApiErrorMetadata, extractI18nErrorMessage } from '@/utils/apiError'
 import { isMobileDevice } from '@/utils/device'
+import { formatDateTime } from '@/utils/format'
 import { hasPeakRate, formatPeakRateWindow, serverTimezoneLabel, type PeakRateFields } from '@/utils/peak-rate'
 import { buildExternalCardPurchaseUrl, externalCardPurchaseDisplayName, normalizeExternalCardPurchaseDisplayMode } from '@/utils/externalCardPurchase'
-import type { SubscriptionPlan, CheckoutInfoResponse, CreateOrderResult, EpusdtRateQuote, OrderType, PaymentOrder } from '@/types/payment'
+import type { SubscriptionPlan, CheckoutInfoResponse, CreateOrderResult, OrderType, PaymentOrder } from '@/types/payment'
 import { formatBalanceRechargeMultiplier, formatRechargeBonusNumber, normalizeRechargeBonusMode, normalizeRechargeBonusTiers, quoteRechargeBonus } from '@/utils/rechargeBonus'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import AmountInput from '@/components/payment/AmountInput.vue'
@@ -396,7 +406,7 @@ import { platformAccentBarClass, platformBadgeLightClass, platformBadgeClass, pl
 import SubscriptionPlanCard from '@/components/payment/SubscriptionPlanCard.vue'
 import PaymentStatusPanel from '@/components/payment/PaymentStatusPanel.vue'
 import NativeUsdtCheckout from '@/components/payment/NativeUsdtCheckout.vue'
-import type { NativeUsdtNetwork } from '@/types/payment'
+import type { NativeUsdtNetwork, NativeUsdtQuotePreview } from '@/types/payment'
 import Icon from '@/components/icons/Icon.vue'
 import { DEFAULT_PAYMENT_CURRENCY, formatPaymentAmount, normalizePaymentCurrency } from '@/components/payment/currency'
 import { planValiditySuffix as validitySuffixOf } from '@/components/payment/validity'
@@ -443,17 +453,11 @@ const nativeOrderStorageKey = computed(() => 'glorycode.native-usdt.active-order
 const nativeNetworkStorageKey = computed(() => 'glorycode.native-usdt.network.' + (user.value?.id ?? 'current'))
 const nativeAttemptStorageKey = computed(() => 'glorycode.native-usdt.attempt.' + (user.value?.id ?? 'current'))
 let paymentViewDisposed = false
-const isEpusdt = computed(() => selectedMethod.value === 'epusdt')
 const isNativeUsdt = computed(() => selectedMethod.value === 'native_usdt')
+const rejectedNativeUsdtAmount = ref<{ amount: number; message: string } | null>(null)
 const selectedPlan = ref<SubscriptionPlan | null>(null)
 const previewImage = ref('')
 const externalCardFrameFailed = ref(false)
-const epusdtRate = ref<EpusdtRateQuote | null>(null)
-const epusdtRateLoading = ref(false)
-const epusdtRateError = ref(false)
-const epusdtRateRequestId = ref(0)
-let epusdtRateExpiryTimer: ReturnType<typeof setTimeout> | undefined
-
 const paymentPhase = ref<'select' | 'paying'>('select')
 
 interface CreateOrderOptions {
@@ -638,7 +642,6 @@ const renderedHelpText = computed(() => DOMPurify.sanitize(
 
 // 充值赠送活动文案：后台 Markdown 配置，空字符串时金额卡顶部不渲染
 const renderedBonusNotice = computed(() => {
-  if (isEpusdt.value) return ''
   const raw = (checkout.value.recharge_bonus_notice || '').trim()
   if (!raw) return ''
   return DOMPurify.sanitize(marked.parse(raw, { async: false, gfm: true, breaks: true }))
@@ -673,7 +676,7 @@ watch(tabs, (available) => {
 
 const visibleMethods = computed(() => {
   const methods = getVisibleMethods(checkout.value.methods)
-  if (checkout.value.epusdt_enabled !== true || checkout.value.native_usdt_enabled === true) delete methods.epusdt
+  delete methods.epusdt
   if (checkout.value.native_usdt_enabled !== true || nativeUsdtNetworks.value.length === 0) delete methods.native_usdt
   return methods
 })
@@ -693,7 +696,7 @@ const balanceRechargeMultiplier = computed(() => {
     const nativeMultiplier = checkout.value.native_usdt_balance_multiplier ?? 1
     return Number.isFinite(nativeMultiplier) && nativeMultiplier > 0 ? nativeMultiplier : 1
   }
-  const multiplier = isEpusdt.value ? (checkout.value.epusdt_balance_multiplier ?? 1) : checkout.value.balance_recharge_multiplier
+  const multiplier = checkout.value.balance_recharge_multiplier
   return Number.isFinite(multiplier) && multiplier > 0 ? multiplier : 1
 })
 // 订阅 CNY 换算汇率（1 USD = X CNY）。0 = 未配置，订阅保持 price 直付（与后端 opt-in 条件严格镜像）。
@@ -701,7 +704,7 @@ const subscriptionUsdToCnyRate = computed(() => {
   const rate = checkout.value.subscription_usd_to_cny_rate
   return Number.isFinite(rate) && rate > 0 ? rate : 0
 })
-const rechargeBonusTiers = computed(() => isEpusdt.value || isNativeUsdt.value ? [] : normalizeRechargeBonusTiers(checkout.value.recharge_bonus_tiers))
+const rechargeBonusTiers = computed(() => isNativeUsdt.value ? [] : normalizeRechargeBonusTiers(checkout.value.recharge_bonus_tiers))
 const rechargeBonusMode = computed(() => normalizeRechargeBonusMode(checkout.value.recharge_bonus_mode))
 
 // Adaptive grid: center single card, 2-col for 2 plans, 3-col for 3+
@@ -723,7 +726,6 @@ function amountFitsMethod(amt: number, methodType: string): boolean {
 
 // Visible methods decide the amount range shown to users.
 const globalMinAmount = computed(() => {
-  if (isEpusdt.value) return checkout.value.epusdt_min_amount ?? 0
   if (isNativeUsdt.value) return selectedLimit.value?.single_min ?? 0
   const limits = Object.values(visibleMethods.value)
   if (limits.length === 0) return 0
@@ -731,7 +733,6 @@ const globalMinAmount = computed(() => {
   return Math.min(...limits.map(limit => limit.single_min))
 })
 const globalMaxAmount = computed(() => {
-  if (isEpusdt.value) return checkout.value.epusdt_max_amount ?? 0
   if (isNativeUsdt.value) return selectedLimit.value?.single_max ?? 0
   const limits = Object.values(visibleMethods.value)
   if (limits.length === 0) return 0
@@ -741,14 +742,7 @@ const globalMaxAmount = computed(() => {
 
 // Selected method's limits (for validation and error messages)
 const selectedLimit = computed(() => visibleMethods.value[selectedMethod.value])
-// EPUSDT keeps legacy USD responses/orders working when the backend omits the
-// provider currency. CNY is opt-in through checkout-info and requires a live quote.
-const epusdtCurrency = computed(() => {
-  if (!isEpusdt.value) return 'USD'
-  const configured = String(selectedLimit.value?.currency || '').trim().toUpperCase()
-  return configured === 'CNY' ? 'CNY' : 'USD'
-})
-const selectedCurrency = computed(() => isEpusdt.value ? epusdtCurrency.value : normalizePaymentCurrency(selectedLimit.value?.currency))
+const selectedCurrency = computed(() => normalizePaymentCurrency(selectedLimit.value?.currency))
 const localeCode = computed(() => {
   const raw = i18n.locale as unknown
   if (typeof raw === 'string') return raw
@@ -806,92 +800,7 @@ const payBaseAmount = computed(() => bonusQuote.value.payBase)
 const discountAmount = computed(() => roundPaymentAmount(validAmount.value - payBaseAmount.value, selectedCurrency.value))
 const creditedAmount = computed(() => bonusQuote.value.credited)
 const showBonusRow = computed(() => bonusQuote.value.mode !== 'discount' && bonusQuote.value.bonus > 0)
-const showCreditedBalance = computed(() => isEpusdt.value || isNativeUsdt.value || balanceRechargeMultiplier.value !== 1 || bonusQuote.value.percent > 0)
-
-const epusdtRateReady = computed(() => {
-  if (epusdtCurrency.value !== 'CNY' || !epusdtRate.value || epusdtRateLoading.value) return false
-  const expiresAt = Date.parse(epusdtRate.value.expires_at)
-  return Number.isFinite(expiresAt) && expiresAt > Date.now()
-})
-const estimatedEpusdtUsdt = computed(() =>
-  epusdtRateReady.value && epusdtRate.value
-    ? totalAmount.value * epusdtRate.value.usdt_per_unit
-    : 0,
-)
-const epusdtRateSourceLabel = computed(() => {
-  if (epusdtRate.value?.source === 'binance-p2p') return t('payment.epusdtRateSourceBinanceP2P')
-  return epusdtRate.value?.source || ''
-})
-
-function clearEpusdtRateTimer() {
-  if (epusdtRateExpiryTimer !== undefined) {
-    clearTimeout(epusdtRateExpiryTimer)
-    epusdtRateExpiryTimer = undefined
-  }
-}
-
-function scheduleEpusdtRateRefresh(quote: EpusdtRateQuote) {
-  clearEpusdtRateTimer()
-  const expiresAt = Date.parse(quote.expires_at)
-  if (!Number.isFinite(expiresAt)) return
-  const delay = Math.min(Math.max(0, expiresAt - Date.now()), 2_147_483_647)
-  epusdtRateExpiryTimer = setTimeout(() => {
-    epusdtRateExpiryTimer = undefined
-    if (isEpusdt.value && epusdtCurrency.value === 'CNY') {
-      void loadEpusdtRate()
-    }
-  }, delay)
-}
-
-async function loadEpusdtRate() {
-  if (!isEpusdt.value || epusdtCurrency.value !== 'CNY' || epusdtRateLoading.value) return
-  const requestId = ++epusdtRateRequestId.value
-  clearEpusdtRateTimer()
-  epusdtRate.value = null
-  epusdtRateLoading.value = true
-  epusdtRateError.value = false
-  try {
-    const response = await paymentAPI.getEpusdtRate()
-    const quote = response.data
-    const expiresAt = Date.parse(quote.expires_at)
-    if (
-      requestId !== epusdtRateRequestId.value
-      || quote.currency !== 'CNY'
-      || quote.asset !== 'USDT'
-      || !Number.isFinite(quote.usdt_per_unit)
-      || quote.usdt_per_unit <= 0
-      || !Number.isFinite(expiresAt)
-      || expiresAt <= Date.now()
-    ) {
-      throw new Error('INVALID_EPUSDT_RATE')
-    }
-    epusdtRate.value = quote
-    scheduleEpusdtRateRefresh(quote)
-  } catch {
-    if (requestId === epusdtRateRequestId.value) {
-      epusdtRate.value = null
-      epusdtRateError.value = true
-    }
-  } finally {
-    if (requestId === epusdtRateRequestId.value) epusdtRateLoading.value = false
-  }
-}
-
-function retryEpusdtRate() {
-  void loadEpusdtRate()
-}
-
-watch([isEpusdt, epusdtCurrency], ([selected, currency]) => {
-  if (selected && currency === 'CNY') {
-    void loadEpusdtRate()
-    return
-  }
-  epusdtRateRequestId.value += 1
-  clearEpusdtRateTimer()
-  epusdtRate.value = null
-  epusdtRateLoading.value = false
-  epusdtRateError.value = false
-}, { immediate: true })
+const showCreditedBalance = computed(() => isNativeUsdt.value || balanceRechargeMultiplier.value !== 1 || bonusQuote.value.percent > 0)
 
 const methodOptions = computed<PaymentMethodOption[]>(() =>
   enabledMethods.value.map((type) => {
@@ -906,7 +815,6 @@ const methodOptions = computed<PaymentMethodOption[]>(() =>
 )
 
 const feeRate = computed(() => {
-  if (isEpusdt.value) return checkout.value.epusdt_fee_rate ?? 0
   if (isNativeUsdt.value) return selectedLimit.value?.fee_rate ?? 0
   return checkout.value.recharge_fee_rate ?? 0
 })
@@ -920,16 +828,34 @@ const totalAmount = computed(() =>
     ? Math.round((payBaseAmount.value + feeAmount.value) * 100) / 100
     : payBaseAmount.value
 )
-const showActualPay = computed(() => feeRate.value > 0 || discountAmount.value > 0)
+const showActualPay = computed(() => !isNativeUsdt.value && (feeRate.value > 0 || discountAmount.value > 0))
+
+const nativeUsdtAmountError = computed(() => {
+  const rejected = rejectedNativeUsdtAmount.value
+  return isNativeUsdt.value && rejected?.amount === validAmount.value ? rejected.message : ''
+})
+
+function nativeUsdtInvalidAmountMessage(amount: number, error: unknown): string {
+  const limits = extractApiErrorMetadata(error)
+  if (limits?.min_usdt) return t('payment.nativeUsdt.usdtAmountTooLow', { min: limits.min_usdt })
+  const minimum = Number(limits?.min)
+  const maximum = Number(limits?.max)
+  if (minimum > 0 && amount < minimum) {
+    return t('payment.amountTooLow', { min: formatSelectedPaymentAmount(minimum) })
+  }
+  if (maximum > 0 && amount > maximum) {
+    return t('payment.amountTooHigh', { max: formatSelectedPaymentAmount(maximum) })
+  }
+  if (amount < 0.01) return t('payment.nativeUsdt.fiatAmountTooLow')
+  if (Number(amount.toFixed(2)) !== amount) return t('payment.nativeUsdt.fiatAmountPrecision')
+  return t('payment.nativeUsdt.fiatAmountInvalid')
+}
+
+watch(validAmount, () => { rejectedNativeUsdtAmount.value = null })
 
 const amountError = computed(() => {
+  if (nativeUsdtAmountError.value) return nativeUsdtAmountError.value
   if (validAmount.value <= 0) return ''
-  if (isEpusdt.value) {
-    const min = checkout.value.epusdt_min_amount ?? 0
-    const max = checkout.value.epusdt_max_amount ?? 0
-    if (min > 0 && validAmount.value < min) return t('payment.amountTooLow', { min: formatSelectedPaymentAmount(min) })
-    if (max > 0 && validAmount.value > max) return t('payment.amountTooHigh', { max: formatSelectedPaymentAmount(max) })
-  }
   // No method can handle this amount
   if (!enabledMethods.value.some((m) => amountFitsMethod(payBaseAmount.value, m))) {
     return t('payment.amountNoMethod')
@@ -947,11 +873,7 @@ const canSubmit = computed(() =>
   validAmount.value > 0
     && amountFitsMethod(payBaseAmount.value, selectedMethod.value)
     && selectedLimit.value?.available !== false
-    && (selectedMethod.value !== 'epusdt' || (
-      checkout.value.epusdt_enabled === true
-      && amountError.value === ''
-      && (epusdtCurrency.value !== 'CNY' || epusdtRateReady.value)
-    ))
+    && !nativeUsdtAmountError.value
     && (!isNativeUsdt.value || nativeUsdtNetworks.value.some(network => network.key === selectedNativeUsdtNetwork.value))
 )
 
@@ -980,7 +902,7 @@ function subscriptionTotalAmountForCurrency(value: number, currency: string): nu
 // Subscription-specific: method options based on gateway pay amount
 const subMethodOptions = computed<PaymentMethodOption[]>(() => {
   const price = selectedPlan.value?.price ?? 0
-  return enabledMethods.value.filter(type => type !== 'epusdt' && type !== 'native_usdt').map((type) => {
+  return enabledMethods.value.filter(type => type !== 'native_usdt').map((type) => {
     const ml = visibleMethods.value[type]
     const currency = normalizePaymentCurrency(ml?.currency)
     return {
@@ -1008,6 +930,106 @@ watch(() => [payBaseAmount.value, selectedMethod.value] as const, ([amt, method]
   if (activeTab.value !== 'recharge' || amt <= 0 || amountFitsMethod(amt, method)) return
   const available = enabledMethods.value.find((m) => amountFitsMethod(amt, m))
   if (available) selectedMethod.value = available
+})
+
+const showNativeUsdtQuote = computed(() =>
+  !loading.value && paymentPhase.value === 'select' && activeTab.value === 'recharge'
+    && internalPaymentEnabled.value && !checkout.value.balance_disabled
+    && isNativeUsdt.value && selectedLimit.value?.available === true,
+)
+const nativeUsdtQuoteAmount = computed(() => {
+  const value = validAmount.value
+  return showNativeUsdtQuote.value && Number.isFinite(value) && value > 0 && amountFitsMethod(value, 'native_usdt')
+    ? value
+    : undefined
+})
+const nativeUsdtQuote = ref<NativeUsdtQuotePreview | null>(null)
+const nativeUsdtMaxTail = computed(() => {
+  const candidates = checkout.value.native_usdt_max_tail_steps ?? 1
+  return candidates > 1 ? ((candidates - 1) / 100).toFixed(2) : ''
+})
+const nativeUsdtQuoteLoading = ref(false)
+const nativeUsdtQuoteIssue = ref('')
+const nativeUsdtQuoteRevision = ref(0)
+const nativeUsdtQuoteRate = computed(() => nativeUsdtQuote.value?.cny_per_usdt.toLocaleString(localeCode.value, {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 4,
+}) ?? '')
+const nativeUsdtQuoteSource = computed(() => t(nativeUsdtQuote.value?.source === 'binance-p2p'
+  ? 'payment.nativeUsdt.quoteSourceBinance'
+  : 'payment.nativeUsdt.quoteSourceProvider'))
+
+watch([showNativeUsdtQuote, nativeUsdtQuoteAmount, nativeUsdtQuoteRevision], ([active, amount, revision], [wasActive, , previousRevision], onCleanup) => {
+  nativeUsdtQuote.value = null
+  nativeUsdtQuoteIssue.value = ''
+  nativeUsdtQuoteLoading.value = active
+  if (!active) return
+
+  const request = new AbortController()
+  let timer: number | undefined
+  const expiredMessage = 'payment.nativeUsdt.quoteExpired'
+  const unavailableMessage = 'payment.nativeUsdt.quoteUnavailable'
+  const isCurrent = () => !request.signal.aborted && showNativeUsdtQuote.value
+    && amount === nativeUsdtQuoteAmount.value && revision === nativeUsdtQuoteRevision.value
+
+  function refreshExpiredQuote() {
+    const current = nativeUsdtQuote.value
+    if (!isCurrent() || !current) return
+    window.clearTimeout(timer)
+    const remaining = Date.parse(current.expires_at) - Date.now()
+    if (remaining <= 0) {
+      void loadQuote(true)
+    } else {
+      timer = window.setTimeout(refreshExpiredQuote, remaining)
+    }
+  }
+
+  async function loadQuote(refreshingExpired = false) {
+    nativeUsdtQuote.value = null
+    nativeUsdtQuoteLoading.value = true
+    nativeUsdtQuoteIssue.value = refreshingExpired ? expiredMessage : ''
+    try {
+      const { data } = await paymentAPI.getNativeUsdtQuote(amount, request.signal)
+      if (!isCurrent()) return
+      const remaining = Date.parse(data.expires_at) - Date.now()
+      if (!Number.isFinite(remaining) || !Number.isFinite(Date.parse(data.fetched_at))
+        || !Number.isFinite(data.cny_per_usdt) || data.cny_per_usdt <= 0
+        || (amount !== undefined && (!data.pay_cny || !data.base_usdt))) {
+        nativeUsdtQuoteIssue.value = unavailableMessage
+        return
+      }
+      if (remaining <= 0) {
+        nativeUsdtQuoteIssue.value = expiredMessage
+        return
+      }
+      nativeUsdtQuote.value = data
+      rejectedNativeUsdtAmount.value = null
+      nativeUsdtQuoteIssue.value = ''
+      timer = window.setTimeout(refreshExpiredQuote, remaining)
+    } catch (error: unknown) {
+      if (!isCurrent()) return
+      const code = extractApiErrorCode(error)
+      if (code === 'INVALID_AMOUNT' && amount !== undefined) {
+        rejectedNativeUsdtAmount.value = { amount, message: nativeUsdtInvalidAmountMessage(amount, error) }
+      } else {
+        nativeUsdtQuoteIssue.value = code === 'NATIVE_USDT_QUOTE_EXPIRED' ? expiredMessage : unavailableMessage
+      }
+    } finally {
+      if (isCurrent()) nativeUsdtQuoteLoading.value = false
+    }
+  }
+
+  onCleanup(() => {
+    request.abort()
+    window.clearTimeout(timer)
+    document.removeEventListener('visibilitychange', refreshExpiredQuote)
+  })
+  document.addEventListener('visibilitychange', refreshExpiredQuote)
+  if (wasActive && revision === previousRevision) {
+    timer = window.setTimeout(() => void loadQuote(), 250)
+  } else {
+    void loadQuote()
+  }
 })
 
 // Payment button class: follows selected payment method color
@@ -1065,15 +1087,6 @@ function closeRenewalModal() {
 
 async function handleSubmitRecharge() {
   if (submitting.value) return
-  // A background tab can delay the expiry timer; never trust a cached computed
-  // quote-readiness value at the moment the user submits a payment.
-  if (isEpusdt.value && epusdtCurrency.value === 'CNY') {
-    const expiresAt = Date.parse(epusdtRate.value?.expires_at || '')
-    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
-      await loadEpusdtRate()
-      return
-    }
-  }
   if (!canSubmit.value) return
   if (isNativeUsdt.value) {
     await createNativeUsdtOrder()
@@ -1583,7 +1596,5 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   paymentViewDisposed = true
-  clearEpusdtRateTimer()
-  epusdtRateRequestId.value += 1
 })
 </script>

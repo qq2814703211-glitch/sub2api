@@ -258,6 +258,36 @@ func TestSettingHandler_UpdateSettings_PersistsPaymentVisibleMethodsAndAdvancedS
 	require.Equal(t, true, data["openai_advanced_scheduler_subscription_priority_enabled"])
 }
 
+func TestSettingHandlerRetiresEpusdtPaymentSettings(t *testing.T) {
+	const legacyEnabledKey = "PAYMENT_EPUSDT_ENABLED"
+	const legacyFeeKey = "PAYMENT_EPUSDT_FEE_RATE"
+	h, repo := newStepUpSwitchTestHandler(t, map[string]string{
+		legacyEnabledKey: "true",
+		legacyFeeKey:     "2.5",
+	})
+	h.paymentConfigService = service.NewPaymentConfigService(nil, repo, nil)
+
+	get := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(get)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/admin/settings", nil)
+	h.GetSettings(c)
+	require.Equal(t, http.StatusOK, get.Code, get.Body.String())
+	require.NotContains(t, get.Body.String(), "payment_epusdt_")
+
+	put := doUpdateSettings(t, h, map[string]any{
+		"payment_min_amount":      5,
+		"payment_epusdt_enabled":  false,
+		"payment_epusdt_fee_rate": 1000,
+	}, nil)
+	require.Equal(t, http.StatusOK, put.Code, put.Body.String())
+	require.NotContains(t, put.Body.String(), "payment_epusdt_")
+	updated, err := h.paymentConfigService.GetPaymentConfig(c.Request.Context())
+	require.NoError(t, err)
+	require.Equal(t, 5.0, updated.MinAmount)
+	require.Equal(t, "true", repo.values[legacyEnabledKey])
+	require.Equal(t, "2.5", repo.values[legacyFeeKey])
+}
+
 func TestSettingHandler_UpdateSettings_PreservesLegacyBlankPaymentVisibleMethodSource(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	repo := &settingHandlerRepoStub{

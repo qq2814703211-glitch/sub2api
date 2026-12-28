@@ -45,10 +45,10 @@ func RegisterPaymentRoutes(
 	authenticated.Use(panelRateLimiter.Global())
 	{
 		authenticated.GET("/config", paymentHandler.GetPaymentConfig)
-		authenticated.GET("/epusdt/rate", paymentHandler.GetEpusdtRate)
 		authenticated.GET("/checkout-info", paymentHandler.GetCheckoutInfo)
 		authenticated.GET("/plans", paymentHandler.GetPlans)
 		authenticated.GET("/limits", paymentHandler.GetLimits)
+		authenticated.GET("/native-usdt/quote", panelRateLimiter.Heavy(), paymentHandler.GetNativeUsdtQuote)
 
 		orders := authenticated.Group("/orders")
 		{

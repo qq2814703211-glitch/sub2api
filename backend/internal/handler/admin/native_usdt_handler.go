@@ -81,7 +81,6 @@ type NativeUsdtSettingsUpdate struct {
 	MaxAmount         *float64                                   `json:"max_amount"`
 	DailyLimit        *float64                                   `json:"daily_limit"`
 	GraceMinutes      *int                                       `json:"grace_minutes"`
-	Step              *string                                    `json:"step"`
 	MaxTailSteps      *int                                       `json:"max_tail_steps"`
 	CooldownMinutes   *int                                       `json:"cooldown_minutes"`
 	QuoteURL          *string                                    `json:"quote_url"`
@@ -112,7 +111,6 @@ func (h *NativeUsdtHandler) UpdateSettings(c *gin.Context) {
 		MaxAmount:         req.MaxAmount,
 		DailyLimit:        req.DailyLimit,
 		GraceMinutes:      req.GraceMinutes,
-		Step:              req.Step,
 		MaxTailSteps:      req.MaxTailSteps,
 		CooldownMinutes:   req.CooldownMinutes,
 		Networks:          req.Networks,

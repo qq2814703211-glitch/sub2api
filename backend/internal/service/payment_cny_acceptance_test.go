@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"maps"
 	"testing"
 	"time"
 
@@ -92,7 +93,7 @@ func TestEpusdtAutomaticSettlementRequiresBalanceAndFrozenMerchant(t *testing.T)
 			order := createEpusdtManualReviewOrder(t, ctx, client, "sub2_bad_"+bad, "")
 			update := client.PaymentOrder.UpdateOneID(order.ID)
 			if bad == "merchant" {
-				snapshot := clonePaymentOrderSnapshot(order.ProviderSnapshot)
+				snapshot := maps.Clone(order.ProviderSnapshot)
 				delete(snapshot, "merchant_id")
 				update.SetProviderSnapshot(snapshot)
 			} else {
@@ -129,10 +130,11 @@ func TestEpusdtRechargingCallbackRecoversExpiredFulfillmentLease(t *testing.T) {
 	require.Equal(t, OrderStatusCompleted, mustGetPaymentOrder(t, ctx, client, order.ID).Status)
 }
 
-func TestDailyLimitCurrencyIsolationIsEpusdtOnly(t *testing.T) {
+func TestHistoricalEpusdtOrdersStayOutsideDailyLimitsInBothCurrencies(t *testing.T) {
 	usd := &dbent.PaymentOrder{OrderType: payment.OrderTypeBalance, PaymentType: payment.TypeAlipay, PayAmount: 10, ProviderSnapshot: map[string]any{"currency": "USD"}}
-	require.True(t, dailyLimitUsesOrderInCurrency(usd, payment.TypeAlipay, "CNY"), "ordinary channels keep existing aggregation")
+	require.True(t, dailyLimitUsesOrder(usd), "ordinary channels keep existing aggregation")
 	usd.PaymentType = payment.TypeEpusdt
-	require.False(t, dailyLimitUsesOrderInCurrency(usd, payment.TypeEpusdt, "CNY"))
-	require.True(t, dailyLimitUsesOrderInCurrency(usd, payment.TypeEpusdt, "USD"))
+	require.False(t, dailyLimitUsesOrder(usd))
+	usd.ProviderSnapshot["currency"] = "CNY"
+	require.False(t, dailyLimitUsesOrder(usd))
 }

@@ -343,15 +343,7 @@ type UpdateSettingsRequest struct {
 	// Force Alipay mobile clients to use QR code payment instead of mobile redirect
 	PaymentAlipayForceQRCode *bool `json:"payment_alipay_force_qrcode"`
 	// Use Alipay face-to-face precreate and an app deep link on mobile clients.
-	PaymentAlipayMobilePrecreateDeepLink *bool    `json:"payment_alipay_mobile_precreate_deep_link"`
-	PaymentEpusdtEnabled                 *bool    `json:"payment_epusdt_enabled"`
-	PaymentEpusdtBalanceMultiplier       *float64 `json:"payment_epusdt_balance_multiplier"`
-	PaymentEpusdtFeeRate                 *float64 `json:"payment_epusdt_fee_rate"`
-	PaymentEpusdtMinAmount               *float64 `json:"payment_epusdt_min_amount"`
-	PaymentEpusdtMaxAmount               *float64 `json:"payment_epusdt_max_amount"`
-	PaymentEpusdtDailyLimit              *float64 `json:"payment_epusdt_daily_limit"`
-	PaymentEpusdtGraceMinutes            *int     `json:"payment_epusdt_grace_minutes"`
-	PaymentEpusdtHelpText                *string  `json:"payment_epusdt_help_text"`
+	PaymentAlipayMobilePrecreateDeepLink *bool `json:"payment_alipay_mobile_precreate_deep_link"`
 
 	// Channel Monitor feature switch
 	ChannelMonitorEnabled                *bool   `json:"channel_monitor_enabled"`
@@ -2266,14 +2258,6 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			CancelRateLimitMode:           req.PaymentCancelRateLimitMode,
 			AlipayForceQRCode:             req.PaymentAlipayForceQRCode,
 			AlipayMobilePrecreateDeepLink: req.PaymentAlipayMobilePrecreateDeepLink,
-			EpusdtEnabled:                 req.PaymentEpusdtEnabled,
-			EpusdtBalanceMultiplier:       req.PaymentEpusdtBalanceMultiplier,
-			EpusdtFeeRate:                 req.PaymentEpusdtFeeRate,
-			EpusdtMinAmount:               req.PaymentEpusdtMinAmount,
-			EpusdtMaxAmount:               req.PaymentEpusdtMaxAmount,
-			EpusdtDailyLimit:              req.PaymentEpusdtDailyLimit,
-			EpusdtGraceMinutes:            req.PaymentEpusdtGraceMinutes,
-			EpusdtHelpText:                req.PaymentEpusdtHelpText,
 		}
 		if err := h.paymentConfigService.UpdatePaymentConfig(c.Request.Context(), paymentReq); err != nil {
 			response.ErrorFrom(c, err)
@@ -2564,14 +2548,6 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PaymentCancelRateLimitMode:                             updatedPaymentCfg.CancelRateLimitMode,
 		PaymentAlipayForceQRCode:                               updatedPaymentCfg.AlipayForceQRCode,
 		PaymentAlipayMobilePrecreateDeepLink:                   updatedPaymentCfg.AlipayMobilePrecreateDeepLink,
-		PaymentEpusdtEnabled:                                   updatedPaymentCfg.EpusdtEnabled,
-		PaymentEpusdtBalanceMultiplier:                         updatedPaymentCfg.EpusdtBalanceMultiplier,
-		PaymentEpusdtFeeRate:                                   updatedPaymentCfg.EpusdtFeeRate,
-		PaymentEpusdtMinAmount:                                 updatedPaymentCfg.EpusdtMinAmount,
-		PaymentEpusdtMaxAmount:                                 updatedPaymentCfg.EpusdtMaxAmount,
-		PaymentEpusdtDailyLimit:                                updatedPaymentCfg.EpusdtDailyLimit,
-		PaymentEpusdtGraceMinutes:                              updatedPaymentCfg.EpusdtGraceMinutes,
-		PaymentEpusdtHelpText:                                  updatedPaymentCfg.EpusdtHelpText,
 
 		ChannelMonitorEnabled:                updatedSettings.ChannelMonitorEnabled,
 		ChannelMonitorMode:                   updatedSettings.ChannelMonitorMode,
@@ -2643,11 +2619,7 @@ func hasPaymentFields(req UpdateSettingsRequest) bool {
 		req.PaymentHelpText != nil || req.PaymentCancelRateLimitEnabled != nil ||
 		req.PaymentCancelRateLimitMax != nil || req.PaymentCancelRateLimitWindow != nil ||
 		req.PaymentCancelRateLimitUnit != nil || req.PaymentCancelRateLimitMode != nil ||
-		req.PaymentAlipayForceQRCode != nil || req.PaymentAlipayMobilePrecreateDeepLink != nil ||
-		req.PaymentEpusdtEnabled != nil || req.PaymentEpusdtBalanceMultiplier != nil ||
-		req.PaymentEpusdtFeeRate != nil || req.PaymentEpusdtMinAmount != nil ||
-		req.PaymentEpusdtMaxAmount != nil || req.PaymentEpusdtDailyLimit != nil ||
-		req.PaymentEpusdtGraceMinutes != nil || req.PaymentEpusdtHelpText != nil
+		req.PaymentAlipayForceQRCode != nil || req.PaymentAlipayMobilePrecreateDeepLink != nil
 }
 
 // ensureDingTalkSyncAttributes 在保存 settings 后，按 admin 配置的 (attr key, attr name)

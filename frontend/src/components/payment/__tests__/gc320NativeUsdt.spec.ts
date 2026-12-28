@@ -120,6 +120,29 @@ describe('GC320 native USDT cashier', () => {
     wrapper.unmount()
   })
 
+  it('V01 explains automatic quotes and fixed payment precision without exposing the old step field', async () => {
+    const wrapper = mount(NativeUsdtSettingsPanel)
+    await flushPromises()
+    expect(wrapper.text()).toContain('admin.settings.payment.nativeUsdt.amountPolicyHint')
+    expect(wrapper.text()).toContain('admin.settings.payment.nativeUsdt.quoteSource')
+    expect(wrapper.text()).toContain('admin.settings.payment.nativeUsdt.quotePolicyHint')
+    expect(wrapper.find('input[inputmode="decimal"]').exists()).toBe(false)
+
+    const candidates = wrapper.get('input[aria-describedby="native-usdt-amount-policy"]')
+    const save = wrapper.get('[data-testid="native-usdt-save-settings"]')
+    for (const invalid of [0, 1.5, 101]) {
+      await candidates.setValue(invalid)
+      await save.trigger('click')
+    }
+    expect(mocks.saveSettings).not.toHaveBeenCalled()
+
+    await candidates.setValue(100)
+    await save.trigger('click')
+    await flushPromises()
+    expect(mocks.saveSettings).toHaveBeenCalledWith({ expected_version: 7, max_tail_steps: 100, networks: {} })
+    wrapper.unmount()
+  })
+
   it('V01 points out a network validation error and reloads after a version conflict', async () => {
     const wrapper = mount(NativeUsdtSettingsPanel)
     await flushPromises()
@@ -141,19 +164,19 @@ describe('GC320 native USDT cashier', () => {
   })
 
   it.each([
-    { network: 'binance', name: 'BSC', chain: 'evm:56', assetAddress: contract, receiveAddress: address },
-    { network: 'solana', name: 'Solana', chain: 'solana:mainnet-beta', assetAddress: solanaMint, receiveAddress: solanaAddress },
-  ])('V03 shows only the $name network name and preserves the payable amount and receiving address', async ({ network, name, chain, assetAddress, receiveAddress }) => {
+    { network: 'binance', name: 'BSC', chain: 'evm:56', assetAddress: contract, receiveAddress: address, payable: exact, rawUnits: '10000100000000000001', decimals: 18 },
+    { network: 'binance', name: 'BSC', chain: 'evm:56', assetAddress: contract, receiveAddress: address, payable: '10.20', rawUnits: '10200000000000000000', decimals: 18 },
+    { network: 'solana', name: 'Solana', chain: 'solana:mainnet-beta', assetAddress: solanaMint, receiveAddress: solanaAddress, payable: '10.000001', rawUnits: '10000001', decimals: 6 },
+  ])('V03 shows only the $name network name and preserves the $payable USDT amount and receiving address', async ({ network, name, chain, assetAddress, receiveAddress, payable, rawUnits, decimals }) => {
     const order = fixture()
     Object.assign(order.native_usdt!, {
       network, network_display_name: name, chain_identity: chain, asset_contract: assetAddress, receive_address: receiveAddress,
-      ...(network === 'solana' ? { asset_decimals: 6, payable_usdt: '10.000001', payable_raw_units: '10000001' } : {}),
+      asset_decimals: decimals, payable_usdt: payable, payable_raw_units: rawUnits,
     })
     mocks.getOrder.mockResolvedValue({ data: order })
     const wrapper = mount(NativeUsdtCheckout, { props: { orderId: 42 } })
     try {
       await flushPromises()
-      const payable = order.native_usdt!.payable_usdt
       expect(wrapper.get('[data-testid="native-usdt-payable"]').text()).toBe(payable + ' USDT')
       await wrapper.get('[data-testid="native-usdt-copy-amount"]').trigger('click')
       expect(mocks.copy).toHaveBeenLastCalledWith(payable)

@@ -32,6 +32,16 @@ export interface NativeUsdtNetwork {
   step: string
 }
 
+export interface NativeUsdtQuotePreview {
+  source: string
+  trade_type: string
+  cny_per_usdt: number
+  fetched_at: string
+  expires_at: string
+  pay_cny?: string
+  base_usdt?: string
+}
+
 export interface NativeUsdtOrderView {
   intent_id: number
   network: string
@@ -127,18 +137,6 @@ export interface NativeUsdtOrderEvidence {
   review_reason?: string
 }
 
-export type PaymentCurrency = 'CNY' | 'USD'
-
-export interface EpusdtRateQuote {
-  currency: PaymentCurrency
-  asset: 'USDT'
-  usdt_per_unit: number
-  source: string
-  fetched_at: string
-  expires_at: string
-  trade_type: string
-}
-
 export type OrderType = 'balance' | 'subscription'
 
 // ==================== Configuration ====================
@@ -175,7 +173,6 @@ export interface MethodLimit {
   single_max: number
   fee_rate: number
   available: boolean
-  networks?: string[]
 }
 
 /** Response from /payment/limits API */
@@ -201,14 +198,6 @@ export interface CheckoutInfoResponse {
   native_usdt_networks?: NativeUsdtNetwork[]
   native_usdt_step?: string
   native_usdt_max_tail_steps?: number
-  epusdt_enabled?: boolean
-  epusdt_balance_multiplier?: number
-  epusdt_fee_rate?: number
-  epusdt_min_amount?: number
-  epusdt_max_amount?: number
-  epusdt_daily_limit?: number
-  epusdt_grace_minutes?: number
-  epusdt_help_text?: string
   /** 充值赠送阶梯（按 min_amount 升序）；缺失/空数组 = 不赠送 */
   recharge_bonus_tiers?: RechargeBonusTier[]
   /** 阶梯模式：bonus 赠金 / discount 折扣；缺失按 bonus */
@@ -347,7 +336,6 @@ export interface CreateOrderRequest {
   payment_source?: string
   openid?: string
   wechat_resume_token?: string
-  requested_network?: string
   is_mobile?: boolean
   network?: string
   idempotency_key?: string

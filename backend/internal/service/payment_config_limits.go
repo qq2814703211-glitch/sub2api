@@ -31,10 +31,7 @@ func (s *PaymentConfigService) GetAvailableMethodLimits(ctx context.Context) (*M
 		if !ok {
 			continue
 		}
-		ml := s.pcAggregateMethodLimits(pt, insts)
-		if pt == payment.TypeEpusdt {
-			ml.Networks = s.pcAggregateEpusdtNetworks(insts)
-		}
+		ml := pcAggregateMethodLimits(pt, insts)
 		ml.DisplayName = s.pcAggregateMethodDisplayName(pt, insts)
 		ml.Currency = currency
 		resp.Methods[ml.PaymentType] = ml
@@ -45,9 +42,7 @@ func (s *PaymentConfigService) GetAvailableMethodLimits(ctx context.Context) (*M
 }
 
 // pcAttachNativeUsdtMethodLimits exposes native_usdt only when the channel is
-// enabled and at least one network is both enabled and has a valid canonical
-// receive address. Adapter capability or a bare payment-config entry is never
-// enough on its own.
+// enabled and at least one enabled network has a usable receive address and RPC URL.
 func (s *PaymentConfigService) pcAttachNativeUsdtMethodLimits(ctx context.Context, resp *MethodLimitsResponse) {
 	if s == nil || resp == nil || s.settingRepo == nil {
 		return
@@ -122,36 +117,6 @@ func (s *PaymentConfigService) pcApplyEnabledVisibleMethodInstances(ctx context.
 		filtered[method] = selectedInstances
 	}
 	return filtered
-}
-
-// GetMethodLimits returns per-payment-type limits from enabled provider instances.
-func (s *PaymentConfigService) GetMethodLimits(ctx context.Context, types []string) ([]MethodLimits, error) {
-	instances, err := s.entClient.PaymentProviderInstance.Query().
-		Where(paymentproviderinstance.EnabledEQ(true)).All(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("query provider instances: %w", err)
-	}
-	result := make([]MethodLimits, 0, len(types))
-	for _, pt := range types {
-		var matching []*dbent.PaymentProviderInstance
-		for _, inst := range instances {
-			if payment.InstanceSupportsType(inst.SupportedTypes, pt) {
-				matching = append(matching, inst)
-			}
-		}
-		currency, ok := s.pcAggregateMethodCurrency(matching)
-		if !ok {
-			continue
-		}
-		ml := s.pcAggregateMethodLimits(pt, matching)
-		if pt == payment.TypeEpusdt {
-			ml.Networks = s.pcAggregateEpusdtNetworks(matching)
-		}
-		ml.DisplayName = s.pcAggregateMethodDisplayName(pt, matching)
-		ml.Currency = currency
-		result = append(result, ml)
-	}
-	return result, nil
 }
 
 func (s *PaymentConfigService) ValidateMethodCurrencyConsistency(ctx context.Context, paymentType string) (string, error) {
@@ -282,13 +247,18 @@ func pcGroupByPaymentType(instances []*dbent.PaymentProviderInstance) map[string
 		}
 	}
 	for _, inst := range instances {
+		if inst.ProviderKey == payment.TypeEpusdt {
+			continue
+		}
 		// Stripe provider: all sub-types → single "stripe" group
 		if inst.ProviderKey == payment.TypeStripe {
 			add(payment.TypeStripe, inst)
 			continue
 		}
 		for _, t := range splitTypes(inst.SupportedTypes) {
-			add(t, inst)
+			if t != payment.TypeEpusdt && t != payment.TypeNativeUsdt {
+				add(t, inst)
+			}
 		}
 	}
 	return typeInstances
@@ -342,26 +312,13 @@ func unionFloat(agg float64, limited bool, val float64, wantMin bool) (float64, 
 //   - SingleMin: lowest floor across instances; 0 if any is unlimited
 //   - SingleMax: highest ceiling across instances; 0 if any is unlimited
 //   - DailyLimit: highest cap across instances; 0 if any is unlimited
-//
-// pcAggregateMethodLimits keeps the original pure helper contract used by unit tests.
-// Runtime callers use the service receiver so encrypted provider configuration can be read.
 func pcAggregateMethodLimits(pt string, instances []*dbent.PaymentProviderInstance) MethodLimits {
-	return (&PaymentConfigService{}).pcAggregateMethodLimits(pt, instances)
-}
-
-func (s *PaymentConfigService) pcAggregateMethodLimits(pt string, instances []*dbent.PaymentProviderInstance) MethodLimits {
 	ml := MethodLimits{PaymentType: pt}
 	minLimited, maxLimited, dailyLimited := true, true, true
-	if pt == payment.TypeEpusdt {
-		ml.Networks = s.pcAggregateEpusdtNetworks(instances)
-	}
 
 	for _, inst := range instances {
 		cl, hasLimits := pcInstanceTypeLimits(inst, pt)
 		if !hasLimits {
-			if pt == payment.TypeEpusdt {
-				return MethodLimits{PaymentType: pt, Networks: s.pcAggregateEpusdtNetworks(instances)}
-			}
 			return MethodLimits{PaymentType: pt} // any unlimited instance → all zeros
 		}
 		ml.SingleMin, minLimited = unionFloat(ml.SingleMin, minLimited, cl.SingleMin, true)
@@ -379,34 +336,6 @@ func (s *PaymentConfigService) pcAggregateMethodLimits(pt string, instances []*d
 		ml.DailyLimit = 0
 	}
 	return ml
-}
-
-func (s *PaymentConfigService) pcAggregateEpusdtNetworks(instances []*dbent.PaymentProviderInstance) []string {
-	seen := make(map[string]struct{})
-	var networks []string
-	for _, inst := range instances {
-		if inst == nil {
-			continue
-		}
-		cfg := map[string]string{}
-		if decrypted, err := s.decryptConfig(inst.Config); err == nil && decrypted != nil {
-			cfg = decrypted
-		}
-		for _, raw := range []string{cfg["network"], cfg["networks"]} {
-			for _, network := range strings.Split(raw, ",") {
-				network = strings.ToLower(strings.TrimSpace(network))
-				if network == "" {
-					continue
-				}
-				if _, ok := seen[network]; ok {
-					continue
-				}
-				seen[network] = struct{}{}
-				networks = append(networks, network)
-			}
-		}
-	}
-	return networks
 }
 
 // pcComputeGlobalRange computes the widest [min, max] across all methods.

@@ -118,6 +118,8 @@ type UpMonRefreshResult struct {
 	SessionRefreshed bool
 	// Session may be reused for password-mode polling in this process.
 	Session *UpMonSession `json:"-"`
+	// Used only in the post-commit notification hook and cleared before returning the result.
+	notifySecrets []string
 	// LoginFailed 表示登录失败或账号接口确认会话失效，供通知使用。
 	LoginFailed bool
 
@@ -275,6 +277,7 @@ func (s *UpMonRefreshService) refreshWithLease(ctx context.Context, target *UpMo
 	// request or the bound-key batch reaches its deadline.
 	collectCtx, cancel := context.WithTimeout(ctx, s.leaseTTL()*3/4)
 	result := s.collect(collectCtx, target, owner)
+	defer func() { result.notifySecrets = nil }()
 	result.TimedOut = ctx.Err() == nil && collectCtx.Err() == context.DeadlineExceeded
 	cancel()
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -455,6 +458,7 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 		Generation:      target.Generation,
 		ChannelRevision: target.ChannelRevision,
 		AttemptedAt:     attemptedAt,
+		notifySecrets:   []string{cfg.Password, cfg.TurnstileToken},
 	}
 	cfg.Timezone = strings.TrimSpace(cfg.Timezone)
 	if _, err := time.LoadLocation(cfg.Timezone); cfg.Timezone == "" || err != nil {
@@ -473,6 +477,11 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 	prior := target.Session
 	if prior == nil && cfg.CredentialMode != "token" {
 		prior = s.cachedSession(target, result.AttemptedAt)
+	}
+	if cfg.CredentialMode == "token" {
+		if provided, err := cfg.providedTokenSession(); err == nil {
+			result.notifySecrets = append(result.notifySecrets, upMonNotifySessionSecrets(provided)...)
+		}
 	}
 	session, sessionErr := s.ensureSession(ctx, conn, &cfg, prior)
 	if sessionErr != nil && cfg.Type == UpMonTypeSub2API && cfg.CredentialMode == "token" {
@@ -493,6 +502,7 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 		}
 		return result
 	}
+	result.notifySecrets = append(result.notifySecrets, upMonNotifySessionSecrets(session)...)
 	if cfg.CredentialMode != "token" {
 		result.SessionRefreshed = prior != session
 		result.Session = session

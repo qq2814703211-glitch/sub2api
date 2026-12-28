@@ -8719,53 +8719,6 @@
             </div>
           </div>
 
-          <div class="card" data-testid="epusdt-settings">
-            <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
-              <h2 class="text-lg font-semibold text-gray-900 dark:text-white">{{ t('admin.settings.payment.epusdt.title') }}</h2>
-              <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">{{ t('admin.settings.payment.epusdt.description') }}</p>
-            </div>
-            <div class="space-y-5 p-6">
-              <div class="flex items-center justify-between gap-4">
-                <div>
-                  <label class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.settings.payment.epusdt.enabled') }}</label>
-                  <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.payment.epusdt.enabledHint') }}</p>
-                </div>
-                <Toggle v-model="form.payment_epusdt_enabled" />
-              </div>
-              <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                <div>
-                  <label for="epusdt-multiplier" class="input-label">{{ t('admin.settings.payment.epusdt.multiplier') }}</label>
-                  <input id="epusdt-multiplier" v-model.number="form.payment_epusdt_balance_multiplier" type="number" min="0.01" step="0.01" class="input" data-testid="epusdt-multiplier" />
-                </div>
-                <div>
-                  <label for="epusdt-fee-rate" class="input-label">{{ t('admin.settings.payment.epusdt.feeRate') }}</label>
-                  <input id="epusdt-fee-rate" v-model.number="form.payment_epusdt_fee_rate" type="number" min="0" max="100" step="0.01" class="input" data-testid="epusdt-fee-rate" />
-                </div>
-                <div>
-                  <label for="epusdt-grace" class="input-label">{{ t('admin.settings.payment.epusdt.grace') }}</label>
-                  <input id="epusdt-grace" v-model.number="form.payment_epusdt_grace_minutes" type="number" min="0" max="1440" step="1" class="input" data-testid="epusdt-grace" />
-                </div>
-                <div>
-                  <label for="epusdt-min" class="input-label">{{ t('admin.settings.payment.epusdt.minimum') }}</label>
-                  <input id="epusdt-min" v-model.number="form.payment_epusdt_min_amount" type="number" min="0" step="0.01" class="input" />
-                </div>
-                <div>
-                  <label for="epusdt-max" class="input-label">{{ t('admin.settings.payment.epusdt.maximum') }}</label>
-                  <input id="epusdt-max" v-model.number="form.payment_epusdt_max_amount" type="number" min="0" step="0.01" class="input" />
-                </div>
-                <div>
-                  <label for="epusdt-daily" class="input-label">{{ t('admin.settings.payment.epusdt.dailyLimit') }}</label>
-                  <input id="epusdt-daily" v-model.number="form.payment_epusdt_daily_limit" type="number" min="0" step="0.01" class="input" />
-                </div>
-              </div>
-              <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.payment.epusdt.policyHint') }}</p>
-              <div>
-                <label for="epusdt-help" class="input-label">{{ t('admin.settings.payment.epusdt.help') }}</label>
-                <textarea id="epusdt-help" v-model="form.payment_epusdt_help_text" class="input min-h-20" maxlength="2000" />
-              </div>
-            </div>
-          </div>
-
           <NativeUsdtSettingsPanel v-if="activeTab === 'payment'" />
 
           <!-- 充值优惠阶梯（独立卡片，与服务商管理同级） -->
@@ -10183,14 +10136,6 @@ const form = reactive<SettingsForm>({
   payment_balance_recharge_multiplier: 1,
   payment_subscription_usd_to_cny_rate: 0,
   payment_recharge_fee_rate: 0,
-  payment_epusdt_enabled: false,
-  payment_epusdt_balance_multiplier: 1,
-  payment_epusdt_fee_rate: 0,
-  payment_epusdt_min_amount: 0,
-  payment_epusdt_max_amount: 0,
-  payment_epusdt_daily_limit: 0,
-  payment_epusdt_grace_minutes: 30,
-  payment_epusdt_help_text: "",
   payment_recharge_bonus_tiers: [],
   payment_recharge_bonus_mode: "bonus",
   payment_recharge_bonus_notice: "",
@@ -12200,20 +12145,12 @@ async function saveSettings() {
       payment_subscription_usd_to_cny_rate:
         Number(form.payment_subscription_usd_to_cny_rate) || 0,
       payment_recharge_fee_rate: Number(form.payment_recharge_fee_rate) || 0,
-      payment_epusdt_enabled: form.payment_epusdt_enabled,
-      payment_epusdt_balance_multiplier: Number(form.payment_epusdt_balance_multiplier),
-      payment_epusdt_fee_rate: Number(form.payment_epusdt_fee_rate),
-      payment_epusdt_min_amount: Number(form.payment_epusdt_min_amount),
-      payment_epusdt_max_amount: Number(form.payment_epusdt_max_amount),
-      payment_epusdt_daily_limit: Number(form.payment_epusdt_daily_limit),
-      payment_epusdt_grace_minutes: Number(form.payment_epusdt_grace_minutes),
-      payment_epusdt_help_text: form.payment_epusdt_help_text.trim(),
       payment_recharge_bonus_tiers: sanitizeRechargeBonusTiersForSubmit(
         form.payment_recharge_bonus_tiers,
       ),
       payment_recharge_bonus_mode: form.payment_recharge_bonus_mode,
       payment_recharge_bonus_notice: form.payment_recharge_bonus_notice,
-      payment_enabled_types: form.payment_enabled_types,
+      payment_enabled_types: providerManagementTypes.value,
       payment_load_balance_strategy: form.payment_load_balance_strategy,
       payment_product_name_prefix: form.payment_product_name_prefix,
       payment_product_name_suffix: form.payment_product_name_suffix,
@@ -13146,20 +13083,18 @@ const allPaymentTypes = computed(() => [
   { value: "wxpay", label: t("payment.methods.wxpay") },
   { value: "stripe", label: t("payment.methods.stripe") },
   { value: "airwallex", label: t("payment.methods.airwallex") },
-  { value: "epusdt", label: t("payment.methods.epusdt") },
 ]);
 
 function isPaymentTypeEnabled(type: string): boolean {
   return form.payment_enabled_types.includes(type);
 }
 
-const providerManagementTypes = computed(() => [
-  ...form.payment_enabled_types,
-  ...(form.payment_epusdt_enabled && !form.payment_enabled_types.includes("epusdt") ? ["epusdt"] : []),
-]);
+const providerManagementTypes = computed(() =>
+  form.payment_enabled_types.filter((type) => type !== "epusdt"),
+);
 
 const hasAnyPaymentTypeEnabled = computed(
-  () => providerManagementTypes.value.length > 0,
+  () => enabledProviderKeyOptions.value.length > 0,
 );
 
 function togglePaymentType(type: string) {
@@ -13209,12 +13144,11 @@ const providerKeyOptions = computed(() => [
   { value: "wxpay", label: t("admin.settings.payment.providerWxpay") },
   { value: "stripe", label: t("admin.settings.payment.providerStripe") },
   { value: "airwallex", label: t("admin.settings.payment.providerAirwallex") },
-  { value: "epusdt", label: t("admin.settings.payment.providerEpusdt") },
 ]);
 
 const enabledProviderKeyOptions = computed(() => {
-  const enabled = form.payment_enabled_types;
-  return providerKeyOptions.value.filter((opt) => enabled.includes(opt.value) || (opt.value === "epusdt" && form.payment_epusdt_enabled));
+  const enabled = providerManagementTypes.value;
+  return providerKeyOptions.value.filter((opt) => enabled.includes(opt.value));
 });
 
 const loadBalanceOptions = computed(() => [
@@ -13344,12 +13278,12 @@ async function loadProviders() {
     // Normalize supported_types: backend returns null when the list is empty
     // (Go nil slice → JSON null). Without this, ProviderCard's isSelected()
     // throws TypeError on null.includes(), causing the card to vanish.
-    providers.value = (res.data || []).map((p) => ({
-      ...p,
-      supported_types: Array.isArray(p.supported_types)
-        ? p.supported_types
-        : [],
-    }));
+    providers.value = (res.data || [])
+      .filter((p) => p.provider_key !== "epusdt")
+      .map((p) => ({
+        ...p,
+        supported_types: Array.isArray(p.supported_types) ? p.supported_types : [],
+      }));
   } catch (err: unknown) {
     appStore.showError(extractI18nErrorMessage(err, t, "payment.errors", t("common.error")));
   } finally {

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"testing"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/stretchr/testify/require"
 )
@@ -189,21 +190,17 @@ func TestBuildPaymentOrderProviderSnapshot_IncludesProviderCurrency(t *testing.T
 	require.Equal(t, "acct-78", airwallexSnapshot["merchant_id"])
 }
 
-func TestBuildPaymentOrderProviderSnapshotIncludesEPUSDTNetworkAndCurrency(t *testing.T) {
+func TestReadHistoricalEPUSDTSnapshotIncludesNetworkAndCurrency(t *testing.T) {
 	t.Parallel()
 
-	snapshot := buildPaymentOrderProviderSnapshot(&payment.InstanceSelection{
-		InstanceID:  "79",
-		ProviderKey: payment.TypeEpusdt,
-		Config: map[string]string{
-			"currency":  "usd",
-			"secretKey": "must-not-be-snapshotted",
-		},
-	}, CreateOrderRequest{RequestedNetwork: "trc20"})
-
-	require.Equal(t, "trc20", snapshot["requested_network"])
-	require.Equal(t, "USD", snapshot["currency"])
-	require.NotContains(t, snapshot, "secretKey")
+	order := &dbent.PaymentOrder{ProviderSnapshot: map[string]any{
+		"provider_key":      payment.TypeEpusdt,
+		"requested_network": "trc20",
+		"currency":          "USD",
+	}}
+	snapshot := psOrderProviderSnapshot(order)
+	require.Equal(t, "trc20", snapshot.RequestedNetwork)
+	require.Equal(t, "USD", PaymentOrderCurrency(order))
 }
 
 func valueOrEmpty(v *string) string {

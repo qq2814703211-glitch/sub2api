@@ -33,32 +33,17 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	if basePaymentType == payment.TypeNativeUsdt {
 		return s.createNativeUsdtOrderViaOrderAPI(ctx, req)
 	}
+	if basePaymentType == payment.TypeEpusdt {
+		return nil, infraerrors.Forbidden("NATIVE_USDT_TAKEOVER",
+			"USDT recharge is served by the in-site channel; legacy gateway orders can no longer be created").
+			WithMetadata(map[string]string{"payment_type": payment.TypeNativeUsdt})
+	}
 	cfg, err := s.configService.GetPaymentConfig(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("get payment config: %w", err)
 	}
 	if !cfg.Enabled {
 		return nil, infraerrors.Forbidden("PAYMENT_DISABLED", "payment system is disabled")
-	}
-	// Once the in-site channel is enabled it is the single USDT entry: new USDT
-	// orders no longer leave for the legacy EPUSDT gateway. Old EPUSDT orders
-	// keep reading their own snapshots and keep their original claim path.
-	if basePaymentType == payment.TypeEpusdt && cfg.NativeUsdtEnabled {
-		return nil, infraerrors.Forbidden("NATIVE_USDT_TAKEOVER",
-			"USDT recharge is served by the in-site channel; legacy gateway orders can no longer be created").
-			WithMetadata(map[string]string{"payment_type": payment.TypeNativeUsdt})
-	}
-	if basePaymentType == payment.TypeEpusdt {
-		if !cfg.EpusdtEnabled {
-			return nil, infraerrors.Forbidden("EPUSDT_DISABLED", "USDT recharge is disabled")
-		}
-		// Network selection belongs to the gateway, including legacy clients.
-		req.RequestedNetwork = ""
-		req.EpusdtBalanceMultiplier = cfg.EpusdtBalanceMultiplier
-		req.EpusdtGraceMinutes = cfg.EpusdtGraceMinutes
-		if req.EpusdtGraceMinutes < 0 {
-			req.EpusdtGraceMinutes = 0
-		}
 	}
 	plan, err := s.validateOrderInput(ctx, req, cfg)
 	if err != nil {
@@ -78,16 +63,9 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 		s.notificationEmailService.RememberRecipientLocale(ctx, req.UserID, user.Email, req.Locale)
 	}
 	feeRate := cfg.RechargeFeeRate
-	methodCurrency := payment.DefaultPaymentCurrency
-	if payment.GetBasePaymentType(req.PaymentType) == payment.TypeEpusdt {
-		feeRate = cfg.EpusdtFeeRate
-		methodCurrency = payment.DefaultPaymentCurrency
-	}
-	if s.configService != nil && payment.GetBasePaymentType(req.PaymentType) != payment.TypeEpusdt {
-		methodCurrency, err = s.configService.ValidateMethodCurrencyConsistency(ctx, req.PaymentType)
-		if err != nil {
-			return nil, err
-		}
+	methodCurrency, err := s.configService.ValidateMethodCurrencyConsistency(ctx, req.PaymentType)
+	if err != nil {
+		return nil, err
 	}
 	orderAmount := req.Amount
 	limitAmount := req.Amount
@@ -96,16 +74,11 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 		orderAmount = plan.Price
 		limitAmount = plan.Price
 	} else if req.OrderType == payment.OrderTypeBalance {
-		if payment.GetBasePaymentType(req.PaymentType) == payment.TypeEpusdt {
-			orderAmount = calculateCreditedBalance(req.Amount, cfg.EpusdtBalanceMultiplier)
-			limitAmount = req.Amount
-		} else {
-			// 阈值按支付金额命中。赠金模式：到账 = 基数 + 赠送；折扣模式：到账 = 基数，实付基数按折扣减少。
-			quote := quoteRechargeBonus(cfg, req.Amount, methodCurrency)
-			limitAmount = quote.PayBase
-			bonusAmount = quote.Bonus
-			orderAmount = quote.Credited
-		}
+		// 阈值按支付金额命中。赠金模式：到账 = 基数 + 赠送；折扣模式：到账 = 基数，实付基数按折扣减少。
+		quote := quoteRechargeBonus(cfg, req.Amount, methodCurrency)
+		limitAmount = quote.PayBase
+		bonusAmount = quote.Bonus
+		orderAmount = quote.Credited
 	}
 	payAmountStr, payAmount, err := calculateCreateOrderPayAmountForOrderType(limitAmount, feeRate, methodCurrency, req.OrderType, cfg.SubscriptionUSDToCNYRate)
 	if err != nil {
@@ -121,17 +94,6 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	selectedCurrency := payment.DefaultPaymentCurrency
 	if sel != nil {
 		selectedCurrency = paymentProviderConfigCurrency(sel.ProviderKey, sel.Config)
-	}
-	if payment.GetBasePaymentType(req.PaymentType) == payment.TypeEpusdt {
-		quote, quoteErr := s.configService.fetchEpusdtRateForSelection(ctx, sel)
-		if quoteErr != nil {
-			return nil, quoteErr
-		}
-		req.QuoteSource = quote.Source
-		req.QuoteUSDTPerUnit = quote.USDTPerUnit
-		req.QuoteFetchedAt = quote.FetchedAt
-		req.QuoteExpiresAt = quote.ExpiresAt
-		selectedCurrency = quote.Currency
 	}
 	if selectedCurrency != methodCurrency {
 		payAmountStr, payAmount, err = calculateCreateOrderPayAmountForOrderType(limitAmount, feeRate, selectedCurrency, req.OrderType, cfg.SubscriptionUSDToCNYRate)
@@ -164,14 +126,6 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 }
 
 func (s *PaymentService) validateOrderInput(ctx context.Context, req CreateOrderRequest, cfg *PaymentConfig) (*dbent.SubscriptionPlan, error) {
-	if payment.GetBasePaymentType(req.PaymentType) == payment.TypeEpusdt {
-		if req.OrderType != payment.OrderTypeBalance {
-			return nil, infraerrors.BadRequest("UNSUPPORTED_PAYMENT_ORDER", "EPUSDT only supports balance recharge")
-		}
-		if (cfg.EpusdtMinAmount > 0 && req.Amount < cfg.EpusdtMinAmount) || (cfg.EpusdtMaxAmount > 0 && req.Amount > cfg.EpusdtMaxAmount) {
-			return nil, infraerrors.BadRequest("INVALID_AMOUNT", "amount is outside USDT limits").WithMetadata(map[string]string{"min": fmt.Sprintf("%.2f", cfg.EpusdtMinAmount), "max": fmt.Sprintf("%.2f", cfg.EpusdtMaxAmount)})
-		}
-	}
 	// 订单类型必须走白名单：未知类型会跳过充值开关与倍率计算，履约时却仍按余额到账。
 	switch req.OrderType {
 	case payment.OrderTypeBalance:
@@ -186,7 +140,7 @@ func (s *PaymentService) validateOrderInput(ctx context.Context, req CreateOrder
 	if math.IsNaN(req.Amount) || math.IsInf(req.Amount, 0) || req.Amount <= 0 {
 		return nil, infraerrors.BadRequest("INVALID_AMOUNT", "amount must be a positive number")
 	}
-	if payment.GetBasePaymentType(req.PaymentType) != payment.TypeEpusdt && ((cfg.MinAmount > 0 && req.Amount < cfg.MinAmount) || (cfg.MaxAmount > 0 && req.Amount > cfg.MaxAmount)) {
+	if (cfg.MinAmount > 0 && req.Amount < cfg.MinAmount) || (cfg.MaxAmount > 0 && req.Amount > cfg.MaxAmount) {
 		return nil, infraerrors.BadRequest("INVALID_AMOUNT", "amount out of range").
 			WithMetadata(map[string]string{"min": fmt.Sprintf("%.2f", cfg.MinAmount), "max": fmt.Sprintf("%.2f", cfg.MaxAmount)})
 	}
@@ -220,11 +174,7 @@ func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderReq
 	if err := s.checkPendingLimit(ctx, tx, req.UserID, cfg.MaxPendingOrders); err != nil {
 		return nil, err
 	}
-	dailyLimit := cfg.DailyLimit
-	if payment.GetBasePaymentType(req.PaymentType) == payment.TypeEpusdt {
-		dailyLimit = cfg.EpusdtDailyLimit
-	}
-	if err := s.checkDailyLimit(ctx, tx, req.UserID, req.PaymentType, paymentOrderCurrencyFromSelection(sel), limitAmount, dailyLimit); err != nil {
+	if err := s.checkDailyLimit(ctx, tx, req.UserID, limitAmount, cfg.DailyLimit); err != nil {
 		return nil, err
 	}
 	tm := cfg.OrderTimeoutMin
@@ -232,9 +182,6 @@ func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderReq
 		tm = defaultOrderTimeoutMin
 	}
 	exp := time.Now().Add(time.Duration(tm) * time.Minute)
-	if payment.GetBasePaymentType(req.PaymentType) == payment.TypeEpusdt {
-		req.EpusdtAutoCreditDeadline = exp.Add(time.Duration(req.EpusdtGraceMinutes) * time.Minute)
-	}
 	outTradeNo, err := s.allocateOutTradeNo(ctx, tx)
 	if err != nil {
 		return nil, err
@@ -410,23 +357,6 @@ func buildPaymentOrderProviderSnapshot(sel *payment.InstanceSelection, req Creat
 		}
 		snapshot["currency"] = paymentProviderConfigCurrency(providerKey, sel.Config)
 	}
-	if providerKey == payment.TypeEpusdt {
-		snapshot["merchant_id"] = strings.TrimSpace(sel.Config["pid"])
-		snapshot["asset"] = "USDT"
-		snapshot["currency"] = paymentProviderConfigCurrency(providerKey, sel.Config)
-		if requestedNetwork := strings.ToLower(strings.TrimSpace(req.RequestedNetwork)); requestedNetwork != "" {
-			snapshot["requested_network"] = requestedNetwork
-		}
-		snapshot["balance_multiplier"] = req.EpusdtBalanceMultiplier
-		snapshot["grace_minutes"] = req.EpusdtGraceMinutes
-		snapshot["auto_credit_deadline"] = req.EpusdtAutoCreditDeadline.UTC().Format(time.RFC3339Nano)
-		if strings.TrimSpace(req.QuoteSource) != "" && req.QuoteUSDTPerUnit > 0 && !req.QuoteFetchedAt.IsZero() && !req.QuoteExpiresAt.IsZero() {
-			snapshot["quote_source"] = strings.TrimSpace(req.QuoteSource)
-			snapshot["usdt_per_unit"] = req.QuoteUSDTPerUnit
-			snapshot["fetched_at"] = req.QuoteFetchedAt.UTC().Format(time.RFC3339Nano)
-			snapshot["expires_at"] = req.QuoteExpiresAt.UTC().Format(time.RFC3339Nano)
-		}
-	}
 
 	if len(snapshot) == 1 {
 		return nil
@@ -444,32 +374,11 @@ func paymentOrderSnapshotWxpayAppID(sel *payment.InstanceSelection, req CreateOr
 	return strings.TrimSpace(sel.Config["appId"])
 }
 
-func dailyLimitUsesOrderInCurrency(o *dbent.PaymentOrder, paymentType, currency string) bool {
-	if o == nil {
-		return false
-	}
-	requestedBase := payment.GetBasePaymentType(paymentType)
-	if requestedBase == payment.TypeEpusdt && currency != "" && !strings.EqualFold(PaymentOrderCurrency(o), currency) {
-		return false
-	}
-	if o.OrderType == payment.OrderTypeBalance {
-		orderBase := payment.GetBasePaymentType(o.PaymentType)
-		if requestedBase == payment.TypeEpusdt {
-			return orderBase == payment.TypeEpusdt
-		}
-		return orderBase != payment.TypeEpusdt
-	}
-	return requestedBase != payment.TypeEpusdt
+func dailyLimitUsesOrder(o *dbent.PaymentOrder) bool {
+	return o != nil && (o.OrderType != payment.OrderTypeBalance || o.PaymentType != payment.TypeEpusdt)
 }
 
-func paymentOrderCurrencyFromSelection(sel *payment.InstanceSelection) string {
-	if sel == nil {
-		return payment.DefaultPaymentCurrency
-	}
-	return paymentProviderConfigCurrency(sel.ProviderKey, sel.Config)
-}
-
-func (s *PaymentService) checkDailyLimit(ctx context.Context, tx *dbent.Tx, userID int64, paymentType, currency string, amount, limit float64) error {
+func (s *PaymentService) checkDailyLimit(ctx context.Context, tx *dbent.Tx, userID int64, amount, limit float64) error {
 	if limit <= 0 {
 		return nil
 	}
@@ -480,7 +389,7 @@ func (s *PaymentService) checkDailyLimit(ctx context.Context, tx *dbent.Tx, user
 	}
 	var used float64
 	for _, o := range orders {
-		if dailyLimitUsesOrderInCurrency(o, paymentType, currency) {
+		if dailyLimitUsesOrder(o) {
 			if o.OrderType == payment.OrderTypeBalance {
 				used += o.PayAmount
 			} else {
@@ -589,20 +498,13 @@ func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.Paymen
 		return nil, err
 	}
 	providerReq := buildProviderCreatePaymentRequest(CreateOrderRequest{
-		PaymentType:      req.PaymentType,
-		OpenID:           req.OpenID,
-		ClientIP:         req.ClientIP,
-		IsMobile:         req.IsMobile,
-		RequestedNetwork: req.RequestedNetwork,
-		ReturnURL:        providerReturnURL,
+		PaymentType: req.PaymentType,
+		OpenID:      req.OpenID,
+		ClientIP:    req.ClientIP,
+		IsMobile:    req.IsMobile,
+		ReturnURL:   providerReturnURL,
 	}, sel, outTradeNo, payAmountStr, subject)
 	providerReq.AlipayMobilePrecreate = shouldUseAlipayMobilePrecreate(req, cfg, sel)
-	if payment.GetBasePaymentType(req.PaymentType) == payment.TypeEpusdt && PaymentOrderCurrency(order) == "CNY" {
-		snapshot := psOrderProviderSnapshot(order)
-		if snapshot == nil || !finitePositive(snapshot.USDTPerUnit) || !snapshot.QuoteExpiresAt.After(time.Now()) {
-			return nil, infraerrors.ServiceUnavailable("EPUSDT_RATE_UNAVAILABLE", "EPUSDT rate is unavailable")
-		}
-	}
 	finishProviderCall := servertiming.ObserveDependency(ctx, "payment")
 	pr, err := prov.CreatePayment(ctx, providerReq)
 	finishProviderCall()
@@ -614,28 +516,13 @@ func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.Paymen
 		return nil, classifyCreatePaymentError(req, sel.ProviderKey, err)
 	}
 	sanitizeCreatePaymentResponseDetails(pr)
-	orderUpdate := s.entClient.PaymentOrder.UpdateOneID(order.ID).
+	_, err = s.entClient.PaymentOrder.UpdateOneID(order.ID).
 		SetNillablePaymentTradeNo(psNilIfEmpty(pr.TradeNo)).
 		SetNillablePayURL(psNilIfEmpty(pr.PayURL)).
 		SetNillableQrCode(psNilIfEmpty(pr.QRCode)).
 		SetNillableProviderInstanceID(psNilIfEmpty(sel.InstanceID)).
-		SetNillableProviderKey(psNilIfEmpty(sel.ProviderKey))
-	if payment.GetBasePaymentType(req.PaymentType) == payment.TypeEpusdt {
-		snapshot := clonePaymentOrderSnapshot(order.ProviderSnapshot)
-		if snapshot == nil {
-			snapshot = map[string]any{"schema_version": 2}
-		}
-		if pr.GatewayCheckoutMode == "select_network" {
-			snapshot["gateway_checkout_mode"] = pr.GatewayCheckoutMode
-			snapshot["gateway_created_trade_no"] = pr.TradeNo
-			delete(snapshot, "gateway_expected_usdt")
-			delete(snapshot, "requested_network")
-		} else if finitePositive(pr.GatewayExpectedUSDT) {
-			snapshot["gateway_expected_usdt"] = pr.GatewayExpectedUSDT
-		}
-		orderUpdate.SetProviderSnapshot(snapshot)
-	}
-	_, err = orderUpdate.Save(ctx)
+		SetNillableProviderKey(psNilIfEmpty(sel.ProviderKey)).
+		Save(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("update order with payment details: %w", err)
 	}
@@ -693,7 +580,6 @@ func buildProviderCreatePaymentRequest(req CreateOrderRequest, sel *payment.Inst
 		ClientIP:           req.ClientIP,
 		IsMobile:           req.IsMobile,
 		InstanceSubMethods: selectedInstanceSupportedTypes(sel),
-		RequestedNetwork:   strings.TrimSpace(req.RequestedNetwork),
 	}
 }
 

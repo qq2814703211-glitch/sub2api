@@ -415,7 +415,7 @@ func gc320T04Setup(t *testing.T) *gc320T04Fixture {
 		UserID: userID, Amount: 70, NetworkKey: "binance", IdempotencyKey: "t04-1", Now: now,
 	})
 	require.NoError(t, err)
-	require.Equal(t, "10.0001", res.PayableUSDT)
+	require.Equal(t, "10", res.PayableUSDT)
 	raw := gc320MustBig(t, res.PayableRawUnits)
 
 	// Rebuild the node receipt with the real payable raw units of this order.

@@ -39,7 +39,7 @@ func gc320R03OrderAPI(t *testing.T) {
 	require.Equal(t, "CNY", resp.Currency)
 	require.False(t, resp.ExpiresAt.IsZero())
 	require.NotNil(t, resp.NativeUsdt)
-	require.Equal(t, "10.0001", resp.NativeUsdt.PayableUSDT)
+	require.Equal(t, "10", resp.NativeUsdt.PayableUSDT)
 	require.Equal(t, "70.00", resp.NativeUsdt.CreditAmount)
 	require.Equal(t, "0x1111111111111111111111111111111111111111", resp.NativeUsdt.ReceiveAddress)
 	require.NotEmpty(t, resp.NativeUsdt.PayableRawUnits)

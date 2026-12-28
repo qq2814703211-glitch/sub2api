@@ -8,13 +8,16 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/payment"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
 
-func TestEpusdtUnifiedInputDoesNotRequireNetwork(t *testing.T) {
+func TestEpusdtCreateOrderRejectsRetiredGateway(t *testing.T) {
+	// A retired method is rejected before any setting, order, or provider access.
 	svc := &PaymentService{}
-	_, err := svc.validateOrderInput(context.Background(), CreateOrderRequest{OrderType: payment.OrderTypeBalance, PaymentType: payment.TypeEpusdt, Amount: 67}, &PaymentConfig{EpusdtMinAmount: 1, EpusdtMaxAmount: 1000})
-	require.NoError(t, err)
+	resp, err := svc.CreateOrder(context.Background(), CreateOrderRequest{PaymentType: " epusdt ", Amount: 67})
+	require.Nil(t, resp)
+	require.Equal(t, "NATIVE_USDT_TAKEOVER", infraerrors.Reason(err))
 }
 
 func TestEpusdtGatewaySelectedNetworkSettlesWithoutInitialUSDTAmount(t *testing.T) {

@@ -37,4 +37,13 @@ describe('payment api', () => {
       resume_token: 'resume-token-123',
     })
   })
+
+  it('uses the authenticated quote endpoint with the original recharge amount and request signal', async () => {
+    const { signal } = new AbortController()
+    await paymentAPI.getNativeUsdtQuote(70, signal)
+    await paymentAPI.getNativeUsdtQuote(undefined, signal)
+
+    expect(get).toHaveBeenNthCalledWith(1, '/payment/native-usdt/quote', { params: { amount: 70 }, signal })
+    expect(get).toHaveBeenNthCalledWith(2, '/payment/native-usdt/quote', { params: { amount: undefined }, signal })
+  })
 })

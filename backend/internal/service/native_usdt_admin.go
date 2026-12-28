@@ -30,7 +30,6 @@ type NativeUsdtSettingsPatch struct {
 	MaxAmount         *float64
 	DailyLimit        *float64
 	GraceMinutes      *int
-	Step              *string
 	MaxTailSteps      *int
 	CooldownMinutes   *int
 	Networks          map[string]NativeUsdtNetworkUpdate
@@ -78,9 +77,6 @@ func (s *PaymentConfigService) UpdateNativeUsdtSettings(ctx context.Context, pat
 	if patch.GraceMinutes != nil {
 		next.GraceMinutes = *patch.GraceMinutes
 	}
-	if patch.Step != nil {
-		next.Step = strings.TrimSpace(*patch.Step)
-	}
 	if patch.MaxTailSteps != nil {
 		next.MaxTailSteps = *patch.MaxTailSteps
 	}
@@ -127,9 +123,6 @@ func (s *PaymentConfigService) UpdateNativeUsdtSettings(ctx context.Context, pat
 	}
 	if patch.GraceMinutes != nil {
 		updates[SettingNativeUsdtGraceMinutes] = fmt.Sprintf("%d", next.GraceMinutes)
-	}
-	if patch.Step != nil {
-		updates[SettingNativeUsdtStep] = next.Step
 	}
 	if patch.MaxTailSteps != nil {
 		updates[SettingNativeUsdtMaxTailSteps] = fmt.Sprintf("%d", next.MaxTailSteps)

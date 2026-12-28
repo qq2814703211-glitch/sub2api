@@ -11,10 +11,10 @@ import type {
   CheckoutInfoResponse,
   CreateOrderRequest,
   CreateOrderResult,
-  EpusdtRateQuote,
+  NativeUsdtQuotePreview,
+  NativeUsdtVerifyResult,
   PaymentOrder
 } from '@/types/payment'
-import type { NativeUsdtVerifyResult } from '@/types/payment'
 import type { BasePaginationResponse } from '@/types'
 
 export interface PublicOrderVerifyResult {
@@ -46,9 +46,8 @@ export const paymentAPI = {
     return apiClient.get<MethodLimitsResponse>('/payment/limits')
   },
 
-  /** Get the current EPUSDT fiat-to-USDT quote */
-  getEpusdtRate() {
-    return apiClient.get<EpusdtRateQuote>('/payment/epusdt/rate')
+  getNativeUsdtQuote(amount?: number, signal?: AbortSignal) {
+    return apiClient.get<NativeUsdtQuotePreview>('/payment/native-usdt/quote', { params: { amount }, signal })
   },
 
   /** Create a new payment order */

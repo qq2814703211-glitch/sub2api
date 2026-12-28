@@ -234,8 +234,8 @@ func TestGC320T03SolanaMixedCaseSignature(t *testing.T) {
 			result = json.RawMessage(fmt.Sprintf(`{"slot":%d,"blockTime":%d,
 				"transaction":{"signatures":[%q],"message":{"accountKeys":[{"pubkey":"to-token-account"}],
 				"instructions":[{"program":"spl-token","programId":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-				"parsed":{"type":"transferChecked","info":{"destination":"to-token-account","authority":"Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB","mint":%q,"tokenAmount":{"amount":"10000100","decimals":6}}}}]}},
-				"meta":{"err":null,"postTokenBalances":[{"accountIndex":0,"mint":%q,"owner":%q,"uiTokenAmount":{"amount":"10000100","decimals":6}}]}}`,
+				"parsed":{"type":"transferChecked","info":{"destination":"to-token-account","authority":"Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB","mint":%q,"tokenAmount":{"amount":"10000000","decimals":6}}}}]}},
+				"meta":{"err":null,"postTokenBalances":[{"accountIndex":0,"mint":%q,"owner":%q,"uiTokenAmount":{"amount":"10000000","decimals":6}}]}}`,
 				slot, now.Unix(), signature, mint, mint, owner))
 		case "getSignatureStatuses":
 			result = json.RawMessage(`{"value":[{"slot":100,"confirmationStatus":"finalized","err":null}]}`)
@@ -257,7 +257,7 @@ func TestGC320T03SolanaMixedCaseSignature(t *testing.T) {
 		UserID: userID, Amount: 70, NetworkKey: "solana", IdempotencyKey: "mixed-case", Now: now.Add(-time.Second),
 	})
 	require.NoError(t, err)
-	require.Equal(t, "10000100", order.PayableRawUnits)
+	require.Equal(t, "10000000", order.PayableRawUnits)
 	current, err := cfg.GetNativeUsdtConfig(ctx)
 	require.NoError(t, err)
 	require.Contains(t, svc.nativeUsdtWatchAddresses(ctx, current, "solana"), owner)

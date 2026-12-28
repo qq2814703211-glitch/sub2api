@@ -16,7 +16,7 @@ func enabledVisibleMethodsForProvider(providerKey, supportedTypes string) []stri
 	methodSet := make(map[string]struct{}, 2)
 	addMethod := func(method string) {
 		method = NormalizeVisibleMethod(method)
-		if method != "" {
+		if method != "" && method != payment.TypeEpusdt && method != payment.TypeNativeUsdt {
 			methodSet[method] = struct{}{}
 		}
 	}
@@ -48,8 +48,6 @@ func enabledVisibleMethodsForProvider(providerKey, supportedTypes string) []stri
 		for _, supportedType := range splitTypes(supportedTypes) {
 			addMethod(supportedType)
 		}
-	case payment.TypeEpusdt:
-		addMethod(payment.TypeEpusdt)
 	}
 
 	methods := make([]string, 0, len(methodSet))

@@ -24,7 +24,6 @@ export interface UpdateNativeUsdtSettingsRequest {
   max_amount?: number
   daily_limit?: number
   grace_minutes?: number
-  step?: string
   max_tail_steps?: number
   cooldown_minutes?: number
   quote_url?: string
@@ -46,14 +45,6 @@ export interface AdminPaymentConfig {
   balance_recharge_multiplier: number
   subscription_usd_to_cny_rate: number
   recharge_fee_rate: number
-  epusdt_enabled: boolean
-  epusdt_balance_multiplier: number
-  epusdt_fee_rate: number
-  epusdt_min_amount: number
-  epusdt_max_amount: number
-  epusdt_daily_limit: number
-  epusdt_grace_minutes: number
-  epusdt_help_text: string
   load_balance_strategy: string
   product_name_prefix: string
   product_name_suffix: string
@@ -74,14 +65,6 @@ export interface UpdatePaymentConfigRequest {
   balance_recharge_multiplier?: number
   subscription_usd_to_cny_rate?: number
   recharge_fee_rate?: number
-  epusdt_enabled?: boolean
-  epusdt_balance_multiplier?: number
-  epusdt_fee_rate?: number
-  epusdt_min_amount?: number
-  epusdt_max_amount?: number
-  epusdt_daily_limit?: number
-  epusdt_grace_minutes?: number
-  epusdt_help_text?: string
   load_balance_strategy?: string
   product_name_prefix?: string
   product_name_suffix?: string

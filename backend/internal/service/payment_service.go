@@ -77,29 +77,22 @@ func generateRandomString(n int) string {
 }
 
 type CreateOrderRequest struct {
-	UserID                   int64
-	Amount                   float64
-	PaymentType              string
-	OpenID                   string
-	ClientIP                 string
-	IsMobile                 bool
-	IsWeChatBrowser          bool
-	SrcHost                  string
-	SrcURL                   string
-	ReturnURL                string
-	PaymentSource            string
-	OrderType                string
-	RequestedNetwork         string
-	EpusdtBalanceMultiplier  float64
-	EpusdtGraceMinutes       int
-	EpusdtAutoCreditDeadline time.Time
-	PlanID                   int64
-	Locale                   string
-	QuoteSource              string
-	QuoteUSDTPerUnit         float64
-	QuoteFetchedAt           time.Time
-	QuoteExpiresAt           time.Time
-	IdempotencyKey           string
+	UserID           int64
+	Amount           float64
+	PaymentType      string
+	OpenID           string
+	ClientIP         string
+	IsMobile         bool
+	IsWeChatBrowser  bool
+	SrcHost          string
+	SrcURL           string
+	ReturnURL        string
+	PaymentSource    string
+	OrderType        string
+	RequestedNetwork string
+	PlanID           int64
+	Locale           string
+	IdempotencyKey   string
 }
 
 type CreateOrderResponse struct {

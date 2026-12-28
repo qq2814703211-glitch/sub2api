@@ -6,7 +6,7 @@ package service
 //   - 只消费刷新器"成功采用"的结果：Canceled 或未 Applied 的轮次一律不看；
 //   - 登录失败事件按渠道故障周期去重：同周期只发一次，恢复后再失败可重发；
 //   - 事件与收件人行同事务落库，投递在事务提交后由 EmailService 逐个收件人执行；
-//   - 邮件正文只含渠道、脱敏账号、时间、原因与本站入口，不含任何凭据。
+//   - 邮件正文直接展示事件详情，上游自由文本脱敏后转义。
 //
 // 本文件不实现刷新、不实现绑定、不注册第二套 SMTP，也不引入第三方通知驱动。
 
@@ -17,7 +17,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"log/slog"
 	"net/mail"
 	"slices"
@@ -170,6 +169,8 @@ type UpMonNotifyEvent struct {
 	Summary    string
 	Payload    map[string]any
 	Severity   string
+	// Used to upgrade existing pending rows when the same announcement is observed again.
+	AnnouncementSnapshot map[string]any
 }
 
 // UpMonNotifyMailDraft 是一个收件人对应的一行投递意图。
@@ -190,6 +191,7 @@ type UpMonNotifyMail struct {
 	MailType     string
 	TemplateKey  string
 	TemplateVars map[string]any
+
 	Status       string
 	AttemptCount int
 	MaxAttempts  int
@@ -771,8 +773,8 @@ func upMonNotifyIsLoginFailure(r *UpMonRefreshResult) bool {
 }
 
 // upMonNotifyReasonText 生成"为什么失败"的脱敏人类可读原因。
-func upMonNotifyReasonText(kind UpMonErrorKind, detail string) string {
-	detail = upMonNotifySanitizeText(detail)
+func upMonNotifyReasonText(kind UpMonErrorKind, detail string, secrets []string) string {
+	detail = upMonNotifyMailInlineWithSecrets(detail, secrets)
 	switch kind {
 	case UpMonErrLoginFailed:
 		return "账号凭据被上游拒绝，密码或会话登录失败" + upMonNotifyDetailSuffix(detail)
@@ -1049,14 +1051,14 @@ func (s *UpMonNotifyService) upMonNotifyApplyLoginState(ctx context.Context, r *
 			if occurred.IsZero() {
 				occurred = s.now()
 			}
-			reason := upMonNotifyReasonText(r.SessionErrorKind, r.SessionError)
+			reason := upMonNotifyReasonText(r.SessionErrorKind, r.SessionError, r.upMonNotifySecrets())
 			vars := s.upMonNotifyTemplateVars(ch, r, occurred, reason)
 			_, _, enqueued, err := s.Store.EnqueueNotifyEvent(ctx, UpMonNotifyEvent{
 				ChannelID:  channelID,
 				DedupKey:   dedup,
 				EventType:  UpMonNotifyEventLoginFailed,
 				OccurredAt: occurred,
-				Summary:    ch.Name + " 登录失败：" + reason,
+				Summary:    upMonNotifyMailInlineWithSecrets(ch.Name, r.upMonNotifySecrets()) + " 登录失败：" + reason,
 				Payload: map[string]any{
 					"session_error_kind": string(r.SessionErrorKind),
 					"reason":             reason,
@@ -1088,8 +1090,8 @@ func (s *UpMonNotifyService) upMonNotifyApplyLoginState(ctx context.Context, r *
 		if occurred.IsZero() {
 			occurred = s.now()
 		}
-		reason := upMonNotifyReasonText(r.SessionErrorKind, r.SessionError)
-		summaryText := ch.Name + " 登录失败：" + reason
+		reason := upMonNotifyReasonText(r.SessionErrorKind, r.SessionError, r.upMonNotifySecrets())
+		summaryText := upMonNotifyMailInlineWithSecrets(ch.Name, r.upMonNotifySecrets()) + " 登录失败：" + reason
 		vars := s.upMonNotifyTemplateVars(ch, r, occurred, reason)
 		deliveryStatus := "enqueued"
 		if len(recipients) == 0 {
@@ -1185,8 +1187,7 @@ func (s *UpMonNotifyService) upMonNotifyApplyLoginState(ctx context.Context, r *
 
 // upMonNotifyApplySubscriptions 处理低余额/倍率/公告/订阅阈值事件。
 //
-// 本轮内同类事件只发一封（多分项失败或同渠道多组同时触发不重复轰炸），
-// 去重键带日期桶与命中组/订阅的稳定集合。
+// 同一公告、分组倍率变化或订阅窗口按各自的去重键只投递一次。
 func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, r *UpMonRefreshResult, summary *UpMonNotifyCycleSummary) error {
 	channelID := int64(r.ChannelID)
 	if channelID <= 0 {
@@ -1215,7 +1216,11 @@ func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, 
 	if r.Balance != nil && r.Balance.Balance != nil && ch.BalanceThresholdText != "" {
 		if threshold, err := strconv.ParseFloat(strings.TrimSpace(ch.BalanceThresholdText), 64); err == nil && threshold > 0 {
 			if *r.Balance.Balance < threshold {
-				reason := fmt.Sprintf("当前余额 %.4f，低于阈值 %.4f %s", *r.Balance.Balance, threshold, strings.TrimSpace(r.Balance.Currency))
+				currency := strings.TrimSpace(r.Balance.Currency)
+				if currency != "" {
+					currency = " " + currency
+				}
+				reason := fmt.Sprintf("当前余额 %s%s，低于阈值 %s%s", upMonNotifyTrimFloat(*r.Balance.Balance), currency, upMonNotifyTrimFloat(threshold), currency)
 				dedup := fmt.Sprintf("%s:%s", UpMonNotifyEventBalanceLow, dayBucket)
 				if th.BalanceCooldown > 0 {
 					bucket := occurred.UTC().Unix() / int64(th.BalanceCooldown/time.Second)
@@ -1284,11 +1289,17 @@ func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, 
 				key = "h:" + hex.EncodeToString(sum[:8])
 			}
 			dedup := "announcement:" + key
-			// Announcement bodies and titles are upstream content and may contain
-			// external links or credentials. Keep them on the authenticated page.
-			reason := "上游发布了新公告，请在上游监控查看。"
-			if err := s.upMonNotifyEmitSimple(ctx, channelID, ch, r, UpMonNotifyEventAnnouncement,
-				dedup, ch.Name+" 上游公告", reason, "info", nil, summary); err != nil {
+			vars := s.upMonNotifyTemplateVars(ch, r, occurred, "")
+			vars["announcement_title"] = upMonNotifyLimitText(upMonNotifyMailInlineWithSecrets(a.Title, r.upMonNotifySecrets()), upMonNotifyMaxSubjectRunes, "…")
+			vars["announcement_body"] = upMonNotifyAnnouncementText(a.Content, r.upMonNotifySecrets())
+			if a.PublishedAt != nil && !a.PublishedAt.IsZero() {
+				vars["announcement_published_at"] = upMonNotifyDisplayTime(*a.PublishedAt)
+			}
+			if a.SourceUpdatedAt != nil && !a.SourceUpdatedAt.IsZero() {
+				vars["announcement_updated_at"] = upMonNotifyDisplayTime(*a.SourceUpdatedAt)
+			}
+			if err := s.upMonNotifyEmit(ctx, channelID, UpMonNotifyEventAnnouncement, dedup,
+				upMonNotifyMailInlineWithSecrets(ch.Name, r.upMonNotifySecrets())+" 上游公告", "info", nil, occurred, vars, summary); err != nil {
 				return err
 			}
 		}
@@ -1304,7 +1315,7 @@ func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, 
 					remaining := upMonNotifyRemainingPct(w)
 					if remaining <= th.DailyRemainingPct {
 						dedup := fmt.Sprintf("%s:%s:%s", UpMonNotifyEventSubDailyLow, subKey, upMonNotifyWindowKey(w, dayBucket))
-						reason := upMonNotifySubscriptionReason(sub, "每日", w, remaining)
+						reason := upMonNotifySubscriptionReason(sub, "每日", w, remaining, th.DailyRemainingPct)
 						if err := s.upMonNotifyEmitSimple(ctx, channelID, ch, r, UpMonNotifyEventSubDailyLow,
 							dedup, ch.Name+" 订阅每日剩余额度不足", reason, "warning", nil, summary); err != nil {
 							return err
@@ -1317,7 +1328,7 @@ func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, 
 					remaining := upMonNotifyRemainingPct(w)
 					if remaining <= th.WeeklyRemainingPct {
 						dedup := fmt.Sprintf("%s:%s:%s", UpMonNotifyEventSubWeeklyLow, subKey, upMonNotifyWindowKey(w, dayBucket))
-						reason := upMonNotifySubscriptionReason(sub, "每周", w, remaining)
+						reason := upMonNotifySubscriptionReason(sub, "每周", w, remaining, th.WeeklyRemainingPct)
 						if err := s.upMonNotifyEmitSimple(ctx, channelID, ch, r, UpMonNotifyEventSubWeeklyLow,
 							dedup, ch.Name+" 订阅每周剩余额度不足", reason, "warning", nil, summary); err != nil {
 							return err
@@ -1330,7 +1341,7 @@ func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, 
 					remaining := upMonNotifyRemainingPct(w)
 					if remaining <= th.MonthlyRemainingPct {
 						dedup := fmt.Sprintf("%s:%s:%s", UpMonNotifyEventSubMonthlyLow, subKey, upMonNotifyWindowKey(w, dayBucket))
-						reason := upMonNotifySubscriptionReason(sub, "每月", w, remaining)
+						reason := upMonNotifySubscriptionReason(sub, "每月", w, remaining, th.MonthlyRemainingPct)
 						if err := s.upMonNotifyEmitSimple(ctx, channelID, ch, r, UpMonNotifyEventSubMonthlyLow,
 							dedup, ch.Name+" 订阅每月剩余额度不足", reason, "warning", nil, summary); err != nil {
 							return err
@@ -1342,7 +1353,11 @@ func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, 
 				remaining := sub.ExpiresAt.Sub(occurred)
 				if remaining <= time.Duration(th.ExpiryHours*float64(time.Hour)) {
 					dedup := fmt.Sprintf("%s:%s:%s", UpMonNotifyEventSubExpiring, subKey, sub.ExpiresAt.UTC().Format(time.RFC3339))
-					reason := fmt.Sprintf("订阅 %s 将于 %s 到期", upMonNotifySubscriptionName(sub), sub.ExpiresAt.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04"))
+					status := "将于"
+					if remaining <= 0 {
+						status = "已于"
+					}
+					reason := fmt.Sprintf("订阅 %s %s %s 到期", upMonNotifySubscriptionName(sub), status, upMonNotifyDisplayTime(*sub.ExpiresAt))
 					if err := s.upMonNotifyEmitSimple(ctx, channelID, ch, r, UpMonNotifyEventSubExpiring,
 						dedup, ch.Name+" 订阅即将到期", reason, "warning", nil, summary); err != nil {
 						return err
@@ -1417,13 +1432,13 @@ func upMonNotifyWindowKey(w *UpMonSubscriptionWindow, dayBucket string) string {
 	return dayBucket
 }
 
-func upMonNotifySubscriptionReason(sub UpMonSubscriptionUsage, label string, w *UpMonSubscriptionWindow, remaining float64) string {
-	reset := "—"
+func upMonNotifySubscriptionReason(sub UpMonSubscriptionUsage, label string, w *UpMonSubscriptionWindow, remaining, threshold float64) string {
+	reason := fmt.Sprintf("订阅 %s（%s）已用 $%.4f / $%.4f，剩余 $%.4f（%.1f%%），提醒阈值 %.1f%%",
+		upMonNotifySubscriptionName(sub), label, w.UsedUSD, w.LimitUSD, w.RemainingUSD, remaining, threshold)
 	if w.ResetsAt != nil && !w.ResetsAt.IsZero() {
-		reset = w.ResetsAt.In(time.FixedZone("CST", 8*3600)).Format("01-02 15:04")
+		reason += "，重置时间 " + upMonNotifyDisplayTime(*w.ResetsAt)
 	}
-	return fmt.Sprintf("订阅 %s（%s）已用 $%.4f / $%.4f，剩余 $%.4f（%.1f%%），重置 %s",
-		upMonNotifySubscriptionName(sub), label, w.UsedUSD, w.LimitUSD, w.RemainingUSD, remaining, reset)
+	return reason
 }
 
 // upMonNotifyThresholds 是从命中该渠道的规则里汇总出来的告警阈值。
@@ -1507,27 +1522,36 @@ func upMonNotifyThresholdsFor(rules []UpMonNotifyRule, channelID int64) upMonNot
 }
 
 func (s *UpMonNotifyService) upMonNotifyEmitSimple(ctx context.Context, channelID int64, ch *UpMonNotifyChannel, r *UpMonRefreshResult, event, dedup, summary, reason, severity string, groupNames map[string]bool, out *UpMonNotifyCycleSummary) error {
-	recipients, err := s.upMonNotifyResolveRecipients(ctx, event, channelID, groupNames)
-	if err != nil {
-		return err
-	}
 	occurred := r.AttemptedAt
 	if occurred.IsZero() {
 		occurred = s.now()
 	}
 	vars := s.upMonNotifyTemplateVars(ch, r, occurred, reason)
+	return s.upMonNotifyEmit(ctx, channelID, event, dedup, upMonNotifyMailInlineWithSecrets(summary, r.upMonNotifySecrets()), severity, groupNames, occurred, vars, out)
+}
+
+func (s *UpMonNotifyService) upMonNotifyEmit(ctx context.Context, channelID int64, event, dedup, summary, severity string, groupNames map[string]bool, occurred time.Time, vars map[string]any, out *UpMonNotifyCycleSummary) error {
+	recipients, err := s.upMonNotifyResolveRecipients(ctx, event, channelID, groupNames)
+	if err != nil {
+		return err
+	}
 	deliveryStatus := "enqueued"
 	payload := map[string]any{
-		"reason":          reason,
+		"reason":          vars["reason"],
 		"attempted_at":    occurred.UTC().Format(time.RFC3339),
 		"recipients":      len(recipients),
 		"delivery_status": deliveryStatus,
+	}
+	if event == UpMonNotifyEventAnnouncement {
+		// Fallback for manually supplied results without a refresh-history row.
+		payload["title"] = vars["announcement_title"]
+		payload["content"] = vars["announcement_body"]
 	}
 	if len(recipients) == 0 {
 		// 没有收件人：事件照常落库并标未送达（N04），不静默吞掉。
 		payload["delivery_status"] = upMonUndeliveredNoRecipients
 	}
-	eventID, created, enqueued, err := s.Store.EnqueueNotifyEvent(ctx, UpMonNotifyEvent{
+	notification := UpMonNotifyEvent{
 		ChannelID:  channelID,
 		DedupKey:   dedup,
 		EventType:  event,
@@ -1535,7 +1559,16 @@ func (s *UpMonNotifyService) upMonNotifyEmitSimple(ctx context.Context, channelI
 		Summary:    summary,
 		Payload:    payload,
 		Severity:   severity,
-	}, s.upMonNotifyDrafts(recipients, vars))
+	}
+	if event == UpMonNotifyEventAnnouncement {
+		notification.AnnouncementSnapshot = map[string]any{}
+		for _, key := range []string{"announcement_title", "announcement_body", "announcement_published_at", "announcement_updated_at"} {
+			if value, ok := vars[key]; ok {
+				notification.AnnouncementSnapshot[key] = value
+			}
+		}
+	}
+	eventID, created, enqueued, err := s.Store.EnqueueNotifyEvent(ctx, notification, s.upMonNotifyDrafts(recipients, vars))
 	if err != nil {
 		return err
 	}
@@ -1584,12 +1617,12 @@ func (s *UpMonNotifyService) upMonNotifyTemplateVars(ch *UpMonNotifyChannel, r *
 	}
 	return map[string]any{
 		"channel_id":         ch.ID,
-		"channel_name":       name,
-		"channel_type":       ch.Type,
+		"channel_name":       upMonNotifyMailInlineWithSecrets(name, r.upMonNotifySecrets()),
+		"channel_type":       upMonNotifyMailInlineWithSecrets(ch.Type, r.upMonNotifySecrets()),
 		"account_masked":     upMonNotifyMaskAccount(username),
-		"occurred_at":        occurred.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04:05"),
-		"reason":             reason,
-		"console_url":        strings.TrimRight(strings.TrimSpace(s.SiteURL), "/") + "/admin/upstream-monitor",
+		"occurred_at":        upMonNotifyDisplayTime(occurred),
+		"reason":             upMonNotifyMailInlineWithSecrets(reason, r.upMonNotifySecrets()),
+		"console_url":        upMonNotifyConsoleURL(s.SiteURL),
 		"session_error_kind": string(r.SessionErrorKind),
 	}
 }
@@ -1763,57 +1796,6 @@ func (s *UpMonNotifyService) DeliveryRunning() bool {
 	s.deliverMu.Lock()
 	defer s.deliverMu.Unlock()
 	return s.deliverRunning
-}
-
-// upMonNotifyRender 生成主题与正文。正文只含渠道、脱敏账号、时间、原因、本站入口。
-func (s *UpMonNotifyService) upMonNotifyRender(m UpMonNotifyMail) (string, string) {
-	get := func(key string) string {
-		if m.TemplateVars == nil {
-			return ""
-		}
-		if v, ok := m.TemplateVars[key]; ok && v != nil {
-			return upMonNotifySanitizeText(fmt.Sprint(v))
-		}
-		return ""
-	}
-	name := get("channel_name")
-	if name == "" {
-		name = fmt.Sprintf("渠道 %d", m.ChannelID)
-	}
-	subject := name + " 上游监控告警"
-	switch m.TemplateKey {
-	case UpMonNotifyEventLoginFailed:
-		subject = name + " 上游账号登录失败"
-	case UpMonNotifyEventLoginRecovered:
-		subject = name + " 上游账号登录已恢复"
-	case UpMonNotifyEventBalanceLow:
-		subject = name + " 上游余额不足"
-	}
-	if len([]rune(subject)) > upMonNotifyMaxSubjectRunes {
-		subject = string([]rune(subject)[:upMonNotifyMaxSubjectRunes])
-	}
-
-	entries := []struct{ label, value string }{
-		{"渠道", name},
-		{"类型", get("channel_type")},
-		{"脱敏账号", get("account_masked")},
-		{"时间", get("occurred_at")},
-		{"原因", get("reason")},
-	}
-	var rows strings.Builder
-	for _, e := range entries {
-		if strings.TrimSpace(e.value) == "" {
-			continue
-		}
-		_, _ = rows.WriteString("<tr><td>" + html.EscapeString(e.label) + "</td><td>" + html.EscapeString(e.value) + "</td></tr>")
-	}
-	console := get("console_url")
-	link := ""
-	if console != "" {
-		link = `<p><a href="` + html.EscapeString(console) + `">打开上游监控</a></p>`
-	}
-	body := `<p>上游监控事件：` + html.EscapeString(subject) + `</p><table>` + rows.String() + `</table>` + link
-	return subject, body
 }
 
 // ---------------------------------------------------------------------------

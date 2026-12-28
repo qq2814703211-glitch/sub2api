@@ -70,7 +70,7 @@ func gc320NewService(t *testing.T, networkKey, address string, quote *NativeUsdt
 }
 
 // R02: two orders on the same chain, same address, same 70 CNY, identical base
-// quote -> 10.0001 and 10.0002; credit stays 70.00 for both; 18-decimal raw
+// quote -> 10 and 10.01; credit stays 70.00 for both; 18-decimal raw
 // units exceed int64. Re-running the same idempotency key returns the same
 // order without consuming another slot.
 // R02 replay contract: a replayed idempotency key must return the persisted
@@ -102,13 +102,13 @@ func gc320R02ReplayContract(t *testing.T) {
 	first, err := create(70, "binance", "rp-1")
 	require.NoError(t, err)
 	require.Equal(t, OrderStatusPending, first.Status)
-	require.Equal(t, "10.0001", first.NativeUsdt.PayableUSDT)
+	require.Equal(t, "10", first.NativeUsdt.PayableUSDT)
 
 	// 1) identical replay: the same order and the same instruction, flagged.
 	again, err := create(70, "binance", "rp-1")
 	require.NoError(t, err)
 	require.Equal(t, first.OrderID, again.OrderID)
-	require.Equal(t, "10.0001", again.NativeUsdt.PayableUSDT)
+	require.Equal(t, "10", again.NativeUsdt.PayableUSDT)
 	require.True(t, again.NativeUsdt.IdempotencyReplayed)
 
 	// 2) a network ALIAS of the same chain is the same request, not a new one.
@@ -175,7 +175,7 @@ func gc320R02Amounts(t *testing.T) {
 		UserID: userID, Amount: 70, NetworkKey: binance, IdempotencyKey: "k-1", Now: now,
 	})
 	require.NoError(t, err)
-	require.Equal(t, "10.0001", first.PayableUSDT)
+	require.Equal(t, "10", first.PayableUSDT)
 	require.Equal(t, "70.00", first.BaseAmount)
 	require.Equal(t, "70.00", first.CreditAmount)
 
@@ -183,7 +183,7 @@ func gc320R02Amounts(t *testing.T) {
 		UserID: userID, Amount: 70, NetworkKey: binance, IdempotencyKey: "k-2", Now: now,
 	})
 	require.NoError(t, err)
-	require.Equal(t, "10.0002", second.PayableUSDT)
+	require.Equal(t, "10.01", second.PayableUSDT)
 	require.Equal(t, "70.00", second.CreditAmount)
 
 	// replay the first key: same order, no extra row, no extra slot
@@ -193,7 +193,7 @@ func gc320R02Amounts(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, replay.IdempotencyReplayed)
 	require.Equal(t, first.OrderID, replay.OrderID)
-	require.Equal(t, "10.0001", replay.PayableUSDT)
+	require.Equal(t, "10", replay.PayableUSDT)
 
 	var orderCount, slotCount, intentCount int
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM payment_orders WHERE payment_type='native_usdt'`).Scan(&orderCount))
@@ -206,23 +206,24 @@ func gc320R02Amounts(t *testing.T) {
 	// read the frozen raw units back from PostgreSQL and confirm they are exact.
 	var raw, payable string
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT payable_raw_units::text, payable_amount::text FROM usdt_intents WHERE order_id=$1`, first.OrderID).Scan(&raw, &payable))
-	// binance is BSC USDT with 18 decimals: 10.0001 USDT = 10000100000000000000
-	require.True(t, decimal.RequireFromString(raw).Equal(decimal.RequireFromString("10000100000000000000")), "raw=%s", raw)
-	require.True(t, decimal.RequireFromString(payable).Equal(decimal.RequireFromString("10.0001")), "payable=%s", payable)
+	// binance is BSC USDT with 18 decimals: 10 USDT = 10000000000000000000
+	require.True(t, decimal.RequireFromString(raw).Equal(decimal.RequireFromString("10000000000000000000")), "raw=%s", raw)
+	require.True(t, decimal.RequireFromString(payable).Equal(decimal.RequireFromString("10")), "payable=%s", payable)
 	var snap map[string]any
 	var snapRaw []byte
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT provider_snapshot FROM payment_orders WHERE id=$1`, first.OrderID).Scan(&snapRaw))
 	require.NoError(t, json.Unmarshal(snapRaw, &snap))
 	require.Equal(t, "native_usdt", snap["provider_key"])
 	require.Equal(t, float64(3), snap["schema_version"])
-	require.Equal(t, "10.0001", snap["payable_amount"])
-	require.Equal(t, "10000100000000000000", snap["payable_raw_units"])
+	require.Equal(t, "10", snap["payable_amount"])
+	require.Equal(t, "10000000000000000000", snap["payable_raw_units"])
 	require.Equal(t, "70.00", snap["expected_credit"])
-	require.Equal(t, "100000000000000", snap["tail_raw_units"], "one 0.0001 step at 18 decimals")
-	require.Equal(t, "0.0001", snap["step_usdt"])
+	require.Equal(t, "0", snap["tail_raw_units"])
+	require.Equal(t, "0.01", snap["step_usdt"])
+	require.Equal(t, "0.01", replay.ProviderSnapshot["step_usdt"])
 	require.Equal(t, float64(18), snap["asset_decimals"])
 
-	// 18-decimal chain must also be exact and beyond int64.
+	// Solana uses 6 decimals for the same payable amount.
 	solanaClient, solDB, solCtx := gc320Postgres(t)
 	solUser := gc320SeedUser(t, solDB, solCtx)
 	solSettings := gc320NativeSettings("solana", gc320SolanaAddress)
@@ -236,11 +237,11 @@ func gc320R02Amounts(t *testing.T) {
 		UserID: solUser, Amount: 70, NetworkKey: "solana", IdempotencyKey: "sol-1", Now: now,
 	})
 	require.NoError(t, err)
-	require.Equal(t, "10.0001", solOrder.PayableUSDT)
-	// Solana USDT is 6 decimals: 10.0001 USDT = 10000100 raw units.
+	require.Equal(t, "10", solOrder.PayableUSDT)
+	// Solana USDT is 6 decimals: 10 USDT = 10000000 raw units.
 	var solRaw string
 	require.NoError(t, solDB.QueryRowContext(solCtx, `SELECT payable_raw_units::text FROM usdt_intents WHERE order_id=$1`, solOrder.OrderID).Scan(&solRaw))
-	require.True(t, decimal.RequireFromString(solRaw).Equal(decimal.RequireFromString("10000100")), "solRaw=%s", solRaw)
+	require.True(t, decimal.RequireFromString(solRaw).Equal(decimal.RequireFromString("10000000")), "solRaw=%s", solRaw)
 	require.Equal(t, 6, solOrder.AssetDecimals)
 }
 
@@ -268,7 +269,7 @@ func gc320R05SlotExhaustion(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, seen[res.PayableUSDT], "duplicate payable %s", res.PayableUSDT)
 		seen[res.PayableUSDT] = true
-		require.True(t, strings.HasPrefix(res.PayableUSDT, "10.000"))
+		require.Equal(t, []string{"10", "10.01"}[i], res.PayableUSDT)
 	}
 	// third order: only 2 tail steps configured, both taken -> explicit refusal
 	_, err := svc.CreateNativeUsdtOrder(ctx, NativeUsdtCreateOrderRequest{
@@ -393,7 +394,7 @@ func gc320R07CancelCooldown(t *testing.T) {
 		UserID: userID, Amount: 70, NetworkKey: "binance", IdempotencyKey: "cd-1", Now: now,
 	})
 	require.NoError(t, err)
-	require.Equal(t, "10.0001", first.PayableUSDT)
+	require.Equal(t, "10", first.PayableUSDT)
 
 	until := now.Add(15 * time.Minute)
 	n, err := moveNativeUsdtSlotToCooldown(ctx, client, first.OrderID, until)
@@ -440,16 +441,19 @@ func gc320R07CancelCooldown(t *testing.T) {
 	scan, err = svc.ScanNativeUsdtOnce(ctx, "binance", "archive-restored")
 	require.NoError(t, err)
 	require.False(t, scan.Incomplete)
+	var status2 string
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT status FROM usdt_amount_slots WHERE order_id=$1`, first.OrderID).Scan(&status2))
+	require.Equal(t, "released", status2)
+	blocked("unresolved-after-finality")
+
+	// The same released slot becomes eligible when its order is resolved.
+	_, err = db.ExecContext(ctx, `UPDATE payment_orders SET status='COMPLETED' WHERE id=$1`, first.OrderID)
+	require.NoError(t, err)
 	reuse, reuseErr := svc.CreateNativeUsdtOrder(ctx, NativeUsdtCreateOrderRequest{
 		UserID: userID, Amount: 70, NetworkKey: "binance", IdempotencyKey: "cd-3", Now: clock,
 	})
 	require.NoError(t, reuseErr)
-	require.Equal(t, "10.0001", reuse.PayableUSDT, "cooldown amount is reusable only after cooldown_until")
-	// Once the cooldown deadline passed and the amount was reused, the old row
-	// is marked released so the partial unique index no longer holds the amount.
-	var status2 string
-	require.NoError(t, db.QueryRowContext(ctx, `SELECT status FROM usdt_amount_slots WHERE order_id=$1`, first.OrderID).Scan(&status2))
-	require.Equal(t, "released", status2)
+	require.Equal(t, "10", reuse.PayableUSDT)
 }
 
 // R05/R06: concurrent creation on the same (network, address, base price) must
@@ -542,15 +546,17 @@ func gc320R05FirstFreeSlot(t *testing.T) {
 		UserID: userID, Amount: 70, NetworkKey: "binance", IdempotencyKey: "ff-1", Now: now,
 	})
 	require.NoError(t, err)
-	require.Equal(t, "10.0001", first.PayableUSDT, "the first order takes offset 1")
+	require.Equal(t, "10", first.PayableUSDT, "the first order takes the base amount")
 
 	second, err := svc.CreateNativeUsdtOrder(ctx, NativeUsdtCreateOrderRequest{
 		UserID: userID, Amount: 70, NetworkKey: "binance", IdempotencyKey: "ff-2", Now: now,
 	})
 	require.NoError(t, err)
-	require.Equal(t, "10.0002", second.PayableUSDT)
+	require.Equal(t, "10.01", second.PayableUSDT)
 
-	// Leave a hole at offset 1 the way a released cooldown does.
+	// Leave a hole at offset 0 with a settled order and released slot.
+	_, err = db.ExecContext(ctx, `UPDATE payment_orders SET status='COMPLETED' WHERE id=$1`, first.OrderID)
+	require.NoError(t, err)
 	_, err = db.ExecContext(ctx, `UPDATE usdt_amount_slots SET status='released' WHERE order_id=$1`, first.OrderID)
 	require.NoError(t, err)
 
@@ -558,10 +564,10 @@ func gc320R05FirstFreeSlot(t *testing.T) {
 		UserID: userID, Amount: 70, NetworkKey: "binance", IdempotencyKey: "ff-3", Now: now,
 	})
 	require.NoError(t, err)
-	require.Equal(t, "10.0001", third.PayableUSDT, "a freed lower offset must be refilled before a higher one")
+	require.Equal(t, "10", third.PayableUSDT, "a freed lower offset must be refilled before a higher one")
 	var offset int
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT slot_offset FROM usdt_amount_slots WHERE order_id=$1`, third.OrderID).Scan(&offset))
-	require.Equal(t, 1, offset)
+	require.Zero(t, offset)
 
 	// A different chain identity starts its own sequence at the first free slot.
 	settings2 := gc320NativeSettings("polygon", gc320PolygonAddress)
@@ -576,7 +582,7 @@ func gc320R05FirstFreeSlot(t *testing.T) {
 		UserID: userID, Amount: 70, NetworkKey: "polygon", IdempotencyKey: "ff-poly", Now: now,
 	})
 	require.NoError(t, err)
-	require.Equal(t, "10.0001", poly.PayableUSDT, "another chain identity is not blocked by binance slots")
+	require.Equal(t, "10", poly.PayableUSDT, "another chain identity is not blocked by binance slots")
 	gc320EvidenceDump(t, db, ctx)
 }
 
@@ -636,7 +642,7 @@ func gc320R04PendingLimit(t *testing.T) {
 		require.NoError(t, sameErr[i], "same-key request %d must replay, not be refused: %v", i, sameErr[i])
 	}
 	require.Equal(t, same[0].OrderID, same[1].OrderID, "same key must converge on one order under limit=1")
-	require.Equal(t, "10.0001", same[0].PayableUSDT)
+	require.Equal(t, "10", same[0].PayableUSDT)
 	o, i, s, b := counts()
 	require.Equal(t, 1, o, "exactly one pending order")
 	require.Equal(t, 1, i)
@@ -977,8 +983,7 @@ func gc320R04TwoInstances(t *testing.T) {
 	gc320EvidenceDump(t, dbA, ctx)
 }
 
-// R03: native_usdt is the ONLY USDT entry once it is enabled, and it is still
-// subject to the site-wide switches. Proven through the real CreateOrder entry
+// R03: native_usdt is the only USDT entry and remains subject to the site-wide switches. Proven through the real CreateOrder entry
 // with a countable isolated load balancer, not by calling NativeUsdtMethodLimits.
 func gc320R03SingleUsdtEntry(t *testing.T) {
 	client, db, ctx := gc320Postgres(t)
@@ -987,8 +992,7 @@ func gc320R03SingleUsdtEntry(t *testing.T) {
 
 	settings := gc320NativeSettings("binance", gc320BinanceAddress)
 	settings[SettingPaymentEnabled] = "true"
-	settings[SettingEpusdtEnabled] = "true"
-	settings[SettingEpusdtMinAmount] = "0"
+	settings["PAYMENT_EPUSDT_ENABLED"] = "true"
 	repo := &gc320SettingRepo{values: settings}
 	cfgSvc := &PaymentConfigService{entClient: client, settingRepo: repo}
 	cfgSvc.nativeUsdtQuoteFunc = func(context.Context, *NativeUsdtConfig) (*NativeUsdtQuote, error) {
@@ -1017,7 +1021,7 @@ func gc320R03SingleUsdtEntry(t *testing.T) {
 		UserID: userID, Amount: 70, PaymentType: payment.TypeEpusdt,
 		OrderType: payment.OrderTypeBalance, IdempotencyKey: "entry-epusdt",
 	})
-	require.Error(t, err, "legacy gateway must not create new USDT orders once the in-site channel is enabled")
+	require.Error(t, err, "legacy gateway must refuse USDT orders with the in-site channel enabled")
 	require.Equal(t, "NATIVE_USDT_TAKEOVER", infraerrors.Reason(err))
 	require.Equal(t, 0, lb.total(), "the legacy path must be refused before any provider is selected")
 
@@ -1049,17 +1053,14 @@ func gc320R03SingleUsdtEntry(t *testing.T) {
 	require.Equal(t, 1, orderCount)
 	require.Equal(t, 1, slotCount)
 
-	// 5) an unconfigured site keeps the legacy behaviour: with the in-site
-	//    channel off, EPUSDT still routes to provider selection as before.
+	// 5) Disabling the in-site channel keeps the legacy gateway retired.
 	settings[SettingNativeUsdtEnabled] = "false"
 	_, err = svc.CreateOrder(ctx, CreateOrderRequest{
 		UserID: userID, Amount: 70, PaymentType: payment.TypeEpusdt,
 		OrderType: payment.OrderTypeBalance,
 	})
-	require.NotEqual(t, "NATIVE_USDT_TAKEOVER", infraerrors.Reason(err),
-		"with the in-site channel off the legacy entry is unchanged")
-	require.Equal(t, 1, lb.countOf(payment.TypeEpusdt),
-		"the legacy path still reaches provider selection when the in-site channel is off")
+	require.Equal(t, "NATIVE_USDT_TAKEOVER", infraerrors.Reason(err))
+	require.Zero(t, lb.total(), "retired USDT creation never selects a provider")
 	gc320EvidenceDump(t, db, ctx)
 }
 
@@ -1116,7 +1117,7 @@ func gc320R07QuoteTransport(t *testing.T) {
 	body.Store(expired)
 	_, err = cfgSvc.GetNativeUsdtQuote(ctx, cfg)
 	require.Error(t, err)
-	require.Equal(t, "NATIVE_USDT_QUOTE_UNAVAILABLE", infraerrors.Reason(err))
+	require.Equal(t, "NATIVE_USDT_QUOTE_EXPIRED", infraerrors.Reason(err))
 
 	// 3) inconsistent directions are refused by the shared parser.
 	body.Store(inconsistent)
@@ -1179,7 +1180,7 @@ func gc320R06Snapshot(t *testing.T) {
 
 	reloaded, err := svc.loadNativeUsdtOrderResult(ctx, order.OrderID)
 	require.NoError(t, err)
-	require.Equal(t, "10.0001", reloaded.PayableUSDT)
+	require.Equal(t, "10", reloaded.PayableUSDT)
 	require.Equal(t, "70.00", reloaded.CreditAmount)
 	require.Equal(t, "0x1111111111111111111111111111111111111111", reloaded.ReceiveAddress)
 	require.Equal(t, "binance", reloaded.Network)
@@ -1189,7 +1190,7 @@ func gc320R06Snapshot(t *testing.T) {
 	var snap map[string]any
 	require.NoError(t, json.Unmarshal(snapRaw, &snap))
 	require.Equal(t, "0x1111111111111111111111111111111111111111", snap["receive_address"])
-	require.Equal(t, "10000100000000000000", snap["payable_raw_units"])
+	require.Equal(t, "10000000000000000000", snap["payable_raw_units"])
 	require.Equal(t, float64(7), snap["config_version"])
 	require.Equal(t, float64(7), snap["networks_version"])
 	require.Equal(t, float64(2), snap["snapshot_version"])
@@ -1231,7 +1232,7 @@ func gc320R07QuoteExpiry(t *testing.T) {
 	// the existing order keeps its original frozen price
 	reloaded, err := svc.loadNativeUsdtOrderResult(ctx, order.OrderID)
 	require.NoError(t, err)
-	require.Equal(t, "10.0001", reloaded.PayableUSDT)
+	require.Equal(t, "10", reloaded.PayableUSDT)
 	var orderCount int
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM payment_orders WHERE payment_type='native_usdt'`).Scan(&orderCount))
 	require.Equal(t, 1, orderCount)
@@ -1350,7 +1351,7 @@ func gc320R04QuoteExpiryAcrossLockWait(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, OrderStatusPending, ctrl.Status)
-	require.Equal(t, "10.0001", ctrl.PayableUSDT)
+	require.Equal(t, "10", ctrl.PayableUSDT)
 	o2, i2, s2, b2 := counts()
 	require.Equal(t, [4]int{o1 + 1, i1 + 1, s1 + 1, b1 + 1}, [4]int{o2, i2, s2, b2})
 
@@ -1393,7 +1394,7 @@ func gc320R04QuoteExpiryAcrossLockWait(t *testing.T) {
 		require.NoError(t, o.err, "replay while the user lock is held must still return the stored order: %v", o.err)
 		require.True(t, o.res.IdempotencyReplayed)
 		require.Equal(t, ctrl.OrderID, o.res.OrderID)
-		require.Equal(t, "10.0001", o.res.PayableUSDT)
+		require.Equal(t, "10", o.res.PayableUSDT)
 	case <-time.After(5 * time.Second):
 		require.NoError(t, tx2.Rollback())
 		t.Fatal("same-key replay blocked on the per-user lock")
@@ -1409,10 +1410,68 @@ func gc320R04QuoteExpiryAcrossLockWait(t *testing.T) {
 		UserID: userID, Amount: 70, NetworkKey: "binance", IdempotencyKey: "ql-after", Now: time.Now().UTC(),
 	})
 	require.NoError(t, err)
-	require.Equal(t, "10.0002", again.PayableUSDT)
+	require.Equal(t, "10.01", again.PayableUSDT)
 	o5, i5, s5, b5 := counts()
 	require.Equal(t, [4]int{o4 + 1, i4 + 1, s4 + 1, b4 + 1}, [4]int{o5, i5, s5, b5})
 	gc320EvidenceDump(t, db, ctx)
+}
+
+func gc320R04QuoteExpiryAcrossSlotWait(t *testing.T) {
+	client, db, ctx := gc320Postgres(t)
+	firstUser := gc320SeedUser(t, db, ctx)
+	secondUser := gc320SeedUser(t, db, ctx)
+	settings := gc320NativeSettings("binance", gc320BinanceAddress)
+	cfg := &PaymentConfigService{entClient: client, settingRepo: &gc320SettingRepo{values: settings}}
+	svc := &PaymentService{entClient: client, configService: cfg, userRepo: &gc320UserRepo{db: db}}
+	quote := gc320QuoteFixture(time.Now(), "7")
+	cfg.nativeUsdtQuoteFunc = func(context.Context, *NativeUsdtConfig) (*NativeUsdtQuote, error) { return quote, nil }
+	first, err := svc.CreateNativeUsdtOrder(ctx, NativeUsdtCreateOrderRequest{
+		UserID: firstUser, Amount: 77, NetworkKey: "binance", IdempotencyKey: "slot-owner",
+	})
+	require.NoError(t, err)
+	// An uncommitted allocation holds the unique-index key without appearing
+	// in the other user's preliminary read of occupied amounts.
+	lockTx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lockTx.Rollback() })
+	var blockerPID int
+	require.NoError(t, lockTx.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&blockerPID))
+	_, err = lockTx.ExecContext(ctx, `UPDATE usdt_amount_slots SET payable_raw_units=$1 WHERE order_id=$2`,
+		"10000000000000000000", first.OrderID)
+	require.NoError(t, err)
+
+	quote.ExpiresAt = time.Now().Add(3 * time.Second)
+	req := NativeUsdtCreateOrderRequest{UserID: secondUser, Amount: 70, NetworkKey: "binance", IdempotencyKey: "slot-wait"}
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.CreateNativeUsdtOrder(ctx, req)
+		done <- err
+	}()
+	require.Eventually(t, func() bool {
+		var blocked bool
+		err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+			WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE 'INSERT INTO usdt_amount_slots%')`, blockerPID).Scan(&blocked)
+		return err == nil && blocked
+	}, 2*time.Second, 20*time.Millisecond, "the second user should reach the slot's unique-index lock")
+	time.Sleep(time.Until(quote.ExpiresAt) + 20*time.Millisecond)
+	require.NoError(t, lockTx.Rollback())
+	select {
+	case err := <-done:
+		require.Equal(t, "NATIVE_USDT_QUOTE_EXPIRED", infraerrors.Reason(err))
+	case <-time.After(5 * time.Second):
+		t.Fatal("the blocked request did not return after the slot was unlocked")
+	}
+	for _, table := range []string{"payment_orders", "usdt_intents", "usdt_amount_slots", "usdt_idempotency_binds"} {
+		var rows int
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&rows))
+		require.Equal(t, 1, rows, "expired order must roll back in %s", table)
+	}
+
+	quote = gc320QuoteFixture(time.Now(), "7")
+	retry, err := svc.CreateNativeUsdtOrder(ctx, req)
+	require.NoError(t, err)
+	require.False(t, retry.IdempotencyReplayed)
+	require.Equal(t, "10", retry.PayableUSDT)
 }
 
 // R04 cross-check: the order created by native_usdt never calls an upstream
@@ -1463,6 +1522,7 @@ func TestGC320R04(t *testing.T) {
 	t.Run("pending_limit", gc320R04PendingLimit)
 	t.Run("cross_path_limit", gc320R04CrossPathLimit)
 	t.Run("quote_expiry_across_lock_wait", gc320R04QuoteExpiryAcrossLockWait)
+	t.Run("quote_expiry_across_slot_wait", gc320R04QuoteExpiryAcrossSlotWait)
 }
 
 // R06: the frozen instruction is immutable after address/quote/network config

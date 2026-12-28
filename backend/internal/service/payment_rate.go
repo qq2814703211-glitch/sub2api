@@ -2,28 +2,18 @@ package service
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
-	"net/http"
-	"net/url"
 	"strings"
 	"time"
-
-	"github.com/Wei-Shaw/sub2api/ent/paymentproviderinstance"
-	"github.com/Wei-Shaw/sub2api/internal/payment"
-	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
-const (
-	epusdtRatePath        = "/rates/cny.json"
-	epusdtRateMaxBody     = 64 << 10
-	epusdtRateHTTPTimeout = 5 * time.Second
-)
+var errPaymentRateExpired = errors.New("rate quote is expired")
 
-// EpusdtRateQuote is the validated quote used by the checkout and order paths.
+// EpusdtRateQuote describes the rate document also used by in-site USDT checkout.
 type EpusdtRateQuote struct {
 	Currency    string    `json:"currency"`
 	Asset       string    `json:"asset"`
@@ -47,120 +37,8 @@ type epusdtRateCNY struct {
 	USDT *float64 `json:"usdt"`
 }
 
-// GetEpusdtRate returns the current quote for the selected enabled EPUSDT
-// instance. USD instances retain the gateway's historical 1:1 quote.
-func (s *PaymentConfigService) GetEpusdtRate(ctx context.Context) (*EpusdtRateQuote, error) {
-	if s == nil || s.entClient == nil {
-		return nil, infraerrors.ServiceUnavailable("EPUSDT_RATE_UNAVAILABLE", "EPUSDT rate is unavailable")
-	}
-	instances, err := s.entClient.PaymentProviderInstance.Query().
-		Where(paymentproviderinstance.EnabledEQ(true), paymentproviderinstance.ProviderKeyEQ(payment.TypeEpusdt)).
-		Order(paymentproviderinstance.BySortOrder()).All(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("query enabled EPUSDT providers: %w", err)
-	}
-	if len(instances) == 0 {
-		return nil, infraerrors.ServiceUnavailable("EPUSDT_RATE_UNAVAILABLE", "EPUSDT rate is unavailable")
-	}
-	cfg, err := s.decryptConfig(instances[0].Config)
-	if err != nil {
-		return nil, fmt.Errorf("decrypt EPUSDT config: %w", err)
-	}
-	return s.fetchEpusdtRate(ctx, cfg)
-}
-
-func (s *PaymentConfigService) fetchEpusdtRateForSelection(ctx context.Context, sel *payment.InstanceSelection) (*EpusdtRateQuote, error) {
-	if sel == nil || payment.GetBasePaymentType(sel.ProviderKey) != payment.TypeEpusdt {
-		return nil, infraerrors.ServiceUnavailable("EPUSDT_RATE_UNAVAILABLE", "EPUSDT rate is unavailable")
-	}
-	return s.fetchEpusdtRate(ctx, sel.Config)
-}
-
-func (s *PaymentConfigService) fetchEpusdtRate(ctx context.Context, cfg map[string]string) (*EpusdtRateQuote, error) {
-	now := time.Now().UTC()
-	currency := paymentProviderConfigCurrency(payment.TypeEpusdt, cfg)
-	if currency == "USD" {
-		return &EpusdtRateQuote{
-			Currency:    "USD",
-			Asset:       "USDT",
-			USDTPerUnit: 1,
-			Source:      "gateway-usd-peg",
-			FetchedAt:   now,
-			ExpiresAt:   now.Add(5 * time.Minute),
-			TradeType:   "PEG",
-		}, nil
-	}
-	if currency != "CNY" {
-		return nil, infraerrors.ServiceUnavailable("EPUSDT_RATE_UNAVAILABLE", "EPUSDT rate is unavailable")
-	}
-	endpoint, err := epusdtRateURL(cfg)
-	if err != nil {
-		return nil, infraerrors.ServiceUnavailable("EPUSDT_RATE_UNAVAILABLE", "EPUSDT rate is unavailable").WithMetadata(map[string]string{"reason": err.Error()})
-	}
-	client := &http.Client{}
-	if s.rateHTTPClient != nil {
-		*client = *s.rateHTTPClient
-	}
-	client.Timeout = epusdtRateHTTPTimeout
-	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, infraerrors.ServiceUnavailable("EPUSDT_RATE_UNAVAILABLE", "EPUSDT rate is unavailable")
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, infraerrors.ServiceUnavailable("EPUSDT_RATE_UNAVAILABLE", "EPUSDT rate is unavailable")
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, epusdtRateMaxBody+1))
-	if err != nil || len(body) > epusdtRateMaxBody || resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, infraerrors.ServiceUnavailable("EPUSDT_RATE_UNAVAILABLE", "EPUSDT rate is unavailable")
-	}
-	quote, err := parseEpusdtRateDocument(body, time.Now().UTC())
-	if err != nil {
-		return nil, infraerrors.ServiceUnavailable("EPUSDT_RATE_UNAVAILABLE", "EPUSDT rate is unavailable")
-	}
-	return quote, nil
-}
-
-func epusdtRateURL(cfg map[string]string) (string, error) {
-	apiBase := strings.TrimSpace(providerConfigValue(cfg, "apiBase"))
-	base, err := url.Parse(apiBase)
-	if err != nil || base.Scheme != "https" || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
-		return "", fmt.Errorf("apiBase must be HTTPS without credentials, query, or fragment")
-	}
-	rawRateAPI := strings.TrimSpace(providerConfigValue(cfg, "rateApi"))
-	if rawRateAPI == "" {
-		rawRateAPI = base.Scheme + "://" + base.Host + epusdtRatePath
-	}
-	rateURL, err := url.Parse(rawRateAPI)
-	if err != nil || rateURL.Scheme != "https" || rateURL.Host == "" || rateURL.User != nil || rateURL.RawQuery != "" || rateURL.Fragment != "" {
-		return "", fmt.Errorf("rateApi must be HTTPS without credentials, query, or fragment")
-	}
-	if !strings.EqualFold(rateURL.Host, base.Host) {
-		return "", fmt.Errorf("rateApi host must match apiBase")
-	}
-	if strings.TrimRight(rateURL.Path, "/") != epusdtRatePath {
-		return "", fmt.Errorf("rateApi path must be %s", epusdtRatePath)
-	}
-	rateURL.Path = epusdtRatePath
-	rateURL.RawPath = ""
-	return rateURL.String(), nil
-}
-
-func providerConfigValue(cfg map[string]string, want string) string {
-	for key, value := range cfg {
-		if strings.EqualFold(strings.TrimSpace(key), want) {
-			return value
-		}
-	}
-	return ""
-}
-
 func parseEpusdtRateDocument(data []byte, now time.Time) (*EpusdtRateQuote, error) {
-	if len(data) == 0 || len(data) > epusdtRateMaxBody {
+	if len(data) == 0 || len(data) > nativeUsdtQuoteMaxBody {
 		return nil, fmt.Errorf("rate response is empty or too large")
 	}
 	if err := rejectDuplicateJSON(data); err != nil {
@@ -202,8 +80,11 @@ func parseEpusdtRateDocument(data []byte, now time.Time) (*EpusdtRateQuote, erro
 	if fetchedAt.After(now) {
 		return nil, fmt.Errorf("fetched_at is in the future")
 	}
-	if !expiresAt.After(fetchedAt) || !expiresAt.After(now) || expiresAt.Sub(fetchedAt) > 5*time.Minute || now.Sub(fetchedAt) > 5*time.Minute {
-		return nil, fmt.Errorf("rate quote is expired")
+	if !expiresAt.After(fetchedAt) || expiresAt.Sub(fetchedAt) > 5*time.Minute {
+		return nil, fmt.Errorf("rate quote validity window is invalid")
+	}
+	if !expiresAt.After(now) {
+		return nil, errPaymentRateExpired
 	}
 	return &EpusdtRateQuote{
 		Currency:    "CNY",

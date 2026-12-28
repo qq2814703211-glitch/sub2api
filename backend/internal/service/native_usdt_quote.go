@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -104,8 +105,7 @@ func (s *PaymentConfigService) GetNativeUsdtQuote(ctx context.Context, cfg *Nati
 	}
 	endpoint, err := nativeUsdtQuoteURL(cfg.QuoteURL)
 	if err != nil {
-		return nil, infraerrors.ServiceUnavailable("NATIVE_USDT_QUOTE_UNAVAILABLE", "native usdt quote is unavailable").
-			WithMetadata(map[string]string{"reason": err.Error()})
+		return nil, infraerrors.ServiceUnavailable("NATIVE_USDT_QUOTE_UNAVAILABLE", "native usdt quote is unavailable")
 	}
 	client := &http.Client{}
 	if s.rateHTTPClient != nil {
@@ -130,6 +130,9 @@ func (s *PaymentConfigService) GetNativeUsdtQuote(ctx context.Context, cfg *Nati
 	}
 	quote, err := parseNativeUsdtRateDocument(body, time.Now().UTC())
 	if err != nil {
+		if errors.Is(err, errPaymentRateExpired) {
+			return nil, nativeUsdtExpiredQuoteError()
+		}
 		return nil, infraerrors.ServiceUnavailable("NATIVE_USDT_QUOTE_UNAVAILABLE", "native usdt quote is unavailable")
 	}
 	if cfg.QuoteTTLSeconds > 0 {
@@ -138,8 +141,8 @@ func (s *PaymentConfigService) GetNativeUsdtQuote(ctx context.Context, cfg *Nati
 			quote.ExpiresAt = maxExpiry
 		}
 	}
-	if !quote.ExpiresAt.After(time.Now().UTC()) {
-		return nil, infraerrors.ServiceUnavailable("NATIVE_USDT_QUOTE_UNAVAILABLE", "native usdt quote is unavailable")
+	if err := nativeUsdtRequireFreshQuote(quote, time.Now()); err != nil {
+		return nil, err
 	}
 	return quote, nil
 }
@@ -165,9 +168,13 @@ func nativeUsdtRequireFreshQuote(quote *NativeUsdtQuote, now time.Time) error {
 		return infraerrors.ServiceUnavailable("NATIVE_USDT_QUOTE_UNAVAILABLE", "native usdt quote is unavailable")
 	}
 	if !quote.ExpiresAt.After(now) {
-		return infraerrors.ServiceUnavailable("NATIVE_USDT_QUOTE_EXPIRED", "native usdt quote is expired")
+		return nativeUsdtExpiredQuoteError()
 	}
 	return nil
+}
+
+func nativeUsdtExpiredQuoteError() error {
+	return infraerrors.ServiceUnavailable("NATIVE_USDT_QUOTE_EXPIRED", "native usdt quote is expired")
 }
 
 // nativeUsdtQuoteExactDirections returns the exact decimal strings to feed
@@ -182,11 +189,11 @@ func nativeUsdtQuoteExactDirections(quote *NativeUsdtQuote, now time.Time) (cnyP
 	if err := nativeUsdtRequireFreshQuote(quote, now); err != nil {
 		return "", "", err
 	}
-	if !isFinitePositiveDecimal(quote.CNYPerUSDTRaw) && !isFinitePositiveDecimal(quote.USDTPerCNYRaw) {
-		return "", "", infraerrors.ServiceUnavailable("NATIVE_USDT_QUOTE_UNAVAILABLE", "native usdt quote is malformed")
-	}
-	if quote.CNYPerUSDTRaw != "" {
+	if isFinitePositiveDecimal(quote.CNYPerUSDTRaw) {
 		return quote.CNYPerUSDTRaw, "", nil
 	}
-	return "", quote.USDTPerCNYRaw, nil
+	if quote.CNYPerUSDTRaw == "" && isFinitePositiveDecimal(quote.USDTPerCNYRaw) {
+		return "", quote.USDTPerCNYRaw, nil
+	}
+	return "", "", infraerrors.ServiceUnavailable("NATIVE_USDT_QUOTE_UNAVAILABLE", "native usdt quote is malformed")
 }

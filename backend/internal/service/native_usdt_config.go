@@ -25,7 +25,7 @@ const (
 	SettingNativeUsdtMaxAmount         = "PAYMENT_NATIVE_USDT_MAX_AMOUNT"
 	SettingNativeUsdtDailyLimit        = "PAYMENT_NATIVE_USDT_DAILY_LIMIT"
 	SettingNativeUsdtGraceMinutes      = "PAYMENT_NATIVE_USDT_GRACE_MINUTES"
-	SettingNativeUsdtStep              = "PAYMENT_NATIVE_USDT_STEP"
+	SettingNativeUsdtStep              = "PAYMENT_NATIVE_USDT_STEP" // legacy key, ignored
 	SettingNativeUsdtMaxTailSteps      = "PAYMENT_NATIVE_USDT_MAX_TAIL_STEPS"
 	SettingNativeUsdtCooldownMinutes   = "PAYMENT_NATIVE_USDT_COOLDOWN_MINUTES"
 	SettingNativeUsdtNetworks          = "PAYMENT_NATIVE_USDT_NETWORKS"
@@ -35,8 +35,7 @@ const (
 )
 
 const (
-	defaultNativeUsdtStep            = "0.0001"
-	defaultNativeUsdtMaxTailSteps    = 100
+	nativeUsdtMaxTailSteps           = 100
 	defaultNativeUsdtCooldownMinutes = 15
 	defaultNativeUsdtGraceMinutes    = 30
 	nativeUsdtConfigSchemaVersion    = 1
@@ -55,13 +54,11 @@ type NativeUsdtNetworkConfig struct {
 }
 
 // NativeUsdtNetworkSource distinguishes registry capability from operator
-// configuration and live address availability. The checkout/limits API only
-// ever exposes networks whose status is "available"; the other states are
-// reported to admins so "no usable address" is explicit and never silently
-// treated as enabled.
+// configuration, receive address and RPC availability. Checkout exposes only
+// available networks. Other states explain to admins what needs attention.
 type NativeUsdtNetworkSource struct {
 	Network          usdt.Network
-	Status           string // available | disabled | no_address | not_configured | unsupported
+	Status           string
 	AdapterSupport   bool
 	Configured       bool
 	Enabled          bool
@@ -78,6 +75,7 @@ const (
 	NativeUsdtStatusAvailable     = "available"
 	NativeUsdtStatusDisabled      = "disabled"
 	NativeUsdtStatusNoAddress     = "no_address"
+	NativeUsdtStatusNoRPC         = "no_rpc"
 	NativeUsdtStatusNotConfigured = "not_configured"
 	NativeUsdtStatusUnsupported   = "unsupported"
 )
@@ -94,7 +92,7 @@ type NativeUsdtConfig struct {
 	OrderTimeoutMin    int
 	MaxPendingOrders   int
 	GraceMinutes       int
-	Step               string // minimal payable increment in USDT
+	Step               string // fixed payable increment in USDT, exposed for existing clients
 	MaxTailSteps       int
 	CooldownMinutes    int
 	QuoteURL           string `json:"-"`
@@ -119,8 +117,8 @@ func defaultNativeUsdtConfig() *NativeUsdtConfig {
 		OrderTimeoutMin:   defaultOrderTimeoutMin,
 		MaxPendingOrders:  defaultMaxPendingOrders,
 		GraceMinutes:      defaultNativeUsdtGraceMinutes,
-		Step:              defaultNativeUsdtStep,
-		MaxTailSteps:      defaultNativeUsdtMaxTailSteps,
+		Step:              nativeUsdtPayableStep.String(),
+		MaxTailSteps:      nativeUsdtMaxTailSteps,
 		CooldownMinutes:   defaultNativeUsdtCooldownMinutes,
 		QuoteTTLSeconds:   60,
 		NetworksVersion:   0,
@@ -134,7 +132,7 @@ func (s *PaymentConfigService) GetNativeUsdtConfig(ctx context.Context) (*Native
 		SettingNativeUsdtEnabled, SettingNativeUsdtBalanceMultiplier,
 		SettingNativeUsdtFeeRate, SettingNativeUsdtMinAmount, SettingNativeUsdtMaxAmount,
 		SettingNativeUsdtDailyLimit, SettingNativeUsdtGraceMinutes,
-		SettingNativeUsdtStep, SettingNativeUsdtMaxTailSteps, SettingNativeUsdtCooldownMinutes,
+		SettingNativeUsdtMaxTailSteps, SettingNativeUsdtCooldownMinutes,
 		SettingNativeUsdtNetworks, SettingNativeUsdtRPC, SettingNativeUsdtQuoteURL,
 		SettingNativeUsdtQuoteTTLSeconds, SettingOrderTimeoutMinutes, SettingMaxPendingOrders,
 	}
@@ -152,8 +150,7 @@ func (s *PaymentConfigService) GetNativeUsdtConfig(ctx context.Context) (*Native
 	cfg.OrderTimeoutMin = pcParseInt(vals[SettingOrderTimeoutMinutes], defaultOrderTimeoutMin)
 	cfg.MaxPendingOrders = pcParseInt(vals[SettingMaxPendingOrders], defaultMaxPendingOrders)
 	cfg.GraceMinutes = pcParseInt(vals[SettingNativeUsdtGraceMinutes], defaultNativeUsdtGraceMinutes)
-	cfg.Step = strings.TrimSpace(vals[SettingNativeUsdtStep])
-	cfg.MaxTailSteps = pcParseInt(vals[SettingNativeUsdtMaxTailSteps], defaultNativeUsdtMaxTailSteps)
+	cfg.MaxTailSteps = min(pcParseInt(vals[SettingNativeUsdtMaxTailSteps], nativeUsdtMaxTailSteps), nativeUsdtMaxTailSteps)
 	cfg.CooldownMinutes = pcParseInt(vals[SettingNativeUsdtCooldownMinutes], defaultNativeUsdtCooldownMinutes)
 	cfg.QuoteURL, err = s.decryptNativeUsdtSettingValue(vals[SettingNativeUsdtQuoteURL])
 	if err != nil {
@@ -211,13 +208,10 @@ func (s *PaymentConfigService) NativeUsdtNetworkStates(cfg *NativeUsdtConfig) []
 	states := make([]NativeUsdtNetworkSource, 0, len(usdt.All()))
 	for _, network := range usdt.All() {
 		st := NativeUsdtNetworkSource{Network: network, AdapterSupport: network.Supports()}
-		st.Step = cfg.Step
-		if st.Step == "" {
-			st.Step = defaultNativeUsdtStep
-		}
-		st.MaxTailSteps = cfg.MaxTailSteps
+		st.Step = nativeUsdtPayableStep.String()
+		st.MaxTailSteps = min(cfg.MaxTailSteps, nativeUsdtMaxTailSteps)
 		if st.MaxTailSteps <= 0 {
-			st.MaxTailSteps = defaultNativeUsdtMaxTailSteps
+			st.MaxTailSteps = nativeUsdtMaxTailSteps
 		}
 		st.CooldownMinutes = cfg.CooldownMinutes
 		if st.CooldownMinutes <= 0 {
@@ -226,7 +220,8 @@ func (s *PaymentConfigService) NativeUsdtNetworkStates(cfg *NativeUsdtConfig) []
 		st.MinConfirmations = network.DefaultMinConfirmations
 		entry, ok := byKey[network.Key]
 		st.Configured = ok
-		st.RPCURLConfigured = cfg.nativeUsdtRPCURL(network.Key, cfg.NetworksVersion) != ""
+		rpcURL := cfg.nativeUsdtRPCURL(network.Key, cfg.NetworksVersion)
+		st.RPCURLConfigured = rpcURL != ""
 		if ok {
 			st.Enabled = entry.Enabled
 			st.ReceiveAddress = strings.TrimSpace(entry.ReceiveAddress)
@@ -245,7 +240,10 @@ func (s *PaymentConfigService) NativeUsdtNetworkStates(cfg *NativeUsdtConfig) []
 		case !st.AddressOK:
 			st.Status = NativeUsdtStatusNoAddress
 		default:
-			st.Status = NativeUsdtStatusAvailable
+			st.Status = NativeUsdtStatusNoRPC
+			if endpoint, err := s.decryptNativeUsdtSettingValue(rpcURL); err == nil && isNativeUsdtRPCURL(endpoint) {
+				st.Status = NativeUsdtStatusAvailable
+			}
 		}
 		states = append(states, st)
 	}
@@ -263,9 +261,7 @@ func isValidNativeUsdtReceiveAddress(network usdt.Network, address string) bool 
 
 // NativeUsdtAvailableNetworks returns only the networks that may create new
 // orders right now: adapter capable, configured enabled, and holding a valid
-// canonical receive address. A disabled network keeps its disabled state; a
-// missing address is reported as no_address instead of being published with a
-// stale or disabled EPUSDT address.
+// receive address and RPC URL.
 func (s *PaymentConfigService) NativeUsdtAvailableNetworks(cfg *NativeUsdtConfig) []NativeUsdtNetworkSource {
 	out := make([]NativeUsdtNetworkSource, 0, len(usdt.All()))
 	for _, st := range s.NativeUsdtNetworkStates(cfg) {
@@ -374,12 +370,9 @@ func patchNativeUsdtNetworksDocument(raw string, patch map[string]NativeUsdtNetw
 					WithMetadata(map[string]string{"network": network.Key})
 			}
 		}
-		if update.RPCURL != nil && strings.TrimSpace(*update.RPCURL) != "" {
-			parsed, err := url.Parse(strings.TrimSpace(*update.RPCURL))
-			if err != nil || parsed.Host == "" || parsed.Scheme != "http" && parsed.Scheme != "https" {
-				return "", 0, infraerrors.BadRequest("INVALID_USDT_RPC_URL", "rpc_url must be an HTTP or HTTPS endpoint").
-					WithMetadata(map[string]string{"network": network.Key})
-			}
+		if update.RPCURL != nil && strings.TrimSpace(*update.RPCURL) != "" && !isNativeUsdtRPCURL(*update.RPCURL) {
+			return "", 0, infraerrors.BadRequest("INVALID_USDT_RPC_URL", "rpc_url must be an HTTP or HTTPS endpoint").
+				WithMetadata(map[string]string{"network": network.Key})
 		}
 		if update.MinConfirmations != nil && (*update.MinConfirmations < 1 || *update.MinConfirmations > 1000) {
 			return "", 0, infraerrors.BadRequest("INVALID_CONFIRMATIONS", "min_confirmations must be between 1 and 1000")
@@ -457,6 +450,11 @@ func parseNativeUsdtRPCURLs(raw string) (map[string]string, error) {
 	return normalized, nil
 }
 
+func isNativeUsdtRPCURL(endpoint string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(endpoint))
+	return err == nil && parsed.Hostname() != "" && (parsed.Scheme == "http" || parsed.Scheme == "https")
+}
+
 func (cfg *NativeUsdtConfig) nativeUsdtRPCURL(networkKey string, version int64) string {
 	urls := cfg.rpcURLs
 	endpoint := urls[fmt.Sprintf("%s@%d", networkKey, version)]
@@ -494,7 +492,7 @@ func validateNativeUsdtSettings(cfg *NativeUsdtConfig) error {
 	if math.IsNaN(cfg.BalanceMultiplier) || math.IsInf(cfg.BalanceMultiplier, 0) || cfg.BalanceMultiplier <= 0 {
 		return infraerrors.BadRequest("INVALID_NATIVE_USDT_BALANCE_MULTIPLIER", "balance multiplier must be greater than 0")
 	}
-	if cfg.FeeRate < 0 || cfg.FeeRate > 100 {
+	if math.IsNaN(cfg.FeeRate) || cfg.FeeRate < 0 || cfg.FeeRate > 100 {
 		return infraerrors.BadRequest("INVALID_NATIVE_USDT_FEE_RATE", "fee rate must be between 0 and 100")
 	}
 	if cfg.MinAmount < 0 || cfg.MaxAmount < 0 || cfg.DailyLimit < 0 {
@@ -506,14 +504,11 @@ func validateNativeUsdtSettings(cfg *NativeUsdtConfig) error {
 	if cfg.GraceMinutes < 0 || cfg.GraceMinutes > 1440 {
 		return infraerrors.BadRequest("INVALID_NATIVE_USDT_GRACE_MINUTES", "grace must be between 0 and 1440 minutes")
 	}
-	if cfg.MaxTailSteps < 1 || cfg.MaxTailSteps > 10000 {
-		return infraerrors.BadRequest("INVALID_NATIVE_USDT_MAX_TAIL_STEPS", "max tail steps must be between 1 and 10000")
+	if cfg.MaxTailSteps < 1 || cfg.MaxTailSteps > nativeUsdtMaxTailSteps {
+		return infraerrors.BadRequest("INVALID_NATIVE_USDT_MAX_TAIL_STEPS", "max tail steps must be between 1 and 100")
 	}
 	if cfg.CooldownMinutes < 0 || cfg.CooldownMinutes > 1440 {
 		return infraerrors.BadRequest("INVALID_NATIVE_USDT_COOLDOWN_MINUTES", "cooldown must be between 0 and 1440 minutes")
-	}
-	if _, err := parseNativeUsdtStep(cfg.Step); err != nil {
-		return infraerrors.BadRequest("INVALID_NATIVE_USDT_STEP", "native usdt step is invalid")
 	}
 	return nil
 }

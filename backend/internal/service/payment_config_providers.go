@@ -50,9 +50,10 @@ type ProviderInstanceResponse struct {
 	PaymentMode     string            `json:"payment_mode"`
 }
 
-// ListProviderInstancesWithConfig returns provider instances with decrypted config.
+// ListProviderInstancesWithConfig returns active provider types with decrypted config for admin management.
 func (s *PaymentConfigService) ListProviderInstancesWithConfig(ctx context.Context) ([]ProviderInstanceResponse, error) {
 	instances, err := s.entClient.PaymentProviderInstance.Query().
+		Where(paymentproviderinstance.ProviderKeyNEQ(payment.TypeEpusdt)).
 		Order(paymentproviderinstance.BySortOrder()).All(ctx)
 	if err != nil {
 		return nil, err
@@ -129,7 +130,7 @@ var providerPendingOrderProtectedConfigFields = map[string]map[string]struct{}{
 	payment.TypeWxpay:     {"privatekey": {}, "apiv3key": {}, "publickey": {}, "appid": {}, "mpappid": {}, "mchid": {}, "publickeyid": {}, "certserial": {}},
 	payment.TypeStripe:    {"secretkey": {}, "webhooksecret": {}, "currency": {}},
 	payment.TypeAirwallex: {"clientid": {}, "apikey": {}, "webhooksecret": {}, "apibase": {}, "accountid": {}, "currency": {}},
-	payment.TypeEpusdt:    {"secretkey": {}, "pid": {}, "apibase": {}, "token": {}, "network": {}, "networks": {}, "currency": {}, "notifyurl": {}, "returnurl": {}},
+	payment.TypeEpusdt:    {"secretkey": {}, "pid": {}, "apibase": {}, "token": {}, "network": {}, "networks": {}, "currency": {}},
 }
 
 func isSensitiveProviderConfigField(providerKey, fieldName string) bool {
@@ -180,7 +181,7 @@ func (s *PaymentConfigService) countPendingOrdersByPlan(ctx context.Context, pla
 }
 
 var validProviderKeys = map[string]bool{
-	payment.TypeEasyPay: true, payment.TypeAlipay: true, payment.TypeWxpay: true, payment.TypeStripe: true, payment.TypeAirwallex: true, payment.TypeEpusdt: true,
+	payment.TypeEasyPay: true, payment.TypeAlipay: true, payment.TypeWxpay: true, payment.TypeStripe: true, payment.TypeAirwallex: true,
 }
 
 func (s *PaymentConfigService) CreateProviderInstance(ctx context.Context, req CreateProviderInstanceRequest) (*dbent.PaymentProviderInstance, error) {
@@ -531,6 +532,29 @@ func (s *PaymentConfigService) DeleteProviderInstance(ctx context.Context, id in
 	if count > 0 {
 		return infraerrors.Conflict("PENDING_ORDERS",
 			fmt.Sprintf("this instance has %d in-progress orders and cannot be deleted — wait for orders to complete or disable the instance first", count))
+	}
+	legacy, err := s.entClient.PaymentProviderInstance.Query().
+		Where(paymentproviderinstance.IDEQ(id), paymentproviderinstance.ProviderKeyEQ(payment.TypeEpusdt)).
+		Exist(ctx)
+	if err != nil {
+		return fmt.Errorf("check retired EPUSDT instance: %w", err)
+	}
+	if legacy {
+		// Some historical orders have no provider-instance column and resolve
+		// the gateway from their payment type or stored provider snapshot.
+		instanceID := strconv.FormatInt(id, 10)
+		hasHistory, err := s.entClient.PaymentOrder.Query().Where(paymentorder.Or(
+			paymentorder.ProviderInstanceIDEQ(instanceID),
+			paymentorder.And(paymentorder.PaymentTypeEQ(payment.TypeEpusdt), paymentorder.Or(
+				paymentorder.ProviderInstanceIDIsNil(), paymentorder.ProviderInstanceIDEQ(""),
+			)),
+		)).Exist(ctx)
+		if err != nil {
+			return fmt.Errorf("check historical EPUSDT orders: %w", err)
+		}
+		if hasHistory {
+			return infraerrors.Conflict("HISTORICAL_ORDERS", "this EPUSDT instance is retained for historical order reconciliation")
+		}
 	}
 	return s.entClient.PaymentProviderInstance.DeleteOneID(id).Exec(ctx)
 }

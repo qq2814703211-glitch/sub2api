@@ -41,17 +41,6 @@ func (h *PaymentHandler) GetPaymentConfig(c *gin.Context) {
 	response.Success(c, cfg)
 }
 
-// GetEpusdtRate returns the current authenticated EPUSDT quote.
-// GET /api/v1/payment/epusdt/rate
-func (h *PaymentHandler) GetEpusdtRate(c *gin.Context) {
-	quote, err := h.configService.GetEpusdtRate(c.Request.Context())
-	if err != nil {
-		response.ErrorFrom(c, err)
-		return
-	}
-	response.Success(c, quote)
-}
-
 // GetPlans returns subscription plans available for sale.
 // GET /api/v1/payment/plans
 func (h *PaymentHandler) GetPlans(c *gin.Context) {
@@ -151,8 +140,6 @@ func (h *PaymentHandler) GetCheckoutInfo(c *gin.Context) {
 		})
 	}
 
-	h.configService.FilterVisibleCheckoutMethods(limitsResp, cfg)
-
 	// Public in-site USDT parameters: only networks that may create new orders
 	// right now (enabled + valid canonical address). No RPC URL, no quote URL
 	// and no credential ever leaves this handler.
@@ -198,14 +185,6 @@ func (h *PaymentHandler) GetCheckoutInfo(c *gin.Context) {
 		StripePublishableKey:          cfg.StripePublishableKey,
 		AlipayForceQRCode:             cfg.AlipayForceQRCode,
 		AlipayMobilePrecreateDeepLink: alipayMobilePrecreateDeepLink,
-		EpusdtEnabled:                 cfg.EpusdtEnabled,
-		EpusdtBalanceMultiplier:       cfg.EpusdtBalanceMultiplier,
-		EpusdtFeeRate:                 cfg.EpusdtFeeRate,
-		EpusdtMinAmount:               cfg.EpusdtMinAmount,
-		EpusdtMaxAmount:               cfg.EpusdtMaxAmount,
-		EpusdtDailyLimit:              cfg.EpusdtDailyLimit,
-		EpusdtGraceMinutes:            cfg.EpusdtGraceMinutes,
-		EpusdtHelpText:                cfg.EpusdtHelpText,
 		NativeUsdtEnabled:             nativeEnabled,
 		NativeUsdtBalanceMultiplier:   nativeMultiplier,
 		NativeUsdtNetworks:            nativeNetworks,
@@ -245,14 +224,6 @@ type checkoutInfoResponse struct {
 	StripePublishableKey          string                          `json:"stripe_publishable_key"`
 	AlipayForceQRCode             bool                            `json:"alipay_force_qrcode"`
 	AlipayMobilePrecreateDeepLink bool                            `json:"alipay_mobile_precreate_deep_link"`
-	EpusdtEnabled                 bool                            `json:"epusdt_enabled"`
-	EpusdtBalanceMultiplier       float64                         `json:"epusdt_balance_multiplier"`
-	EpusdtFeeRate                 float64                         `json:"epusdt_fee_rate"`
-	EpusdtMinAmount               float64                         `json:"epusdt_min_amount"`
-	EpusdtMaxAmount               float64                         `json:"epusdt_max_amount"`
-	EpusdtDailyLimit              float64                         `json:"epusdt_daily_limit"`
-	EpusdtGraceMinutes            int                             `json:"epusdt_grace_minutes"`
-	EpusdtHelpText                string                          `json:"epusdt_help_text"`
 	// In-site USDT channel: public parameters only. Networks lists the ones
 	// that may create new orders right now; an unavailable network is absent
 	// (never published with a stale address or silently swapped for another).
@@ -313,12 +284,6 @@ func (h *PaymentHandler) GetLimits(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	cfg, cfgErr := h.configService.GetPaymentConfig(c.Request.Context())
-	if cfgErr != nil {
-		response.ErrorFrom(c, cfgErr)
-		return
-	}
-	h.configService.FilterVisibleCheckoutMethods(resp, cfg)
 	response.Success(c, resp)
 }
 
@@ -331,13 +296,9 @@ type CreateOrderRequest struct {
 	ReturnURL         string  `json:"return_url"`
 	PaymentSource     string  `json:"payment_source"`
 	OrderType         string  `json:"order_type"`
-	RequestedNetwork  string  `json:"requested_network,omitempty"`
-	// Network is the public name of requested_network for native_usdt orders
-	// (POST /payment/orders body uses `network`). When both are supplied
-	// requested_network wins so legacy callers keep their exact semantics.
-	Network        string `json:"network,omitempty"`
-	IdempotencyKey string `json:"idempotency_key,omitempty"`
-	PlanID         int64  `json:"plan_id"`
+	Network           string  `json:"network,omitempty"`
+	IdempotencyKey    string  `json:"idempotency_key,omitempty"`
+	PlanID            int64   `json:"plan_id"`
 	// IsMobile lets the frontend declare its mobile status directly. When
 	// nil we fall back to User-Agent heuristics (which miss iPadOS / some
 	// embedded browsers that strip the "Mobile" keyword).
@@ -386,7 +347,7 @@ func (h *PaymentHandler) CreateOrder(c *gin.Context) {
 		ReturnURL:        req.ReturnURL,
 		PaymentSource:    req.PaymentSource,
 		OrderType:        req.OrderType,
-		RequestedNetwork: createOrderRequestedNetwork(req),
+		RequestedNetwork: strings.TrimSpace(req.Network),
 		PlanID:           req.PlanID,
 		IdempotencyKey:   strings.TrimSpace(req.IdempotencyKey),
 		Locale:           c.GetHeader("Accept-Language"),
@@ -396,15 +357,6 @@ func (h *PaymentHandler) CreateOrder(c *gin.Context) {
 		return
 	}
 	response.Success(c, result)
-}
-
-// createOrderRequestedNetwork resolves the network key from the two accepted
-// spellings: the legacy requested_network and the public `network` field.
-func createOrderRequestedNetwork(req CreateOrderRequest) string {
-	if v := strings.TrimSpace(req.RequestedNetwork); v != "" {
-		return v
-	}
-	return strings.TrimSpace(req.Network)
 }
 
 func applyWeChatPaymentResumeClaims(req *CreateOrderRequest, claims *service.WeChatPaymentResumeClaims) error {
