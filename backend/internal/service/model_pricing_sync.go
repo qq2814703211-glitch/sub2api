@@ -347,9 +347,9 @@ func (s *ModelPricingSyncService) Status() map[string]any {
 		cnyStatus["source_url"] = s.active.Settings.SourceURL
 	}
 	active := s.active
+	s.mu.Unlock()
 	pricingStatus := priceSyncStatus(active)
 	status["pricing_v2"] = pricingStatus
-	s.mu.Unlock()
 	// Scope is reported from the follow state's own lock: never hold s.mu while
 	// reading it, because publishers take buildMu first and s.mu second.
 	s.mergePriceSyncFollow(status)
@@ -370,6 +370,7 @@ func (s *ModelPricingSyncService) Status() map[string]any {
 	if active != nil && active.Settings.Enabled {
 		s.pricing.addNativeCurrencyCatalogIssues(pricingStatus, active.Revision, models)
 	}
+	s.pricing.addPriceSyncCurrentPrices(pricingStatus, active)
 	return status
 }
 

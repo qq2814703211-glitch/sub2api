@@ -113,7 +113,7 @@ func TestPlazaMediaChannelAndGroupSchedule(t *testing.T) {
 	for _, source := range []string{"channel", "group"} {
 		for _, mode := range []BillingMode{BillingModeToken, BillingModeImage, BillingModeVideo, BillingModePerRequest} {
 			t.Run(source+"/"+string(mode), func(t *testing.T) {
-				card := ChannelModelPricing{Platform: PlatformOpenAI, Models: []string{"opaque-name"}, BillingMode: mode, MediaPricing: mediaTestPricing("image", 2, MediaPricingConditions{}), TimePricing: &ChannelTimePricing{Timezone: "UTC", WeekdaysOnly: true, Periods: []ChannelTimePricingPeriod{{StartTime: "00:00:00", EndTime: "23:59:59", Multiplier: 3}}}}
+				card := ChannelModelPricing{Platform: PlatformOpenAI, Models: []string{"opaque-name"}, BillingMode: mode, MediaPricing: mediaTestPricing("image", 2, MediaPricingConditions{}), TimePricing: &ChannelTimePricing{Timezone: "UTC", WeekdaysOnly: true, ExcludeCNHolidays: true, Periods: []ChannelTimePricingPeriod{{StartTime: "00:00:00", EndTime: "23:59:59", Multiplier: 3}}}}
 				ch := Channel{ID: 1, Name: "fixture", Status: StatusActive, GroupIDs: []int64{10}, ModelPricing: []ChannelModelPricing{card}}
 				g := Group{ID: 10, Platform: PlatformOpenAI, RateMultiplier: 0.5}
 				if source == "group" {
@@ -126,6 +126,7 @@ func TestPlazaMediaChannelAndGroupSchedule(t *testing.T) {
 				model := groups[0].Models[0]
 				require.NotNil(t, model.TimePricing)
 				require.True(t, model.TimePricing.WeekdaysOnly)
+				require.True(t, model.TimePricing.ExcludeCNHolidays)
 				require.Equal(t, 3.0, model.TimePricing.Periods[0].Multiplier)
 				require.Equal(t, 2.0, *model.Pricing.MediaPricing.Rules[0].Price)
 			})

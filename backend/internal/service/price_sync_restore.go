@@ -12,7 +12,11 @@ func samePriceSyncTariff(a, b *PriceSyncQuote) bool {
 	return a != nil && b != nil && a.Model == b.Model && a.BillingMode == b.BillingMode && a.Currency == b.Currency &&
 		maps.Equal(a.Rates, b.Rates) && slices.EqualFunc(a.Tiers, b.Tiers, func(a, b PriceSyncTier) bool {
 		return a.Threshold == b.Threshold && a.Inclusive == b.Inclusive && maps.Equal(a.Rates, b.Rates)
-	}) && slices.EqualFunc(a.Windows, b.Windows, func(a, b PriceSyncWindow) bool {
+	}) && samePriceSyncWindows(a.Windows, b.Windows)
+}
+
+func samePriceSyncWindows(a, b []PriceSyncWindow) bool {
+	return slices.EqualFunc(a, b, func(a, b PriceSyncWindow) bool {
 		return a.Timezone == b.Timezone && a.Start == b.Start && a.End == b.End &&
 			a.ExcludeCNHolidays == b.ExcludeCNHolidays && slices.Equal(a.Weekdays, b.Weekdays) && maps.Equal(a.Rates, b.Rates)
 	})
@@ -20,7 +24,7 @@ func samePriceSyncTariff(a, b *PriceSyncQuote) bool {
 
 func equivalentPriceSyncRestore(m *priceSyncModel, entry json.RawMessage, manual CNYOfficialManualPrice) (*PriceSyncQuote, bool) {
 	auto, prior := m.Auto, *m.Effective
-	if prior.Currency == "SITE" && prior.Provider == "operator" && prior.SourceURL == "settings:pricing.cny_official" {
+	if priceSyncOperatorQuote(&prior) {
 		prior.Currency = "USD"
 		if m.NativeCNY || isDeepSeekModel(prior.Model) {
 			prior.Currency = "CNY"

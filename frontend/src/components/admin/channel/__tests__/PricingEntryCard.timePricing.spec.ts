@@ -32,6 +32,7 @@ function createEntry(billingMode: PricingFormEntry['billing_mode'] = 'token'): P
     time_pricing: {
       timezone: 'Asia/Shanghai',
       weekdays_only: false,
+      exclude_cn_holidays: false,
       periods: [{ start_time: '09:00', end_time: '12:00', multiplier: '2.00' }],
     },
   }

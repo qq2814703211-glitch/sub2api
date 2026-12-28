@@ -119,6 +119,39 @@ func TestChannelTimePricingMultiplierAtWeekdaysOnly(t *testing.T) {
 	}
 }
 
+func TestChannelTimePricingMultiplierAtExcludeCNHolidays(t *testing.T) {
+	config := &ChannelTimePricing{
+		Timezone:          "UTC",
+		ExcludeCNHolidays: true,
+		Periods:           []ChannelTimePricingPeriod{{StartTime: "00:00", EndTime: "23:59:59", Multiplier: 2}},
+	}
+
+	tests := []struct {
+		name         string
+		at           time.Time
+		weekdaysOnly bool
+		want         float64
+	}{
+		{"ordinary weekday", time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC), true, 2},
+		{"before Beijing holiday starts", time.Date(2026, 9, 30, 15, 59, 59, 0, time.UTC), true, 2},
+		{"holiday starts in Beijing", time.Date(2026, 9, 30, 16, 0, 0, 0, time.UTC), true, 1},
+		{"holiday excluded from daily schedule", time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC), false, 1},
+		{"make-up workday remains a weekend", time.Date(2026, 10, 10, 12, 0, 0, 0, time.UTC), true, 1},
+		{"ordinary weekend still in daily schedule", time.Date(2026, 10, 10, 12, 0, 0, 0, time.UTC), false, 2},
+		{"calendar year becomes unknown in Beijing", time.Date(2099, 12, 31, 16, 0, 0, 0, time.UTC), false, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config.WeekdaysOnly = tt.weekdaysOnly
+			require.Equal(t, tt.want, config.MultiplierAt(tt.at))
+		})
+	}
+
+	config.ExcludeCNHolidays = false
+	require.Equal(t, 2.0, config.MultiplierAt(time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)))
+	require.Equal(t, 2.0, config.MultiplierAt(time.Date(2099, 12, 31, 16, 0, 0, 0, time.UTC)))
+}
+
 func TestChannelTimePricingMultiplierAtSecondPrecision(t *testing.T) {
 	config := timeConfig(ChannelTimePricingPeriod{StartTime: "09:00:30", EndTime: "09:00:45", Multiplier: 2})
 	shanghai, err := time.LoadLocation("Asia/Shanghai")

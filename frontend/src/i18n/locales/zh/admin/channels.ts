@@ -170,6 +170,8 @@ export default {
         timePricingDayScope: '生效日',
         timePricingEveryDay: '每日生效（周一至周日，含周末）',
         timePricingWeekdaysOnly: '仅工作日生效（周一至周五）',
+        timePricingExcludeCNHolidays: '排除中国节假日',
+        timePricingExcludeCNHolidaysHint: '按北京时间判断节假日。中国节假日和日历未覆盖的年份均按标准价计费。',
         addTimePeriod: '添加时间段',
         startTime: '开始时间',
         endTime: '结束时间',

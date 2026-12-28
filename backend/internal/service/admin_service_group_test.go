@@ -367,6 +367,7 @@ func TestAdminService_UpdateGroup_AcceptsTimePricing(t *testing.T) {
 		BillingMode: BillingModeToken,
 		TimePricing: validTimePricingForTest(),
 	}}
+	pricing[0].TimePricing.ExcludeCNHolidays = true
 
 	_, err := svc.UpdateGroup(context.Background(), existing.ID, &UpdateGroupInput{ModelPricing: &pricing})
 
@@ -374,6 +375,7 @@ func TestAdminService_UpdateGroup_AcceptsTimePricing(t *testing.T) {
 	require.NotNil(t, repo.updated)
 	require.Len(t, repo.updated.ModelPricing, 1)
 	require.NotNil(t, repo.updated.ModelPricing[0].TimePricing)
+	require.True(t, repo.updated.ModelPricing[0].TimePricing.ExcludeCNHolidays)
 }
 
 func TestNormalizeGroupModelPricing_NormalizesEmptyTimePricing(t *testing.T) {

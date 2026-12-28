@@ -170,6 +170,8 @@ export default {
         timePricingDayScope: 'Effective days',
         timePricingEveryDay: 'Every day (Monday-Sunday, including weekends)',
         timePricingWeekdaysOnly: 'Weekdays only (Monday-Friday)',
+        timePricingExcludeCNHolidays: 'Exclude Chinese public holidays',
+        timePricingExcludeCNHolidaysHint: 'Holidays follow Beijing time. Standard rates apply on Chinese public holidays and in years without calendar data.',
         addTimePeriod: 'Add period',
         startTime: 'Start time',
         endTime: 'End time',

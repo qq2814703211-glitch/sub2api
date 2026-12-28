@@ -14,7 +14,11 @@ type priceSyncManualJSON CNYOfficialManualPrice
 
 func (p *CNYOfficialManualPrice) UnmarshalJSON(b []byte) error {
 	var v priceSyncManualJSON
-	if err := json.Unmarshal(b, &v); err != nil {
+	dto := struct {
+		*priceSyncManualJSON
+		TimeWindows priceSyncManualWindowsJSON `json:"time_windows"`
+	}{priceSyncManualJSON: &v}
+	if err := json.Unmarshal(b, &dto); err != nil {
 		return err
 	}
 	var fields map[string]json.RawMessage
@@ -25,18 +29,20 @@ func (p *CNYOfficialManualPrice) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("manual price must be an object")
 	}
 	*p = CNYOfficialManualPrice(v)
+	p.TimeWindows = dto.TimeWindows
 	p.present = make(map[string]bool, len(fields))
 	for k, raw := range fields {
 		if !bytes.Equal(raw, []byte("null")) {
 			p.present[k] = true
 		}
 	}
-	return nil
+	return validatePriceSyncManualWindows(*p)
 }
 
 func (p CNYOfficialManualPrice) MarshalJSON() ([]byte, error) {
 	b, err := json.Marshal(priceSyncManualJSON(p))
-	if err != nil || p.present == nil {
+	emptyWindows := p.TimeWindows != nil && len(p.TimeWindows) == 0
+	if err != nil || (p.present == nil && !emptyWindows) {
 		return b, err
 	}
 	var fields map[string]json.RawMessage
@@ -44,9 +50,12 @@ func (p CNYOfficialManualPrice) MarshalJSON() ([]byte, error) {
 		return nil, err
 	}
 	for _, key := range []string{"input", "output", "cache_read", "cache_write"} {
-		if !p.present[key] && string(fields[key]) == "0" {
+		if p.present != nil && !p.present[key] && string(fields[key]) == "0" {
 			delete(fields, key)
 		}
+	}
+	if emptyWindows {
+		fields["time_windows"] = json.RawMessage("[]")
 	}
 	for _, e := range cnyOfficialManualExtraFields {
 		if p.present[e.Key] && fields[e.Key] == nil {
@@ -58,12 +67,18 @@ func (p CNYOfficialManualPrice) MarshalJSON() ([]byte, error) {
 
 var priceSyncUnitField = map[string]string{"per_request": "cost_per_request", "per_second": "cost_per_second", "per_image": "output_cost_per_image"}
 
+const priceSyncOperatorSource = "settings:pricing.cny_official"
+
+func priceSyncOperatorQuote(q *PriceSyncQuote) bool {
+	return q.Currency == "SITE" && q.Provider == "operator" && q.SourceURL == priceSyncOperatorSource
+}
+
 func priceSyncManualQuote(model string, p CNYOfficialManualPrice, now time.Time) (PriceSyncQuote, error) {
 	mode := p.BillingMode
 	if mode == "" {
 		mode = "token"
 	}
-	q := PriceSyncQuote{Model: model, Provider: "operator", Currency: "SITE", BillingMode: mode, Rates: map[string]float64{}, SourceURL: "settings:pricing.cny_official", VerifiedAt: now}
+	q := PriceSyncQuote{Model: model, Provider: "operator", Currency: "SITE", BillingMode: mode, Rates: map[string]float64{}, SourceURL: priceSyncOperatorSource, VerifiedAt: now}
 	if mode != "token" && priceSyncUnitField[mode] == "" {
 		return q, fmt.Errorf("%s: unsupported billing_mode %q", model, mode)
 	}
@@ -107,6 +122,16 @@ func priceSyncManualQuote(model string, p CNYOfficialManualPrice, now time.Time)
 	} else if _, ok := q.Rates[priceSyncUnitField[mode]]; !ok {
 		return q, fmt.Errorf("%s: missing %s", model, priceSyncUnitField[mode])
 	}
+	if err := validatePriceSyncManualWindows(p); err != nil {
+		return q, fmt.Errorf("%s: %w", model, err)
+	}
+	if len(p.TimeWindows) > 0 {
+		var err error
+		q.Windows, err = priceSyncManualWindows(p.TimeWindows, q.Rates)
+		if err != nil {
+			return q, fmt.Errorf("%s: %w", model, err)
+		}
+	}
 	if l := cnyOfficialManualLongContext(p); l != nil {
 		if mode != "token" {
 			return q, fmt.Errorf("%s: long context requires token mode", model)
@@ -122,6 +147,9 @@ func priceSyncManualQuote(model string, p CNYOfficialManualPrice, now time.Time)
 			}
 		}
 		q.Tiers = []PriceSyncTier{{Threshold: l.Threshold, Rates: rates}}
+	}
+	if len(p.TimeWindows) == 0 {
+		p.TimeWindows = nil
 	}
 	b, err := json.Marshal(p)
 	if err != nil {

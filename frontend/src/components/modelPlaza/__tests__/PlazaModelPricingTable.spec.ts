@@ -897,9 +897,21 @@ describe('PlazaModelPricingTable 分时计价', () => {
     expect(nightCells[0].find('[title="modelPlaza.table.timePricingRowHint"]').exists()).toBe(false)
   })
 
+  it.each([false, true])('discloses Chinese holiday exclusion with weekdays_only=%s', (weekdaysOnly) => {
+    const model = timePricedModel()
+    model.time_pricing!.weekdays_only = weekdaysOnly
+    model.time_pricing!.exclude_cn_holidays = true
+    const wrapper = mountTable([model], 1)
+    const timeLabel = wrapper.get('tbody [title*="timePricingRowHintCNHolidays"]')
+    expect(timeLabel.text()).toContain('modelPlaza.table.timePricingExcludesCNHolidays')
+    expect(timeLabel.text()).toContain('00:30–08:30')
+    expect(timeLabel.text().includes('modelPlaza.table.timePricingWeekdays')).toBe(weekdaysOnly)
+  })
+
   it('每日生效(无 weekdays_only)不渲染工作日前缀', () => {
     const wrapper = mountTable([timePricedModel()], 1)
     expect(wrapper.find('tbody').text()).not.toContain('modelPlaza.table.timePricingWeekdays')
+    expect(wrapper.find('tbody').text()).not.toContain('modelPlaza.table.timePricingExcludesCNHolidays')
     expect(wrapper.find('[title="modelPlaza.table.timePricingRowHint"]').exists()).toBe(true)
   })
 

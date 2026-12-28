@@ -381,7 +381,7 @@ func (s *ModelPricingSyncService) syncPublishedScope(ctx context.Context, scope 
 				if !p.AutoRestore {
 					continue
 				}
-				if e := h.restorePriceSync(k, now, p); e != nil {
+				if e := h.restorePriceSync(k, now, p, priceSyncRestoreAutomatic); e != nil {
 					continue
 				}
 				delete(h.Settings.ManualOverrides, k)

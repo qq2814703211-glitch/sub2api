@@ -68,9 +68,10 @@ type modelPlazaTimePricingPeriod struct {
 // modelPlazaTimePricing 计费会生效的分时倍率（仅倍率 ≠ 1 的时段）。
 // WeekdaysOnly 为 true 时时段仅周一至周五生效，周末整天按标准价计费。
 type modelPlazaTimePricing struct {
-	Timezone     string                        `json:"timezone"`
-	WeekdaysOnly bool                          `json:"weekdays_only,omitempty"`
-	Periods      []modelPlazaTimePricingPeriod `json:"periods"`
+	Timezone          string                        `json:"timezone"`
+	WeekdaysOnly      bool                          `json:"weekdays_only,omitempty"`
+	ExcludeCNHolidays bool                          `json:"exclude_cn_holidays,omitempty"`
+	Periods           []modelPlazaTimePricingPeriod `json:"periods"`
 }
 
 // modelPlazaMediaRateOption discloses the rate selected by the actual request endpoint.
@@ -319,7 +320,12 @@ func toModelPlazaTimePricing(p *service.TimePricingSchedule) *modelPlazaTimePric
 			Multiplier: period.Multiplier,
 		})
 	}
-	return &modelPlazaTimePricing{Timezone: p.Timezone, WeekdaysOnly: p.WeekdaysOnly, Periods: periods}
+	return &modelPlazaTimePricing{
+		Timezone:          p.Timezone,
+		WeekdaysOnly:      p.WeekdaysOnly,
+		ExcludeCNHolidays: p.ExcludeCNHolidays,
+		Periods:           periods,
+	}
 }
 
 // toModelPlazaPricing 组装广场实付定价：先取用户可见白名单定价，再叠加 service

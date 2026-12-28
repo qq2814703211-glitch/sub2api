@@ -280,6 +280,7 @@ func (s *ModelPricingSyncService) bootstrapPriceSync(ctx context.Context) (*pric
 	if err != nil {
 		return nil, err
 	}
+	mergePriceSyncManualWindows(cfg.ManualOverrides, nil)
 	path := s.cfg.LegacyOverrideFile
 	if path == "" {
 		path = s.cfg.OverrideFile
@@ -306,9 +307,9 @@ func (s *ModelPricingSyncService) bootstrapPriceSync(ctx context.Context) (*pric
 			m.NativeCNY = true
 		}
 		h.Models[k] = m
-		// Existing stored rows can inherit rates from the V1 catalog. Preserve
-		// the original projection until an explicit edit or a verified restore.
-		if raw, ok := entries[k]; ok {
+		// Preserve imported V1 prices. A hand-configured schedule requires a
+		// full projection, including all explicit zero rates, from day one.
+		if raw, ok := entries[k]; ok && len(p.TimeWindows) == 0 {
 			// V1 treated zero as unspecified. Report the actual importer row,
 			// not an inferred free cache write from its four scalar DTO fields.
 			q.Rates = map[string]float64{}
@@ -318,7 +319,7 @@ func (s *ModelPricingSyncService) bootstrapPriceSync(ctx context.Context) (*pric
 				}
 			}
 		} else {
-			entries[k], err = priceSyncRender(nil, &q, &p, isDeepSeekModel(k))
+			entries[k], err = priceSyncRender(raw, &q, &p, isDeepSeekModel(k))
 			if err != nil {
 				return nil, err
 			}
@@ -546,6 +547,8 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 		// is the full replacement which can request restoration of every card.
 		if in.ManualOverrides == nil {
 			cfg.ManualOverrides = h.Settings.ManualOverrides
+		} else {
+			mergePriceSyncManualWindows(cfg.ManualOverrides, h.Settings.ManualOverrides)
 		}
 		// 删除名单按大小写不敏感匹配：`MiniMax-M2.1` 与 `minimax-m2.1` 是同一
 		// 模型，因此「同时在 manual_overrides 与 deleted_overrides」这条 400 也
@@ -650,7 +653,7 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 					}
 					continue
 				}
-				if err := h.restorePriceSync(k, now, manual); err != nil {
+				if err := h.restorePriceSync(k, now, manual, priceSyncRestoreRequested); err != nil {
 					return false, fmt.Errorf("%w: %v", ErrPriceSyncConflict, err)
 				}
 				if m := h.Models[k]; !m.preserveLegacyRestoreEntry(h.Entries[k]) {
@@ -786,7 +789,9 @@ func priceSyncValid(model string, q *PriceSyncQuote, prior *PriceSyncQuote, now 
 				required = append(required, k)
 			}
 		}
-		if len(q.Tiers) < len(prior.Tiers) || len(q.Windows) < len(prior.Windows) {
+		// An operator-defined time schedule is independent of the automatic
+		// tariff. Refresh its source evidence even while the override is active.
+		if len(q.Tiers) < len(prior.Tiers) || len(q.Windows) < len(prior.Windows) && !priceSyncOperatorQuote(prior) {
 			return fmt.Errorf("%s 缺少阶梯或时窗", model)
 		}
 	}
@@ -844,7 +849,14 @@ func priceSyncValid(model string, q *PriceSyncQuote, prior *PriceSyncQuote, now 
 	return nil
 }
 
-func (h *priceSyncRevision) restorePriceSync(k string, now time.Time, manual CNYOfficialManualPrice) error {
+type priceSyncRestoreTrigger uint8
+
+const (
+	priceSyncRestoreAutomatic priceSyncRestoreTrigger = iota
+	priceSyncRestoreRequested
+)
+
+func (h *priceSyncRevision) restorePriceSync(k string, now time.Time, manual CNYOfficialManualPrice, trigger priceSyncRestoreTrigger) error {
 	m := h.Models[k]
 	if m == nil || m.External {
 		return fmt.Errorf("%s 没有可恢复的自动报价", k)
@@ -867,6 +879,11 @@ func (h *priceSyncRevision) restorePriceSync(k string, now time.Time, manual CNY
 	prior := m.Effective
 	if prior == nil {
 		return fmt.Errorf("%s 尚无纠错后的新核验证据", k)
+	}
+	// A restore request explicitly replaces the operator card as a whole.
+	// Background collection can only take it over without changing its schedule.
+	if trigger == priceSyncRestoreAutomatic && len(manual.TimeWindows) != 0 && !samePriceSyncWindows(m.Auto.Windows, prior.Windows) {
+		return fmt.Errorf("%s 自动报价的时窗与手工价不同", k)
 	}
 	freshCorrection := m.Auto.VerifiedAt.After(prior.VerifiedAt) && m.Auto.Evidence != m.ManualEvidence
 	entry := h.Entries[k]

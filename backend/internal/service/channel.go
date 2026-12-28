@@ -122,10 +122,12 @@ type ChannelModelPricing struct {
 }
 
 // ChannelTimePricing 渠道模型定价的分时倍率配置。
+// ExcludeCNHolidays 启用时，按北京时间在中国法定节假日或日历未覆盖的年份使用基础价。
 type ChannelTimePricing struct {
-	Timezone     string                     `json:"timezone"`
-	WeekdaysOnly bool                       `json:"weekdays_only,omitempty"`
-	Periods      []ChannelTimePricingPeriod `json:"periods"`
+	Timezone          string                     `json:"timezone"`
+	WeekdaysOnly      bool                       `json:"weekdays_only,omitempty"`
+	ExcludeCNHolidays bool                       `json:"exclude_cn_holidays,omitempty"`
+	Periods           []ChannelTimePricingPeriod `json:"periods"`
 }
 
 // ChannelTimePricingPeriod 是秒级的左闭右开分时倍率区间，并兼容历史 HH:mm 数据。
@@ -236,8 +238,9 @@ func (p ChannelModelPricing) Clone() ChannelModelPricing {
 	}
 	if p.TimePricing != nil {
 		cp.TimePricing = &ChannelTimePricing{
-			Timezone:     p.TimePricing.Timezone,
-			WeekdaysOnly: p.TimePricing.WeekdaysOnly,
+			Timezone:          p.TimePricing.Timezone,
+			WeekdaysOnly:      p.TimePricing.WeekdaysOnly,
+			ExcludeCNHolidays: p.TimePricing.ExcludeCNHolidays,
 		}
 		if p.TimePricing.Periods != nil {
 			cp.TimePricing.Periods = append([]ChannelTimePricingPeriod(nil), p.TimePricing.Periods...)

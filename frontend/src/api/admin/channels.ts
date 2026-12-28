@@ -37,6 +37,7 @@ export interface ChannelTimePricingPeriod {
 export interface ChannelTimePricing {
   timezone: string
   weekdays_only?: boolean
+  exclude_cn_holidays?: boolean
   periods: ChannelTimePricingPeriod[]
 }
 

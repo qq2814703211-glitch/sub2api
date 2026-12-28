@@ -32,6 +32,7 @@ type priceSyncTariff struct {
 	tiers          []PriceSyncTier
 	windows        []tariffWindow
 	nativeCurrency bool
+	manual         bool
 }
 
 type tariffWindow struct {
@@ -352,30 +353,43 @@ func (w tariffWindow) contains(local time.Time) bool {
 }
 
 func (t *priceSyncTariff) windowAt(at time.Time) (map[string]float64, error) {
+	index, err := t.windowIndexAt(at)
+	if err != nil || index < 0 {
+		return nil, err
+	}
+	return t.windows[index].rule.Rates, nil
+}
+
+func (t *priceSyncTariff) windowIndexAt(at time.Time) (int, error) {
 	if at.IsZero() {
 		at = timezone.Now()
 	}
-	var rates map[string]float64
-	for _, w := range t.windows {
+	index := -1
+	for i, w := range t.windows {
 		local := at.In(w.zone)
 		if !w.contains(local) {
 			continue
 		}
 		if w.rule.ExcludeCNHolidays {
 			holiday, known := chinaTariffHoliday(local)
+			// Operator schedules, like group cards, only apply a multiplier
+			// on confirmed working days. Official tariffs require a calendar.
+			if !known && t.manual {
+				continue
+			}
 			if !known {
-				return nil, &TariffPriceIssue{t.model, "missing CN holiday calendar for " + local.Format("2006-01-02") + "; refresh the official calendar"}
+				return -1, &TariffPriceIssue{t.model, "missing CN holiday calendar for " + local.Format("2006-01-02") + "; refresh the official calendar"}
 			}
 			if holiday {
 				continue
 			}
 		}
-		if rates != nil {
-			return nil, &TariffPriceIssue{t.model, "overlapping price windows at " + local.Format(time.RFC3339)}
+		if index != -1 {
+			return -1, &TariffPriceIssue{t.model, "overlapping price windows at " + local.Format(time.RFC3339)}
 		}
-		rates = w.rule.Rates
+		index = i
 	}
-	return rates, nil
+	return index, nil
 }
 
 func (t *priceSyncTariff) tierAt(n int) *PriceSyncTier {

@@ -143,7 +143,7 @@
           <div v-if="config.revision !== undefined || pricingStatus" class="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-gray-600 dark:text-gray-300" data-testid="pricing-revisions">
             <span>{{ text('storedRevision') }}: <code class="break-all">{{ config.revision || '—' }}</code></span>
             <span>{{ text('activeRevision') }}: <code class="break-all">{{ activeRevision || '—' }}</code></span>
-            <button type="button" class="btn btn-ghost btn-sm" :disabled="saving || statusLoading" @click="refreshPricing">
+            <button type="button" class="btn btn-ghost btn-sm" :disabled="saving || statusLoading" data-testid="pricing-refresh" @click="refreshPricing">
               {{ text('refreshStatus') }}
             </button>
           </div>
@@ -197,8 +197,13 @@
                 {{ text('platformEmpty') }}
               </span>
             </div>
-            <div v-if="selectedModel" class="mt-3 grid gap-3 lg:grid-cols-3">
-              <PricingSyncQuotePanel v-for="item in quotePanels" :key="item.kind" v-bind="item" />
+            <div v-if="selectedModel" class="mt-3 grid items-start gap-3 lg:grid-cols-3">
+              <PricingSyncQuotePanel
+                v-for="item in quotePanels"
+                :key="item.kind"
+                v-bind="item"
+                :class="item.kind === 'effective' ? 'lg:col-start-3 lg:row-start-1' : 'lg:row-start-1'"
+              />
             </div>
             <p v-if="selectedModel && (nativePriceMissing || selectedIssue)" class="mt-2 break-words text-xs text-amber-700 dark:text-amber-300" role="status" data-testid="pricing-model-issue">
               <span v-if="nativePriceMissing" class="block">{{ text('nativeCurrencyUnavailable') }}</span>
@@ -302,6 +307,14 @@
                     :data-testid="`pricing-row-lc-badge-${row.id}`"
                   >
                     {{ t('admin.modelPricingSync.pricingSource.longContextBadge') }}
+                  </span>
+
+                  <span
+                    v-if="row.timeWindows.length"
+                    class="shrink-0 rounded bg-primary-50 px-1.5 py-0.5 text-[10px] text-primary-700 dark:bg-primary-900/30 dark:text-primary-300"
+                    :data-testid="`pricing-row-time-badge-${row.id}`"
+                  >
+                    {{ text('timeWindows.count', { count: row.timeWindows.length }) }}
                   </span>
 
                   <div
@@ -566,6 +579,15 @@
                       </label>
                     </div>
                   </div>
+                  <PricingSyncTimeWindowsEditor
+                    v-if="row.mode === 'token' || row.timeWindows.length"
+                    :model-value="row.timeWindows"
+                    :row-id="row.id"
+                    :can-add="row.mode === 'token'"
+                    :show-preset="row.mode === 'token' && canUseDeepSeekPeakPreset(row.model)"
+                    :error="rowErrors[row.id]?.timeWindows"
+                    @update:model-value="setTimeWindows(row, $event)"
+                  />
                 </fieldset>
               </div>
             </div>
@@ -943,7 +965,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   adminAPI,
@@ -957,7 +979,7 @@ import {
   BILLING_MODES, DEFAULT_CN_VENDORS, DEFAULT_CNY_SOURCE_URL, getRateUnit, MANUAL_EXTRA_FIELDS,
   MANUAL_RATE_KEYS, MANUAL_TOKEN_FIELDS, MANUAL_UNIT_FIELDS, PRICE_SYNC_TIMEOUT_MS,
   type PriceSyncRequest, type PriceSyncRunReport, type PriceSyncStatus,
-  type PricingBillingMode, type PricingCnyOfficialUpdate, type PricingQuoteRates
+  type PricingBillingMode, type PricingCnyOfficialUpdate, type PricingManualTimeWindow, type PricingQuoteRates
 } from '@/api/admin/modelPricingSync'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
@@ -967,6 +989,8 @@ import Pagination from '@/components/common/Pagination.vue'
 import Select from '@/components/common/Select.vue'
 import Toggle from '@/components/common/Toggle.vue'
 import PricingSyncQuotePanel from '@/components/admin/PricingSyncQuotePanel.vue'
+import PricingSyncTimeWindowsEditor from '@/components/admin/PricingSyncTimeWindowsEditor.vue'
+import { canUseDeepSeekPeakPreset, validateTimeWindows, type ManualTimeWindowDraft } from '@/components/admin/pricingSyncTimeWindows'
 import Icon from '@/components/icons/Icon.vue'
 import { useAppStore } from '@/stores/app'
 import { extractApiErrorCode, extractApiErrorMessage } from '@/utils/apiError'
@@ -1158,6 +1182,7 @@ type OverrideRow = Record<PriceField | LongContextField, string> & Partial<Recor
   clearedUnknowns: Set<PriceField | ExtraField>
   mode: PricingBillingMode
   autoRestore: boolean
+  timeWindows: ManualTimeWindowDraft[]
   /** 已添加的可选计费项（目录键），决定展开态里渲染哪些输入框。 */
   extras: ExtraField[]
 
@@ -1166,7 +1191,7 @@ type OverrideRow = Record<PriceField | LongContextField, string> & Partial<Recor
 
 }
 
-type RowErrors = { model?: string } & Partial<
+type RowErrors = { model?: string; timeWindows?: string } & Partial<
   Record<PriceField | LongContextField | ExtraField, string>
 >
 
@@ -1321,6 +1346,7 @@ async function runManualSync() {
 
 let nextRowId = 1
 let statusRequest = 0
+let acceptedStatusStartedAt = 0
 
 const priorityTiers = computed(() => [
   {
@@ -1375,6 +1401,11 @@ function makeRow(
     clearedUnknowns: new Set<PriceField | ExtraField>(),
     mode: price?.billing_mode ?? 'token',
     autoRestore: price?.auto_restore === true,
+    timeWindows: (price?.time_windows ?? []).map(window => ({
+      ...window,
+      ...(window.weekdays ? { weekdays: [...window.weekdays] } : {}),
+      multiplier: String(window.multiplier)
+    })),
     input: optionalText(price?.input),
     output: optionalText(price?.output),
     cache_read: optionalText(price?.cache_read),
@@ -1487,6 +1518,11 @@ function toggleAllRows(expand: boolean) {
  */
 function markUnknownCleared(row: OverrideRow, key: PriceField | ExtraField) {
   if (row.original?.[key] === null) row.clearedUnknowns.add(key)
+}
+
+function setTimeWindows(row: OverrideRow, windows: ManualTimeWindowDraft[]) {
+  row.timeWindows = windows
+  if (rowErrors.value[row.id]) delete rowErrors.value[row.id].timeWindows
 }
 
 function applyConfig(next: PricingCnyOfficialConfig) {
@@ -1636,6 +1672,15 @@ function collectErrors(): Record<number, RowErrors> {
     }
 
     if (row.mode === 'token') Object.assign(rowError, longContextErrors(row))
+    if (row.timeWindows.length) {
+      if (row.mode !== 'token') rowError.timeWindows = text('timeWindows.errMode')
+      else if (Number(row.long_context_threshold) > 0 && (Number(row.long_context_input_multiplier) > 1 || Number(row.long_context_output_multiplier) > 1)) {
+        rowError.timeWindows = text('timeWindows.errContextTier')
+      } else {
+        const error = validateTimeWindows(row.timeWindows, row.original?.time_windows?.[0]?.timezone)
+        if (error) rowError.timeWindows = text(`timeWindows.${error.key}`, { number: error.window })
+      }
+    }
 
     if (Object.keys(rowError).length > 0) errors[row.id] = rowError
   }
@@ -1660,6 +1705,13 @@ function rowToOverride(row: OverrideRow): PricingManualOverride {
   const override: PricingManualOverride = {}
   if (row.mode !== 'token' || row.original?.billing_mode !== undefined) override.billing_mode = row.mode
   if (row.autoRestore || row.original?.auto_restore !== undefined) override.auto_restore = row.autoRestore
+  // Omitting existing windows preserves them on the server. An empty array clears them.
+  if (row.timeWindows.length || row.original?.time_windows !== undefined) {
+    override.time_windows = row.timeWindows.map(window => ({
+      ...window, timezone: window.timezone.trim(), start: window.start.trim(), end: window.end.trim(),
+      multiplier: Number(window.multiplier)
+    }))
+  }
   const fields = row.mode === 'token' ? [...priceFields(row.mode), ...row.extras] : priceFields(row.mode)
   for (const field of fields) {
     const raw = row[field]?.trim()
@@ -1818,6 +1870,32 @@ const selectedStatus = computed(() => {
   const models = pricingStatus.value?.models
   return models && Object.prototype.hasOwnProperty.call(models, selectedModel.value) ? models[selectedModel.value] : undefined
 })
+const selectedCurrentPrice = computed(() => {
+  const prices = pricingStatus.value?.current_prices
+  return prices && Object.prototype.hasOwnProperty.call(prices, selectedModel.value) ? prices[selectedModel.value] : undefined
+})
+const currentPriceStale = ref(false)
+
+watch([pricingStatus, selectedCurrentPrice, statusLoading], ([snapshot, current, reading], _, onCleanup) => {
+  const validUntil = Date.parse(current?.valid_until ?? '')
+  const evaluatedAt = Date.parse(snapshot?.evaluated_at ?? '')
+  // Anchor the server's remaining validity to request start. Time spent waiting for
+  // the response counts against that interval, regardless of clock skew.
+  const expiresAt = Number.isFinite(evaluatedAt) ? acceptedStatusStartedAt + (validUntil - evaluatedAt) : validUntil
+  const remaining = expiresAt - Date.now()
+  currentPriceStale.value = remaining <= 0
+  if (!current || (reading && !(remaining > 0))) return
+
+  // Late snapshots can recur near a boundary. Pace retries and recheck all-day prices periodically.
+  const retryDelay = current.error ? 30_000 : current.valid_until ? 5_000 : 5 * 60_000
+  const delay = remaining > 0 ? Math.min(remaining, 86_400_000) : retryDelay
+  const timer = window.setTimeout(() => {
+    currentPriceStale.value = expiresAt <= Date.now()
+    if (!statusLoading.value) void loadStatus({ reconcile: false })
+  }, delay)
+  onCleanup(() => window.clearTimeout(timer))
+})
+
 const selectedManual = computed(() => {
   const manual = config.value?.manual_overrides
   return manual && Object.prototype.hasOwnProperty.call(manual, selectedModel.value) ? manual[selectedModel.value] : undefined
@@ -1844,10 +1922,20 @@ const quotePanels = computed(() => {
       if (value !== undefined) rates[MANUAL_RATE_KEYS[field]] = value
     }
   }
+  const windows = manual?.time_windows?.map((window) => ({
+    ...window,
+    rates: Object.fromEntries(Object.entries(rates).filter(([field]) => getRateUnit(field) === 'token')
+      .map(([field, rate]) => [field, rate === null ? null : Number((rate * window.multiplier).toPrecision(15))]))
+  }))
   return [
+    {
+      kind: 'effective', quote: nativePriceMissing.value ? undefined : modelStatus?.effective,
+      effectiveMode: modelStatus?.mode, revision: pricingStatus.value?.active_revision,
+      currentPrice: selectedCurrentPrice.value, currentStale: currentPriceStale.value,
+      evaluatedAt: pricingStatus.value?.evaluated_at
+    },
     { kind: 'auto', quote: modelStatus?.auto },
-    { kind: 'manual', quote: manual ? { currency: 'SITE' as const, billing_mode: manual.billing_mode ?? 'token', rates, source_url: 'settings:pricing.cny_official' } : undefined, manualPolicy: manual ? (manual.auto_restore ? 'autoRestore' : 'manualPinned') : undefined, manualUnits: true },
-    { kind: 'effective', quote: nativePriceMissing.value ? undefined : modelStatus?.effective, effectiveMode: modelStatus?.mode, revision: pricingStatus.value?.active_revision }
+    { kind: 'manual', quote: manual ? { currency: 'SITE' as const, billing_mode: manual.billing_mode ?? 'token', rates, windows, source_url: 'settings:pricing.cny_official' } : undefined, manualPolicy: manual ? (manual.auto_restore ? 'autoRestore' : 'manualPinned') : undefined, manualUnits: true },
   ] as const
 })
 
@@ -1877,11 +1965,15 @@ function discardDraft() {
  */
 async function loadStatus(options: { reconcile?: boolean } = {}): Promise<boolean> {
   const request = ++statusRequest
+  const startedAt = Date.now()
   statusLoading.value = true
   try {
     const next = await adminAPI.modelPricingSync.getStatus()
     // 更晚的请求已接管：最终状态由那一次读取负责收敛。
     if (request !== statusRequest) return true
+    const evaluatedAt = next.pricing_v2?.evaluated_at
+    // Replaying the same evaluation must not give its prices a new validity interval.
+    if (!evaluatedAt || evaluatedAt !== status.value?.pricing_v2?.evaluated_at) acceptedStatusStartedAt = startedAt
     status.value = next
     statusError.value = ''
     if (options.reconcile !== false) reconcileInspectSelection(true)
@@ -2001,11 +2093,41 @@ async function save() {
   await submit(makeUpdate(config.value, manualOverrides), false)
 }
 
+function sameTimeWindows(expected: PricingManualTimeWindow[], actual: PricingManualTimeWindow[] = []) {
+  const normalize = (windows: PricingManualTimeWindow[]) => windows.map((window) => ({
+    timezone: window.timezone, start: window.start, end: window.end, multiplier: window.multiplier,
+    weekdays: [...(window.weekdays ?? [])].sort((a, b) => a - b),
+    exclude_cn_holidays: window.exclude_cn_holidays === true
+  }))
+  return JSON.stringify(normalize(expected)) === JSON.stringify(normalize(actual))
+}
+
 async function submit(payload: PricingCnyOfficialUpdate, restoring: boolean) {
   saveError.value = ''
   saving.value = true
   try {
     const next = await adminAPI.modelPricingSync.updateCnyOfficialConfig(payload)
+    const unconfirmedRows = overrideRows.value.filter((row) => {
+      const submitted = payload.manual_overrides[row.model.trim()]?.time_windows
+      return submitted !== undefined && !sameTimeWindows(submitted, next.manual_overrides[row.model.trim()]?.time_windows)
+    })
+    if (unconfirmedRows.length) {
+      // Older servers may accept base-rate edits but ignore time_windows. Rebase the draft on the returned revision.
+      applyConfig(next)
+      for (const draft of unconfirmedRows) {
+        const row = overrideRows.value.find((row) => row.model === draft.model.trim())
+        if (row) {
+          row.timeWindows = draft.timeWindows
+          row.expanded = draft.expanded
+        } else {
+          overrideRows.value.push(draft)
+        }
+      }
+      saveError.value = text('timeWindows.saveUnconfirmed')
+      appStore.showError(saveError.value)
+      await loadStatus({ reconcile: false })
+      return
+    }
     if (status.value?.pricing_v2?.active_revision !== next.active_revision) {
       status.value = status.value ? { ...status.value, pricing_v2: undefined } : null
     }

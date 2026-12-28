@@ -50,6 +50,12 @@ func (config *ChannelTimePricing) MultiplierAt(at time.Time) float64 {
 	if config.WeekdaysOnly && (local.Weekday() == time.Saturday || local.Weekday() == time.Sunday) {
 		return 1.0
 	}
+	if config.ExcludeCNHolidays {
+		holiday, known := chinaTariffHoliday(at)
+		if holiday || !known {
+			return 1.0
+		}
+	}
 	second := local.Hour()*60*60 + local.Minute()*60 + local.Second()
 	for _, period := range periods {
 		if second >= period.start && second < period.end {

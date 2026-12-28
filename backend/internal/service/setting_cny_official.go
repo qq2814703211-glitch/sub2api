@@ -121,6 +121,9 @@ func normalizePriceSyncSettings(settings *CNYOfficialPricingSettings) (*CNYOffic
 			return nil, fmt.Errorf(
 				"manual_overrides[%s] 配置了长上下文倍率但 long_context_threshold 为空，倍率不会生效", key)
 		}
+		if err := validatePriceSyncManualWindows(price); err != nil {
+			return nil, fmt.Errorf("manual_overrides[%s].%w", key, err)
+		}
 		normalized.ManualOverrides[key] = price
 	}
 

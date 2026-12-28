@@ -126,6 +126,9 @@ type CNYOfficialManualPrice struct {
 	CacheWrite12h   *float64 `json:"cache_write_12h,omitempty"`
 	PerRequestPrice *float64 `json:"per_request_price,omitempty"`
 	PerSecondPrice  *float64 `json:"per_second_price,omitempty"`
+	// TimeWindows is optional. On save, nil keeps the previous windows and an
+	// explicit empty slice clears them. Stored cards omit an empty schedule.
+	TimeWindows []CNYOfficialManualTimeWindow `json:"time_windows,omitempty"`
 	// Legacy scalar fields retain their Go API. Presence distinguishes an explicitly
 	// free price from a field omitted by the operator.
 	present    map[string]bool

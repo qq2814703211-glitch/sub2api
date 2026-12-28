@@ -56,9 +56,24 @@ func TestChannelModelPricingTimePricingListRoundTrip(t *testing.T) {
 	require.Len(t, pricing, 1)
 	require.NotNil(t, pricing[0].TimePricing)
 	require.Equal(t, "Asia/Shanghai", pricing[0].TimePricing.Timezone)
+	require.False(t, pricing[0].TimePricing.ExcludeCNHolidays)
 	require.Len(t, pricing[0].TimePricing.Periods, 1)
 	require.Equal(t, 2.0, pricing[0].TimePricing.Periods[0].Multiplier)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestChannelModelPricingTimePricingJSONCNHolidays(t *testing.T) {
+	config, err := unmarshalChannelTimePricing([]byte(channelModelPricingTimePricingJSON))
+	require.NoError(t, err)
+	require.False(t, config.ExcludeCNHolidays)
+
+	config.ExcludeCNHolidays = true
+	encoded, err := marshalChannelTimePricing(config)
+	require.NoError(t, err)
+	require.Contains(t, encoded, "\"exclude_cn_holidays\":true")
+	decoded, err := unmarshalChannelTimePricing([]byte(encoded.(string)))
+	require.NoError(t, err)
+	require.Equal(t, config, decoded)
 }
 
 func TestChannelModelPricingTimePricingListNullAndMalformed(t *testing.T) {

@@ -42,6 +42,28 @@ describe('TimePricingSection', () => {
     })
   })
 
+  it('toggles holiday exclusion independently of the weekday scope', async () => {
+    const value = { ...createDefaultTimePricingForm(), weekdays_only: true }
+    const wrapper = mount(TimePricingSection, {
+      props: { modelValue: value },
+      global: { stubs: { Select: SelectStub, Icon: true } },
+    })
+    const toggle = wrapper.get('[data-testid="time-pricing-exclude-cn-holidays"]')
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    const hintId = toggle.attributes('aria-describedby')
+    expect(wrapper.get('#' + hintId).text()).toBe('admin.channels.form.timePricingExcludeCNHolidaysHint')
+
+    await toggle.trigger('click')
+    const enabled = { ...value, exclude_cn_holidays: true }
+    expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toEqual(enabled)
+    expect(value.exclude_cn_holidays).toBe(false)
+
+    await wrapper.setProps({ modelValue: enabled })
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await toggle.trigger('click')
+    expect(wrapper.emitted('update:modelValue')?.[1]?.[0]).toEqual(value)
+  })
+
   it('adds a neutral period immutably', async () => {
     const value = createDefaultTimePricingForm()
     const wrapper = mount(TimePricingSection, {
@@ -52,8 +74,7 @@ describe('TimePricingSection', () => {
     await wrapper.get('[data-testid="add-time-period"]').trigger('click')
 
     expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toEqual({
-      timezone: 'Asia/Shanghai',
-      weekdays_only: false,
+      ...value,
       periods: [{ start_time: '', end_time: '', multiplier: '1.00' }],
     })
     expect(value.periods).toHaveLength(0)
@@ -61,7 +82,7 @@ describe('TimePricingSection', () => {
 
   it('removes without mutating props', async () => {
     const value = {
-      timezone: 'Asia/Shanghai',
+      ...createDefaultTimePricingForm(),
       periods: [{ start_time: '09:00:00', end_time: '12:00:00', multiplier: '2.00' }],
     }
     const wrapper = mount(TimePricingSection, {
@@ -75,7 +96,7 @@ describe('TimePricingSection', () => {
     await removeButton.trigger('click')
 
     expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toEqual({
-      timezone: 'Asia/Shanghai',
+      ...value,
       periods: [],
     })
     expect(value.periods).toHaveLength(1)
@@ -83,7 +104,7 @@ describe('TimePricingSection', () => {
 
   it('uses locale-independent 24-hour second inputs', () => {
     const value = {
-      timezone: 'Asia/Shanghai',
+      ...createDefaultTimePricingForm(),
       periods: [{ start_time: '09:00:00', end_time: '12:00:00', multiplier: '2.00' }],
     }
     const wrapper = mount(TimePricingSection, {
@@ -100,7 +121,7 @@ describe('TimePricingSection', () => {
 
   it('updates the timezone and normalizes full-width colons immutably', async () => {
     const value = {
-      timezone: 'Asia/Shanghai',
+      ...createDefaultTimePricingForm(),
       periods: [{ start_time: '09:00:00', end_time: '12:00:00', multiplier: '2.00' }],
     }
     const wrapper = mount(TimePricingSection, {
@@ -120,14 +141,14 @@ describe('TimePricingSection', () => {
       periods: [{ ...value.periods[0], start_time: '10:30:15' }],
     })
     expect(value).toEqual({
-      timezone: 'Asia/Shanghai',
+      ...createDefaultTimePricingForm(),
       periods: [{ start_time: '09:00:00', end_time: '12:00:00', multiplier: '2.00' }],
     })
   })
 
   it('normalizes 24:00:00 to 00:00:00', async () => {
     const value = {
-      timezone: 'Asia/Shanghai',
+      ...createDefaultTimePricingForm(),
       periods: [{ start_time: '09:00:00', end_time: '12:00:00', multiplier: '2.00' }],
     }
     const wrapper = mount(TimePricingSection, {
@@ -145,7 +166,7 @@ describe('TimePricingSection', () => {
 
   it('formats only a valid positive multiplier on blur', async () => {
     const value = {
-      timezone: 'Asia/Shanghai',
+      ...createDefaultTimePricingForm(),
       periods: [{ start_time: '09:00:00', end_time: '12:00:00', multiplier: '2' }],
     }
     const wrapper = mount(TimePricingSection, {
@@ -167,7 +188,7 @@ describe('TimePricingSection', () => {
 
   it.each(['1.234', '1e2', '.5'])('keeps invalid multiplier %s unchanged on blur', async invalid => {
     const value = {
-      timezone: 'Asia/Shanghai',
+      ...createDefaultTimePricingForm(),
       periods: [{ start_time: '09:00:00', end_time: '12:00:00', multiplier: invalid }],
     }
     const wrapper = mount(TimePricingSection, {
@@ -183,7 +204,7 @@ describe('TimePricingSection', () => {
 
   it('uses unique input ids across component instances', () => {
     const value = {
-      timezone: 'Asia/Shanghai',
+      ...createDefaultTimePricingForm(),
       periods: [{ start_time: '09:00:00', end_time: '12:00:00', multiplier: '2.00' }],
     }
     const wrapper = mount({

@@ -771,6 +771,8 @@ export default {
       timePricingRowHintPeak:
         '; prices in this row exclude the peak-hour rate — where this period overlaps the peak hours {window}, the overlapping portion is additionally multiplied by ×{multiplier}',
       timePricingWeekdays: 'Weekdays',
+      timePricingExcludesCNHolidays: 'Excl. Chinese public holidays',
+      timePricingRowHintCNHolidays: '. Standard rates apply on Chinese public holidays (Beijing time) and in years without calendar data.',
       timePricingRateHint: 'Effective rate {rate} × period multiplier {multiplier}',
       paidPrice: 'Your Price',
       officialPrice: 'Global Catalog Reference',

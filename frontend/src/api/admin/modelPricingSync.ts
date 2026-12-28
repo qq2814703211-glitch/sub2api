@@ -61,6 +61,8 @@ export interface ModelPricingSyncStatus {
   pricing_v2?: {
     active_revision: string
     models: Record<string, PricingModelStatus>
+    evaluated_at?: string
+    current_prices?: Record<string, PricingCurrentPrice>
     source_errors?: Record<string, string>
     /** 当前进程已阻止美元回退、且缺少全局人民币价的型号。 */
     native_currency_unavailable?: Record<string, string>
@@ -92,6 +94,13 @@ export interface ModelPricingSyncStatus {
 export const BILLING_MODES = ['token', 'per_request', 'per_second', 'per_image'] as const
 export type PricingBillingMode = (typeof BILLING_MODES)[number]
 export type PricingQuoteRates = Record<string, number | null>
+
+export interface PricingCurrentPrice {
+  window_index: number
+  rates: PricingQuoteRates
+  valid_until?: string
+  error?: string
+}
 
 export interface PriceSyncQuote {
   model: string
@@ -263,10 +272,25 @@ export interface PricingManualLongContext {
   long_context_output_multiplier?: number
 }
 
+export interface PricingManualTimeWindow {
+  /** IANA 时区，例如 Asia/Shanghai。 */
+  timezone: string
+  /** 起始日，0 为周日，省略表示每天。 */
+  weekdays?: number[]
+  start: string
+  /** 本地时间 HH:mm，支持跨日及以 24:00 结束。 */
+  end: string
+  exclude_cn_holidays?: boolean
+  /** 对该窗口的手动价格应用的正数倍率。 */
+  multiplier: number
+}
+
 /** Token prices are site units per million tokens; fixed prices are per billing unit. */
 export interface PricingManualOverride extends PricingManualLongContext, PricingManualExtraFields {
   billing_mode?: PricingBillingMode
   auto_restore?: boolean
+  /** 传空数组可清空已配置窗口。 */
+  time_windows?: PricingManualTimeWindow[]
   input?: number | null
   output?: number | null
   cache_read?: number | null
@@ -413,6 +437,8 @@ function normalizeOverrides(value: unknown): Record<string, PricingManualOverrid
       override.billing_mode = entry.billing_mode as PricingBillingMode
     }
     if (typeof entry.auto_restore === 'boolean') override.auto_restore = entry.auto_restore
+    // 保留所有窗口和显式空数组，窗口内容交给后端校验。
+    if (Array.isArray(entry.time_windows)) override.time_windows = entry.time_windows
     for (const field of Object.keys(MANUAL_RATE_KEYS) as (keyof typeof MANUAL_RATE_KEYS)[]) {
       const parsed = entry[field] === null ? null : toOptionalNumber(entry[field])
       if (parsed !== undefined) override[field] = parsed

@@ -1013,6 +1013,9 @@ func (s *PricingService) parsePricingData(body []byte) (map[string]*LiteLLMModel
 		}
 
 		pricing.rowIdentity = identifyCatalogRow(modelName, rawEntry, entry.PriceSource)
+		if pricing.tariff != nil {
+			pricing.tariff.manual = pricing.rowIdentity.Origin == "manual"
+		}
 		result[modelName] = pricing
 	}
 
@@ -1821,6 +1824,10 @@ func (s *PricingService) GetModelPricing(modelName string) *LiteLLMModelPricing 
 func (s *PricingService) catalogPrice(model string, identifiedOnly, tokenOnly bool) (*LiteLLMModelPricing, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.catalogPriceLocked(model, identifiedOnly, tokenOnly)
+}
+
+func (s *PricingService) catalogPriceLocked(model string, identifiedOnly, tokenOnly bool) (*LiteLLMModelPricing, error) {
 	if row, applies, issue := s.nativeCurrencyCatalogRowLocked(model); applies {
 		if issue != nil {
 			return nil, nativeCurrencyPricingError(issue)

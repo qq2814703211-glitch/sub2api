@@ -1835,8 +1835,248 @@ describe('Pricing V2 contract', () => {
       expect(window.text()).toContain(value)
     }
     expect(window.text()).toMatch(/节假日/)
-    expect(wrapper.get(byId('pricing-quote-effective')).text()).toContain('不代表实际采购成本')
+    const effective = wrapper.get(byId('pricing-quote-effective'))
+    expect(effective.text()).toContain('不代表实际采购成本')
+    expect(effective.get(byId('pricing-current-price')).text()).toContain('服务暂未返回当前时段价格')
+    expect(effective.find(byId('pricing-current-window-active')).exists()).toBe(false)
     wrapper.unmount()
+  })
+
+  it('fills only the matching DeepSeek draft and keeps it if the service ignores the windows', async () => {
+    const eligible = 'deepseek-v4.1-flash-1214'
+    const unrelated = 'deepseek-v4.1-flash-abliterated'
+    const saved = {
+      ...persisted, manual_overrides: {
+        [eligible]: { input: 1, output: 4, cache_read: 0 },
+        [unrelated]: { input: 3, output: 5, cache_read: 0 },
+      },
+    }
+    const wrapper = await mountReady(saved)
+    const id = rowSuffix(wrapper)
+    const other = rowSuffix(wrapper, 1)
+    await wrapper.get(byId('pricing-row-toggle-' + id)).trigger('click')
+    expect(wrapper.find(byId('pricing-time-preset-' + other)).exists()).toBe(false)
+    await wrapper.get(byId('pricing-time-preset-' + id)).trigger('click')
+    expect(wrapper.get<HTMLInputElement>(byId('pricing-time-timezone-' + id)).element.value).toBe('Asia/Shanghai')
+    expect(wrapper.get(byId('pricing-time-day-' + id + '-0-1')).attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get(byId('pricing-time-day-' + id + '-0-0')).attributes('aria-pressed')).toBe('false')
+    expect(wrapper.get<HTMLInputElement>(byId('pricing-time-holidays-' + id + '-0')).element.checked).toBe(true)
+    expect(wrapper.get(byId('pricing-row-time-badge-' + id)).text()).toContain('2 个调价时段')
+    updateCnyOfficialConfig.mockResolvedValue({ ...saved, revision: 'r2' })
+    await wrapper.get(byId('pricing-save')).trigger('click')
+    await flushPromises()
+    const expectedWindows = [
+      { timezone: 'Asia/Shanghai', weekdays: [1, 2, 3, 4, 5], start: '09:00', end: '12:00', exclude_cn_holidays: true, multiplier: 2 },
+      { timezone: 'Asia/Shanghai', weekdays: [1, 2, 3, 4, 5], start: '14:00', end: '18:00', exclude_cn_holidays: true, multiplier: 2 },
+    ]
+    expect(updateCnyOfficialConfig.mock.calls[0][0].manual_overrides).toEqual({
+      [eligible]: { ...saved.manual_overrides[eligible], time_windows: expectedWindows },
+      [unrelated]: saved.manual_overrides[unrelated],
+    })
+    expect(wrapper.get(byId('pricing-save-error')).text()).toContain('草稿已保留')
+    expect(wrapper.find(byId('pricing-source-dirty')).exists()).toBe(true)
+    expect(wrapper.get<HTMLInputElement>(byId('pricing-time-end-' + rowSuffix(wrapper) + '-1')).element.value).toBe('18:00')
+    expect(showSuccess).not.toHaveBeenCalled()
+    updateCnyOfficialConfig.mockResolvedValue({
+      ...saved, revision: 'r3', manual_overrides: {
+        ...saved.manual_overrides, [eligible]: { ...saved.manual_overrides[eligible], time_windows: expectedWindows },
+      },
+    })
+    await wrapper.get(byId('pricing-save')).trigger('click')
+    await flushPromises()
+    expect(updateCnyOfficialConfig.mock.calls[1][0].revision).toBe('r2')
+    expect(wrapper.find(byId('pricing-source-dirty')).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps a non-Beijing overnight rule when saving other rows and sends an explicit clear', async () => {
+    const other = 'z-model'
+    const windows = [{ timezone: 'America/New_York', weekdays: [6], start: '23:30', end: '01:00', multiplier: 0.5 }]
+    const saved = {
+      ...persisted, manual_overrides: {
+        [model]: { ...persisted.manual_overrides[model], time_windows: windows },
+        [other]: { input: 3, output: 5 },
+      },
+    }
+    const wrapper = await mountReady(saved)
+    const id = rowSuffix(wrapper)
+    await wrapper.get(byId('pricing-row-toggle-' + id)).trigger('click')
+    expect(wrapper.get<HTMLInputElement>(byId('pricing-time-timezone-' + id)).element.value).toBe('America/New_York')
+    const quote = wrapper.get(byId('pricing-quote-manual'))
+    expect(quote.text()).toContain('23:30–01:00 (America/New_York)')
+    expect(quote.text()).toContain('跨午夜')
+    expect(quote.text()).toContain('×0.5')
+    expect(quote.findAll('dl').at(-1)?.text()).toContain('0.5 站内单位 / 百万 tokens')
+    expect(wrapper.find(byId('pricing-source-dirty')).exists()).toBe(false)
+    await wrapper.get(byId('pricing-row-input-' + rowSuffix(wrapper, 1))).setValue('9')
+    const updated = { ...saved, manual_overrides: { ...saved.manual_overrides, [other]: { input: 9, output: 5 } } }
+    updateCnyOfficialConfig.mockResolvedValue(updated)
+    await wrapper.get(byId('pricing-save')).trigger('click')
+    await flushPromises()
+    expect(updateCnyOfficialConfig.mock.calls[0][0].manual_overrides).toEqual(updated.manual_overrides)
+
+    const newId = rowSuffix(wrapper)
+    await wrapper.get(byId('pricing-row-toggle-' + newId)).trigger('click')
+    expect(wrapper.get<HTMLInputElement>(byId('pricing-time-multiplier-' + newId + '-0')).element.value).toBe('0.5')
+    await wrapper.get(byId('pricing-time-remove-' + newId + '-0')).trigger('click')
+    updateCnyOfficialConfig.mockResolvedValue({
+      ...updated, manual_overrides: { ...updated.manual_overrides, [model]: persisted.manual_overrides[model] },
+    })
+    await wrapper.get(byId('pricing-save')).trigger('click')
+    await flushPromises()
+    expect(updateCnyOfficialConfig.mock.calls[1][0].manual_overrides[model]).toEqual({ ...persisted.manual_overrides[model], time_windows: [] })
+    expect(wrapper.find(byId('pricing-source-dirty')).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('checks overnight overlap and allows adjacent windows ending at 24:00', async () => {
+    const windows = [{ timezone: 'UTC', weekdays: [6], start: '23:00', end: '01:00', multiplier: 2 }]
+    const saved = { ...persisted, manual_overrides: { [model]: { ...persisted.manual_overrides[model], time_windows: windows } } }
+    const wrapper = await mountReady(saved)
+    const id = rowSuffix(wrapper)
+    await wrapper.get(byId('pricing-row-toggle-' + id)).trigger('click')
+    await wrapper.get(byId('pricing-time-add-' + id)).trigger('click')
+    await wrapper.get(byId('pricing-time-day-' + id + '-1-0')).trigger('click')
+    await wrapper.get(byId('pricing-time-start-' + id + '-1')).setValue('00:30')
+    await wrapper.get(byId('pricing-time-end-' + id + '-1')).setValue('24:00')
+    await wrapper.get(byId('pricing-save')).trigger('click')
+    expect(updateCnyOfficialConfig).not.toHaveBeenCalled()
+    expect(wrapper.get(byId('pricing-time-error-' + id)).text()).toContain('重叠')
+
+    await wrapper.get(byId('pricing-time-start-' + id + '-1')).setValue('01:00')
+    await wrapper.get(byId('pricing-row-long_context_threshold-' + id)).setValue('32000')
+    await wrapper.get(byId('pricing-row-long_context_input_multiplier-' + id)).setValue('2')
+    await wrapper.get(byId('pricing-save')).trigger('click')
+    expect(updateCnyOfficialConfig).not.toHaveBeenCalled()
+    expect(wrapper.get(byId('pricing-time-error-' + id)).text()).toContain('长上下文')
+
+    await wrapper.get(byId('pricing-row-long_context_input_multiplier-' + id)).setValue('')
+    const adjacent = { timezone: 'UTC', weekdays: [0], start: '01:00', end: '24:00', multiplier: 1 }
+    updateCnyOfficialConfig.mockResolvedValue({ ...saved, manual_overrides: { [model]: { ...saved.manual_overrides[model], time_windows: [...windows, adjacent] } } })
+    await wrapper.get(byId('pricing-save')).trigger('click')
+    await flushPromises()
+    expect(updateCnyOfficialConfig.mock.calls[0][0].manual_overrides[model].time_windows).toEqual([...windows, adjacent])
+    wrapper.unmount()
+  })
+
+  it('refreshes current prices at a boundary without reloading an unsaved draft', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(new Date('2026-12-28T01:00:00Z'))
+    const quote = {
+      model, provider: 'test', currency: 'CNY', billing_mode: 'token', rates: { input_cost_per_token: 2e-6 },
+      windows: [{ timezone: 'Asia/Shanghai', start: '09:00', end: '12:00', rates: { input_cost_per_token: 9e-6 } }],
+    }
+    const models = { [model]: { mode: 'auto', auto: quote, effective: quote } }
+    const validUntil = '2026-12-28T01:00:01Z'
+    getStatus.mockResolvedValueOnce({ enabled: true, pricing_v2: {
+      models, evaluated_at: '2026-12-28T01:00:00Z',
+      current_prices: { [model]: { window_index: 0, rates: { input_cost_per_token: 11e-6 }, valid_until: validUntil } },
+    } }).mockImplementationOnce(() => new Promise(resolve => window.setTimeout(() => resolve({ enabled: true, pricing_v2: {
+      models, evaluated_at: validUntil,
+      current_prices: { [model]: { window_index: -1, rates: { input_cost_per_token: 2e-6 } } },
+    } }), 300)))
+    const wrapper = await mountReady(persisted)
+    try {
+      const effective = wrapper.get(byId('pricing-quote-effective'))
+      const current = effective.get(byId('pricing-current-price'))
+      expect(current.text()).toContain('11 CNY / 百万 tokens')
+      expect(current.get(byId('pricing-current-period')).text()).toContain('09:00–12:00 (Asia/Shanghai)')
+      expect(current.get(byId('pricing-current-valid-until')).attributes('datetime')).toBe(validUntil)
+      expect(effective.get(byId('pricing-current-window-active')).element.parentElement?.textContent).toContain('09:00–12:00')
+      const id = rowSuffix(wrapper)
+      await wrapper.get(byId('pricing-row-toggle-' + id)).trigger('click')
+      await wrapper.get(byId('pricing-time-add-' + id)).trigger('click')
+      await wrapper.get(byId('pricing-time-start-' + id + '-0')).setValue('15:00')
+
+      await vi.advanceTimersByTimeAsync(999)
+      expect(effective.find(byId('pricing-current-window-active')).exists()).toBe(true)
+      expect(getStatus).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(effective.find(byId('pricing-current-window-active')).exists()).toBe(false)
+      expect(current.text()).toContain('上次核算的时段价格')
+      expect(getStatus).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(300)
+      expect(getCnyOfficialConfig).toHaveBeenCalledTimes(1)
+      expect(current.get(byId('pricing-current-period')).text()).toContain('基础价')
+      expect(current.text()).toContain('2 CNY / 百万 tokens')
+      expect(effective.get(byId('pricing-current-window-active')).element.parentElement?.textContent).toContain('基础价')
+      expect(wrapper.get<HTMLInputElement>(byId('pricing-time-start-' + id + '-0')).element.value).toBe('15:00')
+      expect(wrapper.find(byId('pricing-source-dirty')).exists()).toBe(true)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('marks a response received after the boundary as stale and paces retries', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    // The browser clock is an hour behind the server. Only elapsed time matters.
+    vi.setSystemTime(new Date('2026-12-28T02:59:59.800Z'))
+    const quote = {
+      model, provider: 'test', currency: 'CNY', billing_mode: 'token', rates: { input_cost_per_token: 2e-6 },
+      windows: [{ timezone: 'Asia/Shanghai', start: '09:00', end: '12:00', rates: { input_cost_per_token: 9e-6 } }],
+    }
+    const models = { [model]: { mode: 'auto', effective: quote } }
+    const expired = { enabled: true, pricing_v2: {
+      models, evaluated_at: '2026-12-28T03:59:59.800Z',
+      current_prices: { [model]: { window_index: 0, rates: { input_cost_per_token: 9e-6 }, valid_until: '2026-12-28T04:00:00Z' } },
+    } }
+    getStatus.mockImplementationOnce(() => new Promise(resolve => window.setTimeout(() => resolve(expired), 500)))
+      .mockResolvedValueOnce(expired)
+      .mockResolvedValue({ enabled: true, pricing_v2: {
+        models, evaluated_at: '2026-12-28T04:00:10.300Z',
+        current_prices: { [model]: { window_index: -1, rates: { input_cost_per_token: 2e-6 }, valid_until: '2026-12-29T01:00:00Z' } },
+      } })
+    const wrapper = await mountReady(persisted)
+    try {
+      await vi.advanceTimersByTimeAsync(500)
+      const effective = wrapper.get(byId('pricing-quote-effective'))
+      expect(effective.find(byId('pricing-current-window-active')).exists()).toBe(false)
+      expect(effective.get(byId('pricing-current-price')).text()).toContain('上次核算的时段价格')
+      expect(getStatus).toHaveBeenCalledTimes(1)
+
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(getStatus).toHaveBeenCalledTimes(2)
+      expect(effective.find(byId('pricing-current-window-active')).exists()).toBe(false)
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(getStatus).toHaveBeenCalledTimes(3)
+      expect(effective.get(byId('pricing-current-window-active')).element.parentElement?.textContent).toContain('基础价')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('rechecks an all-day window without changing an unsaved draft', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    const quote = {
+      model, provider: 'test', currency: 'CNY', billing_mode: 'token', rates: { input_cost_per_token: 2e-6 },
+      windows: [{ timezone: 'Asia/Shanghai', start: '00:00', end: '24:00', rates: { input_cost_per_token: 9e-6 } }],
+    }
+    const models = { [model]: { mode: 'auto', effective: quote } }
+    getStatus.mockResolvedValue({ enabled: true, pricing_v2: {
+      models, evaluated_at: '2026-12-28T01:00:00Z',
+      current_prices: { [model]: { window_index: 0, rates: { input_cost_per_token: 9e-6 } } },
+    } })
+    const wrapper = await mountReady(persisted)
+    try {
+      const effective = wrapper.get(byId('pricing-quote-effective'))
+      expect(effective.find(byId('pricing-current-window-active')).exists()).toBe(true)
+      const input = wrapper.get<HTMLInputElement>(byId(`pricing-row-input-${rowSuffix(wrapper)}`))
+      await input.setValue('9')
+
+      await vi.advanceTimersByTimeAsync(5 * 60_000 - 1)
+      expect(getStatus).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(getStatus).toHaveBeenCalledTimes(2)
+      expect(getCnyOfficialConfig).toHaveBeenCalledTimes(1)
+      expect(effective.find(byId('pricing-current-window-active')).exists()).toBe(true)
+      expect(input.element.value).toBe('9')
+      expect(wrapper.find(byId('pricing-source-dirty')).exists()).toBe(true)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
   })
 
   const exportPath = process.env.PLAZA_ADMIN_PAYLOAD_OUT

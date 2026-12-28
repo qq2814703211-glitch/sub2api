@@ -108,13 +108,16 @@
               <!-- 时段徽章紧跟模型名,其余徽章排在后面,空间不足时先换行的是它们 -->
               <span
                 v-if="period"
-                class="inline-flex items-center whitespace-nowrap rounded-md bg-gray-100 px-1 py-0.5 font-mono text-[10px] font-medium text-gray-500 dark:bg-dark-700/70 dark:text-dark-300"
+                class="inline-flex flex-wrap items-center gap-x-1 rounded-md bg-gray-100 px-1 py-0.5 font-mono text-[10px] font-medium text-gray-500 dark:bg-dark-700/70 dark:text-dark-300"
                 :title="timePricingRowHint(m)"
               >
-                <span v-if="m.time_pricing?.weekdays_only" class="mr-1 font-sans">{{
+                <span v-if="m.time_pricing?.weekdays_only" class="font-sans">{{
                   t('modelPlaza.table.timePricingWeekdays')
                 }}</span>
-                {{ formatTimeWindow(period) }}
+                <span v-if="m.time_pricing?.exclude_cn_holidays" class="font-sans">{{
+                  t('modelPlaza.table.timePricingExcludesCNHolidays')
+                }}</span>
+                <span class="whitespace-nowrap">{{ formatTimeWindow(period) }}</span>
               </span>
               <span
                 v-if="platform && m.platform !== platform"
@@ -630,6 +633,9 @@ function timePricingRowHint(m: PlazaModel): string {
       window: props.peakWindow,
       multiplier: props.peakRateMultiplier ?? 1
     })
+  }
+  if (m.time_pricing?.exclude_cn_holidays) {
+    hint += t('modelPlaza.table.timePricingRowHintCNHolidays')
   }
   return hint
 }

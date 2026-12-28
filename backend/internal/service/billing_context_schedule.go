@@ -43,9 +43,10 @@ type TimePricingPeriod struct {
 // TimePricingSchedule 分组+模型生效的分时倍率（仅列出倍率 ≠ 1 的时段，按开始时间升序）。
 // WeekdaysOnly 为 true 时时段仅周一至周五生效，周末整天按标准价计费。
 type TimePricingSchedule struct {
-	Timezone     string
-	WeekdaysOnly bool
-	Periods      []TimePricingPeriod
+	Timezone          string
+	WeekdaysOnly      bool
+	ExcludeCNHolidays bool
+	Periods           []TimePricingPeriod
 }
 
 // ContextPricingSchedule 分组+模型按上下文长度分档的有效单价表。
@@ -110,13 +111,21 @@ func (s *BillingService) ResolveContextPricingSchedule(ctx context.Context, reso
 	if resolved.Source == PricingSourceLiteLLM && resolved.BasePricing != nil && resolved.BasePricing.tariff != nil {
 		return resolved.BasePricing.tariff.schedule(resolved.longContextPricingEnabled, in.Group), nil
 	}
+	// Quote base rates before the separate time schedule is applied. Keep the
+	// resolved card intact for the schedule and for any concurrent settlement.
+	base := *resolved
+	if resolved.channelPricing != nil && resolved.channelPricing.TimePricing != nil {
+		card := *resolved.channelPricing
+		card.TimePricing = nil
+		base.channelPricing = &card
+	}
 	req := TokenCostRequest{
 		Ctx:            ctx,
 		Model:          in.Model,
 		Group:          in.Group,
 		RateMultiplier: 1,
 		Resolver:       resolver,
-		Resolved:       resolved,
+		Resolved:       &base,
 	}
 	probe := func(tokens UsageTokens) (*CostBreakdown, error) {
 		r := req
@@ -183,9 +192,10 @@ func resolvedTimePricingSchedule(resolved *ResolvedPricing) *TimePricingSchedule
 	}
 	sort.SliceStable(probed, func(i, j int) bool { return probed[i].start < probed[j].start })
 	out := &TimePricingSchedule{
-		Timezone:     cfg.Timezone,
-		WeekdaysOnly: cfg.WeekdaysOnly,
-		Periods:      make([]TimePricingPeriod, 0, len(probed)),
+		Timezone:          cfg.Timezone,
+		WeekdaysOnly:      cfg.WeekdaysOnly,
+		ExcludeCNHolidays: cfg.ExcludeCNHolidays,
+		Periods:           make([]TimePricingPeriod, 0, len(probed)),
 	}
 	for _, p := range probed {
 		out.Periods = append(out.Periods, p.period)

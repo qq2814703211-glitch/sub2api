@@ -182,24 +182,29 @@ describe('validateIntervals', () => {
 describe('time pricing', () => {
   it('uses a disabled Shanghai default', () => {
     const form = createDefaultTimePricingForm()
-    expect(form).toEqual({ timezone: 'Asia/Shanghai', periods: [], weekdays_only: false })
+    expect(form).toEqual({ timezone: 'Asia/Shanghai', periods: [], weekdays_only: false, exclude_cn_holidays: false })
     expect(formTimePricingToAPI(form)).toBeNull()
   })
 
-  it('defaults missing API day scope to every day', () => {
-    expect(apiTimePricingToForm({
+  it('keeps legacy cards on every day with holiday exclusion off', () => {
+    const form = apiTimePricingToForm({
       timezone: 'Asia/Shanghai',
       periods: [{ start_time: '09:00', end_time: '12:00', multiplier: 2 }],
-    }).weekdays_only).toBe(false)
+    })
+    expect(form.weekdays_only).toBe(false)
+    expect(form.exclude_cn_holidays).toBe(false)
+    expect(formTimePricingToAPI(form)).not.toHaveProperty('exclude_cn_holidays')
   })
 
   it('round-trips day scope and formats multiplier', () => {
     const form = apiTimePricingToForm({
       timezone: 'Asia/Shanghai',
       weekdays_only: true,
+      exclude_cn_holidays: true,
       periods: [{ start_time: '09:00', end_time: '12:00', multiplier: 2 }],
     })
     expect(form.weekdays_only).toBe(true)
+    expect(form.exclude_cn_holidays).toBe(true)
     expect(form.periods[0]).toEqual({
       start_time: '09:00:00',
       end_time: '12:00:00',
@@ -208,6 +213,7 @@ describe('time pricing', () => {
     expect(formTimePricingToAPI(form)).toEqual({
       timezone: 'Asia/Shanghai',
       weekdays_only: true,
+      exclude_cn_holidays: true,
       periods: [{ start_time: '09:00:00', end_time: '12:00:00', multiplier: 2 }],
     })
   })
@@ -224,7 +230,7 @@ describe('time pricing', () => {
     ['three decimals', [{ start_time: '09:00:00', end_time: '12:00:00', multiplier: '1.001' }], 'multiplier'],
   ])('%s', (_name, periods, errorKey) => {
     const result = validateTimePricing({
-      timezone: 'Asia/Shanghai',
+      ...createDefaultTimePricingForm(),
       periods: periods as TimePricingPeriodFormEntry[],
     }, t)
     if (errorKey === null) expect(result).toBeNull()
@@ -233,6 +239,7 @@ describe('time pricing', () => {
 
   it('rejects non-IANA timezone', () => {
     expect(validateTimePricing({
+      ...createDefaultTimePricingForm(),
       timezone: 'UTC+8',
       periods: [{ start_time: '09:00:00', end_time: '12:00:00', multiplier: '2.00' }],
     }, t)).toContain('timezone')

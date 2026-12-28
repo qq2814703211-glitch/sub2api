@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
@@ -26,6 +27,48 @@ func newTokenCostTestEnv(t *testing.T, groupPlatform string, pricing []ChannelMo
 	cs := NewChannelService(repo, nil, nil, nil, nil)
 	bs := NewBillingService(&config.Config{}, catalog)
 	return bs, NewModelPricingResolver(cs, bs)
+}
+
+func TestCalculateTokenCostForRequest_CommercialTimePricingExcludesCNHolidays(t *testing.T) {
+	const model = "deepseek-v4-flash"
+	for _, source := range []string{PricingSourceChannel, PricingSourceGroup} {
+		t.Run(source, func(t *testing.T) {
+			pricing := []ChannelModelPricing{{
+				Platform: PlatformOpenAI, Models: []string{model}, BillingMode: BillingModeToken,
+				InputPrice: testPtrFloat64(0.001),
+				TimePricing: &ChannelTimePricing{
+					Timezone: "Asia/Shanghai", WeekdaysOnly: true, ExcludeCNHolidays: true,
+					Periods: []ChannelTimePricingPeriod{{StartTime: "09:00", EndTime: "12:00", Multiplier: 2}},
+				},
+			}}
+			bs, resolver := newTokenCostTestEnv(t, PlatformOpenAI, pricing, nil)
+			group := &Group{ID: 100, Platform: PlatformOpenAI}
+			if source == PricingSourceGroup {
+				card := pricing[0].Clone()
+				card.InputPrice = testPtrFloat64(0.003)
+				group.ModelPricing = []ChannelModelPricing{card}
+			}
+			resolved := resolver.Resolve(context.Background(), PricingInput{Model: model, GroupID: &group.ID, Group: group})
+			require.Equal(t, source, resolved.Source)
+
+			base := resolved.BasePricing.InputPricePerToken * 1000
+			for _, tc := range []struct {
+				day        int
+				multiplier float64
+			}{
+				{5, 1}, // National Day holiday Monday
+				{8, 2}, // Thursday after the holiday
+			} {
+				cost, err := bs.CalculateTokenCostForRequest(TokenCostRequest{
+					Ctx: context.Background(), Model: model, Group: group, Resolver: resolver,
+					Tokens: UsageTokens{InputTokens: 1000}, RateMultiplier: 1,
+					PricingAt: time.Date(2026, time.October, tc.day, 2, 0, 0, 0, time.UTC),
+				})
+				require.NoError(t, err)
+				require.InDelta(t, base*tc.multiplier, cost.ActualCost, 1e-12)
+			}
+		})
+	}
 }
 
 // geminiCatalogStub 无阶梯字段的 gemini 目录条目（用于验证"无数据即无阶梯"）。

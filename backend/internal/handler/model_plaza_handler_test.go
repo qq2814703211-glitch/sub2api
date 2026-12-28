@@ -255,7 +255,7 @@ func TestToModelPlazaGroupDTO_TimePricing(t *testing.T) {
 			Name:     "deepseek-reasoner",
 			Platform: "deepseek",
 			Pricing:  &service.ChannelModelPricing{BillingMode: service.BillingModeToken, InputPrice: testPtr(0.56e-6)},
-			TimePricing: &service.TimePricingSchedule{Timezone: "Asia/Shanghai", WeekdaysOnly: true, Periods: []service.TimePricingPeriod{
+			TimePricing: &service.TimePricingSchedule{Timezone: "Asia/Shanghai", WeekdaysOnly: true, ExcludeCNHolidays: true, Periods: []service.TimePricingPeriod{
 				{StartTime: "00:30", EndTime: "08:30", Multiplier: 0.5},
 			}},
 		}},
@@ -267,6 +267,7 @@ func TestToModelPlazaGroupDTO_TimePricing(t *testing.T) {
 	model := decoded["models"].([]any)[0].(map[string]any)
 	tp := model["time_pricing"].(map[string]any)
 	require.Equal(t, "Asia/Shanghai", tp["timezone"])
+	require.NotContains(t, tp, "exclude_cn_holidays")
 	_, hasWeekdaysOnly := tp["weekdays_only"]
 	require.False(t, hasWeekdaysOnly, "未开启仅工作日时字段省略")
 	periods := tp["periods"].([]any)
@@ -279,6 +280,7 @@ func TestToModelPlazaGroupDTO_TimePricing(t *testing.T) {
 	weekdaysModel := decoded["models"].([]any)[1].(map[string]any)
 	weekdaysTP := weekdaysModel["time_pricing"].(map[string]any)
 	require.Equal(t, true, weekdaysTP["weekdays_only"])
+	require.Equal(t, true, weekdaysTP["exclude_cn_holidays"])
 }
 
 func TestFilterPlazaVisibleGroups_SubscribedExclusiveGroup(t *testing.T) {

@@ -523,6 +523,52 @@ func sonnetChannelWithTimePricing(tp *ChannelTimePricing) []ChannelModelPricing 
 	}}
 }
 
+func TestResolveContextPricingSchedule_BaseRatesDuringCommercialPeak(t *testing.T) {
+	const model = "claude-sonnet-4"
+	const peakMultiplier = 2.0
+	peakAt := time.Date(2026, time.December, 28, 19, 0, 0, 0, time.UTC)
+	timePricing := &ChannelTimePricing{Timezone: "UTC", Periods: []ChannelTimePricingPeriod{
+		{StartTime: "18:00", EndTime: "22:00", Multiplier: peakMultiplier},
+	}}
+	for _, tc := range []struct {
+		name      string
+		groupCard bool
+		baseInput float64
+	}{
+		{name: "channel", baseInput: 2e-6},
+		{name: "group", groupCard: true, baseInput: 3e-6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bs, resolver := newTokenCostTestEnv(t, PlatformAnthropic, sonnetChannelWithTimePricing(timePricing), nil)
+			group := enabledGroup(PlatformAnthropic)
+			group.SubscriptionType = SubscriptionTypeSubscription
+			group.PeakRateEnabled = true
+			group.PeakStart, group.PeakEnd = "00:00", "23:59"
+			group.PeakRateMultiplier = 3
+			if tc.groupCard {
+				group.ModelPricing = sonnetChannelWithTimePricing(timePricing)
+				group.ModelPricing[0].InputPrice = &tc.baseInput
+			}
+			ctx := (&RequestCatalog{at: peakAt, billing: bs}).Context(context.Background())
+
+			sched, err := bs.ResolveContextPricingSchedule(ctx, resolver, ContextPricingScheduleInput{Model: model, Group: group})
+			require.NoError(t, err)
+			require.NotNil(t, sched.TimePricing)
+			require.Equal(t, []TimePricingPeriod{{StartTime: "18:00", EndTime: "22:00", Multiplier: peakMultiplier}}, sched.TimePricing.Periods)
+			requirePrice(t, &tc.baseInput, sched.Tiers[0].Input, "base input during peak")
+
+			subscriptionRate, _ := computePeakAwareMultipliers(&APIKey{Group: group}, 1, peakAt)
+			require.Equal(t, 3.0, subscriptionRate)
+			cost, err := bs.CalculateTokenCostForRequest(TokenCostRequest{
+				Ctx: ctx, Model: model, Group: group, Tokens: UsageTokens{InputTokens: 1000},
+				RateMultiplier: subscriptionRate, Resolver: resolver,
+			})
+			require.NoError(t, err)
+			assertCostClose(t, tc.baseInput*1000*peakMultiplier*subscriptionRate, cost.ActualCost, "peak settlement")
+		})
+	}
+}
+
 func TestResolveContextPricingSchedule_TimePricing(t *testing.T) {
 	valid := &ChannelTimePricing{Timezone: "Asia/Shanghai", Periods: []ChannelTimePricingPeriod{
 		{StartTime: "18:00", EndTime: "22:00:00", Multiplier: 1.2},

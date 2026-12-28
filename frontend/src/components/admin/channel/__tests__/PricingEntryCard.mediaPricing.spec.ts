@@ -13,7 +13,7 @@ function entry(): PricingFormEntry {
     models: [], billing_mode: 'image', input_price: null, output_price: null,
     cache_write_price: null, cache_read_price: null, image_input_price: null,
     image_output_price: null, per_request_price: null, intervals: [],
-    time_pricing: { timezone: 'Asia/Shanghai', weekdays_only: false, periods: [] },
+    time_pricing: { timezone: 'Asia/Shanghai', weekdays_only: false, exclude_cn_holidays: false, periods: [] },
   }
 }
 

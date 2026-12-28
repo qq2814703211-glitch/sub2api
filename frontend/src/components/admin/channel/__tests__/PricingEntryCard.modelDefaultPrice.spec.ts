@@ -34,6 +34,7 @@ function createEntry(models: string[] = []): PricingFormEntry {
     time_pricing: {
       timezone: 'Asia/Shanghai',
       weekdays_only: false,
+      exclude_cn_holidays: false,
       periods: [],
     },
   }

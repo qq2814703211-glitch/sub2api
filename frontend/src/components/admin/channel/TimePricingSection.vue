@@ -46,6 +46,24 @@
       </button>
     </div>
 
+    <div class="mt-3 flex items-start gap-3">
+      <Toggle
+        :model-value="modelValue.exclude_cn_holidays"
+        :aria-labelledby="inputIdPrefix + '-cn-holidays-label'"
+        :aria-describedby="inputIdPrefix + '-cn-holidays-hint'"
+        data-testid="time-pricing-exclude-cn-holidays"
+        @update:model-value="updateExcludeCNHolidays"
+      />
+      <div class="text-xs text-gray-500 dark:text-gray-400">
+        <p :id="inputIdPrefix + '-cn-holidays-label'" class="font-medium">
+          {{ t('admin.channels.form.timePricingExcludeCNHolidays') }}
+        </p>
+        <p :id="inputIdPrefix + '-cn-holidays-hint'" class="mt-1">
+          {{ t('admin.channels.form.timePricingExcludeCNHolidaysHint') }}
+        </p>
+      </div>
+    </div>
+
     <div v-if="modelValue.periods.length > 0" class="mt-3 space-y-3">
       <div
         v-for="(period, index) in modelValue.periods"
@@ -120,6 +138,7 @@
 import { computed, getCurrentInstance } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Select from '@/components/common/Select.vue'
+import Toggle from '@/components/common/Toggle.vue'
 import Icon from '@/components/icons/Icon.vue'
 import {
   COMMON_TIMEZONES,
@@ -151,6 +170,10 @@ function updateTimezone(value: string | number | boolean | null) {
 
 function updateDayScope(value: string | number | boolean | null) {
   emit('update:modelValue', { ...props.modelValue, weekdays_only: value === true })
+}
+
+function updateExcludeCNHolidays(value: boolean) {
+  emit('update:modelValue', { ...props.modelValue, exclude_cn_holidays: value })
 }
 
 function normalizeClockTime(value: string): string {
