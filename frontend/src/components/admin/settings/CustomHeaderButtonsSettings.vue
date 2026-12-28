@@ -96,14 +96,15 @@
     <p class="sr-only" role="status">{{ status }}</p>
 
     <BaseDialog
-      :show="Boolean(draft)"
-      :title="t(prefix + (draft?.id ? 'edit' : 'add'))"
-      :width="draft?.action === 'dialog' ? 'wide' : 'normal'"
+      v-if="draft"
+      show
+      :title="t(prefix + (draft.id ? 'edit' : 'add'))"
+      :width="draft.action === 'dialog' ? 'wide' : 'normal'"
       :show-close-button="!uploading"
       :close-on-escape="!uploading"
       @close="closeEditor"
     >
-      <form v-if="draft" :id="id + '-form'" class="space-y-4" novalidate @submit.stop.prevent="applyEditor">
+      <form :id="id + '-form'" class="space-y-4" novalidate @submit.stop.prevent="applyEditor">
         <div>
           <label class="input-label" :for="id + '-text'">{{ t(prefix + 'text') }}</label>
           <input
@@ -193,7 +194,7 @@
           {{ t('common.cancel') }}
         </button>
         <button type="submit" :form="id + '-form'" class="btn btn-primary" :disabled="disabled || uploading" data-testid="apply-header-button">
-          {{ t(prefix + (draft?.id ? 'apply' : 'add')) }}
+          {{ t(prefix + (draft.id ? 'apply' : 'add')) }}
         </button>
       </template>
     </BaseDialog>

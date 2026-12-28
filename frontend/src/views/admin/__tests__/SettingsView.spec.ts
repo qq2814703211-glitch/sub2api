@@ -786,6 +786,7 @@ describe("admin SettingsView payment visible method controls", () => {
         await editor().get("select:has(option[value=html])").setValue("html");
         await editor().get("textarea").setValue("  <p>Say hello</p>  ");
         await apply();
+        expect(page.find('[data-testid="header-button-text"]').exists()).toBe(false);
 
         await panel.get('[data-testid="add-header-button"]').trigger("click");
         await editor().get('[data-testid="header-button-text"]').setValue(" Support ");
