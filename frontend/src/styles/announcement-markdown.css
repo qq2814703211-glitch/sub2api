@@ -1,7 +1,30 @@
-/* Shared rich-text styles for announcement popup and bell detail content. */
+/* Shared rich-text styles for announcements and checkout help. */
 .markdown-body {
   @apply text-[15px] leading-[1.75];
   @apply text-gray-700 dark:text-gray-300;
+}
+
+.announcement-content {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-wrap: anywhere;
+}
+
+.announcement-content > :first-child {
+  margin-top: 0;
+}
+
+.announcement-content > :last-child {
+  margin-bottom: 0;
+}
+
+.announcement-content img {
+  height: auto;
+}
+
+.announcement-content summary {
+  @apply cursor-pointer font-medium;
 }
 
 .markdown-body h1 {
@@ -93,7 +116,7 @@
 }
 
 .markdown-body th {
-  @apply bg-gradient-to-br from-blue-50 to-indigo-50 font-semibold text-gray-900 dark:from-blue-900/20 dark:to-indigo-900/10 dark:text-white;
+  @apply bg-gray-100 font-semibold text-gray-900 dark:bg-dark-700 dark:text-white;
 }
 
 .markdown-body tbody tr {

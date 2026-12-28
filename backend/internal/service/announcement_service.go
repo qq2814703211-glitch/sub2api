@@ -33,25 +33,28 @@ func NewAnnouncementService(
 }
 
 type CreateAnnouncementInput struct {
-	Title      string
-	Content    string
-	Status     string
-	NotifyMode string
-	Targeting  AnnouncementTargeting
-	StartsAt   *time.Time
-	EndsAt     *time.Time
-	ActorID    *int64 // 管理员用户ID
+	Title         string
+	Content       string
+	ContentFormat *domain.AnnouncementContentFormat
+	Status        string
+	NotifyMode    string
+	Targeting     AnnouncementTargeting
+	StartsAt      *time.Time
+	EndsAt        *time.Time
+	ActorID       *int64 // 管理员用户ID
 }
 
 type UpdateAnnouncementInput struct {
-	Title      *string
-	Content    *string
-	Status     *string
-	NotifyMode *string
-	Targeting  *AnnouncementTargeting
-	StartsAt   **time.Time
-	EndsAt     **time.Time
-	ActorID    *int64 // 管理员用户ID
+	ExpectedUpdatedAt *time.Time
+	Title             *string
+	Content           *string
+	ContentFormat     *domain.AnnouncementContentFormat
+	Status            *string
+	NotifyMode        *string
+	Targeting         *AnnouncementTargeting
+	StartsAt          **time.Time
+	EndsAt            **time.Time
+	ActorID           *int64 // 管理员用户ID
 }
 
 type UserAnnouncement struct {
@@ -86,6 +89,14 @@ func (s *AnnouncementService) Create(ctx context.Context, input *CreateAnnouncem
 		return nil, ErrAnnouncementContentRequired
 	}
 
+	contentFormat := domain.AnnouncementContentFormatMarkdown
+	if input.ContentFormat != nil {
+		if !input.ContentFormat.IsValid() {
+			return nil, ErrAnnouncementInvalidContentFormat
+		}
+		contentFormat = *input.ContentFormat
+	}
+
 	status := strings.TrimSpace(input.Status)
 	if status == "" {
 		status = AnnouncementStatusDraft
@@ -114,13 +125,14 @@ func (s *AnnouncementService) Create(ctx context.Context, input *CreateAnnouncem
 	}
 
 	a := &Announcement{
-		Title:      title,
-		Content:    content,
-		Status:     status,
-		NotifyMode: notifyMode,
-		Targeting:  targeting,
-		StartsAt:   input.StartsAt,
-		EndsAt:     input.EndsAt,
+		Title:         title,
+		Content:       content,
+		ContentFormat: contentFormat,
+		Status:        status,
+		NotifyMode:    notifyMode,
+		Targeting:     targeting,
+		StartsAt:      input.StartsAt,
+		EndsAt:        input.EndsAt,
 	}
 	if input.ActorID != nil && *input.ActorID > 0 {
 		a.CreatedBy = input.ActorID
@@ -137,6 +149,9 @@ func (s *AnnouncementService) Update(ctx context.Context, id int64, input *Updat
 	if input == nil {
 		return nil, ErrAnnouncementNilInput
 	}
+	if input.ContentFormat != nil && !input.ContentFormat.IsValid() {
+		return nil, ErrAnnouncementInvalidContentFormat
+	}
 
 	if (input.StartsAt != nil && !isJSONTimeInRange(*input.StartsAt)) ||
 		(input.EndsAt != nil && !isJSONTimeInRange(*input.EndsAt)) {
@@ -147,6 +162,14 @@ func (s *AnnouncementService) Update(ctx context.Context, id int64, input *Updat
 	if err != nil {
 		return nil, err
 	}
+	var expectedUpdatedAt *time.Time
+	if input.ExpectedUpdatedAt != nil {
+		if !input.ExpectedUpdatedAt.Equal(a.UpdatedAt) {
+			return nil, ErrAnnouncementConflict
+		}
+		// Match the version using the representation read from the database.
+		expectedUpdatedAt = &a.UpdatedAt
+	}
 
 	if input.Title != nil {
 		title := strings.TrimSpace(*input.Title)
@@ -155,12 +178,13 @@ func (s *AnnouncementService) Update(ctx context.Context, id int64, input *Updat
 		}
 		a.Title = title
 	}
+	var content *string
 	if input.Content != nil {
-		content := strings.TrimSpace(*input.Content)
-		if content == "" {
+		trimmed := strings.TrimSpace(*input.Content)
+		if trimmed == "" {
 			return nil, ErrAnnouncementContentRequired
 		}
-		a.Content = content
+		content = &trimmed
 	}
 	if input.Status != nil {
 		status := strings.TrimSpace(*input.Status)
@@ -203,7 +227,7 @@ func (s *AnnouncementService) Update(ctx context.Context, id int64, input *Updat
 		a.UpdatedBy = input.ActorID
 	}
 
-	if err := s.announcementRepo.Update(ctx, a); err != nil {
+	if err := s.announcementRepo.Update(ctx, a, content, input.ContentFormat, expectedUpdatedAt); err != nil {
 		return nil, fmt.Errorf("update announcement: %w", err)
 	}
 	return a, nil

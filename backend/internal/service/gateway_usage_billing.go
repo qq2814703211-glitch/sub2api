@@ -1053,6 +1053,9 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		result.ImageCount > 0 || result.AudioUsage != nil || searchCount > 0 || result.CacheStorageTokenHours > 0 || (cost != nil && cost.BillingMode != "" && cost.BillingMode != string(BillingModeToken)),
 	); responseModel != "" && !strings.EqualFold(responseModel, strings.TrimSpace(billingModel)) {
 		if identified, responseChannelPriced := s.hasIdentifiedResponseModelPricing(ctx, responseModel, apiKey); identified &&
+			responseModelCurrencyAdoptable(s.billingService.forRequest(ctx), billingModel, responseModel, func() *ResolvedPricing {
+				return s.resolveChannelPricing(ctx, responseModel, apiKey)
+			}, result.Usage.billingUsageTokens(), nil) &&
 			(!accountServesHostedModels(account) || !strings.Contains(strings.ToLower(responseModel), "claude") || responseChannelPriced) {
 			responseCost := s.calculateRecordUsageCost(ctx, result, apiKey, responseModel, multiplier, imageMultiplier, pricingAt)
 			baselineChannelPriced := s.resolveChannelPricing(ctx, billingModel, apiKey) != nil
@@ -1184,6 +1187,7 @@ func (s *GatewayService) recordUsageBillingModel(ctx context.Context, apiKey *AP
 // (GatewayBillingIdentityForAccount). It returns the model name whose price is
 // the one this attempt actually bills under.
 func (s *GatewayService) billingModelForAttempt(ctx context.Context, apiKey *APIKey, account *Account, resultModel, upstreamModel string, fields ChannelUsageFields) string {
+	billing := s.billingService.forRequest(ctx)
 	isCompositeGroup := apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite
 	concreteBillingModel := forwardResultBillingModel(resultModel, upstreamModel)
 	hostedModels := accountServesHostedModels(account)
@@ -1193,7 +1197,7 @@ func (s *GatewayService) billingModelForAttempt(ctx context.Context, apiKey *API
 		concreteBillingModel = forwardResultBillingModel(upstreamModel, resultModel)
 	} else if isCompositeGroup && strings.TrimSpace(upstreamModel) != "" &&
 		!strings.EqualFold(strings.TrimSpace(resultModel), strings.TrimSpace(upstreamModel)) &&
-		(s.billingService == nil || !s.billingService.HasIdentifiedPositiveTokenPricing(resultModel)) {
+		!billing.usesNativeCurrencyPricing(resultModel) && !billing.HasIdentifiedPositiveTokenPricing(resultModel) {
 		// composite 账号池/账号映射不改写请求体 model：result.Model 仍是未识别公开别名
 		//（如 haiku-pro）或 $0 占位条目（如 gemini-flash-experimental）时，实际转发模型
 		// 在 UpstreamModel；真实已识别标准模型（如 claude-sonnet-4-5）保持按请求模型计费。
@@ -1207,6 +1211,11 @@ func (s *GatewayService) billingModelForAttempt(ctx context.Context, apiKey *API
 	if fields.BillingModelSource == BillingModelSourceRequested && fields.OriginalModel != "" {
 		billingModel = fields.OriginalModel
 	}
+	if model := nativeCurrencyBillingModel(billing, account, billingModel, resultModel, upstreamModel, fields, func(model string) *ResolvedPricing {
+		return s.resolveChannelPricing(ctx, model, apiKey)
+	}); model != "" {
+		return model
+	}
 	// composite 分组的公开别名（如 all/claude）会经 OriginalModel/ChannelMappedModel
 	// 进入上面的来源覆盖：任意别名查无价会静默落 $0，含家族词的别名则被价格表的
 	// 家族模糊匹配错计（如 Opus 流量按 Sonnet 兜底价）。除非管理员为别名显式配置了
@@ -1216,8 +1225,8 @@ func (s *GatewayService) billingModelForAttempt(ctx context.Context, apiKey *API
 	}
 	// 通用兜底（与 OpenAI 路径的 usageBillingModelCandidates 语义对齐）：
 	// 选定模型查不到任何价格时回退到实际转发的具体模型。已定价流量不受影响。
-	billingModel = s.billingService.forRequest(ctx).catalogBillingModel(ctx, s.resolver, apiKey, billingModel, upstreamModel, fields)
-	if s.billingService.forRequest(ctx).exactCatalogUnit(billingModel) == nil {
+	billingModel = billing.catalogBillingModel(ctx, s.resolver, apiKey, billingModel, upstreamModel, fields)
+	if billing.exactCatalogUnit(billingModel) == nil {
 		billingModel = s.billableModelWithFallback(ctx, apiKey, billingModel, upstreamModel, resultModel)
 	}
 	if hostedModels {
@@ -1382,7 +1391,7 @@ func (s *GatewayService) recordUsageCost(
 				return cost, nil
 			}
 		}
-		return s.calculateImageCost(ctx, result, apiKey, billingModel, imageMultiplier), nil
+		return s.calculateImageCost(ctx, result, apiKey, billingModel, imageMultiplier)
 	}
 
 	// Voice audio (TTS / STT / realtime) when present on the forward result.
@@ -1401,6 +1410,11 @@ func (s *GatewayService) recordUsageCost(
 			}
 		}
 		cfg := groupAudioPriceConfigFromAPIKey(apiKey)
+		if issue := s.billingService.NativeCurrencyPricingIssue(ctx, billingModel); issue != nil {
+			if _, source, ok := mediaMeterAdmissiblePrice(s.billingService.forRequest(ctx), PriceCheckInput{Model: billingModel, Group: apiKey.Group, MediaMeter: MediaMeterAudio, SizeTier: result.AudioUsage.Mode}); !ok || source != PricingSourceGroup {
+				return nil, nativeCurrencyPricingError(issue)
+			}
+		}
 		return s.billingService.CalculateAudioCost(result.AudioUsage.Mode, result.AudioUsage.DurationOrUnits, cfg, multiplier), nil
 	}
 
@@ -1551,7 +1565,8 @@ func (s *GatewayService) compositeBillableModel(ctx context.Context, apiKey *API
 // 查不到任何价格（渠道价与全局价均无）时，按序回退到实际转发的具体模型，避免静默 $0 计费。
 // 所有候选都无价时保持原值，走既有的 warn + 零成本路径。
 func (s *GatewayService) billableModelWithFallback(ctx context.Context, apiKey *APIKey, billingModel string, fallbacks ...string) string {
-	if s.hasResolvableTokenPricing(ctx, billingModel, apiKey) {
+	billing := s.billingService.forRequest(ctx)
+	if billing.usesNativeCurrencyPricing(billingModel) || s.hasResolvableTokenPricing(ctx, billingModel, apiKey) {
 		return billingModel
 	}
 	for _, fallback := range fallbacks {
@@ -1559,7 +1574,7 @@ func (s *GatewayService) billableModelWithFallback(ctx context.Context, apiKey *
 		if fallback == "" || fallback == billingModel {
 			continue
 		}
-		if s.hasResolvableTokenPricing(ctx, fallback, apiKey) {
+		if billing.usesNativeCurrencyPricing(fallback) || s.hasResolvableTokenPricing(ctx, fallback, apiKey) {
 			logger.LegacyPrintf("service.gateway", "[Billing] billing model %q has no pricing, falling back to concrete model %q", billingModel, fallback)
 			return fallback
 		}
@@ -1602,7 +1617,7 @@ func (s *GatewayService) hasIdentifiedResponseModelPricing(ctx context.Context, 
 // resolveChannelPricing 检查指定模型是否存在渠道级别定价。
 // 返回非 nil 的 ResolvedPricing 表示有渠道定价，nil 表示走默认定价路径。
 func (s *GatewayService) resolveChannelPricing(ctx context.Context, billingModel string, apiKey *APIKey) *ResolvedPricing {
-	if s.resolver == nil || apiKey.Group == nil {
+	if s.resolver == nil || apiKey == nil || apiKey.Group == nil {
 		return nil
 	}
 	gid := apiKey.Group.ID
@@ -1620,8 +1635,9 @@ func (s *GatewayService) calculateImageCost(
 	apiKey *APIKey,
 	billingModel string,
 	multiplier float64,
-) *CostBreakdown {
+) (*CostBreakdown, error) {
 	sizeTier := NormalizeImageBillingTierOrDefault(result.ImageSize)
+	issue := s.billingService.NativeCurrencyPricingIssue(ctx, billingModel)
 	forcePerImage := imageCountBillingApplies(apiKey, result.ImageEndpoint)
 	resolved := s.resolveChannelPricing(ctx, billingModel, apiKey)
 	// 分组定价只有按次/图片模式才能按张结算。token 模式缺少 token 输入时会算出
@@ -1636,12 +1652,15 @@ func (s *GatewayService) calculateImageCost(
 			ReasoningEffort: optionalStringValue(result.ReasoningEffort),
 		})
 		if err == nil {
-			return cost
+			return cost, nil
+		}
+		if issue != nil {
+			return nil, nativeCurrencyPricingError(issue)
 		}
 	}
 	groupConfig := imagePriceConfigFromAPIKey(apiKey)
 	if apiKeyHasConfiguredImagePrice(apiKey, sizeTier) {
-		return s.billingService.forRequest(ctx).CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier)
+		return s.billingService.forRequest(ctx).CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier), nil
 	}
 	if resolved != nil && resolved.Source == PricingSourceChannel {
 		tokens := UsageTokens{
@@ -1669,10 +1688,13 @@ func (s *GatewayService) calculateImageCost(
 				Resolved:        resolved,
 			})
 			if err != nil {
+				if issue != nil {
+					return nil, nativeCurrencyPricingError(issue)
+				}
 				logger.LegacyPrintf("service.gateway", "Calculate image channel cost failed: %v", err)
-				return &CostBreakdown{ActualCost: 0}
+				return &CostBreakdown{ActualCost: 0}, nil
 			}
-			return cost
+			return cost, nil
 		case !forcePerImage:
 			// token 模式且开关未强制按张：保持原 token 计费。
 			gid := apiKey.Group.ID
@@ -1690,15 +1712,21 @@ func (s *GatewayService) calculateImageCost(
 				Resolved:        resolved,
 			})
 			if err != nil {
+				if isTariffPriceIssue(err) {
+					return nil, err
+				}
 				logger.LegacyPrintf("service.gateway", "Calculate image token cost failed: %v", err)
-				return &CostBreakdown{ActualCost: 0}
+				return &CostBreakdown{ActualCost: 0}, nil
 			}
-			return cost
+			return cost, nil
 		}
 		// token 模式 + 开关强制按张：跳过 token 分支，落到下面的按张计费。
 	}
 
-	return s.billingService.forRequest(ctx).CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier)
+	if issue != nil {
+		return nil, nativeCurrencyPricingError(issue)
+	}
+	return s.billingService.forRequest(ctx).CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier), nil
 }
 
 func (usage ClaudeUsage) billingUsageTokens() UsageTokens {

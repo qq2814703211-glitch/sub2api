@@ -346,7 +346,9 @@ func (s *ModelPricingSyncService) Status() map[string]any {
 		cnyStatus["enabled"] = s.active.Settings.Enabled
 		cnyStatus["source_url"] = s.active.Settings.SourceURL
 	}
-	status["pricing_v2"] = priceSyncStatus(s.active)
+	active := s.active
+	pricingStatus := priceSyncStatus(active)
+	status["pricing_v2"] = pricingStatus
 	s.mu.Unlock()
 	// Scope is reported from the follow state's own lock: never hold s.mu while
 	// reading it, because publishers take buildMu first and s.mu second.
@@ -356,13 +358,17 @@ func (s *ModelPricingSyncService) Status() map[string]any {
 	// （指定模型支持自由输入）。失败原因必须显式给出，前端不能把「读不到」
 	// 画成「0 个模型」。
 	status["site_model_definition"] = PriceSyncSiteModelDefinition
-	if models, err := s.SiteModelNames(context.Background()); err == nil {
+	models, err := s.SiteModelNames(context.Background())
+	if err == nil {
 		status["site_models"] = models
 		status["site_model_count"] = len(models)
 	} else {
 		status["site_models"] = []string{}
 		status["site_model_count"] = 0
 		status["site_models_error"] = err.Error()
+	}
+	if active != nil && active.Settings.Enabled {
+		s.pricing.addNativeCurrencyCatalogIssues(pricingStatus, active.Revision, models)
 	}
 	return status
 }

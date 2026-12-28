@@ -161,6 +161,15 @@ func TestReplaceNoncePlaceholder(t *testing.T) {
 		assert.Equal(t, expected, string(result))
 	})
 
+	t.Run("keeps_placeholder_in_settings_content", func(t *testing.T) {
+		html := []byte(`<script nonce="__CSP_NONCE_VALUE__">window.__APP_CONFIG__={"custom_header_buttons":[{"content":"__CSP_NONCE_VALUE__"}]};</script>`)
+
+		result := replaceNoncePlaceholder(html, "nonce123")
+
+		assert.Contains(t, string(result), `<script nonce="nonce123">`)
+		assert.Contains(t, string(result), `"content":"__CSP_NONCE_VALUE__"`)
+	})
+
 	t.Run("replaces_multiple_placeholders", func(t *testing.T) {
 		html := []byte(`<script nonce="__CSP_NONCE_VALUE__">a</script><script nonce="__CSP_NONCE_VALUE__">b</script>`)
 		nonce := "nonce123"
@@ -1032,7 +1041,7 @@ func TestHTMLCache(t *testing.T) {
 
 		html := []byte("<html><body>test</body></html>")
 		settings := []byte(`{"key":"value"}`)
-		cache.Set(html, settings)
+		cache.Set(html, settings, cache.currentSettingsVersion())
 
 		result := cache.Get()
 		require.NotNil(t, result)
@@ -1046,12 +1055,21 @@ func TestHTMLCache(t *testing.T) {
 
 		html := []byte("<html><body>test</body></html>")
 		settings := []byte(`{"key":"value"}`)
-		cache.Set(html, settings)
+		cache.Set(html, settings, cache.currentSettingsVersion())
 
 		require.NotNil(t, cache.Get())
 
 		cache.Invalidate()
 
+		assert.Nil(t, cache.Get())
+	})
+
+	t.Run("invalidation_discards_in_flight_render", func(t *testing.T) {
+		cache := NewHTMLCache()
+		version := cache.currentSettingsVersion()
+		cache.Invalidate()
+
+		assert.Empty(t, cache.Set([]byte("stale"), []byte(`{}`), version))
 		assert.Nil(t, cache.Get())
 	})
 
@@ -1061,11 +1079,11 @@ func TestHTMLCache(t *testing.T) {
 
 		html := []byte("<html><body>test</body></html>")
 
-		cache.Set(html, []byte(`{"v":1}`))
+		cache.Set(html, []byte(`{"v":1}`), cache.currentSettingsVersion())
 		etag1 := cache.Get().ETag
 
 		cache.Invalidate()
-		cache.Set(html, []byte(`{"v":2}`))
+		cache.Set(html, []byte(`{"v":2}`), cache.currentSettingsVersion())
 		etag2 := cache.Get().ETag
 
 		assert.NotEqual(t, etag1, etag2)
@@ -1075,7 +1093,7 @@ func TestHTMLCache(t *testing.T) {
 		cache := NewHTMLCache()
 		cache.SetBaseHTML([]byte("<html></html>"))
 
-		cache.Set([]byte("<html></html>"), []byte(`{}`))
+		cache.Set([]byte("<html></html>"), []byte(`{}`), cache.currentSettingsVersion())
 		result := cache.Get()
 
 		// ETag should be quoted

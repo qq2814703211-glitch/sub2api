@@ -60,7 +60,7 @@ func startPassthroughHookRecordingServer(
 	return server, serverErr
 }
 
-func TestPassthroughIngressFollowUpCallsBeforeTurnAfterBeforeRequest(t *testing.T) {
+func TestPassthroughIngressFollowUpAdmitsMappedModel(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	controlCtx, cancelControl := context.WithCancelCause(context.Background())
 	defer cancelControl(context.Canceled)
@@ -77,6 +77,15 @@ func TestPassthroughIngressFollowUpCallsBeforeTurnAfterBeforeRequest(t *testing.
 			callbacks = append(callbacks, "before_request")
 			hooksMu.Unlock()
 			return nil
+		},
+		MapRequestModel: func(turn int, model string) (string, error) {
+			if turn == 2 {
+				hooksMu.Lock()
+				callbacks = append(callbacks, "map_request_model")
+				hooksMu.Unlock()
+				return "gpt-5.4", nil
+			}
+			return model, nil
 		},
 		BeforeTurn: func(int) error {
 			hooksMu.Lock()
@@ -111,7 +120,9 @@ func TestPassthroughIngressFollowUpCallsBeforeTurnAfterBeforeRequest(t *testing.
 	err = clientConn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1"}`))
 	cancelWrite()
 	require.NoError(t, err)
-	require.Equal(t, "response.create", gjson.GetBytes(requirePassthroughUpstreamWrite(t, upstream, time.Second), "type").String())
+	followUp := requirePassthroughUpstreamWrite(t, upstream, time.Second)
+	require.Equal(t, "response.create", gjson.GetBytes(followUp, "type").String())
+	require.Equal(t, "gpt-5.4", gjson.GetBytes(followUp, "model").String())
 	upstream.Send(`{"type":"response.completed","response":{"id":"resp_pricing_2","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`)
 	event, err = readPassthroughLifecycleFrame(t, clientConn, 3*time.Second)
 	require.NoError(t, err)
@@ -122,7 +133,7 @@ func TestPassthroughIngressFollowUpCallsBeforeTurnAfterBeforeRequest(t *testing.
 	gotAfter := afterTurnCalls
 	hooksMu.Unlock()
 
-	require.Equal(t, []string{"before_request", "before_turn"}, gotCallbacks)
+	require.Equal(t, []string{"before_request", "map_request_model", "before_turn"}, gotCallbacks)
 	require.Equal(t, 2, gotAfter)
 }
 

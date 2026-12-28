@@ -14,6 +14,7 @@ import (
 // The handler only knows the API key (group + group id); the model must already
 // be the mapped billing model chosen by the protocol handler.
 func (s *GatewayService) CheckRequestPrice(ctx context.Context, apiKey *APIKey, input PriceCheckInput) (*PriceCheck, error) {
+	apiKey = RequestCatalogFromContext(ctx).groupFor(apiKey)
 	if apiKey != nil {
 		if input.GroupID == nil {
 			input.GroupID = apiKey.GroupID
@@ -25,27 +26,12 @@ func (s *GatewayService) CheckRequestPrice(ctx context.Context, apiKey *APIKey, 
 	if s == nil {
 		return CheckRequestPrice(ctx, nil, nil, input)
 	}
-	chk, err := CheckRequestPrice(ctx, s.resolver, s.billingService, input)
-	if err == nil {
-		return chk, nil
-	}
-	// NOTE: admission must never borrow another account's price. The model passed
-	// in is the identity the request is admitted under; an account-level mapping
-	// only becomes the settlement identity once the scheduler has actually picked
-	// that account. Re-running admission for every schedulable account's mapped
-	// model (firstPricedAccountMappedModel) admitted a request whose selected
-	// account had no price of its own by reusing a sibling account's price.
-	// Consumers now resolve the selected account's own billing identity (and
-	// re-check it) before reserve/upstream/queue; this entry stays a strict
-	// decision on the model it is given.
-	if isBillingUnavailable(err) {
-		return nil, err
-	}
-	return nil, err
+	return CheckRequestPrice(ctx, s.resolver, s.billingService, input)
 }
 
 // CheckRequestPrice is the OpenAI gateway admission entry; see GatewayService.
 func (s *OpenAIGatewayService) CheckRequestPrice(ctx context.Context, apiKey *APIKey, input PriceCheckInput) (*PriceCheck, error) {
+	apiKey = RequestCatalogFromContext(ctx).groupFor(apiKey)
 	if apiKey != nil {
 		if input.GroupID == nil {
 			input.GroupID = apiKey.GroupID
@@ -57,11 +43,79 @@ func (s *OpenAIGatewayService) CheckRequestPrice(ctx context.Context, apiKey *AP
 	if s == nil {
 		return CheckRequestPrice(ctx, nil, nil, input)
 	}
-	chk, err := CheckRequestPrice(ctx, s.resolver, s.billingService, input)
-	if err == nil {
-		return chk, nil
+	return CheckRequestPrice(ctx, s.resolver, s.billingService, input)
+}
+
+// nativeCurrencyBillingModel preserves a known pricing identity before the
+// composite and catalog fallback paths can substitute another model. Only a
+// configured price or the mapping of the selected account can change it.
+func nativeCurrencyBillingModel(billing *BillingService, account *Account, selected, forward, upstream string, fields ChannelUsageFields, priced func(string) *ResolvedPricing) string {
+	selected = strings.TrimSpace(selected)
+	forward = strings.TrimSpace(forward)
+	upstream = strings.TrimSpace(upstream)
+	nativeSelected := billing.usesNativeCurrencyPricing(selected)
+	nativeForward := billing.usesNativeCurrencyPricing(forward)
+	nativeUpstream := billing.usesNativeCurrencyPricing(upstream)
+	if !nativeSelected && !nativeForward && !nativeUpstream {
+		return ""
 	}
-	return nil, err
+	if fields.BillingModelSource == BillingModelSourceUpstream && nativeUpstream {
+		return upstream
+	}
+	explicitRequested := fields.BillingModelSource == BillingModelSourceRequested && strings.EqualFold(selected, fields.OriginalModel)
+	explicitChannel := fields.BillingModelSource == BillingModelSourceChannelMapped && !strings.EqualFold(fields.ChannelMappedModel, fields.OriginalModel) && strings.EqualFold(selected, fields.ChannelMappedModel)
+	if (nativeSelected && (explicitRequested || explicitChannel)) ||
+		hasExplicitChannelOrGroupRate(priced(selected)) {
+		return selected
+	}
+	if account != nil && upstream != "" && !strings.EqualFold(upstream, forward) {
+		if mapped, ok := account.ResolveMappedModel(forward); ok &&
+			(strings.EqualFold(mapped, upstream) || strings.EqualFold(normalizeOpenAIModelForUpstream(account, mapped), upstream)) {
+			return upstream
+		}
+		if account.Platform == PlatformDeepseek && strings.EqualFold(normalizeClaudeCodeLongContextModel(forward), upstream) {
+			return upstream
+		}
+	}
+	if nativeForward && !nativeSelected {
+		return forward
+	}
+	if nativeSelected {
+		return selected
+	}
+	return upstream
+}
+
+// A response declaration can keep the same native SKU or use an independent
+// selling card whose actual usage is entirely covered by explicit rates.
+func responseModelCurrencyAdoptable(billing *BillingService, baseline, response string, resolve func() *ResolvedPricing, tokens UsageTokens, longContext *bool) bool {
+	if !billing.usesNativeCurrencyPricing(baseline) {
+		return true
+	}
+	baseline = pricingTransportModel(priceSyncFoldedModelKey(baseline))
+	identity := pricingTransportModel(priceSyncFoldedModelKey(response))
+	if baseline == identity && billing.usesNativeCurrencyPricing(response) {
+		return true
+	}
+	if resolve == nil {
+		return false
+	}
+	resolved := resolve()
+	if !hasExplicitChannelOrGroupRate(resolved) {
+		return false
+	}
+	if resolved.Mode != BillingModeToken {
+		return true
+	}
+	// Rebuild the configured card without its catalog base. A partial card
+	// inherits prices in the normal resolver and cannot authorize this change.
+	operator := &ResolvedPricing{Mode: BillingModeToken, channelPricing: resolved.channelPricing, longContextPricingEnabled: resolved.longContextPricingEnabled}
+	resolver := NewModelPricingResolver(nil, billing)
+	resolver.applyTokenOverrides(resolved.channelPricing, operator)
+	input := PriceCheckInput{Model: response, Tokens: tokens, LongContextSet: longContext}
+	pricing := resolver.GetIntervalPricing(operator, priceCheckContext(operator, input))
+	operator.nativeCurrencyIssue = &TariffPriceIssue{Model: response, Reason: nativeCurrencyUnavailableReason}
+	return checkNativeCurrencyTokenPrice(context.Background(), resolver, billing, input, operator, pricing) == nil
 }
 
 // OpenAIBillingIdentityForAccount returns the billing model settlement will use
@@ -82,7 +136,13 @@ func (s *OpenAIGatewayService) OpenAIBillingIdentityForAccount(ctx context.Conte
 	if s == nil || s.billingService == nil || selected == "" {
 		return selected, upstream
 	}
-	billingModel := s.billingService.forRequest(ctx).catalogBillingModel(ctx, s.resolver, apiKey, selected, upstream, ChannelUsageFields{})
+	billing := s.billingService.forRequest(ctx)
+	if model := nativeCurrencyBillingModel(billing, account, selected, selected, upstream, ChannelUsageFields{}, func(model string) *ResolvedPricing {
+		return s.resolveOpenAIChannelPricing(ctx, model, apiKey)
+	}); model != "" {
+		return model, upstream
+	}
+	billingModel := billing.catalogBillingModel(ctx, s.resolver, apiKey, selected, upstream, ChannelUsageFields{})
 	return billingModel, upstream
 }
 
@@ -95,16 +155,41 @@ func (s *OpenAIGatewayService) OpenAIAttemptBillingModels(ctx context.Context, a
 		upstreamModel = billingModel
 		billingModel = ""
 	}
-	if s == nil || s.billingService == nil {
-		return usageBillingModelCandidates(billingModel, upstreamModel, forwardModel)
-	}
-	result := &OpenAIForwardResult{Model: forwardModel, BillingModel: billingModel, UpstreamModel: upstreamModel, ImageEndpoint: imageEndpoint}
-	return s.openAIBillingModelsForResult(ctx, apiKey, account, result, fields)
+	return s.openAIForwardBillingModels(ctx, apiKey, account, &OpenAIForwardResult{Model: forwardModel, BillingModel: billingModel, UpstreamModel: upstreamModel, ImageEndpoint: imageEndpoint}, fields)
 }
 
-func isBillingUnavailable(err error) bool {
-	var priceErr *PriceCheckError
-	return errors.As(err, &priceErr) && priceErr.Reason == "billing service unavailable"
+// OpenAIResponsesAttemptBillingModels uses the model calculation of the
+// Responses forwarder, including authentication-only passthrough and compact.
+func (s *OpenAIGatewayService) OpenAIResponsesAttemptBillingModels(ctx context.Context, apiKey *APIKey, account *Account, forwardModel string, fields ChannelUsageFields, compact bool) []string {
+	billingModel, upstreamModel := resolveOpenAIForwardMappedModels(account, forwardModel, compact)
+	return s.openAIForwardBillingModels(ctx, apiKey, account, &OpenAIForwardResult{Model: forwardModel, BillingModel: billingModel, UpstreamModel: upstreamModel}, fields)
+}
+
+// OpenAIWSAttemptBillingModels uses the model actually sent by the selected
+// ingress transport. Native and bridge ingress apply the account's mapping.
+func (s *OpenAIGatewayService) OpenAIWSAttemptBillingModels(ctx context.Context, apiKey *APIKey, account *Account, forwardModel string, fields ChannelUsageFields, passthrough bool) []string {
+	upstreamModel := forwardModel
+	if !passthrough && account != nil {
+		upstreamModel = normalizeOpenAIModelForUpstream(account, account.GetMappedModel(forwardModel))
+	}
+	return s.openAIForwardBillingModels(ctx, apiKey, account, &OpenAIForwardResult{Model: forwardModel, BillingModel: upstreamModel, UpstreamModel: upstreamModel, OpenAIWSMode: true}, fields)
+}
+
+// OpenAIWSUsesPassthrough reports whether ingress forwards the channel-mapped
+// model directly, using the same first-frame bridge decision as the transport.
+func (s *OpenAIGatewayService) OpenAIWSUsesPassthrough(account *Account, firstMessage []byte) bool {
+	return s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled &&
+		account != nil && account.Platform != PlatformGrok &&
+		(s.pluginManager == nil || !s.pluginManager.ShouldRouteOpenAIOAuth(account)) &&
+		account.ResolveOpenAIResponsesWebSocketV2Mode(s.cfg.Gateway.OpenAIWS.IngressModeDefault) == OpenAIWSIngressModePassthrough &&
+		!s.shouldBridgeOpenAIWSPassthroughFirstMessage(account, firstMessage)
+}
+
+func (s *OpenAIGatewayService) openAIForwardBillingModels(ctx context.Context, apiKey *APIKey, account *Account, result *OpenAIForwardResult, fields ChannelUsageFields) []string {
+	if s == nil || s.billingService == nil {
+		return usageBillingModelCandidates(result.BillingModel, result.UpstreamModel, result.Model)
+	}
+	return s.openAIBillingModelsForResult(ctx, RequestCatalogFromContext(ctx).groupFor(apiKey), account, result, fields)
 }
 
 // CheckToolRequestPrice is the DeepSeek native tool admission entry. Those SKUs

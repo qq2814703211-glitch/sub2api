@@ -2,15 +2,25 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import UpstreamBillingRateCell from '../UpstreamBillingRateCell.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
-import type { Account } from '@/types'
+import type { Account, MonitorBinding } from '@/types'
+import enMonitor from '@/i18n/locales/en/admin/upstreamMonitor'
+import zhMonitor from '@/i18n/locales/zh/admin/upstreamMonitor'
+
+const { translationLocale } = vi.hoisted(() => ({ translationLocale: { current: '' } }))
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string, params?: Record<string, unknown>) =>
-        params ? `${key}:${Object.values(params).join(',')}` : key
+      t: (key: string, params?: Record<string, unknown>) => {
+        const messages = translationLocale.current === 'zh' ? zhMonitor : enMonitor
+        const monitorKey = key.slice('admin.upstreamMonitor.'.length) as keyof typeof messages.upstreamMonitor
+        if (translationLocale.current && key.startsWith('admin.upstreamMonitor.')) {
+          return messages.upstreamMonitor[monitorKey] ?? key
+        }
+        return params ? `${key}:${Object.values(params).join(',')}` : key
+      }
     })
   }
 })
@@ -66,6 +76,40 @@ describe('UpstreamBillingRateCell', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+    translationLocale.current = ''
+  })
+
+  it.each([
+    ['zh', '上游监控绑定', '名称不可用'],
+    ['en', 'Upstream binding', 'Name unavailable']
+  ])('shows the binding name, a renamed account, and a missing name in %s', async (locale, source, unavailable) => {
+    translationLocale.current = locale
+    const binding: MonitorBinding = {
+      binding_id: 1,
+      channel_id: 3,
+      group_id: 2,
+      group_name: 'Gold',
+      group_status: 'active',
+      rate_applied: 0.25
+    }
+    const wrapper = mount(UpstreamBillingRateCell, {
+      props: {
+        account: makeAccount({ upstream_monitor_binding: { ...binding, channel_name: '乔燃' } }),
+        now: Date.now()
+      }
+    })
+    const bindingCell = wrapper.get('[data-binding-rate]')
+    expect(bindingCell.text()).toContain(`${source} · 乔燃`)
+    expect(bindingCell.text()).not.toContain('#3')
+
+    await wrapper.setProps({ account: makeAccount({ upstream_monitor_binding: { ...binding, channel_name: '乔燃二号' } }) })
+    expect(bindingCell.text()).toContain(`${source} · 乔燃二号`)
+
+    await wrapper.setProps({ account: makeAccount({ upstream_monitor_binding: binding }) })
+    expect(bindingCell.text()).toContain(`${source} · ${unavailable}`)
+
+    await wrapper.setProps({ account: makeAccount({ upstream_monitor_binding: null }) })
+    expect(wrapper.find('[data-binding-rate]').exists()).toBe(false)
   })
 
   it('recomputes the current effective rate and keeps the icon-only probe action', async () => {

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -112,6 +113,9 @@ func CheckRequestPrice(ctx context.Context, resolver *ModelPricingResolver, bill
 			v := price
 			return &PriceCheck{Model: input.Model, Mode: mediaMeterBillingMode(input.MediaMeter), Source: source, UnitPrice: &v}, nil
 		}
+		if isTariffPriceIssue(err) {
+			return nil, err
+		}
 		return nil, &PriceCheckError{Model: input.Model, Reason: string(input.MediaMeter) + " price missing"}
 	}
 	if err == nil {
@@ -211,6 +215,8 @@ func mediaMeterAdmissiblePrice(billing *BillingService, input PriceCheckInput) (
 	if model == "" {
 		return 0, "", false
 	}
+	allowDefaults := billing.NativeCurrencyPricingIssue(context.Background(), model) == nil &&
+		(billing.pricingService == nil || !billing.pricingService.IsModelWithheld(model))
 	switch input.MediaMeter {
 	case MediaMeterImage:
 		tier := NormalizeImageBillingTierOrDefault(input.SizeTier)
@@ -219,7 +225,7 @@ func mediaMeterAdmissiblePrice(billing *BillingService, input PriceCheckInput) (
 				return *p, PricingSourceGroup, true
 			}
 		}
-		if billing.pricingService != nil && !billing.pricingService.IsModelWithheld(model) {
+		if allowDefaults && billing.pricingService != nil {
 			if p := billing.pricingService.GetImagePrice(model); p > 0 && mediaFinite(p) {
 				return p, PricingSourceLiteLLM, true
 			}
@@ -227,7 +233,7 @@ func mediaMeterAdmissiblePrice(billing *BillingService, input PriceCheckInput) (
 		// A withdrawn catalog price is fail-closed: the built-in model default is
 		// the catalog row's own price and must not revive it (only an independent
 		// group card above may still sell it).
-		if billing.pricingService != nil && billing.pricingService.IsModelWithheld(model) {
+		if !allowDefaults {
 			return 0, "", false
 		}
 		if p, ok := getDefaultGrokImagineImagePrice(model, tier); ok && mediaFinite(p) && p >= 0 {
@@ -242,7 +248,7 @@ func mediaMeterAdmissiblePrice(billing *BillingService, input PriceCheckInput) (
 				return *p, PricingSourceGroup, true
 			}
 		}
-		if billing.pricingService != nil && billing.pricingService.IsModelWithheld(model) {
+		if !allowDefaults {
 			return 0, "", false
 		}
 		if p, ok := getDefaultGrokImagineVideoPrice(model, input.SizeTier); ok && mediaFinite(p) && p >= 0 {
@@ -270,7 +276,7 @@ func mediaMeterAdmissiblePrice(billing *BillingService, input PriceCheckInput) (
 				return *configured, PricingSourceGroup, true
 			}
 		}
-		if billing.pricingService != nil && billing.pricingService.IsModelWithheld(model) {
+		if !allowDefaults {
 			return 0, "", false
 		}
 		switch mode {
@@ -290,7 +296,7 @@ func mediaMeterAdmissiblePrice(billing *BillingService, input PriceCheckInput) (
 				return *p, PricingSourceGroup, true
 			}
 		}
-		if billing.pricingService != nil && billing.pricingService.IsModelWithheld(model) {
+		if !allowDefaults {
 			return 0, "", false
 		}
 		return defaultSearchPricePer1k, "builtin_model_default", true
@@ -303,7 +309,7 @@ func mediaMeterAdmissiblePrice(billing *BillingService, input PriceCheckInput) (
 				return *p, PricingSourceGroup, true
 			}
 		}
-		if billing.pricingService != nil && billing.pricingService.IsModelWithheld(model) {
+		if !allowDefaults {
 			return 0, "", false
 		}
 		return defaultWebSearchPricePerCall, "builtin_model_default", true
@@ -375,6 +381,11 @@ func checkRequestPriceViaResolver(ctx context.Context, resolver *ModelPricingRes
 	// require at least one genuine text-token rate (a positive rate, an explicit
 	// zero from the source row, an operator card, or a managed tariff).
 	pricing := resolver.GetIntervalPricing(resolved, priceCheckContext(resolved, input))
+	if resolved.nativeCurrencyIssue != nil || (pricing != nil && pricing.tariff != nil && pricing.tariff.nativeCurrency) {
+		if err := checkNativeCurrencyTokenPrice(ctx, resolver, billing, input, resolved, pricing); err != nil {
+			return nil, err
+		}
+	}
 	if pricing == nil || !hasAdmissibleTokenRate(pricing) {
 		return nil, &PriceCheckError{Model: input.Model, Reason: "token rate missing"}
 	}
@@ -383,6 +394,54 @@ func checkRequestPriceViaResolver(ctx context.Context, resolver *ModelPricingRes
 	chk.Tariff = pricing.tariff
 	chk.Identity = pricing.rowIdentity
 	return chk, nil
+}
+
+func checkNativeCurrencyTokenPrice(ctx context.Context, resolver *ModelPricingResolver, billing *BillingService, input PriceCheckInput, resolved *ResolvedPricing, pricing *ModelPricing) error {
+	// Text requests can generate output and hit the cache even when admission
+	// has no usage counters yet. Validate those meters before forwarding.
+	tokens := input.Tokens
+	tokens.InputTokens = max(tokens.InputTokens, tokens.ImageInputTokens+1)
+	tokens.OutputTokens = max(tokens.OutputTokens, tokens.ImageOutputTokens+1)
+	tokens.CacheReadTokens = max(tokens.CacheReadTokens, tokens.ImageCacheReadTokens+1)
+	pricingAt := input.PricingAt
+	if pricingAt.IsZero() {
+		pricingAt = requestCatalogAt(ctx, pricingAt)
+	}
+	costInput := CostInput{Ctx: ctx, Model: input.Model, Tokens: tokens, RateMultiplier: 1, PricingAt: pricingAt, ServiceTier: input.ServiceTier}
+	check := func(p *ModelPricing) error {
+		if resolved.nativeCurrencyIssue != nil {
+			_, err := billing.calculateNativeCurrencyCommercialCost(p, costInput, resolved.nativeCurrencyIssue)
+			return err
+		}
+		if p != nil && p.tariff != nil && resolved.Source == PricingSourceLiteLLM && !groupOwnsTariffWindow(input.Group) {
+			if _, err := p.tariff.windowAt(costInput.PricingAt); err != nil {
+				return err
+			}
+		}
+		return validateNativeCurrencyTokenUsage(p, costInput)
+	}
+	if err := check(pricing); err != nil {
+		return err
+	}
+	if len(resolved.Intervals) == 0 || input.Tokens.InputTokens+input.Tokens.CacheReadTokens+input.Tokens.CacheCreationTokens > 0 ||
+		(!resolved.longContextPricingEnabled && (input.LongContextSet == nil || !*input.LongContextSet)) {
+		return nil
+	}
+	// With context length unknown, any reachable interval or gap can settle.
+	// The selected price can change only just after an interval boundary.
+	for _, interval := range resolved.Intervals {
+		if interval.MinTokens < math.MaxInt {
+			if err := check(resolver.GetIntervalPricing(resolved, interval.MinTokens+1)); err != nil {
+				return err
+			}
+		}
+		if interval.MaxTokens != nil && *interval.MaxTokens < math.MaxInt {
+			if err := check(resolver.GetIntervalPricing(resolved, *interval.MaxTokens+1)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // priceCheckContext mirrors calculateTokenCost's interval selection so admission

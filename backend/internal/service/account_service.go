@@ -175,6 +175,7 @@ type UpstreamMonitorBindingState struct {
 	BindingID       int64
 	GroupID         int64
 	ChannelID       int64
+	ChannelName     string
 	RemoteKeyID     *int64
 	RemoteKeyMasked string
 	GroupName       string

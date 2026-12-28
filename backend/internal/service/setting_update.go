@@ -93,6 +93,9 @@ func (s *SettingService) refreshCachedSettingsAfterWrite(ctx context.Context, se
 	stored, err := s.GetAllSettings(ctx)
 	if err != nil {
 		slog.Warn("refresh cached settings after partial update failed", "error", err)
+		if s.onUpdate != nil {
+			s.onUpdate() // The write succeeded, so readers still need fresh HTML.
+		}
 		return
 	}
 	s.refreshCachedSettings(stored)
@@ -373,6 +376,16 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	}
 	updates[SettingKeyTablePageSizeOptions] = string(tablePageSizeOptionsJSON)
 	updates[SettingKeyCustomMenuItems] = settings.CustomMenuItems
+	buttons, err := normalizeCustomHeaderButtons(settings.CustomHeaderButtons)
+	if err != nil {
+		return nil, infraerrors.BadRequest("INVALID_CUSTOM_HEADER_BUTTONS", err.Error())
+	}
+	buttonsJSON, err := json.Marshal(buttons)
+	if err != nil {
+		return nil, fmt.Errorf("encode custom header buttons: %w", err)
+	}
+	settings.CustomHeaderButtons = buttons
+	updates[SettingKeyCustomHeaderButtons] = string(buttonsJSON)
 	updates[SettingKeyCustomEndpoints] = settings.CustomEndpoints
 
 	// 默认配置

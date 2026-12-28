@@ -489,7 +489,10 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		result.ImageCount > 0 || result.VideoCount > 0 || result.WebSearchCalls > 0 ||
 			result.AudioUsage != nil || result.SearchCount > 0 || (cost != nil && cost.BillingMode != "" && cost.BillingMode != string(BillingModeToken)),
 	); responseModel != "" && !strings.EqualFold(responseModel, baselineBillingModel) {
-		if identified, responseChannelPriced := s.hasIdentifiedOpenAIResponsePricing(ctx, responseModel, apiKey); identified {
+		if identified, responseChannelPriced := s.hasIdentifiedOpenAIResponsePricing(ctx, responseModel, apiKey); identified &&
+			responseModelCurrencyAdoptable(s.billingService.forRequest(ctx), baselineBillingModel, responseModel, func() *ResolvedPricing {
+				return s.resolveOpenAIChannelPricing(ctx, responseModel, apiKey)
+			}, tokens, longContextBillingGate) {
 			responseModels := s.filterCNProviderBillingModelCandidates(ctx, account, apiKey, usageBillingModelCandidates(responseModel))
 			responseCost, responseErr := s.calculateOpenAIRecordUsageCost(
 				ctx, result, apiKey, responseModels, multiplier, imageMultiplier,
@@ -1003,6 +1006,11 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 			})
 		}
 		cfg := groupAudioPriceConfigFromAPIKey(apiKey)
+		if issue := s.billingService.NativeCurrencyPricingIssue(ctx, billingModel); issue != nil {
+			if _, source, ok := mediaMeterAdmissiblePrice(s.billingService.forRequest(ctx), PriceCheckInput{Model: billingModel, Group: apiKey.Group, MediaMeter: MediaMeterAudio, SizeTier: result.AudioUsage.Mode}); !ok || source != PricingSourceGroup {
+				return nil, nativeCurrencyPricingError(issue)
+			}
+		}
 		return s.billingService.CalculateAudioCost(result.AudioUsage.Mode, result.AudioUsage.DurationOrUnits, cfg, webSearchMultiplier), nil
 	}
 
@@ -1103,6 +1111,7 @@ func isGrokVideoBillingModel(model string) bool {
 }
 
 func (s *OpenAIGatewayService) openAIBillingModelsForResult(ctx context.Context, apiKey *APIKey, account *Account, result *OpenAIForwardResult, fields ChannelUsageFields) []string {
+	billing := s.billingService.forRequest(ctx)
 	concreteBillingModel := forwardResultBillingModel(result.Model, result.UpstreamModel)
 	if result.BillingModel != "" {
 		concreteBillingModel = strings.TrimSpace(result.BillingModel)
@@ -1119,7 +1128,7 @@ func (s *OpenAIGatewayService) openAIBillingModelsForResult(ctx context.Context,
 		strings.TrimSpace(result.UpstreamModel) != "" &&
 		strings.EqualFold(concreteBillingModel, strings.TrimSpace(result.Model)) &&
 		!strings.EqualFold(strings.TrimSpace(result.Model), strings.TrimSpace(result.UpstreamModel)) &&
-		(s.billingService == nil || !s.billingService.HasIdentifiedPositiveTokenPricing(result.Model)) {
+		!billing.usesNativeCurrencyPricing(result.Model) && !billing.HasIdentifiedPositiveTokenPricing(result.Model) {
 		concreteBillingModel = strings.TrimSpace(result.UpstreamModel)
 	}
 	billingModel := concreteBillingModel
@@ -1129,15 +1138,20 @@ func (s *OpenAIGatewayService) openAIBillingModelsForResult(ctx context.Context,
 	if fields.BillingModelSource == BillingModelSourceRequested && fields.OriginalModel != "" {
 		billingModel = fields.OriginalModel
 	}
+	if model := nativeCurrencyBillingModel(billing, account, billingModel, result.Model, result.UpstreamModel, fields, func(model string) *ResolvedPricing {
+		return s.resolveOpenAIChannelPricing(ctx, model, apiKey)
+	}); model != "" {
+		return []string{model}
+	}
 	if apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite &&
 		concreteBillingModel != "" && billingModel != concreteBillingModel &&
 		!compositeAliasHasExplicitChannelPrice(s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey), billingModel) {
 		billingModel = concreteBillingModel
 	}
-	billingModel = s.billingService.forRequest(ctx).catalogBillingModel(ctx, s.resolver, apiKey, billingModel, result.UpstreamModel, fields)
+	billingModel = billing.catalogBillingModel(ctx, s.resolver, apiKey, billingModel, result.UpstreamModel, fields)
 	// Some protocol adapters already set BillingModel to the vendor SKU. A new catalog
 	// quote must not bypass an existing commercial card on the selected public name.
-	if s.billingService.forRequest(ctx).exactCatalogUnit(billingModel) != nil && (fields.BillingModelSource == "" || (fields.BillingModelSource == BillingModelSourceChannelMapped && fields.ChannelMappedModel == fields.OriginalModel)) && result.Model != billingModel && s.resolveOpenAIChannelPricing(ctx, result.Model, apiKey) != nil {
+	if billing.exactCatalogUnit(billingModel) != nil && (fields.BillingModelSource == "" || (fields.BillingModelSource == BillingModelSourceChannelMapped && fields.ChannelMappedModel == fields.OriginalModel)) && result.Model != billingModel && s.resolveOpenAIChannelPricing(ctx, result.Model, apiKey) != nil {
 		billingModel = result.Model
 	}
 	billingModels := usageBillingModelCandidates(
@@ -1149,6 +1163,19 @@ func (s *OpenAIGatewayService) openAIBillingModelsForResult(ctx context.Context,
 		result.UpstreamModel,
 		result.Model,
 	)
+	if result.OpenAIWSMode && account != nil {
+		// A passthrough route can forward a channel alias while an account
+		// mapping supplies an existing non-native pricing alias.
+		seen := make(map[string]struct{}, len(billingModels))
+		for _, name := range billingModels {
+			seen[strings.ToLower(name)] = struct{}{}
+		}
+		for _, name := range []string{result.UpstreamModel, fields.ChannelMappedModel, fields.OriginalModel} {
+			if mapped, ok := account.ResolveMappedModel(name); ok && !billing.usesNativeCurrencyPricing(mapped) {
+				billingModels = appendUsageBillingModelCandidate(billingModels, seen, mapped)
+			}
+		}
+	}
 	return s.filterCNProviderBillingModelCandidates(ctx, account, apiKey, billingModels)
 }
 
@@ -1467,6 +1494,9 @@ func (s *OpenAIGatewayService) calculateOpenAIImageCost(
 		logger.LegacyPrintf("service.openai_gateway", "Calculate image channel cost failed: %v", err)
 	}
 
+	if issue := s.billingService.NativeCurrencyPricingIssue(ctx, billingModel); issue != nil {
+		return nil, nativeCurrencyPricingError(issue)
+	}
 	return s.billingService.forRequest(ctx).CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier), nil
 }
 
@@ -1555,6 +1585,9 @@ func (s *OpenAIGatewayService) calculateOpenAIVideoCost(
 		logger.LegacyPrintf("service.openai_gateway", "Calculate video channel cost failed: %v", err)
 	}
 
+	if issue := s.billingService.NativeCurrencyPricingIssue(ctx, billingModel); issue != nil {
+		return nil, nativeCurrencyPricingError(issue)
+	}
 	return s.billingService.forRequest(ctx).CalculateVideoCost(billingModel, resolution, videoCount, durationSeconds, groupConfig, multiplier), nil
 }
 

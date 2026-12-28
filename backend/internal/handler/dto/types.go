@@ -882,6 +882,7 @@ type UpstreamMonitorBindingDTO struct {
 	BindingID       int64    `json:"binding_id"`
 	GroupID         int64    `json:"group_id"`
 	ChannelID       int64    `json:"channel_id"`
+	ChannelName     string   `json:"channel_name,omitempty"`
 	RemoteKeyID     *int64   `json:"remote_key_id"`
 	RemoteKeyMasked string   `json:"remote_key_masked"`
 	GroupName       string   `json:"group_name"`
@@ -908,6 +909,7 @@ func UpstreamMonitorBindingFromService(state *service.UpstreamMonitorBindingStat
 		BindingID:       state.BindingID,
 		GroupID:         state.GroupID,
 		ChannelID:       state.ChannelID,
+		ChannelName:     state.ChannelName,
 		RemoteKeyID:     state.RemoteKeyID,
 		RemoteKeyMasked: state.RemoteKeyMasked,
 		GroupName:       state.GroupName,

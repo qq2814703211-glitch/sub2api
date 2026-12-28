@@ -6198,29 +6198,30 @@ func (m *AccountGroupMutation) ResetEdge(name string) error {
 // AnnouncementMutation represents an operation that mutates the Announcement nodes in the graph.
 type AnnouncementMutation struct {
 	config
-	op            Op
-	typ           string
-	id            *int64
-	title         *string
-	content       *string
-	status        *string
-	notify_mode   *string
-	targeting     *domain.AnnouncementTargeting
-	starts_at     *time.Time
-	ends_at       *time.Time
-	created_by    *int64
-	addcreated_by *int64
-	updated_by    *int64
-	addupdated_by *int64
-	created_at    *time.Time
-	updated_at    *time.Time
-	clearedFields map[string]struct{}
-	reads         map[int64]struct{}
-	removedreads  map[int64]struct{}
-	clearedreads  bool
-	done          bool
-	oldValue      func(context.Context) (*Announcement, error)
-	predicates    []predicate.Announcement
+	op             Op
+	typ            string
+	id             *int64
+	title          *string
+	content        *string
+	content_format *announcement.ContentFormat
+	status         *string
+	notify_mode    *string
+	targeting      *domain.AnnouncementTargeting
+	starts_at      *time.Time
+	ends_at        *time.Time
+	created_by     *int64
+	addcreated_by  *int64
+	updated_by     *int64
+	addupdated_by  *int64
+	created_at     *time.Time
+	updated_at     *time.Time
+	clearedFields  map[string]struct{}
+	reads          map[int64]struct{}
+	removedreads   map[int64]struct{}
+	clearedreads   bool
+	done           bool
+	oldValue       func(context.Context) (*Announcement, error)
+	predicates     []predicate.Announcement
 }
 
 var _ ent.Mutation = (*AnnouncementMutation)(nil)
@@ -6391,6 +6392,42 @@ func (m *AnnouncementMutation) OldContent(ctx context.Context) (v string, err er
 // ResetContent resets all changes to the "content" field.
 func (m *AnnouncementMutation) ResetContent() {
 	m.content = nil
+}
+
+// SetContentFormat sets the "content_format" field.
+func (m *AnnouncementMutation) SetContentFormat(af announcement.ContentFormat) {
+	m.content_format = &af
+}
+
+// ContentFormat returns the value of the "content_format" field in the mutation.
+func (m *AnnouncementMutation) ContentFormat() (r announcement.ContentFormat, exists bool) {
+	v := m.content_format
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldContentFormat returns the old "content_format" field's value of the Announcement entity.
+// If the Announcement object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AnnouncementMutation) OldContentFormat(ctx context.Context) (v announcement.ContentFormat, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldContentFormat is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldContentFormat requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldContentFormat: %w", err)
+	}
+	return oldValue.ContentFormat, nil
+}
+
+// ResetContentFormat resets all changes to the "content_format" field.
+func (m *AnnouncementMutation) ResetContentFormat() {
+	m.content_format = nil
 }
 
 // SetStatus sets the "status" field.
@@ -6912,12 +6949,15 @@ func (m *AnnouncementMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *AnnouncementMutation) Fields() []string {
-	fields := make([]string, 0, 11)
+	fields := make([]string, 0, 12)
 	if m.title != nil {
 		fields = append(fields, announcement.FieldTitle)
 	}
 	if m.content != nil {
 		fields = append(fields, announcement.FieldContent)
+	}
+	if m.content_format != nil {
+		fields = append(fields, announcement.FieldContentFormat)
 	}
 	if m.status != nil {
 		fields = append(fields, announcement.FieldStatus)
@@ -6958,6 +6998,8 @@ func (m *AnnouncementMutation) Field(name string) (ent.Value, bool) {
 		return m.Title()
 	case announcement.FieldContent:
 		return m.Content()
+	case announcement.FieldContentFormat:
+		return m.ContentFormat()
 	case announcement.FieldStatus:
 		return m.Status()
 	case announcement.FieldNotifyMode:
@@ -6989,6 +7031,8 @@ func (m *AnnouncementMutation) OldField(ctx context.Context, name string) (ent.V
 		return m.OldTitle(ctx)
 	case announcement.FieldContent:
 		return m.OldContent(ctx)
+	case announcement.FieldContentFormat:
+		return m.OldContentFormat(ctx)
 	case announcement.FieldStatus:
 		return m.OldStatus(ctx)
 	case announcement.FieldNotifyMode:
@@ -7029,6 +7073,13 @@ func (m *AnnouncementMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetContent(v)
+		return nil
+	case announcement.FieldContentFormat:
+		v, ok := value.(announcement.ContentFormat)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetContentFormat(v)
 		return nil
 	case announcement.FieldStatus:
 		v, ok := value.(string)
@@ -7207,6 +7258,9 @@ func (m *AnnouncementMutation) ResetField(name string) error {
 		return nil
 	case announcement.FieldContent:
 		m.ResetContent()
+		return nil
+	case announcement.FieldContentFormat:
+		m.ResetContentFormat()
 		return nil
 	case announcement.FieldStatus:
 		m.ResetStatus()

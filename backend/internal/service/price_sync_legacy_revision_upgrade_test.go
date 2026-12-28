@@ -155,12 +155,13 @@ func TestPriceSyncLegacyCardWithoutNativeFlagKeepsCatalogWithheld(t *testing.T) 
 	require.Nil(t, pricing.GetIdentifiedModelPricing(sku),
 		"the deterministic lookup must not resolve the withheld SKU through its dated sibling row")
 
-	// The sibling SKU is a different identity and keeps its own price: only the
-	// withheld request name is refused, not the whole base name's family.
+	// The dated sibling must qualify under its own currency policy. Its base
+	// catalog entry does not contain verified native pricing.
 	sibling, siblingErr := billing.CalculateCost("qwen-flash-20250728",
 		UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000}, 1)
-	require.NoError(t, siblingErr, "a sibling row must keep billing under its own name")
-	require.InDelta(t, 85.0, sibling.ActualCost, 1e-9)
+	require.ErrorIs(t, siblingErr, ErrModelPricingUnavailable)
+	require.ErrorAs(t, siblingErr, new(*TariffPriceIssue))
+	require.Nil(t, sibling)
 
 	// An explicit group card is an operator price, not a catalog row: the
 	// withholding only refuses the managed catalog lookup, so the group card

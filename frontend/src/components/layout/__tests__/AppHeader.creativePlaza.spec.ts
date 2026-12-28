@@ -51,6 +51,8 @@ function createTestI18n(locale: 'zh' | 'en' = 'zh') {
           docs: '文档',
           modelPlaza: '模型广场',
           creativePlaza: '创意广场',
+          headerActions: '顶部快捷入口',
+          moreHeaderActions: '更多快捷入口',
           profile: '个人资料',
           logout: '退出登录',
         },
@@ -69,6 +71,8 @@ function createTestI18n(locale: 'zh' | 'en' = 'zh') {
           docs: 'Docs',
           modelPlaza: 'Model Plaza',
           creativePlaza: 'Creative Plaza',
+          headerActions: 'Header shortcuts',
+          moreHeaderActions: 'More shortcuts',
           profile: 'Profile',
           logout: 'Logout',
         },
@@ -151,6 +155,24 @@ const modelLink = '[data-test="header-model-plaza-entry"]'
 const resources = '.sidebar-footer #console-resources'
 
 enableAutoUnmount(afterEach)
+
+it('puts configured shortcuts immediately before the signed-in announcement bell', async () => {
+  const { wrapper, appStore, authStore } = await mountConsoleAt('/dashboard')
+  const settings = appStore.cachedPublicSettings!
+  expect(wrapper.find('[href="/help"]').exists()).toBe(false)
+  appStore.cachedPublicSettings = {
+    ...settings,
+    custom_header_buttons: [{ id: 'help', text: 'Help', action: 'link', icon: '', url: '/help', title: '', content: '', content_format: 'markdown' }],
+  }
+  await flushPromises()
+  const header = wrapper.get('header')
+  const bell = header.get('.stub-announcement-bell')
+  expect(bell.element.previousElementSibling?.querySelector('a')?.getAttribute('href')).toBe('/help')
+  authStore.user = null
+  await flushPromises()
+  expect(header.find('.stub-announcement-bell').exists()).toBe(false)
+  expect(header.find('a[href="/help"]').exists()).toBe(false)
+})
 
 describe('Console Creative Plaza navigation', () => {
   beforeEach(() => {

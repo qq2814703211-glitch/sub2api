@@ -1,12 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, h } from "vue";
-import { flushPromises, mount } from "@vue/test-utils";
+import { DOMWrapper, flushPromises, mount } from "@vue/test-utils";
 
 import enCommon from "@/i18n/locales/en/common";
 import enSettings from "@/i18n/locales/en/admin/settings";
 import zhCommon from "@/i18n/locales/zh/common";
 import zhSettings from "@/i18n/locales/zh/admin/settings";
 import TotpStepUpDialog from "@/components/auth/TotpStepUpDialog.vue";
+import type { CustomHeaderButton } from "@/types";
 import SettingsView from "../SettingsView.vue";
 
 const {
@@ -35,6 +36,7 @@ const {
   adminSettingsFetch,
   showError,
   showSuccess,
+  uploadAnnouncementImage,
 } = vi.hoisted(() => ({
   getSettings: vi.fn(),
   updateSettings: vi.fn(),
@@ -71,6 +73,7 @@ const {
   adminSettingsFetch: vi.fn(),
   showError: vi.fn(),
   showSuccess: vi.fn(),
+  uploadAnnouncementImage: vi.fn(),
 }));
 
 const localeRef = vi.hoisted(() => ({ value: "zh-CN" }));
@@ -131,6 +134,8 @@ vi.mock("@/stores/adminSettings", () => ({
 vi.mock("@/components/admin/settings/NativeUsdtSettingsPanel.vue", () => ({
   default: { template: '<div data-testid="native-usdt-settings-stub" />' },
 }));
+
+vi.mock("@/api/admin/announcementImages", () => ({ uploadAnnouncementImage }));
 
 vi.mock("@/composables/useClipboard", () => ({
   useClipboard: () => ({
@@ -537,11 +542,13 @@ const baseSettingsResponse = {
   },
 };
 
-function mountView() {
+function mountView(attachTo?: HTMLElement) {
   return mount(SettingsView, {
+    attachTo,
     global: {
       stubs: {
         AppLayout: AppLayoutStub,
+        RouterLink: true,
         AdminAccessKeysSettings: true,
         Select: SelectStub,
         Toggle: ToggleStub,
@@ -706,6 +713,203 @@ describe("admin SettingsView payment visible method controls", () => {
     });
     fetchPublicSettings.mockResolvedValue(undefined);
     adminSettingsFetch.mockResolvedValue(undefined);
+  });
+
+  describe("custom header buttons", () => {
+    const docsButton: CustomHeaderButton = {
+      id: "docs", text: "Docs", icon: "", action: "link", url: "/docs",
+      title: "", content: "", content_format: "markdown",
+    };
+    const communityButton: CustomHeaderButton = {
+      id: "community", text: "Community", icon: "wechat", action: "dialog", url: "",
+      title: "Join us", content: "**Welcome**", content_format: "markdown",
+    };
+
+    it("omits unchanged buttons and refreshes them from the latest server response", async () => {
+      getSettings.mockResolvedValue({ ...baseSettingsResponse, custom_header_buttons: [docsButton] });
+      const wrapper = mountView(document.body);
+      const page = new DOMWrapper(document.body);
+      let finishSave!: (settings: object) => void;
+      updateSettings.mockReturnValueOnce(new Promise((resolve) => { finishSave = resolve; }));
+      try {
+        await flushPromises();
+        await wrapper.get("#settings-tab-features").trigger("click");
+        const panel = wrapper.get('[data-testid="custom-header-buttons"]');
+        const save = () => wrapper.get("form").trigger("submit");
+        const edit = () => panel.get('[data-header-action="edit"]').trigger("click");
+
+        await save();
+        expect(updateSettings.mock.lastCall?.[0]).not.toHaveProperty("custom_header_buttons");
+        expect(panel.get('[data-testid="add-header-button"]').attributes("disabled")).toBeDefined();
+        expect(panel.get('[data-header-action="edit"]').attributes("disabled")).toBeDefined();
+        expect(panel.get('[data-header-action="remove"]').attributes("disabled")).toBeDefined();
+        await edit();
+        await save();
+        expect(page.find('[role="dialog"]').exists()).toBe(false);
+        expect(updateSettings).toHaveBeenCalledTimes(1);
+
+        const latest = { ...baseSettingsResponse, custom_header_buttons: [communityButton] };
+        finishSave(latest);
+        await flushPromises();
+        expect(panel.get('[data-testid="header-button-row"]').text()).toContain("Community");
+
+        await edit();
+        await page.get('[data-testid="apply-header-button"]').trigger("click");
+        updateSettings.mockResolvedValueOnce(latest);
+        await save();
+        await flushPromises();
+        expect(updateSettings.mock.lastCall?.[0]).not.toHaveProperty("custom_header_buttons");
+      } finally {
+        wrapper.unmount();
+      }
+    });
+
+    it("adds, edits, reorders, removes and saves both actions, then renders the server response", async () => {
+      getSettings.mockResolvedValue({ ...baseSettingsResponse, custom_header_buttons: [docsButton, communityButton] });
+      const wrapper = mountView(document.body);
+      const page = new DOMWrapper(document.body);
+      try {
+        await flushPromises();
+        await wrapper.get("#settings-tab-features").trigger("click");
+        const panel = wrapper.get('[data-testid="custom-header-buttons"]');
+        const editor = () => page.get('[role="dialog"]');
+        const apply = () => editor().get('[data-testid="apply-header-button"]').trigger("click");
+        const rows = () => panel.findAll('[data-testid="header-button-row"]');
+
+        expect(rows().map((row) => row.text())).toEqual([expect.stringContaining("Docs"), expect.stringContaining("Community")]);
+        await rows()[1].get('[data-header-action="up"]').trigger("click");
+        await flushPromises();
+        expect(document.activeElement).toBe(rows()[0].get('[data-header-action="edit"]').element);
+        await rows()[0].get('[data-header-action="edit"]').trigger("click");
+        expect(editor().get<HTMLTextAreaElement>("textarea").element.value).toBe("**Welcome**");
+        await editor().get('[data-testid="header-button-title"]').setValue("  Community chat  ");
+        await editor().get("select:has(option[value=html])").setValue("html");
+        await editor().get("textarea").setValue("  <p>Say hello</p>  ");
+        await apply();
+
+        await panel.get('[data-testid="add-header-button"]').trigger("click");
+        await editor().get('[data-testid="header-button-text"]').setValue(" Support ");
+        await editor().get('[data-testid="header-button-icon"]').setValue("telegram");
+        await editor().get('[data-testid="header-button-url"]').setValue(" https://example.com/support ");
+        expect(editor().get('[data-testid="apply-header-button"]').attributes("form")).toBe(editor().get("form").attributes("id"));
+        await apply();
+
+        await rows()[1].get('[data-header-action="remove"]').trigger("click");
+        expect(updateSettings).not.toHaveBeenCalled();
+        updateSettings.mockRejectedValueOnce(new Error("save failed"));
+        await wrapper.get("form").trigger("submit");
+        await flushPromises();
+        expect(rows().map((row) => row.text())).toEqual([expect.stringContaining("Community chat"), expect.stringContaining("Support")]);
+
+        updateSettings.mockImplementationOnce(async (payload) => ({
+          ...baseSettingsResponse,
+          ...payload,
+          custom_header_buttons: payload.custom_header_buttons.map((button: CustomHeaderButton) =>
+            button.id === "community" ? { ...button, text: "Community updated by server" } : button,
+          ),
+        }));
+        await wrapper.get("form").trigger("submit");
+        await flushPromises();
+
+        expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+          custom_header_buttons: [
+            { ...communityButton, title: "Community chat", content: "  <p>Say hello</p>  ", content_format: "html" },
+            { ...docsButton, id: expect.any(String), text: "Support", icon: "telegram", url: "https://example.com/support" },
+          ],
+        }));
+        expect(rows()[0].text()).toContain("Community updated by server");
+        expect(fetchPublicSettings).toHaveBeenCalledWith(true);
+
+        await rows()[1].get('[data-header-action="remove"]').trigger("click");
+        await rows()[0].get('[data-header-action="remove"]').trigger("click");
+        await wrapper.get("form").trigger("submit");
+        await flushPromises();
+        expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({ custom_header_buttons: [] }));
+      } finally {
+        wrapper.unmount();
+      }
+    });
+
+    it("validates draft fields and keeps the dialog open during image upload", async () => {
+      let finishUpload!: (url: string) => void;
+      uploadAnnouncementImage.mockReturnValueOnce(new Promise<string>((resolve) => { finishUpload = resolve; }));
+      const wrapper = mountView(document.body);
+      const page = new DOMWrapper(document.body);
+      try {
+        await flushPromises();
+        await wrapper.get("#settings-tab-features").trigger("click");
+        await wrapper.get('[data-testid="add-header-button"]').trigger("click");
+        const editor = page.get('[role="dialog"]');
+        const text = editor.get('[data-testid="header-button-text"]');
+        const url = editor.get('[data-testid="header-button-url"]');
+        const action = editor.get('[data-testid="header-button-action"]');
+        const form = editor.get("form");
+        await text.setValue("😀".repeat(41));
+        await url.setValue("//example.com");
+        await form.trigger("submit");
+        expect(text.attributes("aria-invalid")).toBe("true");
+        expect(url.attributes("aria-invalid")).toBe("true");
+        expect(document.activeElement).toBe(text.element);
+
+        await text.setValue("😀".repeat(40));
+        await action.setValue("dialog");
+        await form.trigger("submit");
+        const title = editor.get('[data-testid="header-button-title"]');
+        expect(text.attributes("aria-invalid")).toBeUndefined();
+        expect(title.attributes("aria-invalid")).toBe("true");
+        expect(editor.text()).toContain("headerButtons.contentRequired");
+        await title.setValue("群".repeat(201));
+        await editor.get("textarea").setValue("群".repeat(10923));
+        expect(editor.text()).toContain("headerButtons.titleTooLong");
+        expect(editor.text()).toContain("headerButtons.contentTooLong");
+
+        await title.setValue("Chat");
+        await editor.get("textarea").setValue("Welcome");
+        const fileInput = editor.get('input[type="file"]');
+        Object.defineProperty(fileInput.element, "files", { value: [new File(["image"], "qr.png", { type: "image/png" })] });
+        await fileInput.trigger("change");
+        expect(uploadAnnouncementImage).toHaveBeenCalled();
+        expect(action.attributes("disabled")).toBeDefined();
+        expect(editor.get('[data-testid="cancel-header-button"]').attributes("disabled")).toBeDefined();
+        expect(editor.get('[data-testid="apply-header-button"]').attributes("disabled")).toBeDefined();
+        await editor.trigger("keydown", { key: "Escape" });
+        await form.trigger("submit");
+        await wrapper.get("form").trigger("submit");
+        expect(updateSettings).not.toHaveBeenCalled();
+        expect(editor.exists()).toBe(true);
+
+        finishUpload("/api/v1/announcements/images/example.png");
+        await flushPromises();
+        expect(editor.get<HTMLTextAreaElement>("textarea").element.value).toContain("example.png");
+        await form.trigger("submit");
+        await wrapper.get("form").trigger("submit");
+        await flushPromises();
+        expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+          custom_header_buttons: [expect.objectContaining({ action: "dialog", url: "", title: "Chat", content: expect.stringContaining("example.png") })],
+        }));
+      } finally {
+        wrapper.unmount();
+      }
+    });
+
+    it("disables adding at 20 buttons and allows another when a button is removed", async () => {
+      getSettings.mockResolvedValue({
+        ...baseSettingsResponse,
+        custom_header_buttons: Array.from({ length: 20 }, (_, index) => ({ ...docsButton, id: String(index) })),
+      });
+      const wrapper = mountView();
+      try {
+        await flushPromises();
+        await wrapper.get("#settings-tab-features").trigger("click");
+        const panel = wrapper.get('[data-testid="custom-header-buttons"]');
+        const add = panel.get('[data-testid="add-header-button"]');
+        expect(add.attributes("disabled")).toBeDefined();
+        await panel.findAll('[data-header-action="remove"]')[0].trigger("click");
+        expect(add.attributes("disabled")).toBeUndefined();
+      } finally {
+        wrapper.unmount();
+      }
+    });
   });
 
   it("loads and saves external purchase configuration from the payment tab while internal payments are off", async () => {

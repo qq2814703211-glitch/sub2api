@@ -41,7 +41,7 @@ const (
 	qwenLedgerCache  = "https://help.aliyun.com/zh/model-studio/context-cache.md?mode=pure"
 	qwenLedgerCNY    = "https://raw.githubusercontent.com/basellm/llm-metadata/main/dist/api/all.json"
 	// qwen-flash and qwen-doc-turbo have documented cache tariff conflicts.
-	// qwen3-max has no Beijing tariff and keeps its base catalog rate.
+	// qwen3-max has no Beijing tariff. Its USD catalog row is a reference.
 	qwenLedgerCatalog = `{"qwen-flash":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000079},"ledger-control":{"input_cost_per_token":0.003},"qwen3-max":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000083},"qwen-doc-turbo":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000081,"output_cost_per_token":0.000091,"cache_read_input_token_cost":0.000071}}`
 )
 
@@ -249,7 +249,7 @@ func TestQwenPriceSyncLedgerPostgres(t *testing.T) {
 	require.NotContains(t, names.Data.Models, "ledger-control")
 	t.Logf("platform=qwen models=%v", names.Data.Models)
 	t.Run("initial-gap-catalog-row", func(t *testing.T) {
-		// The lack of a Beijing tariff leaves the base catalog rate billable.
+		// Native identity stays discoverable while billing awaits a CNY quote.
 		const sku = "qwen3-max"
 		m, ok := autoHead.Models[sku]
 		require.True(t, ok)
@@ -263,9 +263,9 @@ func TestQwenPriceSyncLedgerPostgres(t *testing.T) {
 		require.Contains(t, names.Data.Models, sku)
 		for _, spelling := range []string{sku, "Qwen3-Max"} {
 			rowCost, rowErr := billing.CalculateCost(spelling, service.UsageTokens{InputTokens: 1_000_000}, 1)
-			require.NoError(t, rowErr)
-			require.InDelta(t, 83.0, rowCost.ActualCost, 1e-9)
-			t.Logf("%s base catalog input cost=%g", spelling, rowCost.ActualCost)
+			require.ErrorIs(t, rowErr, service.ErrModelPricingUnavailable, spelling)
+			require.ErrorAs(t, rowErr, new(*service.TariffPriceIssue), spelling)
+			require.Nil(t, rowCost, spelling)
 		}
 	})
 	t.Run("industry-cache-rows", func(t *testing.T) {

@@ -185,6 +185,7 @@ export default {
     account: '账号',
     group: '分组',
     source: '上游监控绑定',
+    channelNameUnavailable: '名称不可用',
     keep: '保持当前设置',
     link: '绑定置顶组',
     unlink: '解绑并恢复原倍率',

@@ -107,14 +107,9 @@ func (s *FrontendServer) Middleware() gin.HandlerFunc {
 			}
 		}
 
-		// For index.html or SPA routes, serve with injected settings
-		if cleanPath == "index.html" || !s.fileExists(cleanPath) {
+		// The main entry point always carries injected settings.
+		if cleanPath == "index.html" {
 			s.serveIndexHTML(c)
-			return
-		}
-
-		// Try local override first
-		if s.tryServeOverride(c, cleanPath) {
 			return
 		}
 
@@ -126,6 +121,10 @@ func (s *FrontendServer) Middleware() gin.HandlerFunc {
 				return
 			}
 			s.serveIndexHTML(c)
+			return
+		}
+
+		if s.tryServeOverride(c, cleanPath) {
 			return
 		}
 
@@ -211,6 +210,7 @@ func (s *FrontendServer) serveIndexHTML(c *gin.Context) {
 	}
 
 	// Cache miss - fetch settings and render
+	version := s.cache.currentSettingsVersion()
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 	defer cancel()
 
@@ -233,14 +233,13 @@ func (s *FrontendServer) serveIndexHTML(c *gin.Context) {
 	}
 
 	rendered := s.injectSettings(settingsJSON)
-	s.cache.Set(rendered, settingsJSON)
+	etag := s.cache.Set(rendered, settingsJSON, version)
 
 	// Replace nonce placeholder with actual nonce before serving
 	content := replaceNoncePlaceholder(rendered, nonce)
 
-	cached = s.cache.Get()
-	if cached != nil {
-		c.Header("ETag", cached.ETag)
+	if etag != "" {
+		c.Header("ETag", etag)
 	}
 	applyHTMLNoCacheHeaders(c.Writer.Header())
 	c.Data(http.StatusOK, "text/html; charset=utf-8", content)
@@ -341,7 +340,7 @@ func injectSiteTitle(html, settingsJSON []byte) []byte {
 
 // replaceNoncePlaceholder replaces the nonce placeholder with actual nonce value
 func replaceNoncePlaceholder(html []byte, nonce string) []byte {
-	return bytes.ReplaceAll(html, []byte(NonceHTMLPlaceholder), []byte(nonce))
+	return bytes.ReplaceAll(html, []byte(`nonce="`+NonceHTMLPlaceholder+`"`), []byte(`nonce="`+nonce+`"`))
 }
 
 // ServeEmbeddedFrontend returns a middleware for serving embedded frontend

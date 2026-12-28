@@ -23,7 +23,12 @@ type Announcement struct {
 
 func (Announcement) Annotations() []schema.Annotation {
 	return []schema.Annotation{
-		entsql.Annotation{Table: "announcements"},
+		entsql.Annotation{
+			Table: "announcements",
+			Checks: map[string]string{
+				"announcements_content_format_check": "content_format IN ('markdown', 'html')",
+			},
+		},
 	}
 }
 
@@ -36,7 +41,11 @@ func (Announcement) Fields() []ent.Field {
 		field.String("content").
 			SchemaType(map[string]string{dialect.Postgres: "text"}).
 			NotEmpty().
-			Comment("公告内容（支持 Markdown）"),
+			Comment("公告内容原文"),
+		field.Enum("content_format").
+			Values(string(domain.AnnouncementContentFormatMarkdown), string(domain.AnnouncementContentFormatHTML)).
+			Default(string(domain.AnnouncementContentFormatMarkdown)).
+			SchemaType(map[string]string{dialect.Postgres: "varchar(20)"}),
 		field.String("status").
 			MaxLen(20).
 			Default(domain.AnnouncementStatusDraft).

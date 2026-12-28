@@ -171,6 +171,8 @@ export default {
     noMatchingMenus: 'No matching menus',
     dashboard: 'Dashboard',
     announcements: 'Announcements',
+    headerActions: 'Header shortcuts',
+    moreHeaderActions: 'More shortcuts',
     tickets: 'Tickets',
     apiKeys: 'API Keys',
     batchImage: 'Batch Images',

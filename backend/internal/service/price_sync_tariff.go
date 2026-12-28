@@ -26,11 +26,12 @@ func (e *TariffPriceIssue) Error() string { return fmt.Sprintf("tariff for %s: %
 // Managed rates are absolute native site units, not ratios. This snapshot is
 // immutable after catalog reload. Parsing clocks/zones is not a billing operation.
 type priceSyncTariff struct {
-	model    string
-	base     map[string]float64
-	priority bool
-	tiers    []PriceSyncTier
-	windows  []tariffWindow
+	model          string
+	base           map[string]float64
+	priority       bool
+	tiers          []PriceSyncTier
+	windows        []tariffWindow
+	nativeCurrency bool
 }
 
 type tariffWindow struct {
@@ -393,8 +394,29 @@ func (t *priceSyncTariff) tierAt(n int) *PriceSyncTier {
 // their historical fallback behavior. An unclassified aggregate may use an
 // explicitly quoted ordinary price, but not an invented split of exact TTLs.
 func (t *priceSyncTariff) requireUsage(u UsageTokens) error {
+	return t.requireUsageWithOverrides(u, 0)
+}
+
+func (t *priceSyncTariff) requireUsageWithOverrides(u UsageTokens, overrides commercialTokenRates) error {
 	missing := func(k string) error { return &TariffPriceIssue{t.model, "usage requires an unquoted component: " + k} }
-	if u.CacheReadTokens > 0 && !t.has("cache_read_input_token_cost") {
+	quoted := func(k string, rate commercialTokenRates) bool { return t.has(k) || overrides&rate != 0 }
+	if t.nativeCurrency {
+		input := quoted("input_cost_per_token", commercialInput)
+		output := quoted("output_cost_per_token", commercialOutput)
+		if u.InputTokens > max(u.ImageInputTokens, 0) && !input {
+			return missing("input_cost_per_token")
+		}
+		if u.OutputTokens > max(u.ImageOutputTokens, 0) && !output {
+			return missing("output_cost_per_token")
+		}
+		if u.ImageInputTokens > 0 && !input && !quoted("input_cost_per_image_token", commercialImageInput) {
+			return missing("input_cost_per_image_token")
+		}
+		if u.ImageOutputTokens > 0 && !output && !quoted("output_cost_per_image_token", commercialImageOutput) {
+			return missing("output_cost_per_image_token")
+		}
+	}
+	if u.CacheReadTokens > 0 && !quoted("cache_read_input_token_cost", commercialCacheRead) {
 		return missing("cache_read_input_token_cost")
 	}
 	if u.CacheCreation30mTokens > 0 || u.CacheCreation12hTokens > 0 {
@@ -402,10 +424,10 @@ func (t *priceSyncTariff) requireUsage(u UsageTokens) error {
 			return &TariffPriceIssue{t.model, "conflicting cache write TTL families"}
 		}
 		if u.CacheCreationTokens > 0 && u.CacheCreation30mTokens >= 0 && u.CacheCreation30mTokens <= u.CacheCreationTokens && u.CacheCreation12hTokens == u.CacheCreationTokens-u.CacheCreation30mTokens {
-			if u.CacheCreation30mTokens > 0 && !t.has("cache_creation_input_token_cost_30m") {
+			if u.CacheCreation30mTokens > 0 && !quoted("cache_creation_input_token_cost_30m", commercialCacheWrite) {
 				return missing("cache_creation_input_token_cost_30m")
 			}
-			if u.CacheCreation12hTokens > 0 && !t.has("cache_creation_input_token_cost_12h") {
+			if u.CacheCreation12hTokens > 0 && !quoted("cache_creation_input_token_cost_12h", commercialCacheWrite12h) {
 				return missing("cache_creation_input_token_cost_12h")
 			}
 			return nil
@@ -414,11 +436,21 @@ func (t *priceSyncTariff) requireUsage(u UsageTokens) error {
 			return &TariffPriceIssue{t.model, "TTL detail lacks aggregate cache write usage"}
 		}
 	}
-	if u.CacheCreation1hTokens > 0 && !t.has("cache_creation_input_token_cost_above_1hr") {
+	if u.CacheCreation1hTokens > 0 && !quoted("cache_creation_input_token_cost_above_1hr", commercialCacheWrite1h) {
 		return missing("cache_creation_input_token_cost_above_1hr")
 	}
-	if (u.CacheCreationTokens > u.CacheCreation1hTokens || u.CacheCreation5mTokens > 0) && !t.has("cache_creation_input_token_cost") {
+	if (u.CacheCreationTokens > u.CacheCreation1hTokens || u.CacheCreation5mTokens > 0) && !quoted("cache_creation_input_token_cost", commercialCacheWrite) {
 		return missing("cache_creation_input_token_cost")
+	}
+	return nil
+}
+
+func validateNativeCurrencyTokenUsage(pricing *ModelPricing, input CostInput) error {
+	if pricing == nil || pricing.tariff == nil || !pricing.tariff.nativeCurrency {
+		return nil
+	}
+	if err := pricing.tariff.requireUsageWithOverrides(input.Tokens, pricing.commercialRates); err != nil {
+		return fmt.Errorf("%w: %w", ErrModelPricingUnavailable, err)
 	}
 	return nil
 }
@@ -430,13 +462,18 @@ func (s *BillingService) computeTariffCost(base *ModelPricing, input CostInput, 
 	if base.tariff == nil {
 		return s.computeTokenBreakdown(base, input.Tokens, input.RateMultiplier, input.ServiceTier, longCtx), nil
 	}
+	if err := validateNativeCurrencyTokenUsage(base, input); err != nil {
+		return nil, err
+	}
 	// A configured selling card has precedence over a global absolute schedule.
 	// Never overlay a catalog band onto operator prices, or reapply the legacy ladder.
 	if !catalog {
 		return s.computeTokenBreakdown(base, input.Tokens, input.RateMultiplier, input.ServiceTier, false), nil
 	}
-	if err := base.tariff.requireUsage(input.Tokens); err != nil {
-		return nil, err
+	if !base.tariff.nativeCurrency {
+		if err := base.tariff.requireUsage(input.Tokens); err != nil {
+			return nil, err
+		}
 	}
 	pricing := *base
 	var rates map[string]float64

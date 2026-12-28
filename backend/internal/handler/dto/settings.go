@@ -378,6 +378,8 @@ type SystemSettings struct {
 	// 用户个人接口密钥（uak_）总开关。opt-out：缺省/未配置即启用，
 	// 只有显式 false 才关闭（与参考实现 personal_api_key_enabled 一致）。
 	PersonalAPIKeyEnabled bool `json:"personal_api_key_enabled"`
+
+	CustomHeaderButtons []service.CustomHeaderButton `json:"custom_header_buttons"`
 }
 
 type DefaultSubscriptionSetting struct {
@@ -481,6 +483,8 @@ type PublicSettings struct {
 
 	// 用户个人接口密钥（uak_）总开关。opt-out：缺省/未配置即启用。
 	PersonalAPIKeyEnabled bool `json:"personal_api_key_enabled"`
+
+	CustomHeaderButtons []service.CustomHeaderButton `json:"custom_header_buttons"`
 }
 
 type LoginAgreementDocument struct {

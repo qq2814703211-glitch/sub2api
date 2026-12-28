@@ -26,95 +26,6 @@ type requestPriceChecker interface {
 	CheckRequestPrice(ctx context.Context, apiKey *service.APIKey, input service.PriceCheckInput) (*service.PriceCheck, error)
 }
 
-// gatewayBillingModel returns the model a request is admitted (and later
-// settled) under. It mirrors settlement's BillingModelSource rule: an explicit
-// "requested" source bills the requested model, otherwise the channel-mapped
-// model wins when a mapping applied.
-func gatewayBillingModel(mapping service.ChannelMappingResult, requested string) string {
-	requested = strings.TrimSpace(requested)
-	if mapping.BillingModelSource == service.BillingModelSourceRequested && requested != "" {
-		return requested
-	}
-	if mapping.Mapped {
-		if mapped := strings.TrimSpace(mapping.MappedModel); mapped != "" {
-			return mapped
-		}
-	}
-	return requested
-}
-
-// openAIWSAdmissionModel picks the billing model for a Responses WebSocket turn.
-// Settlement bills the client-requested model when the channel pins
-// BillingModelSource=requested (OpenAI usage: OriginalModel = turnRequestedModel),
-// otherwise the channel-mapped / route model. Using the route model for the
-// requested source would reject a priced request whose routing alias (composite
-// route target) has no price of its own.
-func openAIWSAdmissionModel(mapping service.ChannelMappingResult, requestedModel, routeModel string) string {
-	if mapping.BillingModelSource == service.BillingModelSourceRequested {
-		if m := strings.TrimSpace(requestedModel); m != "" {
-			return m
-		}
-	}
-	return gatewayBillingModel(mapping, routeModel)
-}
-
-// openAIWSAccountAdmissionModel resolves the WS turn billing identity the same
-// way settlement will after the account is selected: the requested/channel
-// model is first mapped through the selected account, then the catalog override
-// (GatewayService.billingModelForAttempt / OpenAIBillingIdentityForAccount).
-func openAIWSAccountAdmissionModels(ctx context.Context, svc *service.OpenAIGatewayService, apiKey *service.APIKey, account *service.Account, mapping service.ChannelMappingResult, requestedModel, routeModel string) []string {
-	base := openAIWSAdmissionModel(mapping, requestedModel, routeModel)
-	seen := map[string]struct{}{}
-	out := make([]string, 0, 6)
-	add := func(m string) {
-		m = strings.TrimSpace(m)
-		if m == "" {
-			return
-		}
-		if _, ok := seen[m]; ok {
-			return
-		}
-		seen[m] = struct{}{}
-		out = append(out, m)
-	}
-	// Same order settlement's usageBillingModelCandidates scans: account-mapped
-	// (billingModelForAttempt) first, then the concrete mapped/requested forms.
-	if svc != nil && account != nil && strings.TrimSpace(base) != "" {
-		if model, _ := svc.OpenAIBillingIdentityForAccount(ctx, apiKey, account, base); model != "" {
-			add(model)
-		}
-	}
-	if account != nil {
-		add(account.GetMappedModel(base))
-	}
-	add(base)
-	add(requestedModel)
-	add(routeModel)
-	return out
-}
-
-// admitOpenAIWSPrice admits a WS turn on the same candidate chain settlement
-// bills: unaccount-mapped/an account identity that resolves a price anywhere in
-// the chain is admissible; only a turn with no priced candidate at all is
-// rejected before any reservation/slot/upstream frame.
-func admitOpenAIWSPrice(ctx context.Context, checker requestPriceChecker, c *gin.Context, wsConn *coderws.Conn, apiKey *service.APIKey, models []string) bool {
-	if checker == nil || len(models) == 0 {
-		return false
-	}
-	for _, model := range models {
-		if strings.TrimSpace(model) == "" {
-			continue
-		}
-		_, err := checker.CheckRequestPrice(ctx, apiKey, service.PriceCheckInput{Model: model})
-		if err == nil || isBillingUnavailableErr(err) {
-			return false
-		}
-	}
-	markPriceUnavailable(c)
-	writeOpenAIWSPriceError(ctx, wsConn)
-	return true
-}
-
 func isBillingUnavailableErr(err error) bool {
 	var priceErr *service.PriceCheckError
 	return errors.As(err, &priceErr) && priceErr.Reason == "billing service unavailable"
@@ -152,8 +63,7 @@ func checkPriceAdmission(ctx context.Context, checker requestPriceChecker, apiKe
 	if err == nil || !isPriceUnavailableError(err) {
 		return nil
 	}
-	var priceErr *service.PriceCheckError
-	if errors.As(err, &priceErr) && priceErr.Reason == "billing service unavailable" {
+	if isBillingUnavailableErr(err) {
 		return nil
 	}
 	return err
@@ -165,6 +75,10 @@ func isPriceUnavailableError(err error) bool {
 	}
 	var priceErr *service.PriceCheckError
 	if errors.As(err, &priceErr) {
+		return true
+	}
+	var issue *service.TariffPriceIssue
+	if errors.As(err, &issue) {
 		return true
 	}
 	return errors.Is(err, service.ErrModelPricingUnavailable)
@@ -281,22 +195,42 @@ func checkResponsesImagePrice(ctx context.Context, checker requestPriceChecker, 
 
 func (h *OpenAIGatewayHandler) openAIAttemptPrice(c *gin.Context, ctx context.Context, apiKey *service.APIKey, account *service.Account, model, defaultMappedModel string, mapping service.ChannelMappingResult, input service.PriceCheckInput) (string, error) {
 	fields := clientRequestedUsageFields(c, mapping, model, "")
-	models := h.gatewayService.OpenAIAttemptBillingModels(ctx, apiKey, account, openAIChannelForwardModel(mapping, model), defaultMappedModel, fields, input.MediaMeter == service.MediaMeterImage)
+	forwardModel := openAIChannelForwardModel(mapping, model)
+	var models []string
+	switch endpoint := GetInboundEndpoint(c); endpoint {
+	case EndpointResponses, EndpointResponsesCompact:
+		models = h.gatewayService.OpenAIResponsesAttemptBillingModels(ctx, apiKey, account, forwardModel, fields, endpoint == EndpointResponsesCompact)
+	default:
+		models = h.gatewayService.OpenAIAttemptBillingModels(ctx, apiKey, account, forwardModel, defaultMappedModel, fields, input.MediaMeter == service.MediaMeterImage)
+	}
 	if input.MediaMeter == service.MediaMeterImage && len(models) > 1 {
 		// Image settlement takes the first billing identity rather than the
 		// token path's fallback ladder.
 		models = models[:1]
 	}
+	input.Model = model
+	if account != nil && account.IsOpenAI() {
+		longContext := account.IsOpenAILongContextBillingEnabled()
+		input.LongContextSet = &longContext
+	}
+	return checkBillingModelCandidates(ctx, h.gatewayService, apiKey, models, input)
+}
+
+func checkBillingModelCandidates(ctx context.Context, checker requestPriceChecker, apiKey *service.APIKey, models []string, input service.PriceCheckInput) (string, error) {
 	var priceErr error
 	for _, billingModel := range models {
 		input.Model = billingModel
-		priceErr = checkPriceAdmission(ctx, h.gatewayService, apiKey, input)
+		priceErr = checkPriceAdmission(ctx, checker, apiKey, input)
 		if priceErr == nil {
 			return billingModel, nil
 		}
+		var issue *service.TariffPriceIssue
+		if errors.As(priceErr, &issue) {
+			break
+		}
 	}
 	if len(models) == 0 {
-		priceErr = &service.PriceCheckError{Model: model, Reason: "selected account has no usable billing model"}
+		priceErr = &service.PriceCheckError{Model: input.Model, Reason: "selected account has no usable billing model"}
 	}
 	return "", priceErr
 }

@@ -36,6 +36,20 @@ func (_c *AnnouncementCreate) SetContent(v string) *AnnouncementCreate {
 	return _c
 }
 
+// SetContentFormat sets the "content_format" field.
+func (_c *AnnouncementCreate) SetContentFormat(v announcement.ContentFormat) *AnnouncementCreate {
+	_c.mutation.SetContentFormat(v)
+	return _c
+}
+
+// SetNillableContentFormat sets the "content_format" field if the given value is not nil.
+func (_c *AnnouncementCreate) SetNillableContentFormat(v *announcement.ContentFormat) *AnnouncementCreate {
+	if v != nil {
+		_c.SetContentFormat(*v)
+	}
+	return _c
+}
+
 // SetStatus sets the "status" field.
 func (_c *AnnouncementCreate) SetStatus(v string) *AnnouncementCreate {
 	_c.mutation.SetStatus(v)
@@ -212,6 +226,10 @@ func (_c *AnnouncementCreate) ExecX(ctx context.Context) {
 
 // defaults sets the default values of the builder before save.
 func (_c *AnnouncementCreate) defaults() {
+	if _, ok := _c.mutation.ContentFormat(); !ok {
+		v := announcement.DefaultContentFormat
+		_c.mutation.SetContentFormat(v)
+	}
 	if _, ok := _c.mutation.Status(); !ok {
 		v := announcement.DefaultStatus
 		_c.mutation.SetStatus(v)
@@ -246,6 +264,14 @@ func (_c *AnnouncementCreate) check() error {
 	if v, ok := _c.mutation.Content(); ok {
 		if err := announcement.ContentValidator(v); err != nil {
 			return &ValidationError{Name: "content", err: fmt.Errorf(`ent: validator failed for field "Announcement.content": %w`, err)}
+		}
+	}
+	if _, ok := _c.mutation.ContentFormat(); !ok {
+		return &ValidationError{Name: "content_format", err: errors.New(`ent: missing required field "Announcement.content_format"`)}
+	}
+	if v, ok := _c.mutation.ContentFormat(); ok {
+		if err := announcement.ContentFormatValidator(v); err != nil {
+			return &ValidationError{Name: "content_format", err: fmt.Errorf(`ent: validator failed for field "Announcement.content_format": %w`, err)}
 		}
 	}
 	if _, ok := _c.mutation.Status(); !ok {
@@ -304,6 +330,10 @@ func (_c *AnnouncementCreate) createSpec() (*Announcement, *sqlgraph.CreateSpec)
 	if value, ok := _c.mutation.Content(); ok {
 		_spec.SetField(announcement.FieldContent, field.TypeString, value)
 		_node.Content = value
+	}
+	if value, ok := _c.mutation.ContentFormat(); ok {
+		_spec.SetField(announcement.FieldContentFormat, field.TypeEnum, value)
+		_node.ContentFormat = value
 	}
 	if value, ok := _c.mutation.Status(); ok {
 		_spec.SetField(announcement.FieldStatus, field.TypeString, value)
@@ -430,6 +460,18 @@ func (u *AnnouncementUpsert) SetContent(v string) *AnnouncementUpsert {
 // UpdateContent sets the "content" field to the value that was provided on create.
 func (u *AnnouncementUpsert) UpdateContent() *AnnouncementUpsert {
 	u.SetExcluded(announcement.FieldContent)
+	return u
+}
+
+// SetContentFormat sets the "content_format" field.
+func (u *AnnouncementUpsert) SetContentFormat(v announcement.ContentFormat) *AnnouncementUpsert {
+	u.Set(announcement.FieldContentFormat, v)
+	return u
+}
+
+// UpdateContentFormat sets the "content_format" field to the value that was provided on create.
+func (u *AnnouncementUpsert) UpdateContentFormat() *AnnouncementUpsert {
+	u.SetExcluded(announcement.FieldContentFormat)
 	return u
 }
 
@@ -641,6 +683,20 @@ func (u *AnnouncementUpsertOne) SetContent(v string) *AnnouncementUpsertOne {
 func (u *AnnouncementUpsertOne) UpdateContent() *AnnouncementUpsertOne {
 	return u.Update(func(s *AnnouncementUpsert) {
 		s.UpdateContent()
+	})
+}
+
+// SetContentFormat sets the "content_format" field.
+func (u *AnnouncementUpsertOne) SetContentFormat(v announcement.ContentFormat) *AnnouncementUpsertOne {
+	return u.Update(func(s *AnnouncementUpsert) {
+		s.SetContentFormat(v)
+	})
+}
+
+// UpdateContentFormat sets the "content_format" field to the value that was provided on create.
+func (u *AnnouncementUpsertOne) UpdateContentFormat() *AnnouncementUpsertOne {
+	return u.Update(func(s *AnnouncementUpsert) {
+		s.UpdateContentFormat()
 	})
 }
 
@@ -1041,6 +1097,20 @@ func (u *AnnouncementUpsertBulk) SetContent(v string) *AnnouncementUpsertBulk {
 func (u *AnnouncementUpsertBulk) UpdateContent() *AnnouncementUpsertBulk {
 	return u.Update(func(s *AnnouncementUpsert) {
 		s.UpdateContent()
+	})
+}
+
+// SetContentFormat sets the "content_format" field.
+func (u *AnnouncementUpsertBulk) SetContentFormat(v announcement.ContentFormat) *AnnouncementUpsertBulk {
+	return u.Update(func(s *AnnouncementUpsert) {
+		s.SetContentFormat(v)
+	})
+}
+
+// UpdateContentFormat sets the "content_format" field to the value that was provided on create.
+func (u *AnnouncementUpsertBulk) UpdateContentFormat() *AnnouncementUpsertBulk {
+	return u.Update(func(s *AnnouncementUpsert) {
+		s.UpdateContentFormat()
 	})
 }
 

@@ -69,6 +69,7 @@ export default {
       modelOutsidePlatform: '该模型不属于当前平台，不能选中或编辑。',
       hiddenDraftBlocked: '其它平台还有未保存的修改，草稿已保留；切回对应平台处理后才能保存。',
       missingReason: '报价诊断', noVerifiedQuote: '没有该模型的可信自动报价；服务未返回更具体的原因。',
+      nativeCurrencyUnavailable: '该型号缺少可用的全局人民币报价，已阻止自动套用美元价。请重新同步或设置手动价。已完整定价的分组或渠道仍可按各自的价格计费。',
       unknownRate: '未知或不适用', unsetRate: '未配置', manualPinned: '保留手动覆盖',
       autoRestore: '可信价恢复后自动撤销', autoRestoreHint: '只有新核实的同模型报价通过校验后才撤销。',
       restoreAuto: '恢复自动价', restoreCleanFirst: '请先保存或撤销其他草稿。',

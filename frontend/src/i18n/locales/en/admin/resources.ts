@@ -405,9 +405,28 @@ export default {
         silent: 'Silent',
         popup: 'Popup'
       },
+      contentEditor: {
+        label: 'Content',
+        format: 'Content format',
+        markdown: 'Markdown',
+        html: 'HTML',
+        preview: 'Preview content',
+        hidePreview: 'Hide content preview',
+        emptyPreview: 'Enter some content to preview it.',
+        insertImage: 'Insert image',
+        imageHint: 'Choose a file or paste an image. PNG, JPEG, WebP or GIF, up to {size} MiB.',
+        uploading: 'Uploading image…',
+        invalidImageType: 'Choose a PNG, JPEG, WebP or GIF image.',
+        imageTooLarge: 'Choose an image no larger than {size} MiB.',
+        invalidImage: 'This image could not be read. Check that it opens and is at most 4096 px on each side.',
+        uploadFailed: 'Could not upload the image. Try again.',
+        tooManyImages: 'Paste one image at a time.',
+        imageAlt: 'Image',
+        sourceChanged: 'The content changed during upload. Place the cursor and insert the image again.'
+      },
       form: {
         title: 'Title',
-        content: 'Content (Markdown supported)',
+        contentRequired: 'Enter the announcement content.',
         status: 'Status',
         notifyMode: 'Notify Mode',
         notifyModeHint: 'Popup mode will show a popup notification to users',
@@ -447,6 +466,14 @@ export default {
       failedToLoad: 'Failed to load announcements',
       failedToCreate: 'Failed to create announcement',
       failedToUpdate: 'Failed to update announcement',
+      conflict: {
+        message: 'This announcement changed while you were editing. Copy your draft title and content, then load the latest version to review your changes.',
+        copyDraft: 'Copy draft',
+        reload: 'Load latest version',
+        reloading: 'Loading latest version…',
+        reloaded: 'The latest version is open. You can still copy your previous draft title and content.',
+        reloadFailed: 'Could not load the latest version. Your draft is still open.'
+      },
       failedToDelete: 'Failed to delete announcement',
       failedToLoadReadStatus: 'Failed to load read status',
       deleteConfirm: 'Are you sure you want to delete this announcement? This action cannot be undone.'

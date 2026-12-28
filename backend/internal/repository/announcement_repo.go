@@ -7,6 +7,7 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/announcement"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
@@ -23,12 +24,17 @@ func NewAnnouncementRepository(client *dbent.Client) service.AnnouncementReposit
 
 func (r *announcementRepository) Create(ctx context.Context, a *service.Announcement) error {
 	client := clientFromContext(ctx, r.client)
+	// Ent returns the inserted timestamp without reading it back. Use the
+	// precision stored by PostgreSQL so the create response round-trips as a version.
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	builder := client.Announcement.Create().
 		SetTitle(a.Title).
 		SetContent(a.Content).
+		SetContentFormat(announcement.ContentFormat(a.EffectiveContentFormat())).
 		SetStatus(a.Status).
 		SetNotifyMode(a.NotifyMode).
-		SetTargeting(a.Targeting)
+		SetTargeting(a.Targeting).
+		SetUpdatedAt(now)
 
 	if a.StartsAt != nil {
 		builder.SetStartsAt(*a.StartsAt)
@@ -62,14 +68,29 @@ func (r *announcementRepository) GetByID(ctx context.Context, id int64) (*servic
 	return announcementEntityToService(m), nil
 }
 
-func (r *announcementRepository) Update(ctx context.Context, a *service.Announcement) error {
+func (r *announcementRepository) Update(ctx context.Context, a *service.Announcement, content *string, contentFormat *domain.AnnouncementContentFormat, expectedUpdatedAt *time.Time) error {
 	client := clientFromContext(ctx, r.client)
+	// Advance by at least one storage tick even if a write falls in the same
+	// microsecond as the previous version or the application clock moves back.
+	updatedAt := time.Now().UTC().Truncate(time.Microsecond)
+	if !updatedAt.After(a.UpdatedAt) {
+		updatedAt = a.UpdatedAt.Truncate(time.Microsecond).Add(time.Microsecond)
+	}
 	builder := client.Announcement.UpdateOneID(a.ID).
 		SetTitle(a.Title).
-		SetContent(a.Content).
+		SetNillableContent(content).
 		SetStatus(a.Status).
 		SetNotifyMode(a.NotifyMode).
-		SetTargeting(a.Targeting)
+		SetTargeting(a.Targeting).
+		SetUpdatedAt(updatedAt)
+
+	if expectedUpdatedAt != nil {
+		builder.Where(announcement.UpdatedAtEQ(*expectedUpdatedAt))
+	}
+
+	if contentFormat != nil {
+		builder.SetContentFormat(announcement.ContentFormat(*contentFormat))
+	}
 
 	if a.StartsAt != nil {
 		builder.SetStartsAt(*a.StartsAt)
@@ -94,10 +115,15 @@ func (r *announcementRepository) Update(ctx context.Context, a *service.Announce
 
 	updated, err := builder.Save(ctx)
 	if err != nil {
+		if expectedUpdatedAt != nil && dbent.IsNotFound(err) {
+			return service.ErrAnnouncementConflict.WithCause(err)
+		}
 		return translatePersistenceError(err, service.ErrAnnouncementNotFound, nil)
 	}
 
 	a.UpdatedAt = updated.UpdatedAt
+	a.Content = updated.Content
+	a.ContentFormat = domain.AnnouncementContentFormat(updated.ContentFormat)
 	return nil
 }
 
@@ -219,6 +245,7 @@ func applyAnnouncementEntityToService(dst *service.Announcement, src *dbent.Anno
 		return
 	}
 	dst.ID = src.ID
+	dst.ContentFormat = domain.AnnouncementContentFormat(src.ContentFormat)
 	dst.CreatedAt = src.CreatedAt
 	dst.UpdatedAt = src.UpdatedAt
 }
@@ -228,18 +255,19 @@ func announcementEntityToService(m *dbent.Announcement) *service.Announcement {
 		return nil
 	}
 	return &service.Announcement{
-		ID:         m.ID,
-		Title:      m.Title,
-		Content:    m.Content,
-		Status:     m.Status,
-		NotifyMode: m.NotifyMode,
-		Targeting:  m.Targeting,
-		StartsAt:   m.StartsAt,
-		EndsAt:     m.EndsAt,
-		CreatedBy:  m.CreatedBy,
-		UpdatedBy:  m.UpdatedBy,
-		CreatedAt:  m.CreatedAt,
-		UpdatedAt:  m.UpdatedAt,
+		ID:            m.ID,
+		Title:         m.Title,
+		Content:       m.Content,
+		ContentFormat: domain.AnnouncementContentFormat(m.ContentFormat),
+		Status:        m.Status,
+		NotifyMode:    m.NotifyMode,
+		Targeting:     m.Targeting,
+		StartsAt:      m.StartsAt,
+		EndsAt:        m.EndsAt,
+		CreatedBy:     m.CreatedBy,
+		UpdatedBy:     m.UpdatedBy,
+		CreatedAt:     m.CreatedAt,
+		UpdatedAt:     m.UpdatedAt,
 	}
 }
 

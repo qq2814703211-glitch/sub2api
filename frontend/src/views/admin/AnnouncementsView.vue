@@ -55,6 +55,12 @@
               <div class="flex items-center gap-2">
                 <span class="truncate font-medium text-gray-900 dark:text-white">{{ value }}</span>
               </div>
+              <AnnouncementContent
+                :content="row.content"
+                :format="row.content_format"
+                summary
+                class="mt-1 block max-w-56 truncate text-xs text-gray-600 empty:hidden dark:text-gray-300"
+              />
               <div class="mt-1 flex items-center gap-2 text-xs text-gray-500 dark:text-dark-400">
                 <span>#{{ row.id }}</span>
                 <span class="text-gray-300 dark:text-dark-700">·</span>
@@ -174,19 +180,52 @@
     <BaseDialog
       :show="showEditDialog"
       :title="isEditing ? t('admin.announcements.editAnnouncement') : t('admin.announcements.createAnnouncement')"
+      :close-on-escape="!saving && !reloadingAnnouncement"
+      :show-close-button="!saving && !reloadingAnnouncement"
       width="wide"
       @close="closeEdit"
     >
-      <form id="announcement-form" @submit.prevent="handleSave" class="space-y-4">
+      <div
+        v-if="editConflict || previousDraft !== null"
+        class="mb-4 space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100"
+      >
+        <p role="status">
+          {{ editConflict ? t('admin.announcements.conflict.message') : t('admin.announcements.conflict.reloaded') }}
+        </p>
+        <div class="flex flex-wrap gap-2">
+          <button type="button" class="btn btn-secondary btn-sm" @click="copyDraft">
+            {{ t('admin.announcements.conflict.copyDraft') }}
+          </button>
+          <button
+            v-if="editConflict"
+            type="button"
+            class="btn btn-secondary btn-sm"
+            :disabled="uploading || reloadingAnnouncement"
+            @click="reloadAnnouncement"
+          >
+            {{ t(reloadingAnnouncement ? 'admin.announcements.conflict.reloading' : 'admin.announcements.conflict.reload') }}
+          </button>
+        </div>
+      </div>
+      <form
+        id="announcement-form"
+        class="space-y-4"
+        :inert="reloadingAnnouncement"
+        @submit.prevent="handleSave"
+      >
         <div>
-          <label class="input-label">{{ t('admin.announcements.form.title') }}</label>
-          <input v-model="form.title" type="text" class="input" required />
+          <label for="announcement-title" class="input-label">{{ t('admin.announcements.form.title') }}</label>
+          <input id="announcement-title" ref="titleInput" v-model="form.title" type="text" class="input" required />
         </div>
 
-        <div>
-          <label class="input-label">{{ t('admin.announcements.form.content') }}</label>
-          <textarea v-model="form.content" rows="6" class="input" required></textarea>
-        </div>
+        <AnnouncementContentEditor
+          v-if="showEditDialog"
+          v-model="form.content"
+          v-model:format="form.content_format"
+          :disabled="saving || reloadingAnnouncement"
+          required
+          @uploading="uploading = $event"
+        />
 
         <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
           <div>
@@ -221,10 +260,10 @@
 
       <template #footer>
         <div class="flex justify-end gap-3">
-          <button type="button" @click="closeEdit" class="btn btn-secondary">
+          <button type="button" @click="closeEdit" :disabled="saving || reloadingAnnouncement" class="btn btn-secondary">
             {{ t('common.cancel') }}
           </button>
-          <button type="submit" form="announcement-form" :disabled="saving" class="btn btn-primary">
+          <button type="submit" form="announcement-form" :disabled="saving || uploading || editConflict" class="btn btn-primary">
             {{ saving ? t('common.saving') : t('common.save') }}
           </button>
         </div>
@@ -259,13 +298,21 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
+import { useClipboard } from '@/composables/useClipboard'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import { adminAPI } from '@/api/admin'
 import { formatDateTime, formatDateTimeLocalInput, parseDateTimeLocalInput } from '@/utils/format'
-import type { AdminGroup, Announcement, AnnouncementTargeting } from '@/types'
+import type {
+  AdminGroup,
+  Announcement,
+  AnnouncementContentFormat,
+  AnnouncementTargeting,
+  CreateAnnouncementRequest,
+  UpdateAnnouncementRequest,
+} from '@/types'
 import type { Column } from '@/components/common/types'
 
 import AppLayout from '@/components/layout/AppLayout.vue'
@@ -281,10 +328,13 @@ import Icon from '@/components/icons/Icon.vue'
 
 import AnnouncementTargetingEditor from '@/components/admin/announcements/AnnouncementTargetingEditor.vue'
 import AnnouncementReadStatusDialog from '@/components/admin/announcements/AnnouncementReadStatusDialog.vue'
+import AnnouncementContentEditor from '@/components/admin/announcements/AnnouncementContentEditor.vue'
+import AnnouncementContent from '@/components/common/AnnouncementContent.vue'
 import AnnouncementPopup from '@/components/common/AnnouncementPopup.vue'
 
 const { t } = useI18n()
 const appStore = useAppStore()
+const { copyToClipboard } = useClipboard()
 
 const announcements = ref<Announcement[]>([])
 const loading = ref(false)
@@ -426,15 +476,21 @@ function handleSearch() {
 // ===== Create/Edit dialog =====
 const showEditDialog = ref(false)
 const saving = ref(false)
+const uploading = ref(false)
 const editingAnnouncement = ref<Announcement | null>(null)
+const editConflict = ref(false)
+const reloadingAnnouncement = ref(false)
+const previousDraft = ref<string | null>(null)
+const titleInput = ref<HTMLInputElement | null>(null)
 
 const isEditing = computed(() => !!editingAnnouncement.value)
 
 const form = reactive({
   title: '',
   content: '',
-  status: 'draft',
-  notify_mode: 'silent',
+  content_format: 'markdown' as AnnouncementContentFormat,
+  status: 'draft' as Announcement['status'],
+  notify_mode: 'silent' as Announcement['notify_mode'],
   starts_at_str: '',
   ends_at_str: '',
   targeting: { any_of: [] } as AnnouncementTargeting
@@ -455,6 +511,7 @@ async function loadSubscriptionGroups() {
 function resetForm() {
   form.title = ''
   form.content = ''
+  form.content_format = 'markdown'
   form.status = 'draft'
   form.notify_mode = 'silent'
   form.starts_at_str = ''
@@ -465,6 +522,7 @@ function resetForm() {
 function fillFormFromAnnouncement(a: Announcement) {
   form.title = a.title
   form.content = a.content
+  form.content_format = a.content_format ?? 'markdown'
   form.status = a.status
   form.notify_mode = a.notify_mode || 'silent'
 
@@ -488,30 +546,67 @@ function openEditDialog(row: Announcement) {
 }
 
 function closeEdit() {
-  showEditDialog.value = false
-  editingAnnouncement.value = null
+  if (saving.value || reloadingAnnouncement.value) return
+  hideEditDialog()
 }
 
-function buildCreatePayload() {
+function hideEditDialog() {
+  showEditDialog.value = false
+  editingAnnouncement.value = null
+  uploading.value = false
+  editConflict.value = false
+  previousDraft.value = null
+}
+
+function draftText() {
+  return [form.title, form.content].join('\n\n')
+}
+
+function copyDraft() {
+  return copyToClipboard(editConflict.value ? draftText() : previousDraft.value ?? '')
+}
+
+async function reloadAnnouncement() {
+  const original = editingAnnouncement.value
+  if (!original || !editConflict.value || uploading.value || reloadingAnnouncement.value) return
+
+  reloadingAnnouncement.value = true
+  try {
+    const latest = await adminAPI.announcements.getById(original.id)
+    previousDraft.value = draftText()
+    editingAnnouncement.value = latest
+    fillFormFromAnnouncement(latest)
+    editConflict.value = false
+    void nextTick(() => titleInput.value?.focus())
+  } catch {
+    appStore.showError(t('admin.announcements.conflict.reloadFailed'))
+  } finally {
+    reloadingAnnouncement.value = false
+  }
+}
+
+function buildCreatePayload(): CreateAnnouncementRequest {
   const startsAt = parseDateTimeLocalInput(form.starts_at_str)
   const endsAt = parseDateTimeLocalInput(form.ends_at_str)
 
   return {
     title: form.title,
     content: form.content,
-    status: form.status as any,
-    notify_mode: form.notify_mode as any,
+    content_format: form.content_format,
+    status: form.status,
+    notify_mode: form.notify_mode,
     targeting: form.targeting,
     starts_at: startsAt ?? undefined,
     ends_at: endsAt ?? undefined
   }
 }
 
-function buildUpdatePayload(original: Announcement) {
-  const payload: any = {}
+function buildUpdatePayload(original: Announcement): UpdateAnnouncementRequest {
+  const payload: UpdateAnnouncementRequest = { expected_updated_at: original.updated_at }
 
   if (form.title !== original.title) payload.title = form.title
   if (form.content !== original.content) payload.content = form.content
+  if (form.content_format !== (original.content_format ?? 'markdown')) payload.content_format = form.content_format
   if (form.status !== original.status) payload.status = form.status
   if (form.notify_mode !== (original.notify_mode || 'silent')) payload.notify_mode = form.notify_mode
 
@@ -538,6 +633,12 @@ function buildUpdatePayload(original: Announcement) {
 }
 
 async function handleSave() {
+  if (!showEditDialog.value || saving.value || uploading.value || editConflict.value) return
+  if (!form.content.trim()) {
+    appStore.showError(t('admin.announcements.form.contentRequired'))
+    return
+  }
+
   // Frontend validation for targeting (to avoid ANNOUNCEMENT_INVALID_TARGET)
   const anyOf = form.targeting?.any_of ?? []
   if (anyOf.length > 50) {
@@ -558,7 +659,7 @@ async function handleSave() {
       const payload = buildCreatePayload()
       await adminAPI.announcements.create(payload)
       appStore.showSuccess(t('common.success'))
-      showEditDialog.value = false
+      hideEditDialog()
       await loadAnnouncements()
       return
     }
@@ -567,10 +668,13 @@ async function handleSave() {
     const payload = buildUpdatePayload(original)
     await adminAPI.announcements.update(original.id, payload)
     appStore.showSuccess(t('common.success'))
-    showEditDialog.value = false
-    editingAnnouncement.value = null
+    hideEditDialog()
     await loadAnnouncements()
   } catch (error: any) {
+    if (editingAnnouncement.value && error?.status === 409 && error.reason === 'ANNOUNCEMENT_CONFLICT') {
+      editConflict.value = true
+      return
+    }
     console.error('Failed to save announcement:', error)
     appStore.showError(error.response?.data?.detail || (editingAnnouncement.value ? t('admin.announcements.failedToUpdate') : t('admin.announcements.failedToCreate')))
   } finally {

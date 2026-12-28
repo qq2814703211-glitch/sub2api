@@ -3,15 +3,17 @@ package dto
 import (
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 type Announcement struct {
-	ID         int64  `json:"id"`
-	Title      string `json:"title"`
-	Content    string `json:"content"`
-	Status     string `json:"status"`
-	NotifyMode string `json:"notify_mode"`
+	ID            int64                            `json:"id"`
+	Title         string                           `json:"title"`
+	Content       string                           `json:"content"`
+	ContentFormat domain.AnnouncementContentFormat `json:"content_format"`
+	Status        string                           `json:"status"`
+	NotifyMode    string                           `json:"notify_mode"`
 
 	Targeting service.AnnouncementTargeting `json:"targeting"`
 
@@ -26,10 +28,11 @@ type Announcement struct {
 }
 
 type UserAnnouncement struct {
-	ID         int64  `json:"id"`
-	Title      string `json:"title"`
-	Content    string `json:"content"`
-	NotifyMode string `json:"notify_mode"`
+	ID            int64                            `json:"id"`
+	Title         string                           `json:"title"`
+	Content       string                           `json:"content"`
+	ContentFormat domain.AnnouncementContentFormat `json:"content_format"`
+	NotifyMode    string                           `json:"notify_mode"`
 
 	StartsAt *time.Time `json:"starts_at,omitempty"`
 	EndsAt   *time.Time `json:"ends_at,omitempty"`
@@ -45,18 +48,19 @@ func AnnouncementFromService(a *service.Announcement) *Announcement {
 		return nil
 	}
 	return &Announcement{
-		ID:         a.ID,
-		Title:      a.Title,
-		Content:    a.Content,
-		Status:     a.Status,
-		NotifyMode: a.NotifyMode,
-		Targeting:  a.Targeting,
-		StartsAt:   a.StartsAt,
-		EndsAt:     a.EndsAt,
-		CreatedBy:  a.CreatedBy,
-		UpdatedBy:  a.UpdatedBy,
-		CreatedAt:  a.CreatedAt,
-		UpdatedAt:  a.UpdatedAt,
+		ID:            a.ID,
+		Title:         a.Title,
+		Content:       a.Content,
+		ContentFormat: a.EffectiveContentFormat(),
+		Status:        a.Status,
+		NotifyMode:    a.NotifyMode,
+		Targeting:     a.Targeting,
+		StartsAt:      a.StartsAt,
+		EndsAt:        a.EndsAt,
+		CreatedBy:     a.CreatedBy,
+		UpdatedBy:     a.UpdatedBy,
+		CreatedAt:     a.CreatedAt,
+		UpdatedAt:     a.UpdatedAt,
 	}
 }
 
@@ -65,14 +69,15 @@ func UserAnnouncementFromService(a *service.UserAnnouncement) *UserAnnouncement 
 		return nil
 	}
 	return &UserAnnouncement{
-		ID:         a.Announcement.ID,
-		Title:      a.Announcement.Title,
-		Content:    a.Announcement.Content,
-		NotifyMode: a.Announcement.NotifyMode,
-		StartsAt:   a.Announcement.StartsAt,
-		EndsAt:     a.Announcement.EndsAt,
-		ReadAt:     a.ReadAt,
-		CreatedAt:  a.Announcement.CreatedAt,
-		UpdatedAt:  a.Announcement.UpdatedAt,
+		ID:            a.Announcement.ID,
+		Title:         a.Announcement.Title,
+		Content:       a.Announcement.Content,
+		ContentFormat: a.Announcement.EffectiveContentFormat(),
+		NotifyMode:    a.Announcement.NotifyMode,
+		StartsAt:      a.Announcement.StartsAt,
+		EndsAt:        a.Announcement.EndsAt,
+		ReadAt:        a.ReadAt,
+		CreatedAt:     a.Announcement.CreatedAt,
+		UpdatedAt:     a.Announcement.UpdatedAt,
 	}
 }

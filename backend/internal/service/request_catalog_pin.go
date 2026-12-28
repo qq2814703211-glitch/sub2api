@@ -70,6 +70,7 @@ func pinRequestCatalog(ctx context.Context, b *BillingService, channels *Channel
 			pricingData:         live.pricingData,
 			pricingFold:         live.pricingFold,
 			withheldCatalogRows: cloneWithheldCatalogRowsLocked(live.withheldCatalogRows),
+			nativeCurrency:      live.nativeCurrency,
 		}
 		p.baseHash, p.layersHash, p.revision = live.catalogBaseHash, live.customFilesHash, live.catalogRevision
 		live.mu.RUnlock()

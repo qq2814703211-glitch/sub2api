@@ -308,13 +308,11 @@ func (f *scopeRegressionOutageFixture) collect(t *testing.T, cnyBody string, wit
 	}
 }
 
-// TestPriceSyncSourceOutageKeepsBillablePlaceholder：review 1057 #1。
+// TestPriceSyncSourceOutageKeepsNativePlaceholder：review 1057 #1。
 //
-// 同一型号、同一初态，唯一变量是 basellm 取件成功但无该型号 vs 取件失败。
-// 成功那组本来就按基础目录价 7 结算；故障那组曾把该型号从实际结算目录删掉
-// （installed withholding 有、持久墓碑为空），两种写法都变成 pricing not found。
-// 来源不可用是临时状态：它只能写诊断并让回执报 failed，不得撤价、不得 withheld。
-func TestPriceSyncSourceOutageKeepsBillablePlaceholder(t *testing.T) {
+// 确认原币身份后，目录美元参考价不能用于结算。普通缺价和来源故障都应
+// 保留该占位和诊断，并允许后续可信报价恢复结算。
+func TestPriceSyncSourceOutageKeepsNativePlaceholder(t *testing.T) {
 	ctx := context.Background()
 	const model = "Qwen-Brand-New-Review"
 	const folded = "qwen-brand-new-review"
@@ -326,8 +324,9 @@ func TestPriceSyncSourceOutageKeepsBillablePlaceholder(t *testing.T) {
 			require.NoError(t, os.WriteFile(p.getPricingFilePath(), []byte(`{"qwen-brand-new-review":{"input_cost_per_token":0.000007,"output_cost_per_token":0.000009}}`), 0o600))
 			require.NoError(t, p.loadPricingData(p.getPricingFilePath()))
 			baseline, err := billing.CalculateCost(folded, UsageTokens{InputTokens: 1_000_000}, 1)
-			require.NoError(t, err)
-			require.InDelta(t, 7, baseline.ActualCost, 1e-8, "初态必须按基础目录价结算")
+			require.ErrorIs(t, err, ErrModelPricingUnavailable)
+			require.ErrorAs(t, err, new(*TariffPriceIssue))
+			require.Nil(t, baseline)
 
 			f := newScopeRegressionOutageFixture()
 			s.cfg.Collector = f.collect(t, cnyOther, true)
@@ -347,8 +346,9 @@ func TestPriceSyncSourceOutageKeepsBillablePlaceholder(t *testing.T) {
 			require.True(t, s.active.Models[model].ScopeNoQuote)
 			require.Empty(t, priceSyncWithheldCatalogRows(s.active), "参考行不得触发 withheld")
 			before, err := billing.CalculateCost(folded, UsageTokens{InputTokens: 1_000_000}, 1)
-			require.NoError(t, err)
-			require.InDelta(t, 7, before.ActualCost, 1e-8)
+			require.ErrorIs(t, err, ErrModelPricingUnavailable)
+			require.ErrorAs(t, err, new(*TariffPriceIssue))
+			require.Nil(t, before)
 
 			// 唯一变量：basellm 健康但无该型号 / 整份读不到。
 			f.fetcher.body[modelPricingSyncRegistryURL] = []byte(f.usdOther)
@@ -369,14 +369,15 @@ func TestPriceSyncSourceOutageKeepsBillablePlaceholder(t *testing.T) {
 				require.Empty(t, f.basellmErr)
 				require.Equal(t, priceSyncStatusNoQuote, third.Results[0].Status)
 			}
-			// 关键断言：故障轮不得把仍可结算的型号移出结算目录。
+			// 故障轮保留报价占位和运行时缺价原因。
 			require.Empty(t, priceSyncWithheldCatalogRows(&persisted), "来源故障不得写 withheld")
 			require.Empty(t, persisted.CatalogWithheld, "来源故障不得写持久墓碑")
 			require.True(t, row.ScopeNoQuote, "故障轮不得撤掉普通缺价占位")
 			for _, spelling := range []string{model, folded} {
 				billed, err := billing.CalculateCost(spelling, UsageTokens{InputTokens: 1_000_000}, 1)
-				require.NoError(t, err, "来源故障期间 %s 必须继续按原价结算", spelling)
-				require.InDelta(t, 7, billed.ActualCost, 1e-8)
+				require.ErrorIs(t, err, ErrModelPricingUnavailable, spelling)
+				require.ErrorAs(t, err, new(*TariffPriceIssue), spelling)
+				require.Nil(t, billed, spelling)
 			}
 		})
 	}
@@ -456,16 +457,11 @@ func TestPriceSyncExistingAutoReportsSourceOutage(t *testing.T) {
 // 可结算的目录价」与「有旧 Auto 时也要报来源故障」。两条都必须对**同型号两种写法**
 // 生效：目录里存小写、请求用原始大小写，是生产上真实的写法差异。
 
-// TestPriceSyncFirstScopedSyncKeepsBillableCatalogRate：review 1066 #1。
+// TestPriceSyncFirstScopedSyncKeepsNativeGapReversible：review 1066 #1。
 //
-// 站内新上架的 `qwen-brand-new-review` 在修订里还没有任何行，基础目录价 7 本来
-// 可以结算。首次指定同步它（来源健康但无该型号 / basellm 取件失败）时，本轮新建的
-// 空行曾被 priceSyncWithheldModel 判成「既有拒售」，跳过保价分支后又被
-// priceSyncWithheldCatalogRows 从结算目录删掉，两种写法都变成 pricing not found。
-//
-// 不变量：「既有拒售」只能来自耐久证据（墓碑，或开工前就存在的权威冲突行）。本轮
-// 新建的空行、普通缺价占位、来源故障诊断都不得让 withheldBefore 为真。
-func TestPriceSyncFirstScopedSyncKeepsBillableCatalogRate(t *testing.T) {
+// 新上架的原币型号首次采集缺价或失败时，结算应返回缺价诊断。账本保留目录和占位，
+// 后续可信报价可以恢复结算，关闭原币策略也可恢复原目录价。
+func TestPriceSyncFirstScopedSyncKeepsNativeGapReversible(t *testing.T) {
 	ctx := context.Background()
 	const folded = "qwen-brand-new-review"
 	const mixed = "Qwen-Brand-New-Review"
@@ -479,13 +475,14 @@ func TestPriceSyncFirstScopedSyncKeepsBillableCatalogRate(t *testing.T) {
 				`{"qwen-brand-new-review":{"input_cost_per_token":0.000007,"output_cost_per_token":0.000009},`+
 					`"control-sku":{"input_cost_per_token":0.003}}`), 0o600))
 			require.NoError(t, pricing.loadPricingData(pricing.getPricingFilePath()))
-			// 初态：修订里没有这一行，基础目录价按两种写法都能结算 7。
+			// 首次同步之前就应保护两种写法。
 			require.NotContains(t, s.active.Models, folded)
 			require.Empty(t, priceSyncWithheldCatalogRows(s.active))
 			for _, spelling := range []string{folded, mixed} {
 				cost, err := billing.CalculateCost(spelling, tokens, 1)
-				require.NoError(t, err)
-				require.InDelta(t, 7, cost.ActualCost, 1e-8)
+				require.ErrorIs(t, err, ErrModelPricingUnavailable, spelling)
+				require.ErrorAs(t, err, new(*TariffPriceIssue), spelling)
+				require.Nil(t, cost)
 			}
 
 			f := newScopeRegressionOutageFixture()
@@ -508,11 +505,12 @@ func TestPriceSyncFirstScopedSyncKeepsBillableCatalogRate(t *testing.T) {
 			// 本轮新建的占位行不是拒售证据：不得写墓碑，也不得进实际撤价集合。
 			require.Empty(t, persisted.CatalogWithheld, "首次同步不得写持久墓碑")
 			require.Empty(t, priceSyncWithheldCatalogRows(&persisted), "首次同步不得把该型号移出结算目录")
-			// 关键断言：两种写法都继续按 7 结算。
+			// 缺报价或获取失败时都保持可诊断的缺价状态。
 			for _, spelling := range []string{folded, mixed} {
 				cost, err := billing.CalculateCost(spelling, tokens, 1)
-				require.NoError(t, err, "首次同步后 %s 必须继续按基础目录价结算", spelling)
-				require.InDelta(t, 7, cost.ActualCost, 1e-8)
+				require.ErrorIs(t, err, ErrModelPricingUnavailable, spelling)
+				require.ErrorAs(t, err, new(*TariffPriceIssue), spelling)
+				require.Nil(t, cost)
 			}
 			// 正控：基础目录里另一条与本次同步无关的行不受影响。
 			control, err := billing.CalculateCost("control-sku", tokens, 1)

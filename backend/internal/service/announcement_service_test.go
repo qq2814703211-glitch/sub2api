@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/stretchr/testify/require"
 )
@@ -25,7 +26,16 @@ func (s *announcementRepoStub) GetByID(_ context.Context, _ int64) (*Announcemen
 	return s.item, nil
 }
 
-func (s *announcementRepoStub) Update(_ context.Context, a *Announcement) error {
+func (s *announcementRepoStub) Update(_ context.Context, a *Announcement, content *string, contentFormat *domain.AnnouncementContentFormat, expectedUpdatedAt *time.Time) error {
+	if expectedUpdatedAt != nil && !expectedUpdatedAt.Equal(s.item.UpdatedAt) {
+		return ErrAnnouncementConflict
+	}
+	if content != nil {
+		a.Content = *content
+	}
+	if contentFormat != nil {
+		a.ContentFormat = *contentFormat
+	}
 	s.item = a
 	return nil
 }

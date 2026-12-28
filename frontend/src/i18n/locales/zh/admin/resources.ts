@@ -402,9 +402,28 @@ export default {
         silent: '静默',
         popup: '弹窗'
       },
+      contentEditor: {
+        label: '正文',
+        format: '正文格式',
+        markdown: 'Markdown',
+        html: 'HTML',
+        preview: '预览正文',
+        hidePreview: '收起正文预览',
+        emptyPreview: '输入正文后即可预览。',
+        insertImage: '插入图片',
+        imageHint: '选择文件，或在正文中粘贴图片。支持 PNG、JPEG、WebP、GIF，最大 {size} MiB。',
+        uploading: '正在上传图片…',
+        invalidImageType: '请选择 PNG、JPEG、WebP 或 GIF 图片。',
+        imageTooLarge: '请选择不超过 {size} MiB 的图片。',
+        invalidImage: '无法读取这张图片。请确认图片能正常打开，且每边不超过 4096 像素。',
+        uploadFailed: '图片上传失败，请重试。',
+        tooManyImages: '请一次粘贴一张图片。',
+        imageAlt: '图片',
+        sourceChanged: '上传期间正文已变化。请重新定位光标并插入图片。'
+      },
       form: {
         title: '标题',
-        content: '内容（支持 Markdown）',
+        contentRequired: '请填写公告正文。',
         status: '状态',
         notifyMode: '通知方式',
         notifyModeHint: '弹窗模式会自动弹出通知给用户',
@@ -444,6 +463,14 @@ export default {
       failedToLoad: '加载公告失败',
       failedToCreate: '创建公告失败',
       failedToUpdate: '更新公告失败',
+      conflict: {
+        message: '编辑期间，这条公告已更新。你可以复制草稿标题和正文，再加载最新版本，核对后合并改动。',
+        copyDraft: '复制草稿',
+        reload: '加载最新版本',
+        reloading: '正在加载最新版本…',
+        reloaded: '已加载最新版本。你仍可复制之前的草稿标题和正文。',
+        reloadFailed: '无法加载最新版本，草稿仍保留在表单里。'
+      },
       failedToDelete: '删除公告失败',
       failedToLoadReadStatus: '加载已读情况失败',
       deleteConfirm: '确定要删除该公告吗？此操作无法撤销。'

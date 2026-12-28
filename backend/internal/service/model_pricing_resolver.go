@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"maps"
 	"strings"
@@ -48,6 +49,7 @@ type ResolvedPricing struct {
 	longContextPricingEnabled bool
 	catalogUnitPrice          *float64
 	catalogUnitIdentity       catalogRowIdentity
+	nativeCurrencyIssue       *TariffPriceIssue
 }
 
 // ModelPricingResolver 统一模型定价解析器。
@@ -121,13 +123,14 @@ func (r *ModelPricingResolver) Resolve(ctx context.Context, input PricingInput) 
 	}
 
 	// 1. 获取基础定价
-	basePricing, source := r.resolveBasePricing(input.Model)
+	basePricing, source, issue := r.resolveBasePricing(input.Model)
 
 	resolved := &ResolvedPricing{
 		Mode:                   BillingModeToken,
 		BasePricing:            basePricing,
 		Source:                 source,
 		SupportsCacheBreakdown: basePricing != nil && basePricing.SupportsCacheBreakdown,
+		nativeCurrencyIssue:    issue,
 	}
 	resolved.longContextPricingEnabled = longContextPricingEnabled
 
@@ -156,7 +159,7 @@ func (r *ModelPricingResolver) resolveConfiguredPricing(config *ChannelModelPric
 		r.applyRequestTierOverrides(config, resolved)
 		return resolved
 	}
-	resolved.BasePricing, _ = r.resolveBasePricing(model)
+	resolved.BasePricing, _, resolved.nativeCurrencyIssue = r.resolveBasePricing(model)
 	resolved.SupportsCacheBreakdown = resolved.BasePricing != nil && resolved.BasePricing.SupportsCacheBreakdown
 	r.applyTokenOverrides(config, resolved)
 	return resolved
@@ -216,14 +219,18 @@ func matchGroupModelPricingOnce(group *Group, model string) *ChannelModelPricing
 }
 
 // resolveBasePricing 从 LiteLLM 或 Fallback 获取基础定价
-func (r *ModelPricingResolver) resolveBasePricing(model string) (*ModelPricing, string) {
+func (r *ModelPricingResolver) resolveBasePricing(model string) (*ModelPricing, string, *TariffPriceIssue) {
 	pricing, err := r.billingService.GetModelPricing(model)
 	if err != nil {
+		var issue *TariffPriceIssue
+		if errors.As(err, &issue) {
+			return nil, PricingSourceFallback, issue
+		}
 		slog.Debug("failed to get model pricing from LiteLLM, using fallback",
 			"model", model, "error", err)
-		return nil, PricingSourceFallback
+		return nil, PricingSourceFallback, nil
 	}
-	return pricing, PricingSourceLiteLLM
+	return pricing, PricingSourceLiteLLM, nil
 }
 
 // lookupChannelPricingNormalized 查找渠道定价：先用字面模型名做精确/通配匹配，

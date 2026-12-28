@@ -19,7 +19,7 @@ func RegisterAdminRoutes(
 	stepUpAuth middleware.StepUpAuthMiddleware,
 	settingService *service.SettingService,
 	panelRateLimiter *middleware.PanelRateLimiter,
-) {
+) *gin.RouterGroup {
 	// 插件 UI 使用短时能力 URL，仅提供经过安装校验的静态资源。
 	v1.GET("/plugin-ui/:token/*path", h.Admin.Plugin.ServeUIAsset)
 
@@ -144,6 +144,7 @@ func RegisterAdminRoutes(
 		// models.dev 官方参考价同步的变更史
 		registerModelPricingSyncRoutes(admin, h)
 	}
+	return admin
 }
 
 // registerModelPricingSyncRoutes 注册价格同步的只读管理接口与人民币口径配置。

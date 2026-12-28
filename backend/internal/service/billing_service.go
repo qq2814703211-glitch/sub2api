@@ -1858,7 +1858,11 @@ func (s *BillingService) HasIdentifiedTokenPricing(model string) bool {
 	}
 	if s.pricingService != nil {
 		// 仅有图片价的条目不能用于 token 计费，口径与 GetModelPricing 保持一致。
-		if pricing := s.pricingService.GetIdentifiedModelPricing(model); pricing != nil && !pricing.TokenPricingAbsent {
+		pricing, err := s.pricingService.billingCatalogPrice(model, true)
+		if isTariffPriceIssue(err) {
+			return false
+		}
+		if pricing != nil && !pricing.TokenPricingAbsent {
 			return true
 		}
 	}
@@ -1884,7 +1888,11 @@ func (s *BillingService) HasIdentifiedPositiveTokenPricing(model string) bool {
 		return false
 	}
 	if s.pricingService != nil {
-		if pricing := s.pricingService.GetIdentifiedModelPricing(model); pricing != nil && !pricing.TokenPricingAbsent {
+		pricing, err := s.pricingService.billingCatalogPrice(model, true)
+		if isTariffPriceIssue(err) {
+			return false
+		}
+		if pricing != nil && !pricing.TokenPricingAbsent {
 			return pricing.InputCostPerToken > 0 || pricing.OutputCostPerToken > 0
 		}
 	}
@@ -1930,8 +1938,8 @@ func (s *BillingService) getModelPricingAt(model string, pricingAt time.Time) (*
 		// 再做剥 ":tag" 正价确定性识别（防止第一轮家族/OpenAI catch-all 在生产目录含 gpt-5.4 时把
 		// "gpt-4o-mini:free" / "claude-haiku-4-5:latest" 短路成错价，同时避免目录中的 $0 家族基名占位
 		// 遮蔽 "gpt-oss:120b-cloud" 的内置正价），最后回退字面完整链。
-		if pricing, err := s.getModelPricingAtOnce(model, pricingAt, true); err == nil {
-			return pricing, nil
+		if pricing, err := s.getModelPricingAtOnce(model, pricingAt, true); err == nil || isTariffPriceIssue(err) {
+			return pricing, err
 		}
 		retry, retryErr := s.getModelPricingAtOnce(stripped, pricingAt, true)
 		if retryErr == nil && retry.tariff == nil && (retry.InputPricePerToken > 0 || retry.OutputPricePerToken > 0) {
@@ -1955,14 +1963,9 @@ func (s *BillingService) getModelPricingAtOnce(model string, pricingAt time.Time
 
 	// 1. 优先从动态价格服务获取
 	if s.pricingService != nil {
-		var litellmPricing *LiteLLMModelPricing
-		if identifiedOnly {
-			litellmPricing = s.pricingService.GetIdentifiedModelPricing(model)
-		} else {
-			litellmPricing = s.pricingService.modelPricingCandidate(model)
-		}
-		if !litellmPricing.tariffMatches(model) {
-			return nil, fmt.Errorf("%w: model %s does not match managed tariff %s", ErrModelPricingUnavailable, model, litellmPricing.tariff.model)
+		litellmPricing, err := s.pricingService.billingCatalogPrice(model, identifiedOnly)
+		if err != nil {
+			return nil, err
 		}
 		// 仅有图片价、无 token 价的条目（如 LiteLLM 的 imagen 类模型）不能用于
 		// token 计费：直接返回会把 token 流量按 $0 计费。跳过后走 fallback，
@@ -2065,7 +2068,12 @@ func (s *BillingService) getModelPricingAtOnce(model string, pricingAt time.Time
 func (s *BillingService) GetModelPricingWithChannel(model string, channelPricing *ChannelModelPricing) (*ModelPricing, error) {
 	pricing, err := s.GetModelPricing(model)
 	if err != nil {
-		return nil, err
+		if channelPricing == nil || !isTariffPriceIssue(err) {
+			return nil, err
+		}
+		var issue *TariffPriceIssue
+		errors.As(err, &issue)
+		pricing = &ModelPricing{legacyQuarantineModel: issue.Model, legacyQuarantineReason: issue.Reason}
 	}
 	if channelPricing == nil {
 		return pricing, nil
@@ -2283,6 +2291,9 @@ func (s *BillingService) calculateTokenCost(resolved *ResolvedPricing, input Cos
 	}
 	pricing := input.Resolver.GetIntervalPricing(resolved, pricingContext)
 	if pricing == nil {
+		if resolved.nativeCurrencyIssue != nil {
+			return nil, nativeCurrencyPricingError(resolved.nativeCurrencyIssue)
+		}
 		return nil, fmt.Errorf("no pricing available for model: %s: %w", input.Model, ErrModelPricingUnavailable)
 	}
 
@@ -2325,7 +2336,16 @@ func (s *BillingService) calculateTokenCost(resolved *ResolvedPricing, input Cos
 	// 官方长上下文阶梯仅在无区间定价时应用（区间定价已包含上下文分层）。
 	applyLongCtx := len(resolved.Intervals) == 0 && contextTierPricingEnabled && !input.DisableModelLongContextPricing
 
-	breakdown, err := s.computeTariffCost(pricing, input, applyLongCtx, catalog)
+	var breakdown *CostBreakdown
+	var err error
+	if issue := resolved.nativeCurrencyIssue; issue != nil {
+		if resolved.Source != PricingSourceGroup && resolved.Source != PricingSourceChannel {
+			return nil, nativeCurrencyPricingError(issue)
+		}
+		breakdown, err = s.calculateNativeCurrencyCommercialCost(pricing, input, issue)
+	} else {
+		breakdown, err = s.computeTariffCost(pricing, input, applyLongCtx, catalog)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2414,8 +2434,7 @@ func (s *BillingService) computeTokenBreakdown(
 			imageInputTokens = tokens.InputTokens
 		}
 		imageInputPrice := pricing.ImageInputPricePerToken
-		if imageInputPrice == 0 && !pricing.tariff.has("input_cost_per_image_token") &&
-			(pricing.legacyQuarantineReason == "" || pricing.commercialRates&commercialImageInput == 0) {
+		if imageInputPrice == 0 && !pricing.tariff.has("input_cost_per_image_token") && pricing.commercialRates&commercialImageInput == 0 {
 			// 未配置图片输入档时回退到文本 input 价（已含 priority / 长上下文调整）
 			imageInputPrice = inputPrice
 		}

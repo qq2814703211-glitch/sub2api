@@ -327,6 +327,20 @@ describe('useAppStore', () => {
   // --- 公开设置 ---
 
   describe('公开设置加载', () => {
+    it('loads shortcuts from injected settings and clears them when an API refresh removes them', async () => {
+      const buttons = [{ id: 'support', text: 'Support', icon: '', action: 'link', url: '/help', title: '', content: '', content_format: 'markdown' }] as const
+      window.__APP_CONFIG__ = createPublicSettings({ custom_header_buttons: [...buttons] })
+      const store = useAppStore()
+      expect(store.initFromInjectedConfig()).toBe(true)
+      expect(store.cachedPublicSettings?.custom_header_buttons).toEqual(buttons)
+      expect(getPublicSettings).not.toHaveBeenCalled()
+
+      vi.mocked(getPublicSettings).mockResolvedValue(createPublicSettings({ custom_header_buttons: [] }))
+      await store.fetchPublicSettings(true)
+      expect(store.cachedPublicSettings?.custom_header_buttons).toEqual([])
+      expect(window.__APP_CONFIG__?.custom_header_buttons).toEqual([])
+    })
+
     it('并发调用复用并等待同一个请求，包括 force 调用', async () => {
       const deferred = createDeferred<PublicSettings>()
       vi.mocked(getPublicSettings).mockReturnValue(deferred.promise)

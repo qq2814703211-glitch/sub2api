@@ -216,6 +216,17 @@ export interface CustomMenuItem {
   sort_order: number
 }
 
+export interface CustomHeaderButton {
+  id: string
+  text: string
+  icon: 'qq' | 'wechat' | 'telegram' | ''
+  action: 'link' | 'dialog'
+  url: string
+  title: string
+  content: string
+  content_format: 'markdown' | 'html'
+}
+
 export interface CustomEndpoint {
   name: string
   endpoint: string
@@ -271,6 +282,7 @@ export interface PublicSettings {
   table_default_page_size: number
   table_page_size_options: number[]
   custom_menu_items: CustomMenuItem[]
+  custom_header_buttons?: CustomHeaderButton[]
   custom_endpoints: CustomEndpoint[]
   linuxdo_oauth_enabled: boolean
   dingtalk_oauth_enabled?: boolean
@@ -364,6 +376,7 @@ export interface UpdateSubscriptionRequest {
 
 export type AnnouncementStatus = 'draft' | 'active' | 'archived'
 export type AnnouncementNotifyMode = 'silent' | 'popup'
+export type AnnouncementContentFormat = 'markdown' | 'html'
 
 export type AnnouncementConditionType = 'subscription' | 'balance'
 
@@ -388,6 +401,7 @@ export interface Announcement {
   id: number
   title: string
   content: string
+  content_format?: AnnouncementContentFormat
   status: AnnouncementStatus
   notify_mode: AnnouncementNotifyMode
   targeting: AnnouncementTargeting
@@ -403,6 +417,7 @@ export interface UserAnnouncement {
   id: number
   title: string
   content: string
+  content_format?: AnnouncementContentFormat
   notify_mode: AnnouncementNotifyMode
   starts_at?: string
   ends_at?: string
@@ -414,6 +429,7 @@ export interface UserAnnouncement {
 export interface CreateAnnouncementRequest {
   title: string
   content: string
+  content_format?: AnnouncementContentFormat
   status?: AnnouncementStatus
   notify_mode?: AnnouncementNotifyMode
   targeting: AnnouncementTargeting
@@ -422,8 +438,10 @@ export interface CreateAnnouncementRequest {
 }
 
 export interface UpdateAnnouncementRequest {
+  expected_updated_at?: string
   title?: string
   content?: string
+  content_format?: AnnouncementContentFormat
   status?: AnnouncementStatus
   notify_mode?: AnnouncementNotifyMode
   targeting?: AnnouncementTargeting
@@ -1351,6 +1369,7 @@ export interface MonitorBinding {
   binding_id: number
   group_id: number
   channel_id: number
+  channel_name?: string
   remote_key_id?: number | null
   remote_key_masked?: string
   group_name: string

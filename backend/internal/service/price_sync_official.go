@@ -56,9 +56,14 @@ func officialSimpleSource(url, region string, models []string, parse func([]byte
 			return nil, nil, err
 		}
 		quotes, problems := parse(body)
+		evidence := fmt.Sprintf("region=%s; sha256:%x", region, sha256.Sum256(body))
 		for model, q := range quotes {
 			q.SourceURL = url
-			q.Evidence = fmt.Sprintf("region=%s; sha256:%x", region, sha256.Sum256(body))
+			if q.Evidence == "" {
+				q.Evidence = evidence
+			} else {
+				q.Evidence = evidence + "; " + q.Evidence
+			}
 			quotes[model] = q
 		}
 		return quotes, problems, nil
@@ -136,12 +141,23 @@ func (c *officialPriceCache) collect(ctx context.Context, f modelPricingSyncFetc
 		count++
 		go func() { results <- c.collectSource(ctx, f, source, &c.states[i], now) }()
 	}
+	conflicts := make(map[string]bool)
 	for range count {
 		item := <-results
-		maps.Copy(out.Quotes, item.Quotes)
+		for model, q := range item.Quotes {
+			if prior, ok := out.Quotes[model]; ok && (officialDeepSeekVersionQuote(q) || officialDeepSeekVersionQuote(prior)) && prior.SourceURL != q.SourceURL {
+				conflicts[model] = true
+				continue
+			}
+			out.Quotes[model] = q
+		}
 		maps.Copy(out.NativeModels, item.NativeModels)
 		maps.Copy(out.Problems, item.Problems)
 		maps.Copy(out.SourceErrors, item.SourceErrors)
+	}
+	for model := range conflicts {
+		delete(out.Quotes, model)
+		out.Problems[model] = officialDeepSeekVersionConflict
 	}
 	return out
 }
@@ -182,6 +198,15 @@ func (c *officialPriceCache) collectSource(ctx context.Context, f modelPricingSy
 	}
 	if state.good == nil {
 		state.good = make(map[string]PriceSyncQuote)
+	}
+	if source.url == officialDeepSeekURL {
+		if current := officialDeepSeekCurrentVersion(quotes); current != nil {
+			for model, prior := range state.good {
+				if model != current.Model && officialDeepSeekVersionQuote(prior) {
+					delete(state.good, model)
+				}
+			}
+		}
 	}
 	// A newly documented incompatible tariff invalidates the previous single
 	// rate, even on a later retry. Transport failures still retain good quotes.
@@ -247,6 +272,17 @@ func officialSnapshot(state *officialSourceState, source officialSource, message
 			out.Problems[model] = fmt.Sprintf("%s: no complete %s official quote (%s)", source.url, source.region, message)
 		}
 	}
+	if source.url == officialDeepSeekURL {
+		for model := range state.problems {
+			if isOfficialDeepSeekDatedFlash(model) {
+				out.NativeModels[model] = true
+			}
+		}
+		if current := officialDeepSeekCurrentVersion(state.good); current != nil {
+			out.Quotes[current.Model] = cloneOfficialQuote(*current)
+			out.NativeModels[current.Model] = true
+		}
+	}
 	return out
 }
 
@@ -265,13 +301,13 @@ func cloneOfficialQuote(q PriceSyncQuote) PriceSyncQuote {
 }
 
 // officialContradictedTariff reports a first-party diagnostic that proves an
-// already published single-rate projection cannot bill this exact SKU: the
-// document names its verified list prices together with an extra meter the
-// managed quote has no field for. An unreadable or malformed source says
-// nothing of the kind, so its diagnosis must not stop settlement.
+// published projection cannot bill this exact SKU because the verified
+// tariff cannot be represented or the documented model identity changed.
+// An unreadable or malformed document cannot establish a contradiction.
 func officialContradictedTariff(problem string) bool {
 	document, _, _ := strings.Cut(problem, priceSyncUnavailableMessagePrefix)
-	return strings.HasPrefix(document, "expected gap:") && strings.Contains(document, "verified CNY/MTok:")
+	return strings.HasPrefix(document, officialDeepSeekVersionRetired) || strings.TrimSpace(document) == officialDeepSeekVersionConflict ||
+		(strings.HasPrefix(document, "expected gap:") && strings.Contains(document, "verified CNY/MTok:"))
 }
 
 // A per-SKU diagnostic caused by an unreadable source document carries this

@@ -112,7 +112,7 @@ const handleClose = () => {
 
 function controls() {
   const elements = dialogRef.value?.querySelectorAll<HTMLElement>(
-    'button:enabled, [href], input:enabled:not([type="hidden"]), select:enabled, textarea:enabled, [tabindex]'
+    'button:enabled, [href], input:enabled:not([type="hidden"]), select:enabled, textarea:enabled, details > summary, [tabindex]'
   )
   return Array.from(elements ?? []).filter(el => el.tabIndex >= 0 && !el.closest('[hidden], [inert]') &&
     (!el.checkVisibility || el.checkVisibility({ visibilityProperty: true })))

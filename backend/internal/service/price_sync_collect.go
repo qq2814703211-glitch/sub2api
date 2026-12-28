@@ -301,6 +301,7 @@ func (c *priceSyncV2Collector) mergeSupplements(supplement PriceSyncCollection) 
 		owner, _ := priceSyncV2Ownership(quote.Provider, model)
 		if model != quote.Model || model != normalizeModelPricingSyncModelName(model) || model == "" || owner == "" || quote.SourceURL == "" || quote.Evidence == "" || quote.VerifiedAt.IsZero() ||
 			(quote.Currency != "CNY" && quote.Currency != "USD") || (c.result.NativeModels[model] && quote.Currency != "CNY") ||
+			(owner == "deepseek" && isOfficialDeepSeekDatedFlash(model) && !officialDeepSeekVersionQuote(quote)) ||
 			priceSyncV2ValidateQuote(quote) != nil {
 			if _, ok := c.result.Quotes[model]; !ok {
 				c.reject(model, "official supplement did not provide a complete exact-SKU tariff")

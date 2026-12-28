@@ -42,6 +42,9 @@ func (p *PricingService) exactCatalogRow(model string) *LiteLLMModelPricing {
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	if row, applies, _ := p.nativeCurrencyCatalogRowLocked(model); applies {
+		return row
+	}
 	row, _ := p.lookupCatalogLocked(model)
 	return row
 }

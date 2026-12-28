@@ -58,6 +58,20 @@ func (_u *AnnouncementUpdate) SetNillableContent(v *string) *AnnouncementUpdate 
 	return _u
 }
 
+// SetContentFormat sets the "content_format" field.
+func (_u *AnnouncementUpdate) SetContentFormat(v announcement.ContentFormat) *AnnouncementUpdate {
+	_u.mutation.SetContentFormat(v)
+	return _u
+}
+
+// SetNillableContentFormat sets the "content_format" field if the given value is not nil.
+func (_u *AnnouncementUpdate) SetNillableContentFormat(v *announcement.ContentFormat) *AnnouncementUpdate {
+	if v != nil {
+		_u.SetContentFormat(*v)
+	}
+	return _u
+}
+
 // SetStatus sets the "status" field.
 func (_u *AnnouncementUpdate) SetStatus(v string) *AnnouncementUpdate {
 	_u.mutation.SetStatus(v)
@@ -295,6 +309,11 @@ func (_u *AnnouncementUpdate) check() error {
 			return &ValidationError{Name: "content", err: fmt.Errorf(`ent: validator failed for field "Announcement.content": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.ContentFormat(); ok {
+		if err := announcement.ContentFormatValidator(v); err != nil {
+			return &ValidationError{Name: "content_format", err: fmt.Errorf(`ent: validator failed for field "Announcement.content_format": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.Status(); ok {
 		if err := announcement.StatusValidator(v); err != nil {
 			return &ValidationError{Name: "status", err: fmt.Errorf(`ent: validator failed for field "Announcement.status": %w`, err)}
@@ -325,6 +344,9 @@ func (_u *AnnouncementUpdate) sqlSave(ctx context.Context) (_node int, err error
 	}
 	if value, ok := _u.mutation.Content(); ok {
 		_spec.SetField(announcement.FieldContent, field.TypeString, value)
+	}
+	if value, ok := _u.mutation.ContentFormat(); ok {
+		_spec.SetField(announcement.FieldContentFormat, field.TypeEnum, value)
 	}
 	if value, ok := _u.mutation.Status(); ok {
 		_spec.SetField(announcement.FieldStatus, field.TypeString, value)
@@ -460,6 +482,20 @@ func (_u *AnnouncementUpdateOne) SetContent(v string) *AnnouncementUpdateOne {
 func (_u *AnnouncementUpdateOne) SetNillableContent(v *string) *AnnouncementUpdateOne {
 	if v != nil {
 		_u.SetContent(*v)
+	}
+	return _u
+}
+
+// SetContentFormat sets the "content_format" field.
+func (_u *AnnouncementUpdateOne) SetContentFormat(v announcement.ContentFormat) *AnnouncementUpdateOne {
+	_u.mutation.SetContentFormat(v)
+	return _u
+}
+
+// SetNillableContentFormat sets the "content_format" field if the given value is not nil.
+func (_u *AnnouncementUpdateOne) SetNillableContentFormat(v *announcement.ContentFormat) *AnnouncementUpdateOne {
+	if v != nil {
+		_u.SetContentFormat(*v)
 	}
 	return _u
 }
@@ -714,6 +750,11 @@ func (_u *AnnouncementUpdateOne) check() error {
 			return &ValidationError{Name: "content", err: fmt.Errorf(`ent: validator failed for field "Announcement.content": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.ContentFormat(); ok {
+		if err := announcement.ContentFormatValidator(v); err != nil {
+			return &ValidationError{Name: "content_format", err: fmt.Errorf(`ent: validator failed for field "Announcement.content_format": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.Status(); ok {
 		if err := announcement.StatusValidator(v); err != nil {
 			return &ValidationError{Name: "status", err: fmt.Errorf(`ent: validator failed for field "Announcement.status": %w`, err)}
@@ -761,6 +802,9 @@ func (_u *AnnouncementUpdateOne) sqlSave(ctx context.Context) (_node *Announceme
 	}
 	if value, ok := _u.mutation.Content(); ok {
 		_spec.SetField(announcement.FieldContent, field.TypeString, value)
+	}
+	if value, ok := _u.mutation.ContentFormat(); ok {
+		_spec.SetField(announcement.FieldContentFormat, field.TypeEnum, value)
 	}
 	if value, ok := _u.mutation.Status(); ok {
 		_spec.SetField(announcement.FieldStatus, field.TypeString, value)

@@ -219,7 +219,53 @@ func priceSyncStatus(h *priceSyncRevision) map[string]any {
 	if len(h.CatalogWithheld) != 0 {
 		status["catalog_withheld"] = h.CatalogWithheld
 	}
+	if h.Settings.Enabled {
+		unavailable := make(map[string]string)
+		for _, model := range priceSyncKeyIndex(h).byIdentity {
+			row := h.Models[model]
+			if nativeCurrencyOwnsRow(h, model, row) && !nativeCurrencyQuoteAllowed(h, model, row) {
+				unavailable[model] = nativeCurrencyReason(row)
+			}
+		}
+		if len(unavailable) > 0 {
+			status["native_currency_unavailable"] = unavailable
+		}
+	}
 	return status
+}
+
+// Add installed catalog identities to the status of the same live revision.
+// The ledger may have no record for a SKU ahead of its first collection.
+func (s *PricingService) addNativeCurrencyCatalogIssues(status map[string]any, revision string, siteModels []string) {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.nativeCurrency == nil || s.catalogRevision != revision {
+		return
+	}
+	unavailable, ok := status["native_currency_unavailable"].(map[string]string)
+	if !ok {
+		unavailable = make(map[string]string)
+	}
+	record := func(model string) {
+		if _, found := unavailable[model]; found {
+			return
+		}
+		if _, _, issue := s.nativeCurrencyCatalogRowLocked(model); issue != nil {
+			unavailable[model] = issue.Reason
+		}
+	}
+	for _, model := range siteModels {
+		record(model)
+	}
+	for model := range s.pricingData {
+		record(model)
+	}
+	if len(unavailable) > 0 {
+		status["native_currency_unavailable"] = unavailable
+	}
 }
 
 func (s *ModelPricingSyncService) bootstrapPriceSync(ctx context.Context) (*priceSyncRevision, error) {
@@ -299,6 +345,7 @@ func (s *ModelPricingSyncService) publish(ctx context.Context, mutate priceSyncM
 	var head *priceSyncRevision
 	var ready map[string]*LiteLLMModelPricing
 	var withheld map[string]bool
+	var nativeCurrency *nativeCurrencyPricing
 	var fp, baseHash string
 	var previous []byte
 	var existed, written bool
@@ -403,6 +450,10 @@ func (s *ModelPricingSyncService) publish(ctx context.Context, mutate priceSyncM
 			}
 			return "", nil, fmt.Errorf("价卡未被结算目录加载: %s", model)
 		}
+		nativeCurrency, err = newNativeCurrencyPricing(head)
+		if err != nil {
+			return "", nil, err
+		}
 		return head.Revision, payload, nil
 	})
 	if err != nil {
@@ -429,6 +480,7 @@ func (s *ModelPricingSyncService) publish(ctx context.Context, mutate priceSyncM
 		p.catalogBaseHash = baseHash
 		p.customFilesHash = fp
 		p.setWithheldCatalogRows(withheld, p.pricingData)
+		p.nativeCurrency = nativeCurrency
 		p.mu.Unlock()
 		// Same critical path as the map swap: before this line the process is
 		// still billing the previous revision, so it must not be reported as
@@ -539,9 +591,15 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 						continue
 					}
 					withheld := h.priceSyncWithheld(k)
+					validationTime := now
+					if cfg.Enabled && m.Auto != nil && m.Auto.Currency == "CNY" && m.Auto.VerifiedAt.Before(now) {
+						// The quote has already passed collection freshness checks.
+						// A prolonged outage does not invalidate that tariff.
+						validationTime = m.Auto.VerifiedAt
+					}
 					verifiedAuto := !withheld && !officialContradictedTariff(m.Issue) &&
 						!m.External && m.LegacyQuarantine == nil && !m.LegacyAuto &&
-						priceSyncValid(k, m.Auto, nil, now) == nil
+						priceSyncValid(k, m.Auto, nil, validationTime) == nil
 					// Only a managed native CNY SKU may fall back to its verified
 					// automatic quote. A foreign model, and equally a native-looking
 					// name carrying a USD automatic price, keeps the baseline
@@ -550,7 +608,9 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 					// price under a CNY policy revision. The managed identity is a
 					// property of the SKU name, so a legacy card that predates the
 					// native flag counts too.
-					native := m.NativeCNY || priceSyncNativePolicySKU(k)
+					identity := priceSyncFoldedModelKey(k)
+					aliyun := priceSyncNativePolicySKU(identity)
+					native := m.NativeCNY || aliyun || isNativeCurrencyIdentity(identity)
 					if native && verifiedAuto && m.Auto.Currency == "CNY" {
 						m.Mode = "auto"
 						m.Effective = m.Auto
@@ -564,13 +624,28 @@ func (s *ModelPricingSyncService) SavePublishedSettingsWithDeletions(ctx context
 						h.Entries[k] = row
 						continue
 					}
+					if native && (cfg.Enabled || m.NativeCNY) && !aliyun && !withheld && !officialContradictedTariff(m.Issue) &&
+						!m.External && m.LegacyQuarantine == nil && !m.LegacyAuto {
+						// Missing native evidence is reversible. Keep the SKU visible
+						// in status without writing a withdrawal that survives the switch.
+						m.NativeCNY = true
+						m.Mode = "auto"
+						m.Effective = nil
+						m.ManualEvidence = ""
+						m.PreserveRestoreProjection = false
+						m.ScopeNoQuote = true
+						if m.Issue == "" {
+							m.Issue = priceSyncMessageNoQuote
+						}
+						continue
+					}
 					delete(h.Models, k)
 					// A revision written before the native flag existed stores a
 					// card without NativeCNY, so the flag alone would read that
 					// legacy row as foreign and let the base catalog bill it once
 					// the card is deleted. The SKU's identity is a property of the
 					// name, not of the collection that wrote the row.
-					if native && !withheld && !m.External && m.LegacyQuarantine == nil && !m.LegacyAuto {
+					if (m.NativeCNY || aliyun || officialContradictedTariff(m.Issue)) && !withheld && !m.External && m.LegacyQuarantine == nil && !m.LegacyAuto {
 						h.withhold(k)
 					}
 					continue

@@ -591,10 +591,12 @@ func listActiveUpmonBindingStates(ctx context.Context, queryer sqlQueryer, accou
 	}
 	rows, err := queryer.QueryContext(ctx, `
 		SELECT b.account_id, b.id, b.group_id, b.channel_id, b.remote_key_id, COALESCE(k.masked_ref, ''),
+		       c.display_name, c.name,
 		       g.name, g.status, g.pinned, b.base_rate_source, b.prior_rate_multiplier::text,
 		       COALESCE(g.rate_observed_at, b.started_at), COALESCE(a.rate_multiplier::text, ''),
 		       g.effective_base_ratio::text, g.rate_source, COALESCE(k.status = 'active', false)
 		FROM upmon_bindings b
+		JOIN upmon_channels c ON c.id = b.channel_id
 		JOIN upmon_groups g ON g.id = b.group_id AND g.channel_id = b.channel_id
 		LEFT JOIN upmon_remote_keys k ON k.id = b.remote_key_id AND k.channel_id = b.channel_id
 		LEFT JOIN accounts a ON a.id = b.account_id AND a.deleted_at IS NULL
@@ -623,21 +625,27 @@ func listActiveUpmonBindingStates(ctx context.Context, queryer sqlQueryer, accou
 // rate_applied stays readable while Anomaly explains why it was not refreshed.
 func scanActiveBindingState(sc interface{ Scan(dest ...any) error }) (int64, service.UpstreamMonitorBindingState, error) {
 	var (
-		accountID  int64
-		state      service.UpstreamMonitorBindingState
-		pinned     bool
-		baseSource string
-		priorText  sql.NullString
-		observedAt sql.NullTime
-		appliedTxt string
-		baseRatio  sql.NullString
-		rateSource string
-		keyActive  bool
+		accountID   int64
+		state       service.UpstreamMonitorBindingState
+		displayName string
+		channelName string
+		pinned      bool
+		baseSource  string
+		priorText   sql.NullString
+		observedAt  sql.NullTime
+		appliedTxt  string
+		baseRatio   sql.NullString
+		rateSource  string
+		keyActive   bool
 	)
 	if err := sc.Scan(&accountID, &state.BindingID, &state.GroupID, &state.ChannelID, &state.RemoteKeyID,
-		&state.RemoteKeyMasked, &state.GroupName, &state.GroupStatus, &pinned, &baseSource, &priorText,
+		&state.RemoteKeyMasked, &displayName, &channelName, &state.GroupName, &state.GroupStatus, &pinned, &baseSource, &priorText,
 		&observedAt, &appliedTxt, &baseRatio, &rateSource, &keyActive); err != nil {
 		return 0, state, err
+	}
+	state.ChannelName = strings.TrimSpace(displayName)
+	if state.ChannelName == "" {
+		state.ChannelName = strings.TrimSpace(channelName)
 	}
 	state.BaseRateSource = baseSource
 	state.PriorRate = upmonBindingRestoreRate(priorText)

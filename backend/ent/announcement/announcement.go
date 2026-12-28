@@ -3,6 +3,7 @@
 package announcement
 
 import (
+	"fmt"
 	"time"
 
 	"entgo.io/ent/dialect/sql"
@@ -18,6 +19,8 @@ const (
 	FieldTitle = "title"
 	// FieldContent holds the string denoting the content field in the database.
 	FieldContent = "content"
+	// FieldContentFormat holds the string denoting the content_format field in the database.
+	FieldContentFormat = "content_format"
 	// FieldStatus holds the string denoting the status field in the database.
 	FieldStatus = "status"
 	// FieldNotifyMode holds the string denoting the notify_mode field in the database.
@@ -54,6 +57,7 @@ var Columns = []string{
 	FieldID,
 	FieldTitle,
 	FieldContent,
+	FieldContentFormat,
 	FieldStatus,
 	FieldNotifyMode,
 	FieldTargeting,
@@ -96,6 +100,32 @@ var (
 	UpdateDefaultUpdatedAt func() time.Time
 )
 
+// ContentFormat defines the type for the "content_format" enum field.
+type ContentFormat string
+
+// ContentFormatMarkdown is the default value of the ContentFormat enum.
+const DefaultContentFormat = ContentFormatMarkdown
+
+// ContentFormat values.
+const (
+	ContentFormatMarkdown ContentFormat = "markdown"
+	ContentFormatHTML     ContentFormat = "html"
+)
+
+func (cf ContentFormat) String() string {
+	return string(cf)
+}
+
+// ContentFormatValidator is a validator for the "content_format" field enum values. It is called by the builders before save.
+func ContentFormatValidator(cf ContentFormat) error {
+	switch cf {
+	case ContentFormatMarkdown, ContentFormatHTML:
+		return nil
+	default:
+		return fmt.Errorf("announcement: invalid enum value for content_format field: %q", cf)
+	}
+}
+
 // OrderOption defines the ordering options for the Announcement queries.
 type OrderOption func(*sql.Selector)
 
@@ -112,6 +142,11 @@ func ByTitle(opts ...sql.OrderTermOption) OrderOption {
 // ByContent orders the results by the content field.
 func ByContent(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldContent, opts...).ToFunc()
+}
+
+// ByContentFormat orders the results by the content_format field.
+func ByContentFormat(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldContentFormat, opts...).ToFunc()
 }
 
 // ByStatus orders the results by the status field.

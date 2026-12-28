@@ -7,6 +7,8 @@ import { resolve } from 'node:path'
 import AnnouncementPopup from '../AnnouncementPopup.vue'
 import { useAnnouncementStore } from '@/stores/announcements'
 
+vi.mock('@/utils/format', () => ({ formatRelativeWithDateTime: () => 'now' }))
+
 const announcementMarkdownStyles = readFileSync(
   resolve(process.cwd(), 'src/styles/announcement-markdown.css'),
   'utf8',
@@ -107,6 +109,26 @@ describe('AnnouncementPopup', () => {
 
     await wrapper.setProps({ announcement: null })
     expect(document.body.style.overflow).toBe('')
+    wrapper.unmount()
+  })
+
+  it.each([false, true])('renders HTML and images when preview is %s', async (preview) => {
+    const htmlAnnouncement = {
+      ...announcement,
+      content_format: 'html' as const,
+      content: '**Verbatim text**\n\n<h2>Release details</h2><img src="/announcement-images/release.png" alt="Release screenshot">',
+    }
+    const store = useAnnouncementStore()
+    if (!preview) store.currentPopup = htmlAnnouncement
+
+    const wrapper = mount(AnnouncementPopup, { props: { announcement: htmlAnnouncement, preview } })
+    await wrapper.vm.$nextTick()
+
+    const body = document.body.querySelector('.markdown-body')
+    expect(body?.textContent).toContain('**Verbatim text**')
+    expect(body?.querySelector('strong')).toBeNull()
+    expect(body?.querySelector('h2')?.textContent).toBe('Release details')
+    expect(body?.querySelector('img')?.getAttribute('alt')).toBe('Release screenshot')
     wrapper.unmount()
   })
 

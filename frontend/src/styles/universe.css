@@ -255,6 +255,14 @@ html[data-universe-theme='cosmos'] .text-sky-600:not([class*='dark:text-']) {
   color: #38bdf8;
 }
 
+/* Keep text from underlying pages out of the header menu and rich text panels. */
+html[data-universe-theme='cosmos'] :is(
+  .header-actions-menu, .announcement-panel,
+  .modal-content:has(.announcement-content, .announcement-editor)
+) {
+  background-color: rgb(15 17 19);
+}
+
 /* Keep existing full-screen scrims readable without blurring the shared sky. */
 html[data-universe-theme='cosmos'] :is(.modal-overlay, .dialog-overlay, .fixed.inset-0) {
   -webkit-backdrop-filter: none;

@@ -438,6 +438,7 @@ type PricingService struct {
 	// applied on every catalog install so a remote refresh or a fallback-layer
 	// rebuild cannot resurrect the contradicted row.
 	withheldCatalogRows map[string]bool
+	nativeCurrency      *nativeCurrencyPricing // installed with the committed catalog under mu
 
 	// 停止信号
 	stopCh chan struct{}
@@ -1813,19 +1814,44 @@ func (s *PricingService) validatePricingURL(raw string) (string, error) {
 
 // GetModelPricing 获取模型价格（带模糊匹配）
 func (s *PricingService) GetModelPricing(modelName string) *LiteLLMModelPricing {
-	p := s.modelPricingCandidate(modelName)
-	if !p.tariffMatches(modelName) {
-		return nil
-	}
+	p, _ := s.catalogPrice(modelName, false, false)
 	return p
 }
 
-// The billing lookup distinguishes a miss (legacy fallback allowed) from
-// a family match against somebody else's exact managed SKU (not billable).
-func (s *PricingService) modelPricingCandidate(modelName string) *LiteLLMModelPricing {
+func (s *PricingService) catalogPrice(model string, identifiedOnly, tokenOnly bool) (*LiteLLMModelPricing, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if row, applies, issue := s.nativeCurrencyCatalogRowLocked(model); applies {
+		if issue != nil {
+			return nil, nativeCurrencyPricingError(issue)
+		}
+		if tokenOnly && row.GloryBillingMode.isCatalogUnit() {
+			return nil, nativeCurrencyPricingError(&TariffPriceIssue{Model: model, Reason: "同型号的原币报价未提供 token 计价"})
+		}
+		return row, nil
+	}
+	var row *LiteLLMModelPricing
+	if identifiedOnly {
+		row = s.getIdentifiedModelPricingLocked(model)
+	} else {
+		row = s.modelPricingCandidateLocked(model)
+	}
+	if !row.tariffMatches(model) {
+		return nil, fmt.Errorf("%w: model %s does not match managed tariff %s", ErrModelPricingUnavailable, model, row.tariff.model)
+	}
+	if s.nativeCurrency != nil && row != nil && priceSyncFoldedModelKey(row.rowIdentity.SKU) != priceSyncFoldedModelKey(model) && s.nativeCurrency.owns(priceSyncFoldedModelKey(row.rowIdentity.SKU)) {
+		return nil, nativeCurrencyPricingError(&TariffPriceIssue{Model: model, Reason: "同型号缺少独立价卡"})
+	}
+	return row, nil
+}
 
+func (s *PricingService) billingCatalogPrice(model string, identifiedOnly bool) (*LiteLLMModelPricing, error) {
+	return s.catalogPrice(model, identifiedOnly, true)
+}
+
+// A miss may fall back to a legacy price when the currency policy allows it.
+// Caller holds s.mu.
+func (s *PricingService) modelPricingCandidateLocked(modelName string) *LiteLLMModelPricing {
 	if modelName == "" {
 		return nil
 	}
@@ -2084,9 +2110,11 @@ func (s *PricingService) GetIdentifiedModelPricing(modelName string) *LiteLLMMod
 	if s == nil {
 		return nil
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	row, _ := s.catalogPrice(modelName, true, false)
+	return row
+}
 
+func (s *PricingService) getIdentifiedModelPricingLocked(modelName string) *LiteLLMModelPricing {
 	modelLower := strings.ToLower(strings.TrimSpace(modelName))
 	if modelLower == "" {
 		return nil
@@ -2103,7 +2131,7 @@ func (s *PricingService) GetIdentifiedModelPricing(modelName string) *LiteLLMMod
 		return p
 	}
 	p := s.lookupIdentifiedModelPricingLocked(s.buildModelLookupCandidates(modelLower))
-	if !p.tariffMatches(modelName) || (p != nil && p.GloryBillingMode.isCatalogUnit()) {
+	if p != nil && p.GloryBillingMode.isCatalogUnit() {
 		return nil
 	}
 	return p

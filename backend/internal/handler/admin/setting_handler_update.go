@@ -175,6 +175,8 @@ type UpdateSettingsRequest struct {
 	CustomMenuItems                 *[]dto.CustomMenuItem `json:"custom_menu_items"`
 	CustomEndpoints                 *[]dto.CustomEndpoint `json:"custom_endpoints"`
 
+	CustomHeaderButtons *[]service.CustomHeaderButton `json:"custom_header_buttons"`
+
 	// 默认配置
 	DefaultConcurrency                        int                               `json:"default_concurrency"`
 	DefaultBalance                            float64                           `json:"default_balance"`
@@ -1444,6 +1446,13 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		customMenuJSON = string(menuBytes)
 	}
 
+	customHeaderButtons := previousSettings.CustomHeaderButtons
+	if req.CustomHeaderButtons != nil {
+		customHeaderButtons = *req.CustomHeaderButtons
+	} else {
+		omitted[service.SettingKeyCustomHeaderButtons] = struct{}{}
+	}
+
 	// 自定义端点验证
 	const (
 		maxCustomEndpoints        = 10
@@ -1751,6 +1760,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		TableDefaultPageSize:                   req.TableDefaultPageSize,
 		TablePageSizeOptions:                   req.TablePageSizeOptions,
 		CustomMenuItems:                        customMenuJSON,
+		CustomHeaderButtons:                    customHeaderButtons,
 		CustomEndpoints:                        customEndpointsJSON,
 		DefaultConcurrency:                     req.DefaultConcurrency,
 		DefaultBalance:                         req.DefaultBalance,
@@ -2441,6 +2451,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		TableDefaultPageSize:                                   updatedSettings.TableDefaultPageSize,
 		TablePageSizeOptions:                                   updatedSettings.TablePageSizeOptions,
 		CustomMenuItems:                                        dto.ParseCustomMenuItems(updatedSettings.CustomMenuItems),
+		CustomHeaderButtons:                                    updatedSettings.CustomHeaderButtons,
 		CustomEndpoints:                                        dto.ParseCustomEndpoints(updatedSettings.CustomEndpoints),
 		DefaultConcurrency:                                     updatedSettings.DefaultConcurrency,
 		DefaultBalance:                                         updatedSettings.DefaultBalance,

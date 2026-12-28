@@ -22,11 +22,12 @@
         </div>
       </div>
 
-      <!-- Right: Announcements + Docs + Language + Subscriptions + Balance + User Dropdown -->
+      <!-- Right: Page Actions + Custom Buttons + Announcements + Resources + Account -->
       <div class="console-tools flex shrink-0 items-center gap-1 sm:gap-2">
         <div id="console-actions" class="empty:hidden"></div>
+        <CustomHeaderButtons v-if="user && customHeaderButtons.length" :buttons="customHeaderButtons" />
         <!-- Announcement Bell -->
-        <AnnouncementBell v-if="user" />
+        <AnnouncementBell v-if="user" class="shrink-0" />
 
         <Teleport defer to="#console-resources" :disabled="!docked">
           <a
@@ -276,6 +277,7 @@ import { useAdminSettingsStore } from '@/stores/adminSettings'
 import LocaleSwitcher from '@/components/common/LocaleSwitcher.vue'
 import SubscriptionProgressMini from '@/components/common/SubscriptionProgressMini.vue'
 import AnnouncementBell from '@/components/common/AnnouncementBell.vue'
+import CustomHeaderButtons from './CustomHeaderButtons.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { sanitizeUrl } from '@/utils/url'
 import { FeatureFlags, isFeatureFlagEnabled } from '@/utils/featureFlags'
@@ -292,6 +294,7 @@ const adminSettingsStore = useAdminSettingsStore()
 const onboardingStore = useOnboardingStore()
 
 const user = computed(() => authStore.user)
+const customHeaderButtons = computed(() => appStore.cachedPublicSettings?.custom_header_buttons ?? [])
 const dropdownOpen = ref(false)
 const dropdownRef = ref<HTMLElement | null>(null)
 const contactInfo = computed(() => appStore.contactInfo)

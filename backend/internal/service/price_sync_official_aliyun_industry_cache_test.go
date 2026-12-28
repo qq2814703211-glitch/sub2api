@@ -191,15 +191,12 @@ func TestPriceSyncOfficialAliyunIndustryCacheConflictRetiresProjection(t *testin
 // while a manual card, an unrelated catalog SKU and a transient source outage
 // keep their rows.
 //
-// The same requirement covers the opposite first round: qwen3-max has no
-// published Beijing row at all, so the revision ends with no Auto, no
-// Effective and no Entries. The decision must be persisted in that state
-// instead of in the diagnostic text, because a later round replaces the text
-// with an outage or "no exact row" message.
+// The first sync also records qwen3-max as a native SKU awaiting an exact
+// Beijing quote. This ordinary gap remains reversible and returns a typed
+// error while the native-currency policy is enabled.
 func TestPriceSyncWithheldCatalogRowsFailClosed(t *testing.T) {
 	ctx := context.Background()
 	const sku = "qwen-doc-turbo"
-	// Beijing publishes no exact row for qwen3-max. Its base rate stays active.
 	const uncatalogued = "qwen3-max"
 	const catalogJSON = `{"ledger-control":{"input_cost_per_token":0.003},"qwen3-max":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000083},"qwen-doc-turbo":{"mode":"chat","litellm_provider":"dashscope","input_cost_per_token":0.000081,"output_cost_per_token":0.000091,"cache_read_input_token_cost":0.000071}}`
 	newNode := func(store PriceSyncPublishStore) (*ModelPricingSyncService, *BillingService) {
@@ -261,7 +258,7 @@ func TestPriceSyncWithheldCatalogRowsFailClosed(t *testing.T) {
 	require.NoError(t, err, "an unrelated catalog SKU keeps billing")
 	require.InDelta(t, 3000.0, controlCost.ActualCost, 1e-9)
 
-	// Missing the Beijing tariff leaves a placeholder and the base catalog rate.
+	// The native placeholder records a reversible gap in the tariff.
 	gap := s.active.Models[uncatalogued]
 	require.NotNil(t, gap)
 	require.True(t, gap.NativeCNY)
@@ -273,8 +270,9 @@ func TestPriceSyncWithheldCatalogRowsFailClosed(t *testing.T) {
 	require.False(t, officialContradictedTariff(gap.Issue))
 	require.NotContains(t, priceSyncWithheldCatalogRows(s.active), uncatalogued)
 	gapCost, err := billing.CalculateCost(uncatalogued, UsageTokens{InputTokens: 1_000_000}, 1)
-	require.NoError(t, err)
-	require.InDelta(t, 83.0, gapCost.ActualCost, 1e-9)
+	require.ErrorIs(t, err, ErrModelPricingUnavailable)
+	require.ErrorAs(t, err, new(*TariffPriceIssue))
+	require.Nil(t, gapCost)
 
 	// The revision retains the recorded contradiction across cache document
 	// outages, including deadline, empty body, and missing section.

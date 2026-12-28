@@ -235,6 +235,26 @@ func ContentContainsFold(v string) predicate.Announcement {
 	return predicate.Announcement(sql.FieldContainsFold(FieldContent, v))
 }
 
+// ContentFormatEQ applies the EQ predicate on the "content_format" field.
+func ContentFormatEQ(v ContentFormat) predicate.Announcement {
+	return predicate.Announcement(sql.FieldEQ(FieldContentFormat, v))
+}
+
+// ContentFormatNEQ applies the NEQ predicate on the "content_format" field.
+func ContentFormatNEQ(v ContentFormat) predicate.Announcement {
+	return predicate.Announcement(sql.FieldNEQ(FieldContentFormat, v))
+}
+
+// ContentFormatIn applies the In predicate on the "content_format" field.
+func ContentFormatIn(vs ...ContentFormat) predicate.Announcement {
+	return predicate.Announcement(sql.FieldIn(FieldContentFormat, vs...))
+}
+
+// ContentFormatNotIn applies the NotIn predicate on the "content_format" field.
+func ContentFormatNotIn(vs ...ContentFormat) predicate.Announcement {
+	return predicate.Announcement(sql.FieldNotIn(FieldContentFormat, vs...))
+}
+
 // StatusEQ applies the EQ predicate on the "status" field.
 func StatusEQ(v string) predicate.Announcement {
 	return predicate.Announcement(sql.FieldEQ(FieldStatus, v))

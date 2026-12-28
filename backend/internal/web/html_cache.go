@@ -61,13 +61,23 @@ func (c *HTMLCache) Get() *CachedHTML {
 	}
 }
 
-// Set updates the cache with new rendered HTML
-func (c *HTMLCache) Set(html []byte, settingsJSON []byte) {
+func (c *HTMLCache) currentSettingsVersion() uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.settingsVersion
+}
+
+// Set caches the rendered HTML if the settings were current throughout rendering.
+func (c *HTMLCache) Set(html []byte, settingsJSON []byte, version uint64) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if version != c.settingsVersion {
+		return ""
+	}
 	c.cachedHTML = html
 	c.etag = c.generateETag(settingsJSON)
+	return c.etag
 }
 
 // generateETag creates an ETag from base HTML hash + settings hash

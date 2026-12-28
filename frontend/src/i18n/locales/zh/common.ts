@@ -171,6 +171,8 @@ export default {
     noMatchingMenus: '未找到匹配的菜单',
     dashboard: '仪表盘',
     announcements: '公告',
+    headerActions: '顶部快捷入口',
+    moreHeaderActions: '更多快捷入口',
     tickets: '工单',
     apiKeys: 'API 密钥',
     batchImage: '批量生图',

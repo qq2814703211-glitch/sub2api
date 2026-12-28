@@ -24,7 +24,7 @@
           @click="closeModal"
         >
           <div
-            class="w-full max-w-[620px] overflow-hidden rounded-2xl bg-white shadow-pop ring-1 ring-gray-900/5 dark:bg-dark-800 dark:ring-white/10"
+            class="announcement-panel w-full max-w-[620px] overflow-hidden rounded-2xl bg-white shadow-pop ring-1 ring-gray-900/5 dark:bg-dark-800 dark:ring-white/10"
             @click.stop
           >
             <!-- Header -->
@@ -73,41 +73,48 @@
 
               <!-- Announcements List -->
               <div v-else-if="announcements.length > 0">
-                <div
+                <button
                   v-for="item in announcements"
                   :key="item.id"
-                  class="group relative flex items-center gap-4 border-b border-gray-100 px-6 py-4 transition-colors hover:bg-gray-50 dark:border-dark-700 dark:hover:bg-dark-700/30"
+                  type="button"
+                  class="group relative flex w-full items-center gap-4 border-b border-gray-100 px-6 py-4 text-left transition-colors hover:bg-gray-50 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary-600 dark:border-dark-700 dark:hover:bg-dark-700/30"
                   :class="{ 'bg-gray-50 dark:bg-dark-800/40': !item.read_at }"
                   style="min-height: 72px"
                   @click="openDetail(item)"
                 >
                   <!-- Status Indicator -->
-                  <div class="flex h-10 w-10 flex-shrink-0 items-center justify-center">
-                    <div
+                  <span class="flex h-10 w-10 flex-shrink-0 items-center justify-center" aria-hidden="true">
+                    <span
                       v-if="!item.read_at"
                       class="flex h-10 w-10 items-center justify-center rounded-xl bg-gray-100 text-gray-600 dark:bg-dark-800 dark:text-gray-300"
                     >
                       <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
                       </svg>
-                    </div>
-                    <div
+                    </span>
+                    <span
                       v-else
                       class="flex h-10 w-10 items-center justify-center rounded-xl bg-gray-100 text-gray-500 dark:bg-dark-700 dark:text-gray-600"
                     >
                       <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
                       </svg>
-                    </div>
-                  </div>
+                    </span>
+                  </span>
 
                   <!-- Content -->
-                  <div class="flex min-w-0 flex-1 items-center justify-between gap-4">
-                    <div class="min-w-0 flex-1">
-                      <h3 class="truncate text-sm font-medium text-gray-900 dark:text-white">
+                  <span class="flex min-w-0 flex-1 items-center justify-between gap-4">
+                    <span class="min-w-0 flex-1">
+                      <span class="block truncate text-sm font-medium text-gray-900 dark:text-white">
                         {{ item.title }}
-                      </h3>
-                      <div class="mt-1 flex items-center gap-2">
+                      </span>
+                      <AnnouncementContent
+                        :content="item.content"
+                        :format="item.content_format"
+                        summary
+                        class="mt-1 block truncate text-xs text-gray-600 empty:hidden dark:text-gray-300"
+                      />
+                      <span class="mt-1 flex items-center gap-2">
                         <time class="text-xs text-gray-500 dark:text-gray-400">
                           {{ formatRelativeTime(item.created_at) }}
                         </time>
@@ -118,11 +125,11 @@
                           <span class="inline-flex h-1.5 w-1.5 rounded-full bg-primary-500"></span>
                           {{ t('announcements.unread') }}
                         </span>
-                      </div>
-                    </div>
+                      </span>
+                    </span>
 
                     <!-- Arrow -->
-                    <div class="flex-shrink-0">
+                    <span class="flex-shrink-0" aria-hidden="true">
                       <svg
                         class="h-5 w-5 text-gray-500 transition-transform group-hover:translate-x-1 dark:text-gray-600"
                         fill="none"
@@ -132,15 +139,15 @@
                       >
                         <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" />
                       </svg>
-                    </div>
-                  </div>
+                    </span>
+                  </span>
 
                   <!-- Unread indicator bar -->
-                  <div
+                  <span
                     v-if="!item.read_at"
                     class="absolute left-0 top-0 h-full w-1 bg-primary-500"
-                  ></div>
-                </div>
+                  ></span>
+                </button>
               </div>
 
               <!-- Empty State -->
@@ -173,7 +180,7 @@
           @click="closeDetail"
         >
           <div
-            class="w-full max-w-[780px] overflow-hidden rounded-2xl bg-white shadow-pop ring-1 ring-gray-900/5 dark:bg-dark-800 dark:ring-white/10"
+            class="announcement-panel w-full max-w-[780px] overflow-hidden rounded-2xl bg-white shadow-pop ring-1 ring-gray-900/5 dark:bg-dark-800 dark:ring-white/10"
             @click.stop
           >
             <!-- Header -->
@@ -236,7 +243,7 @@
               </div>
             </div>
 
-            <!-- Body with Enhanced Markdown -->
+            <!-- Body -->
             <div class="max-h-[60vh] overflow-y-auto bg-white px-8 py-8 dark:bg-dark-800">
               <!-- Content with decorative border -->
               <div class="relative">
@@ -244,10 +251,10 @@
                 <div class="absolute left-0 top-0 bottom-0 w-1 rounded-full bg-gray-300 dark:bg-dark-700"></div>
 
                 <div class="pl-6">
-                  <div
-                    class="markdown-body prose prose-sm max-w-none dark:prose-invert"
-                    v-html="renderMarkdown(selectedAnnouncement.content)"
-                  ></div>
+                  <AnnouncementContent
+                    :content="selectedAnnouncement.content"
+                    :format="selectedAnnouncement.content_format"
+                  />
                 </div>
               </div>
             </div>
@@ -294,24 +301,16 @@
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { storeToRefs } from 'pinia'
-import { marked } from 'marked'
-import DOMPurify from 'dompurify'
 import { useAppStore } from '@/stores/app'
 import { useAnnouncementStore } from '@/stores/announcements'
 import { formatRelativeTime, formatRelativeWithDateTime } from '@/utils/format'
 import type { UserAnnouncement } from '@/types'
+import AnnouncementContent from '@/components/common/AnnouncementContent.vue'
 import Icon from '@/components/icons/Icon.vue'
-import '@/styles/announcement-markdown.css'
 
 const { t } = useI18n()
 const appStore = useAppStore()
 const announcementStore = useAnnouncementStore()
-
-// Configure marked
-marked.setOptions({
-  breaks: true,
-  gfm: true,
-})
 
 // Use store state (storeToRefs for reactivity)
 const { announcements, loading } = storeToRefs(announcementStore)
@@ -321,13 +320,6 @@ const unreadCount = computed(() => announcementStore.unreadCount)
 const isModalOpen = ref(false)
 const detailModalOpen = ref(false)
 const selectedAnnouncement = ref<UserAnnouncement | null>(null)
-
-// Methods
-function renderMarkdown(content: string): string {
-  if (!content) return ''
-  const html = marked.parse(content) as string
-  return DOMPurify.sanitize(html)
-}
 
 function openModal() {
   isModalOpen.value = true

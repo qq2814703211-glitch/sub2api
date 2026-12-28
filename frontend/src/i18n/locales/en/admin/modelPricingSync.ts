@@ -69,6 +69,7 @@ export default {
       modelOutsidePlatform: 'This model is not on the selected platform and cannot be selected or edited.',
       hiddenDraftBlocked: 'Other platforms still have unsaved changes. The draft is kept; switch back to that platform before saving.',
       missingReason: 'Quote diagnostics', noVerifiedQuote: 'No verified automatic quote for this model; the service supplied no further reason.',
+      nativeCurrencyUnavailable: 'This model has no valid global CNY quote. USD fallback is blocked. Sync again or set a manual price. Groups and channels with complete pricing can still use their own rates.',
       unknownRate: 'Unknown or not applicable', unsetRate: 'Not configured', manualPinned: 'Keep manual override',
       autoRestore: 'Restore automatically when a trusted price returns', autoRestoreHint: 'Removes the override only after validation of a newly verified quote for the same model.',
       restoreAuto: 'Restore automatic price', restoreCleanFirst: 'Save or discard other drafts first.',

@@ -62,6 +62,8 @@ export interface ModelPricingSyncStatus {
     active_revision: string
     models: Record<string, PricingModelStatus>
     source_errors?: Record<string, string>
+    /** 当前进程已阻止美元回退、且缺少全局人民币价的型号。 */
+    native_currency_unavailable?: Record<string, string>
     /** 本进程真实加载并用于计费的修订。scope 恒为 "process"，不是全局承诺。 */
     applied_revision?: string
     applied_at?: string

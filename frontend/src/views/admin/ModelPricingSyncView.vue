@@ -200,7 +200,10 @@
             <div v-if="selectedModel" class="mt-3 grid gap-3 lg:grid-cols-3">
               <PricingSyncQuotePanel v-for="item in quotePanels" :key="item.kind" v-bind="item" />
             </div>
-            <p v-if="selectedModel && selectedIssue" class="mt-2 break-words text-xs text-amber-700 dark:text-amber-300" data-testid="pricing-model-issue">{{ text('missingReason') }}: {{ selectedIssue }}</p>
+            <p v-if="selectedModel && (nativePriceMissing || selectedIssue)" class="mt-2 break-words text-xs text-amber-700 dark:text-amber-300" role="status" data-testid="pricing-model-issue">
+              <span v-if="nativePriceMissing" class="block">{{ text('nativeCurrencyUnavailable') }}</span>
+              <span v-if="selectedIssue">{{ text('missingReason') }}: {{ selectedIssue }}</span>
+            </p>
           </section>
 
           <!-- 手动覆盖编辑器 -->
@@ -1732,8 +1735,9 @@ const pricingScope = computed(() => {
   const age = typeof v.head_age_seconds === 'number' ? Math.round(v.head_age_seconds) : '—'
   return { ok: false, text: text('scopeLagging', { head: v.head_revision ?? '—', active: v.active_revision || '—', age }) }
 })
+const missingNativeModels = computed(() => Object.keys(pricingStatus.value?.native_currency_unavailable ?? {}))
 const inspectModels = computed(() => [...new Set([
-  ...Object.keys(config.value?.manual_overrides ?? {}), ...Object.keys(pricingStatus.value?.models ?? {})
+  ...Object.keys(config.value?.manual_overrides ?? {}), ...Object.keys(pricingStatus.value?.models ?? {}), ...missingNativeModels.value
 ])].sort((a, b) => a.localeCompare(b)))
 
 /**
@@ -1818,7 +1822,16 @@ const selectedManual = computed(() => {
   const manual = config.value?.manual_overrides
   return manual && Object.prototype.hasOwnProperty.call(manual, selectedModel.value) ? manual[selectedModel.value] : undefined
 })
-const selectedIssue = computed(() => selectedStatus.value?.issue || (!selectedStatus.value?.auto ? text('noVerifiedQuote') : ''))
+const nativePriceMissing = computed(() => {
+  const identity = selectedModel.value.trim().toLowerCase()
+  return missingNativeModels.value.some(model => model.toLowerCase() === identity)
+})
+const selectedIssue = computed(() => {
+  const model = selectedStatus.value
+  if (model?.issue) return model.issue
+  if (nativePriceMissing.value || model?.auto || model?.effective || selectedManual.value) return ''
+  return text('noVerifiedQuote')
+})
 const quotePanels = computed(() => {
   const manual = selectedManual.value
   const modelStatus = selectedStatus.value
@@ -1834,7 +1847,7 @@ const quotePanels = computed(() => {
   return [
     { kind: 'auto', quote: modelStatus?.auto },
     { kind: 'manual', quote: manual ? { currency: 'SITE' as const, billing_mode: manual.billing_mode ?? 'token', rates, source_url: 'settings:pricing.cny_official' } : undefined, manualPolicy: manual ? (manual.auto_restore ? 'autoRestore' : 'manualPinned') : undefined, manualUnits: true },
-    { kind: 'effective', quote: modelStatus?.effective, effectiveMode: modelStatus?.mode, revision: pricingStatus.value?.active_revision }
+    { kind: 'effective', quote: nativePriceMissing.value ? undefined : modelStatus?.effective, effectiveMode: modelStatus?.mode, revision: pricingStatus.value?.active_revision }
   ] as const
 })
 

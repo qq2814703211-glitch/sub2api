@@ -58,8 +58,10 @@ type OpenAIGatewayHandler struct {
 }
 
 type openAIWSTurnChannelMappingSnapshot struct {
-	turn    int
-	mapping service.ChannelMappingResult
+	turn           int
+	requestedModel string
+	forwardModel   string
+	mapping        service.ChannelMappingResult
 }
 
 func advanceOpenAIWSCyberBlockState(blocked, pending, marked bool, turnErr error) (bool, bool) {
@@ -3756,12 +3758,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 
 		account := selection.Account
-		wsAttemptCtx := ctx
+		wsAttemptCtx := attemptCatalog.Context(ctx)
 		wsAttemptMapping := channelMappingWS
 		if compositePoolAttemptPolicyApplies(c, apiKey) {
 			attemptPolicyWS := evaluateCompositePoolAttemptPolicy(
 				ctx, h.billingCacheService, h.gatewayService, apiKey, subscription, account, wsRouteModel, false)
-			wsAttemptCtx = attemptPolicyWS.AttemptCtx
+			wsAttemptCtx = attemptCatalog.Context(attemptPolicyWS.AttemptCtx)
 			wsAttemptMapping = attemptPolicyWS.Mapping
 			if attemptPolicyWS.Failure.denied() {
 				releaseCompositePoolSelection(selection)
@@ -3874,9 +3876,28 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 		// GC320 F05: the first WS turn is admitted on the selected account's
 		// settlement identity, before any slot/bind/credential/upstream frame.
-		billingModel, priceErr := h.openAIAttemptPrice(c, wsAttemptCtx, apiKey, account, wsRouteModel, "", wsAttemptMapping, service.PriceCheckInput{})
-		if priceErr == nil && imageIntent {
-			priceErr = checkResponsesImagePrice(wsAttemptCtx, h.gatewayService, apiKey, wsRouteModel, firstMessage)
+		attemptRequestModel := strings.TrimSpace(gjson.GetBytes(wsAttemptMessage, "model").String())
+		if attemptRequestModel == "" {
+			attemptRequestModel = reqModel
+		}
+		if attemptRequestModel != reqModel && (apiKey.Group == nil || apiKey.Group.Platform != service.PlatformComposite) {
+			wsAttemptMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(wsAttemptCtx, apiKey.GroupID, attemptRequestModel)
+		}
+		attemptForwardModel := openAIChannelForwardModel(wsAttemptMapping, wsRouteModel)
+		if apiKey.Group == nil || apiKey.Group.Platform != service.PlatformComposite {
+			attemptForwardModel = openAIChannelForwardModel(wsAttemptMapping, attemptRequestModel)
+		}
+		wsPassthrough := h.gatewayService.OpenAIWSUsesPassthrough(account, wsAttemptMessage)
+		priceWSTurn := func(turnCtx context.Context, key *service.APIKey, snapshot openAIWSTurnChannelMappingSnapshot) (string, error) {
+			fields := snapshot.mapping.ToUsageFields(snapshot.requestedModel, "")
+			models := h.gatewayService.OpenAIWSAttemptBillingModels(turnCtx, key, account, snapshot.forwardModel, fields, wsPassthrough)
+			longContext := account.IsOpenAI() && account.IsOpenAILongContextBillingEnabled()
+			return checkBillingModelCandidates(turnCtx, h.gatewayService, key, models, service.PriceCheckInput{Model: snapshot.requestedModel, LongContextSet: &longContext})
+		}
+		firstTurnMapping := openAIWSTurnChannelMappingSnapshot{turn: 1, requestedModel: attemptRequestModel, forwardModel: attemptForwardModel, mapping: wsAttemptMapping}
+		billingModel, priceErr := priceWSTurn(wsAttemptCtx, apiKey, firstTurnMapping)
+		if priceErr == nil && service.IsExplicitImageGenerationIntentValidated("/v1/responses", attemptRequestModel, wsAttemptMessage) {
+			priceErr = checkResponsesImagePrice(wsAttemptCtx, h.gatewayService, apiKey, attemptRequestModel, wsAttemptMessage)
 		}
 		if priceErr != nil {
 			if accountReleaseFunc != nil {
@@ -3890,7 +3911,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// Reserve the first turn only after the selected account's price is known.
 		// Its usage tasks retain the existing session reservation handoff.
 		c.Request = c.Request.WithContext(ctx)
-		if err := routeState.reserveAdmittedAttempt(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(billingModel, firstMessage)); err != nil {
+		if err := routeState.reserveAdmittedAttempt(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(billingModel, wsAttemptMessage)); err != nil {
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}
@@ -3952,7 +3973,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// Passthrough rejects overlapping response.create frames, so one immutable
 		// turn-tagged slot preserves the exact mapping used for the in-flight request.
 		var turnChannelMapping atomic.Pointer[openAIWSTurnChannelMappingSnapshot]
-		turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: 1, mapping: channelMappingWS})
+		turnChannelMapping.Store(&firstTurnMapping)
 		// turn 级定价：首轮回退到 TurnStarted 的所属 turn 时刻；后续 turn 由
 		// BeforeTurn 重新冻结 pricingAt 并按最新门复核当前账号。
 		var turnPricing openAIWSTurnPricing
@@ -3968,7 +3989,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		hooks := &service.OpenAIWSIngressHooks{
 			ClientLifecycleContext:      clientLifecycleCtx,
-			InitialRequestModel:         reqModel,
+			InitialRequestModel:         attemptRequestModel,
 			InitialTurnStartedAt:        firstTurnStartedAt,
 			MaxReasoningEffort:          maxReasoningEffort,
 			MaxReasoningEffortOverLimit: maxReasoningEffortOverLimit,
@@ -4049,6 +4070,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					routeModel = wsRouteModel
 				}
 				mapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(wsAttemptCtx, apiKey.GroupID, routeModel)
+				if turn == 1 && model == firstTurnMapping.requestedModel {
+					mapping = firstTurnMapping.mapping
+				}
 				mappedModelUnchanged := false
 				if previous := turnChannelMapping.Load(); previous != nil && previous.turn < turn {
 					mappedModelUnchanged = strings.TrimSpace(previous.mapping.MappedModel) == strings.TrimSpace(mapping.MappedModel)
@@ -4056,8 +4080,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if turn > 1 && !mappedModelUnchanged && !account.IsModelSupported(model) && !account.IsModelSupported(mapping.MappedModel) {
 					return "", newOpenAIWSUnsupportedModelSwitchError(mapping.MappedModel)
 				}
-				turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: turn, mapping: mapping})
-				return mapping.MappedModel, nil
+				forwardModel := openAIChannelForwardModel(mapping, routeModel)
+				turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: turn, requestedModel: model, forwardModel: forwardModel, mapping: mapping})
+				return forwardModel, nil
 			},
 			BeforeTurn: func(turn int) error {
 				// turn==1 的会话屏蔽已由握手层检查覆盖；连接内 flag 只拦截后续 turn。
@@ -4116,27 +4141,28 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				// turn's frozen catalog snapshot before any slot, upstream frame or
 				// usage record; a missing price closes the connection instead of
 				// letting the turn forward.
-				turnMappingForPrice := channelMappingWS
-				if snapshot := turnChannelMapping.Load(); snapshot != nil && snapshot.turn == turn {
-					turnMappingForPrice = snapshot.mapping
-				}
+				snapshot := turnChannelMapping.Load()
 				turnKey := turnBillingAPIKeys.forTurn(turn, apiKey)
 				cyberTurnBodiesMu.Lock()
 				turnBody := cyberTurnBodies[turn]
 				cyberTurnBodiesMu.Unlock()
-				turnModel := strings.TrimSpace(gjson.GetBytes(turnBody, "model").String())
-				if turnModel == "" {
-					turnModel = reqModel
+				if snapshot == nil || snapshot.turn != turn {
+					markPriceUnavailable(c)
+					writeOpenAIWSPriceError(turnCtx, wsConn)
+					return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, service.PriceCheckUnavailableCode, service.ErrModelPricingUnavailable)
 				}
+				turnModel := snapshot.requestedModel
 				if service.IsExplicitImageGenerationIntentValidated("/v1/responses", turnModel, turnBody) && checkResponsesImagePrice(turnCtx, h.gatewayService, turnKey, turnModel, turnBody) != nil {
 					markPriceUnavailable(c)
 					writeOpenAIWSPriceError(turnCtx, wsConn)
 					closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, service.PriceCheckUnavailableCode)
 					return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, service.PriceCheckUnavailableCode, service.ErrModelPricingUnavailable)
 				}
-				if admitOpenAIWSPrice(turnCtx, h.gatewayService, c, wsConn, turnKey, openAIWSAccountAdmissionModels(turnCtx, h.gatewayService, turnKey, account, turnMappingForPrice, turnModel, wsRouteModel)) {
+				if _, err := priceWSTurn(turnCtx, turnKey, *snapshot); err != nil {
+					markPriceUnavailable(c)
+					writeOpenAIWSPriceError(turnCtx, wsConn)
 					closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, service.PriceCheckUnavailableCode)
-					return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, service.PriceCheckUnavailableCode, service.ErrModelPricingUnavailable)
+					return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, service.PriceCheckUnavailableCode, err)
 				}
 				// 防御式清理：避免异常路径下旧槽位覆盖导致泄漏。
 				releaseTurnSlots()
@@ -4189,6 +4215,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				var turnMapping service.ChannelMappingResult
 				if snapshot := turnChannelMapping.Load(); snapshot != nil && snapshot.turn == turn {
 					turnMapping = snapshot.mapping
+					turnRequestedModel = snapshot.requestedModel
 				} else {
 					turnMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, turnRequestedModel)
 				}

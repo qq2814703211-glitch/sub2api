@@ -1257,6 +1257,28 @@ describe('Pricing V2 contract', () => {
     wrapper.unmount()
   })
 
+  it('shows the applied currency guard for catalog gaps and never presents blocked USD as effective', async () => {
+    const model = 'deepseek-v4.1-flash-1214'
+    const historical = { model, billing_mode: 'token', currency: 'USD', rates: { input_cost_per_token: 0.15e-6 } }
+    getStatus.mockResolvedValue({ enabled: true, pricing_v2: {
+      active_revision: 'r1',
+      models: { [model]: { mode: 'auto', effective: historical, issue: 'missing_vendor_rate' } },
+      native_currency_unavailable: { [model]: 'unavailable', 'qwen-new': 'unavailable' }
+    } })
+    const wrapper = await mountReady(defaultConfig({ 'glm-manual': { input: 1, output: 4, cache_read: 0.02 } }))
+    const inspect = wrapper.get(byId('pricing-inspect-model'))
+    await inspect.setValue(model)
+    expect(wrapper.get(byId('pricing-model-issue')).text()).toContain('已阻止自动套用美元价')
+    expect(wrapper.get(byId('pricing-model-issue')).text()).toContain('missing_vendor_rate')
+    expect(wrapper.get(byId('pricing-quote-effective')).text()).not.toContain('USD')
+    expect(wrapper.find('option[value="qwen-new"]').exists()).toBe(true)
+    await inspect.setValue('Qwen-New')
+    expect(wrapper.get(byId('pricing-model-issue')).text()).toContain('全局人民币报价')
+    await inspect.setValue('glm-manual')
+    expect(wrapper.find(byId('pricing-model-issue')).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('filters the CNY price table by platform from the quote owners', async () => {
     const qwenQuote = {
       model: 'qwen3.6-plus', provider: 'alibaba', currency: 'CNY', billing_mode: 'token',

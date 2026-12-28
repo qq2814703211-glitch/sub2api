@@ -19,6 +19,27 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); document.body.style.overflow = '' })
 
 describe('announcement read confirmation', () => {
+  it('shows plain text in the list and renders an HTML image in the detail', async () => {
+    const store = useAnnouncementStore()
+    store.announcements = [{
+      ...store.announcements[0],
+      content_format: 'html',
+      content: '<p>Release <strong>notes</strong></p><img src="/announcement-images/release.png" alt="Release screenshot">',
+      read_at: '2026-09-30',
+    }]
+
+    const wrapper = mount(AnnouncementBell, { global: { stubs: { Teleport: true, Transition: true, Icon: true } } })
+    await wrapper.get('button').trigger('click')
+    const row = wrapper.get('button.group.relative')
+    expect(row.text()).toContain('Release notes')
+    expect(row.find('img').exists()).toBe(false)
+    expect(row.find('strong').exists()).toBe(false)
+
+    await row.trigger('click')
+    expect(wrapper.get('.markdown-body strong').text()).toBe('notes')
+    expect(wrapper.get('.markdown-body img').attributes('src')).toBe('/announcement-images/release.png')
+  })
+
   it('keeps a failed read confirmation open and only reports success after retry', async () => {
     markRead.mockRejectedValue(new Error('offline'))
     const wrapper = mount(AnnouncementBell, { global: { stubs: { Teleport: true, Transition: true, Icon: true } } })

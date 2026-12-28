@@ -6,7 +6,7 @@
         class="fixed inset-0 z-[120] flex items-start justify-center overflow-y-auto bg-black/60 p-4 pt-[8vh] backdrop-blur-sm"
       >
         <div
-          class="w-full max-w-[680px] overflow-hidden rounded-2xl bg-white shadow-pop ring-1 ring-gray-900/5 dark:bg-dark-800 dark:ring-white/10"
+          class="announcement-panel w-full max-w-[680px] overflow-hidden rounded-2xl bg-white shadow-pop ring-1 ring-gray-900/5 dark:bg-dark-800 dark:ring-white/10"
           @click.stop
         >
           <!-- Header -->
@@ -21,8 +21,8 @@
                   </svg>
                 </div>
                 <span class="inline-flex items-center gap-1.5 rounded-lg bg-primary-100 px-2.5 py-1 text-xs font-medium text-primary-700 dark:bg-primary-900/30 dark:text-primary-300">
-                  <span class="inline-flex h-2 w-2 rounded-full bg-primary-500"></span>
-                  {{ t('announcements.unread') }}
+                  <span v-if="!preview" class="inline-flex h-2 w-2 rounded-full bg-primary-500"></span>
+                  {{ preview ? t('admin.announcements.preview') : t('announcements.unread') }}
                 </span>
               </div>
 
@@ -46,10 +46,11 @@
             <div class="relative">
               <div class="absolute left-0 top-0 bottom-0 w-1 rounded-full bg-gray-300 dark:bg-dark-700"></div>
               <div class="pl-6">
-                <div
-                  class="markdown-body prose prose-sm max-w-none dark:prose-invert"
-                  v-html="renderedContent"
-                ></div>
+                <AnnouncementContent
+                  :content="displayedAnnouncement.content"
+                  :format="displayedAnnouncement.content_format"
+                  :preview="preview"
+                />
               </div>
             </div>
           </div>
@@ -83,14 +84,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { marked } from 'marked'
-import DOMPurify from 'dompurify'
+import AnnouncementContent from '@/components/common/AnnouncementContent.vue'
 import { useAnnouncementStore } from '@/stores/announcements'
 import { formatRelativeWithDateTime } from '@/utils/format'
 import type { Announcement, UserAnnouncement } from '@/types'
-import '@/styles/announcement-markdown.css'
 
-type PreviewAnnouncement = Pick<Announcement | UserAnnouncement, 'title' | 'content' | 'created_at'>
+type PreviewAnnouncement = Pick<Announcement | UserAnnouncement, 'title' | 'content' | 'content_format' | 'created_at'>
 
 const props = withDefaults(defineProps<{
   announcement?: PreviewAnnouncement | null
@@ -109,18 +108,6 @@ const announcementStore = useAnnouncementStore()
 const displayedAnnouncement = computed(() => (
   props.preview ? props.announcement : announcementStore.currentPopup
 ))
-
-marked.setOptions({
-  breaks: true,
-  gfm: true,
-})
-
-const renderedContent = computed(() => {
-  const content = displayedAnnouncement.value?.content
-  if (!content) return ''
-  const html = marked.parse(content) as string
-  return DOMPurify.sanitize(html)
-})
 
 function handleDismiss() {
   if (props.preview) {

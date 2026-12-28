@@ -36,12 +36,18 @@ const (
 
 var (
 	ErrAnnouncementNotFound        = domain.ErrAnnouncementNotFound
+	ErrAnnouncementConflict        = infraerrors.Conflict("ANNOUNCEMENT_CONFLICT", "announcement changed since it was opened")
+	ErrAnnouncementInvalidVersion  = infraerrors.BadRequest("ANNOUNCEMENT_VERSION_INVALID", "expected_updated_at must be an RFC3339 timestamp")
 	ErrAnnouncementInvalidTarget   = domain.ErrAnnouncementInvalidTarget
 	ErrAnnouncementNilInput        = infraerrors.BadRequest("ANNOUNCEMENT_INPUT_REQUIRED", "announcement input is required")
 	ErrAnnouncementInvalidTitle    = infraerrors.BadRequest("ANNOUNCEMENT_TITLE_INVALID", "announcement title is invalid")
 	ErrAnnouncementContentRequired = infraerrors.BadRequest(
 		"ANNOUNCEMENT_CONTENT_REQUIRED",
 		"announcement content is required",
+	)
+	ErrAnnouncementInvalidContentFormat = infraerrors.BadRequest(
+		"ANNOUNCEMENT_CONTENT_FORMAT_INVALID",
+		"content_format must be markdown or html",
 	)
 	ErrAnnouncementInvalidStatus     = infraerrors.BadRequest("ANNOUNCEMENT_STATUS_INVALID", "announcement status is invalid")
 	ErrAnnouncementInvalidNotifyMode = infraerrors.BadRequest(
@@ -70,7 +76,7 @@ type AnnouncementListFilters struct {
 type AnnouncementRepository interface {
 	Create(ctx context.Context, a *Announcement) error
 	GetByID(ctx context.Context, id int64) (*Announcement, error)
-	Update(ctx context.Context, a *Announcement) error
+	Update(ctx context.Context, a *Announcement, content *string, contentFormat *domain.AnnouncementContentFormat, expectedUpdatedAt *time.Time) error
 	Delete(ctx context.Context, id int64) error
 
 	List(ctx context.Context, params pagination.PaginationParams, filters AnnouncementListFilters) ([]Announcement, *pagination.PaginationResult, error)

@@ -185,6 +185,7 @@ export default {
     account: 'Account',
     group: 'Group',
     source: 'Upstream binding',
+    channelNameUnavailable: 'Name unavailable',
     keep: 'Keep current settings',
     link: 'Link pinned group',
     unlink: 'Unlink and restore previous rate',

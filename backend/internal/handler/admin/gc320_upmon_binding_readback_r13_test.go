@@ -53,11 +53,14 @@ func TestGC320R13BindingReadbackListDetailQuickRefresh(t *testing.T) {
 	adminAccounts := repository.NewAdminAccountRepository(client, h.db, nil)
 	require.NotNil(t, adminAccounts)
 
-	channelID := h.mCreateChannel(t, "r13-"+suffix)
+	channelName := "r13-" + suffix
+	channelID := h.mCreateChannel(t, channelName)
+	_, err := h.db.ExecContext(ctx, `UPDATE upmon_channels SET display_name = $2 WHERE id = $1`, channelID, "乔燃")
+	require.NoError(t, err)
 	group := l10CreateGroup(t, upmon, channelID, "r13-gold-"+suffix, "0.25")
 	accountID := l10CreateAccount(t, client, "r13-acct-"+suffix)
 	// The operator's pre-binding manual rate: 1.23.
-	_, err := h.db.ExecContext(ctx, `UPDATE accounts SET rate_multiplier = 1.23 WHERE id = $1`, accountID)
+	_, err = h.db.ExecContext(ctx, `UPDATE accounts SET rate_multiplier = 1.23 WHERE id = $1`, accountID)
 	require.NoError(t, err)
 	// Re-read through the repository so the edit carries the real 1.23 value.
 	loaded := l10LoadAccount(t, adminAccounts, accountID)
@@ -108,6 +111,7 @@ func TestGC320R13BindingReadbackListDetailQuickRefresh(t *testing.T) {
 		t.Helper()
 		binding, _ := account["upstream_monitor_binding"].(map[string]any)
 		require.NotNil(t, binding, "%s: upstream_monitor_binding must be present: %v", label, account)
+		require.Equal(t, "乔燃", binding["channel_name"], "%s: binding displays the upstream account name", label)
 		require.True(t, strings.HasPrefix(fmt.Sprint(binding["group_name"]), "r13-gold-"), "%s: group name is the bound Gold group: %v", label, binding["group_name"])
 		require.NotNil(t, binding["rate_applied"], "%s: rate_applied must not be null for a healthy binding: %v", label, binding)
 		require.Equal(t, "0.25", l10Num(t, binding["rate_applied"]), "%s: rate_applied is the multiplier the binding wrote", label)
@@ -152,8 +156,10 @@ func TestGC320R13BindingReadbackListDetailQuickRefresh(t *testing.T) {
 	assertBinding("GET list", listed)
 
 	// --- 4. GET /admin/accounts/upstream-billing-rates (quick refresh) ---
-	rec = call(http.MethodGet, fmt.Sprintf("/api/v1/admin/accounts/upstream-billing-rates?page=1&page_size=100&search=r13-acct-%s", suffix), "")
+	ratesPath := fmt.Sprintf("/api/v1/admin/accounts/upstream-billing-rates?page=1&page_size=100&search=r13-acct-%s", suffix)
+	rec = call(http.MethodGet, ratesPath, "")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	ratesETag := rec.Header().Get("ETag")
 	ratesPayload := mDecode(t, rec)
 	ratesData, _ := ratesPayload["data"].(map[string]any)
 	rateItems, _ := ratesData["items"].([]any)
@@ -172,7 +178,7 @@ func TestGC320R13BindingReadbackListDetailQuickRefresh(t *testing.T) {
 	// The quick-refresh item must agree with the list item field for field.
 	require.Equal(t, listed["rate_multiplier"], rateItem["rate_multiplier"])
 	listedBinding, _ := listed["upstream_monitor_binding"].(map[string]any)
-	for _, key := range []string{"group_id", "group_name", "rate_applied", "restore_rate_multiplier", "anomaly", "last_success_at", "base_rate_source"} {
+	for _, key := range []string{"group_id", "group_name", "channel_name", "rate_applied", "restore_rate_multiplier", "anomaly", "last_success_at", "base_rate_source"} {
 		require.Equal(t, listedBinding[key], bindingItem[key], "quick refresh and list must agree on %s", key)
 	}
 
@@ -181,6 +187,24 @@ func TestGC320R13BindingReadbackListDetailQuickRefresh(t *testing.T) {
 	require.NotNil(t, snapshot, "snapshot must be decoded in the quick refresh")
 	require.NotNil(t, snapshot["synced_rate_multiplier"], "snapshot.synced_rate_multiplier must be populated: %v", snapshot)
 	require.Equal(t, "0.25", l10Num(t, snapshot["synced_rate_multiplier"]))
+
+	// Renaming the upstream account takes effect on a conditional rate refresh.
+	renamed := "乔燃二号"
+	_, err = upmon.UpdateChannel(ctx, channelID, 0, repository.UpmonChannelPatch{Name: &renamed})
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodGet, ratesPath, nil)
+	req.Header.Set("If-None-Match", ratesETag)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NotEqual(t, ratesETag, rec.Header().Get("ETag"))
+	refreshedItems := mDecode(t, rec)["data"].(map[string]any)["items"].([]any)
+	refreshedBinding := refreshedItems[0].(map[string]any)["upstream_monitor_binding"].(map[string]any)
+	require.Equal(t, renamed, refreshedBinding["channel_name"])
+
+	// A legacy channel without a display name uses its stored name.
+	_, err = h.db.ExecContext(ctx, `UPDATE upmon_channels SET display_name = '', name = $2 WHERE id = $1`, channelID, channelName)
+	require.NoError(t, err)
 
 	// --- 6. Anomaly surfaces on all three read paths when the group is missing ---
 	_, err = h.db.ExecContext(ctx, `UPDATE upmon_groups SET status='missing', revision=revision+1, updated_at=NOW() WHERE id=$1`, group.ID)
@@ -206,6 +230,7 @@ func TestGC320R13BindingReadbackListDetailQuickRefresh(t *testing.T) {
 		require.NotNil(t, account, "account payload for %s", path)
 		binding, _ := account["upstream_monitor_binding"].(map[string]any)
 		require.NotNil(t, binding, "binding present for %s: %v", path, account)
+		require.Equal(t, channelName, binding["channel_name"], "%s: falls back to the stored channel name", path)
 		require.Equal(t, service.UpMonBindingAnomalyGroupMissing, binding["anomaly"],
 			"%s: a missing group must be flagged as an anomaly, not a healthy relation", path)
 		// The rate is kept, never zeroed.

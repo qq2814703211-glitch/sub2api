@@ -7353,6 +7353,13 @@
 	        <!-- Tab: Features (功能开关) -->
         <div v-show="activeTab === 'features'" class="space-y-6">
 
+        <CustomHeaderButtonsSettings
+          :model-value="form.custom_header_buttons"
+          :disabled="saving || loadFailed"
+          @update:model-value="updateHeaderButtons"
+          @editing="editingHeaderButton = $event"
+        />
+
         <div class="card">
           <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
             <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
@@ -9221,7 +9228,7 @@
         <div v-show="activeTab !== 'backup'" class="settings-save-dock">
           <button
             type="submit"
-            :disabled="saving || loadFailed"
+            :disabled="saving || loadFailed || editingHeaderButton"
             class="btn btn-primary"
           >
             <svg
@@ -9292,6 +9299,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, watch } from "vue";
+import { isEqual } from "lodash-es";
 import { listPlatformIds } from "@/constants/platformCatalog";
 import { useI18n } from "vue-i18n";
 import { adminAPI } from "@/api";
@@ -9351,6 +9359,7 @@ import BackupSettings from "@/views/admin/BackupView.vue";
 import EmailTemplateEditor from "@/views/admin/settings/EmailTemplateEditor.vue";
 import RechargeBonusTierEditor from "@/components/admin/settings/RechargeBonusTierEditor.vue";
 import NativeUsdtSettingsPanel from "@/components/admin/settings/NativeUsdtSettingsPanel.vue";
+import CustomHeaderButtonsSettings from "@/components/admin/settings/CustomHeaderButtonsSettings.vue";
 import {
   normalizeRechargeBonusMode,
   normalizeRechargeBonusTiers,
@@ -9489,6 +9498,7 @@ const { copyToClipboard } = useClipboard();
 const loading = ref(true);
 const loadFailed = ref(false);
 const saving = ref(false);
+const editingHeaderButton = ref(false);
 const testingSmtp = ref(false);
 const sendingTestEmail = ref(false);
 const smtpPasswordManuallyEdited = ref(false);
@@ -10208,6 +10218,7 @@ const form = reactive<SettingsForm>({
     sort_order: number;
     hide_open_button?: boolean;
   }>,
+  custom_header_buttons: [],
   custom_endpoints: [] as Array<{
     name: string;
     endpoint: string;
@@ -11465,11 +11476,23 @@ const securitySwitchKeys = [
   "step_up_enabled",
 ] as const;
 const savedSecuritySwitches = new Map<(typeof securitySwitchKeys)[number], boolean>();
+let savedCustomHeaderButtons: SystemSettings["custom_header_buttons"] = [];
 
 function rememberSecuritySwitches() {
   for (const key of securitySwitchKeys) {
     savedSecuritySwitches.set(key, form[key]);
   }
+}
+
+function updateHeaderButtons(buttons: SystemSettings["custom_header_buttons"]) {
+  if (!saving.value && !loadFailed.value) {
+    form.custom_header_buttons = buttons;
+  }
+}
+
+function applyHeaderButtonsReadback(buttons: SystemSettings["custom_header_buttons"]) {
+  form.custom_header_buttons = buttons;
+  savedCustomHeaderButtons = buttons.map((button) => ({ ...button }));
 }
 
 async function loadSettings() {
@@ -11481,10 +11504,12 @@ async function loadSettings() {
       settings.payment_load_balance_strategy || "round-robin";
     // Only assign non-null values from backend (null means unconfigured, keep defaults)
     for (const [key, value] of Object.entries(settings)) {
+      if (key === "custom_header_buttons") continue;
       if (value !== null && value !== undefined) {
         (form as Record<string, unknown>)[key] = value;
       }
     }
+    applyHeaderButtonsReadback(Array.isArray(settings.custom_header_buttons) ? settings.custom_header_buttons : []);
     // For this optional override, null explicitly selects per-account rates.
     if (settings.openai_oauth_scheduling_rate_multiplier === null) {
       form.openai_oauth_scheduling_rate_multiplier = null;
@@ -11759,6 +11784,8 @@ const siteBillingModeHint = computed(() =>
 );
 
 async function saveSettings() {
+  if (saving.value || loadFailed.value || editingHeaderButton.value) return;
+
   saving.value = true;
   try {
     const normalizedTableDefaultPageSize = Math.floor(
@@ -12312,15 +12339,21 @@ async function saveSettings() {
         payload[key] = form[key];
       }
     }
+    if (!isEqual(form.custom_header_buttons, savedCustomHeaderButtons)) {
+      payload.custom_header_buttons = form.custom_header_buttons.map((button) => ({ ...button }));
+    }
 
     const updated = await settingsStepUp.run(() =>
       adminAPI.settings.updateSettings(payload),
     );
     for (const [key, value] of Object.entries(updated)) {
-      if (key === "openai_fast_policy_settings") continue;
+      if (key === "openai_fast_policy_settings" || key === "custom_header_buttons") continue;
       if (value !== null && value !== undefined) {
         (form as Record<string, unknown>)[key] = value;
       }
+    }
+    if (Array.isArray(updated.custom_header_buttons)) {
+      applyHeaderButtonsReadback(updated.custom_header_buttons);
     }
     rememberSecuritySwitches();
     if (updated.openai_oauth_scheduling_rate_multiplier === null) {

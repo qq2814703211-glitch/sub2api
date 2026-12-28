@@ -177,6 +177,10 @@ func (s *ModelPricingSyncService) syncPublishedScope(ctx context.Context, scope 
 			}
 		}
 		canonicalizePriceSyncCollection(&collection, index)
+		var deepSeekVersion *PriceSyncQuote
+		if collection.SourceErrors[officialDeepSeekURL] == "" {
+			deepSeekVersion = officialDeepSeekCurrentVersion(collection.Quotes)
+		}
 		// 范围里的模型名同样对齐到修订既有写法（或请求写法）：`minimax-m2.1`
 		// 落到已存在的 `MiniMax-M2.1` 那一行，而不是新起一行。没有既有写法时用
 		// 请求里的原始写法（保留运营敲的那一串），并显式登记到 keys 里，让
@@ -258,6 +262,9 @@ func (s *ModelPricingSyncService) syncPublishedScope(ctx context.Context, scope 
 			}
 			q, ok := collection.Quotes[k]
 			issue := collection.Problems[k]
+			if superseded := priceSyncDeepSeekVersionSuperseded(m.Auto, deepSeekVersion); !ok && superseded != "" {
+				issue = superseded
+			}
 
 			if ok && issue == "" {
 				if prev := m.Auto; prev != nil && prev.Evidence == q.Evidence {
