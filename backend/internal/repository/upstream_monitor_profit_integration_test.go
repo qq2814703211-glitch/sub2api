@@ -238,8 +238,13 @@ func TestUpmonReadDailyProfit(t *testing.T) {
 			return ""
 		}
 		closeDay()
-		warm := read()
 		cacheDay := upmonProfitDay{label: day, start: start.UTC(), end: end.UTC()}
+		// The at(-1) log predates the cutoff. A single update may span it
+		// and the closed day without advancing the rollup epoch.
+		require.Equal(t, "5.05", amount(read(), first))
+		require.NotContains(t, adapter.profitSpends.days, cacheDay)
+		setRetention(prehistory)
+		warm := read()
 		entry, ok := adapter.profitSpends.days[cacheDay]
 		require.True(t, ok, "published day should be cached")
 		require.Equal(t, "5.05", amount(warm, first))
