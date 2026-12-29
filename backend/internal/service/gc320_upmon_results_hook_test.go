@@ -192,6 +192,24 @@ func TestGC320Mail05FailedDeliveryIsRetryable(t *testing.T) {
 	require.Len(t, sink.delivered(), 1, "an already delivered result is never delivered again")
 }
 
+func TestUpMonResultsHookReleasesIdentityAfterSinkPanic(t *testing.T) {
+	ctx := context.Background()
+	calls := 0
+	hook := NewUpMonRefreshResultsHook(UpMonRefreshResultsSinkFunc(func(context.Context, []*UpMonRefreshResult) error {
+		calls++
+		if calls == 1 {
+			panic("notification sink failed")
+		}
+		return nil
+	}))
+	result := adoptedResult(11, 4, time.Now())
+	require.Panics(t, func() { _, _ = hook.Deliver(ctx, []*UpMonRefreshResult{result}) })
+	accepted, err := hook.Deliver(ctx, []*UpMonRefreshResult{result})
+	require.NoError(t, err)
+	require.Equal(t, []*UpMonRefreshResult{result}, accepted)
+	require.Equal(t, 2, calls)
+}
+
 // TestGC320Mail06ConcurrentSameResultDeliversOnce proves two goroutines handing
 // the same result to the hook at the same time do not run the sink twice: one
 // delivers, the other sees it in flight (or already done) and skips.

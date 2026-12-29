@@ -25,7 +25,7 @@ func TestUpMonBindingCostQueryFailure(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = db.Close() })
 			client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
-			adapter := NewUpMonAdminRepositoryAdapter(NewUpstreamMonitorRepository(db), newAccountRepositoryWithSQL(client, db, nil))
+			adapter := NewUpMonAdminRepositoryAdapter(NewUpstreamMonitorRepository(db), struct{ UpMonLocalCostSource }{newAccountRepositoryWithSQL(client, db, nil)})
 			now := time.Date(2026, 3, 15, 12, 0, 0, 0, time.UTC)
 			startedAt := now.Add(-time.Hour)
 			batchErr := errors.New("batch failed")
@@ -33,7 +33,8 @@ func TestUpMonBindingCostQueryFailure(t *testing.T) {
 
 			mock.ExpectQuery("SELECT COALESCE[(]timezone").WillReturnRows(sqlmock.NewRows([]string{"timezone"}).AddRow("UTC"))
 			mock.ExpectQuery("SELECT COALESCE[(]currency").WillReturnRows(sqlmock.NewRows([]string{"currency"}).AddRow("USD"))
-			mock.ExpectQuery("ORDER BY b.account_id ASC").WillReturnRows(sqlmock.NewRows(bindingColumns).
+			mock.ExpectQuery("ORDER BY b.started_at ASC").WillReturnRows(sqlmock.NewRows(bindingColumns).
+				AddRow(4, 2, "account", 3, "group", nil, "", startedAt.Add(-time.Hour), startedAt).
 				AddRow(1, 2, "account", 3, "group", nil, "", startedAt, nil))
 			costs := mock.ExpectQuery("SELECT b.id, b.started_at, cost")
 			if missing {
@@ -41,8 +42,6 @@ func TestUpMonBindingCostQueryFailure(t *testing.T) {
 			} else {
 				costs.WillReturnError(batchErr)
 			}
-			mock.ExpectQuery("ORDER BY b.started_at ASC").WillReturnRows(sqlmock.NewRows(bindingColumns).
-				AddRow(4, 2, "account", 3, "group", nil, "", startedAt.Add(-time.Hour), startedAt))
 			mock.ExpectQuery("COUNT[(]u.id[)]").WillReturnError(batchErr)
 
 			stats, err := adapter.ChannelBindingStats(context.Background(), 5, "UTC", "2026-03-15", now)

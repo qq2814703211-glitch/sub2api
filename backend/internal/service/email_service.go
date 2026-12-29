@@ -189,7 +189,17 @@ func (s *EmailService) SendEmail(ctx context.Context, to, subject, body string) 
 	if err != nil {
 		return err
 	}
-	return s.SendEmailWithConfig(config, to, subject, body)
+	err = s.sendEmailWithConfig(ctx, config, to, subject, body)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		// The socket deadline may fire just before the context timer.
+		if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			return context.DeadlineExceeded
+		}
+	}
+	return err
 }
 
 const smtpDialTimeout = 10 * time.Second
@@ -197,16 +207,23 @@ const smtpIOTimeout = 20 * time.Second
 
 // SendEmailWithConfig 使用指定配置发送邮件
 func (s *EmailService) SendEmailWithConfig(config *SMTPConfig, to, subject, body string) error {
+	return s.sendEmailWithConfig(context.Background(), config, to, subject, body)
+}
+
+func (s *EmailService) sendEmailWithConfig(ctx context.Context, config *SMTPConfig, to, subject, body string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	message, err := buildSMTPMessage(config, to, subject, body)
 	if err != nil {
 		return err
 	}
 
-	client, err := s.connectSMTP(config)
+	client, closeClient, err := s.connectSMTP(ctx, config)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = client.Close() }()
+	defer closeClient()
 
 	auth := smtp.PlainAuth("", config.Username, config.Password, config.Host)
 	if err = client.Auth(auth); err != nil {
@@ -253,61 +270,76 @@ func smtpTLSConfig(host string) *tls.Config {
 //     两种方式都无法建立加密连接时报错，绝不明文继续。
 //   - UseTLS=false：明文连接后若服务器支持 STARTTLS 则机会式升级，
 //     与 smtp.SendMail 的默认行为一致。
-func (s *EmailService) connectSMTP(config *SMTPConfig) (*smtp.Client, error) {
+func (s *EmailService) connectSMTP(ctx context.Context, config *SMTPConfig) (*smtp.Client, func(), error) {
 	addr := fmt.Sprintf("%s:%d", config.Host, config.Port)
 	dialer := &net.Dialer{Timeout: smtpDialTimeout}
 	tlsConfig := smtpTLSConfig(config.Host)
 
 	if config.UseTLS {
-		conn, err := tls.DialWithDialer(dialer, "tcp", addr, tlsConfig)
+		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsConfig}
+		conn, err := tlsDialer.DialContext(ctx, "tcp", addr)
 		if err == nil {
-			return newSMTPClient(conn, config.Host)
+			return newSMTPClient(ctx, conn, config.Host)
 		}
 		var recordErr tls.RecordHeaderError
 		if !errors.As(err, &recordErr) {
-			return nil, fmt.Errorf("tls dial: %w", err)
+			return nil, nil, fmt.Errorf("tls dial: %w", err)
 		}
 		// SMTP 服务器先发问候语：明文问候会让 TLS 握手立刻返回
 		// RecordHeaderError，据此可靠判定对端期望 STARTTLS。
-		return s.connectSMTPStartTLS(dialer, addr, config.Host, tlsConfig, true)
+		return s.connectSMTPStartTLS(ctx, dialer, addr, config.Host, tlsConfig, true)
 	}
 
-	return s.connectSMTPStartTLS(dialer, addr, config.Host, tlsConfig, false)
+	return s.connectSMTPStartTLS(ctx, dialer, addr, config.Host, tlsConfig, false)
 }
 
 // connectSMTPStartTLS 建立明文连接并按需升级 STARTTLS。
 // mandatory 为 true 时服务器必须支持 STARTTLS，否则报错。
-func (s *EmailService) connectSMTPStartTLS(dialer *net.Dialer, addr, host string, tlsConfig *tls.Config, mandatory bool) (*smtp.Client, error) {
-	conn, err := dialer.Dial("tcp", addr)
+func (s *EmailService) connectSMTPStartTLS(ctx context.Context, dialer *net.Dialer, addr, host string, tlsConfig *tls.Config, mandatory bool) (*smtp.Client, func(), error) {
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("smtp dial: %w", err)
+		return nil, nil, fmt.Errorf("smtp dial: %w", err)
 	}
-	client, err := newSMTPClient(conn, host)
+	client, closeClient, err := newSMTPClient(ctx, conn, host)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if ok, _ := client.Extension("STARTTLS"); !ok {
 		if mandatory {
-			_ = client.Close()
-			return nil, errors.New("smtp server does not support STARTTLS")
+			closeClient()
+			return nil, nil, errors.New("smtp server does not support STARTTLS")
 		}
-		return client, nil
+		return client, closeClient, nil
 	}
 	if err := client.StartTLS(tlsConfig); err != nil {
-		_ = client.Close()
-		return nil, fmt.Errorf("starttls: %w", err)
+		closeClient()
+		return nil, nil, fmt.Errorf("starttls: %w", err)
 	}
-	return client, nil
+	return client, closeClient, nil
 }
 
-func newSMTPClient(conn net.Conn, host string) (*smtp.Client, error) {
-	_ = conn.SetDeadline(time.Now().Add(smtpIOTimeout))
+func newSMTPClient(ctx context.Context, conn net.Conn, host string) (*smtp.Client, func(), error) {
+	deadline := time.Now().Add(smtpIOTimeout)
+	if callerDeadline, ok := ctx.Deadline(); ok && callerDeadline.Before(deadline) {
+		deadline = callerDeadline
+	}
+	_ = conn.SetDeadline(deadline)
+	// Closing the transport interrupts reads and writes during both SMTP and TLS shutdown.
+	transport := conn
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		transport = tlsConn.NetConn()
+	}
+	stop := context.AfterFunc(ctx, func() { _ = transport.Close() })
 	client, err := smtp.NewClient(conn, host)
 	if err != nil {
+		stop()
 		_ = conn.Close()
-		return nil, fmt.Errorf("new smtp client: %w", err)
+		return nil, nil, fmt.Errorf("new smtp client: %w", err)
 	}
-	return client, nil
+	return client, func() {
+		_ = client.Close()
+		stop()
+	}, nil
 }
 
 // GenerateVerifyCode 生成6位数字验证码
@@ -476,11 +508,11 @@ func (s *EmailService) buildVerifyCodeEmailBody(code, siteName string) string {
 // 与 SendEmailWithConfig 共用 connectSMTP 建连（含 STARTTLS 升级逻辑），
 // 避免出现"测试连接失败但实际发信成功"的不一致。
 func (s *EmailService) TestSMTPConnectionWithConfig(config *SMTPConfig) error {
-	client, err := s.connectSMTP(config)
+	client, closeClient, err := s.connectSMTP(context.Background(), config)
 	if err != nil {
 		return fmt.Errorf("smtp connection failed: %w", err)
 	}
-	defer func() { _ = client.Close() }()
+	defer closeClient()
 
 	auth := smtp.PlainAuth("", config.Username, config.Password, config.Host)
 	if err := client.Auth(auth); err != nil {

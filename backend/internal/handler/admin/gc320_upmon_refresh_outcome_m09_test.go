@@ -159,6 +159,21 @@ func TestGC320M09RefreshOutcomeReportsLastSuccessTime(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 5*time.Minute, next.Sub(checkedAt))
 
+	const updatedInterval = 43
+	require.NoError(t, svc.SetDefaultRefreshInterval(context.Background(), updatedInterval))
+	t.Cleanup(func() {
+		_, err := h.db.Exec(`DELETE FROM settings WHERE key='upstream_monitor_default_refresh_interval_seconds'`)
+		require.NoError(t, err)
+	})
+	verifyInterval := func(row map[string]any) {
+		t.Helper()
+		checked, err := time.Parse(time.RFC3339Nano, row["last_checked_at"].(string))
+		require.NoError(t, err)
+		next, err := time.Parse(time.RFC3339Nano, row["next_refresh_at"].(string))
+		require.NoError(t, err)
+		require.Equal(t, updatedInterval*time.Second, next.Sub(checked))
+	}
+
 	// 2) A failing refresh (all components fail) keeps the previous value.
 	conn.fail = true
 	second := do(http.MethodPost, fmt.Sprintf("/api/v1/admin/upstream-monitor/channels/%d/refresh", channelID))
@@ -168,6 +183,7 @@ func TestGC320M09RefreshOutcomeReportsLastSuccessTime(t *testing.T) {
 		"a failed refresh must keep the previous last_success_at: %v", data2)
 	require.NotEmpty(t, data2["last_error"], "a failed refresh records its error: %v", data2)
 	require.Equal(t, "failed", data2["refresh_status"])
+	verifyInterval(data2)
 
 	// 3) The all-channel cycle reports each channel's own last success time.
 	conn.fail = false
@@ -185,6 +201,7 @@ func TestGC320M09RefreshOutcomeReportsLastSuccessTime(t *testing.T) {
 		found = true
 		require.NotEmpty(t, row["last_success_at"], "refresh-all outcome must carry last_success_at: %v", row)
 		require.NotEmpty(t, row["last_checked_at"], "refresh-all outcome must carry last_checked_at: %v", row)
+		verifyInterval(row)
 	}
 	require.True(t, found, "refresh-all must include channel %d: %v", channelID, items)
 }

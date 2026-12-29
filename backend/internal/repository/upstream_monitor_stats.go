@@ -11,6 +11,7 @@ import (
 
 	"github.com/shopspring/decimal"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -95,6 +96,7 @@ type UpmonChannelBindingStats struct {
 	// AccountsByGroup counts distinct bound accounts per group name/id.
 	AccountsByGroup map[int64]int
 	Rows            []UpmonBindingStatsRow
+	History         []UpmonBindingHistoryRow
 	Currency        string
 	Timezone        string
 	SelectedDay     string
@@ -105,8 +107,7 @@ type UpmonChannelBindingStats struct {
 	CoverageEnd   time.Time
 }
 
-// UpmonBindingHistoryRow is one closed or open binding interval with the local
-// cost attributed inside it; history is never re-priced with the current rate.
+// UpmonBindingHistoryRow describes a closed binding interval.
 type UpmonBindingHistoryRow struct {
 	BindingID       int64
 	AccountID       int64
@@ -116,9 +117,7 @@ type UpmonBindingHistoryRow struct {
 	RemoteKeyID     *int64
 	RemoteKeyMasked string
 	StartedAt       time.Time
-	EndedAt         *time.Time
-	LocalCost       *decimal.Decimal
-	NullReason      string
+	EndedAt         time.Time
 }
 
 // ResolveNaturalDayRange converts an inclusive natural-day window in the given
@@ -309,7 +308,7 @@ const upmonCostAggregate = `CASE WHEN BOOL_OR(EXISTS (
 	SELECT 1 FROM ops_error_logs e
 	WHERE e.request_id = LEFT(u.request_id, 64) AND e.account_id = u.account_id
 	  AND e.api_key_id = u.api_key_id AND e.error_type = 'account_stats_unsettled' AND NOT e.resolved
-)) THEN NULL ELSE SUM(COALESCE(u.account_stats_cost, u.total_cost) * COALESCE(u.account_rate_multiplier, 1)) END::text`
+)) THEN NULL ELSE SUM(` + upmonUsageLocalCost + `) END::text`
 
 // BindingLocalCost aggregates this site's local cost for one account over a
 // half-open instant range, using the request-time snapshot columns so a later
@@ -318,12 +317,12 @@ const upmonCostAggregate = `CASE WHEN BOOL_OR(EXISTS (
 func (r *accountRepository) BindingLocalCost(ctx context.Context, accountID int64, start, end time.Time) (*decimal.Decimal, int64, error) {
 	var costText sql.NullString
 	var count int64
-	err := upmonQuerySingleRow(ctx, clientFromContext(ctx, r.client), `
+	err := scanSingleRow(ctx, r.upmonCostExecutor(ctx), `
 		SELECT `+upmonCostAggregate+`,
 		       COUNT(*)
 		FROM usage_logs u
 		WHERE u.account_id = $1 AND COALESCE(u.pricing_at, u.created_at) >= $2 AND COALESCE(u.pricing_at, u.created_at) < $3
-	`, accountID, start, end).Scan(&costText, &count)
+	`, []any{accountID, start, end}, &costText, &count)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -344,7 +343,7 @@ func (r *accountRepository) BindingLocalCost(ctx context.Context, accountID int6
 func (r *accountRepository) BindingLocalCostInBindingInterval(ctx context.Context, accountID, bindingID int64) (*decimal.Decimal, int64, error) {
 	var costText sql.NullString
 	var count int64
-	err := upmonQuerySingleRow(ctx, clientFromContext(ctx, r.client), `
+	err := scanSingleRow(ctx, r.upmonCostExecutor(ctx), `
 		SELECT `+upmonCostAggregate+`,
 		       COUNT(*)
 		FROM usage_logs u
@@ -352,7 +351,7 @@ func (r *accountRepository) BindingLocalCostInBindingInterval(ctx context.Contex
 		WHERE u.account_id = $1
 		  AND COALESCE(u.pricing_at, u.created_at) >= b.started_at
 		  AND (b.ended_at IS NULL OR COALESCE(u.pricing_at, u.created_at) < b.ended_at)
-	`, accountID, bindingID).Scan(&costText, &count)
+	`, []any{accountID, bindingID}, &costText, &count)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -409,12 +408,22 @@ func scanWindowCosts(rows *sql.Rows) (map[int64]*decimal.Decimal, error) {
 
 const upmonUsageLocalCost = `COALESCE(u.account_stats_cost, u.total_cost) * COALESCE(u.account_rate_multiplier, 1)`
 
+func (r *accountRepository) upmonCostExecutor(ctx context.Context) sqlExecutor {
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		return tx.Client()
+	}
+	if r.sql == nil {
+		return r.client
+	}
+	return r.sql
+}
+
 // BindingWindowCosts clips each window to the active binding. AccountTotal
 // includes earlier bindings and unbound history. The correlated aggregate
 // reads each account once and shares a snapshot across all four windows.
 // The uncorrelated IN lets PostgreSQL hash unsettled request identities once.
 func (r *accountRepository) BindingWindowCosts(ctx context.Context, channelID int64, todayStart, todayEnd, dayStart, dayEnd, now time.Time) (map[int64]UpmonBindingWindowCost, error) {
-	rows, err := clientFromContext(ctx, r.client).QueryContext(ctx, `
+	rows, err := r.upmonCostExecutor(ctx).QueryContext(ctx, `
 		SELECT b.id, b.started_at, cost.*
 		FROM upmon_bindings b
 		JOIN accounts acc ON acc.id = b.account_id AND acc.deleted_at IS NULL
@@ -497,7 +506,7 @@ func bindingWindowAmount(amount *decimal.Decimal, requests int64, beforeBinding,
 // ClosedBindingCosts returns the interval-local cost of every closed binding of
 // a channel in one statement, keyed by binding id.
 func (r *accountRepository) ClosedBindingCosts(ctx context.Context, channelID int64) (map[int64]*decimal.Decimal, error) {
-	rows, err := clientFromContext(ctx, r.client).QueryContext(ctx, `
+	rows, err := r.upmonCostExecutor(ctx).QueryContext(ctx, `
 		SELECT b.id,
 		       `+upmonCostAggregate+`,
 		       COUNT(u.id)
@@ -516,12 +525,8 @@ func (r *accountRepository) ClosedBindingCosts(ctx context.Context, channelID in
 	return scanWindowCosts(rows)
 }
 
-// ChannelBindingStats lists the accounts currently bound to a channel with
-// their local cost for today, the selected day and the whole active interval,
-// plus the upstream debit when the upstream has a remote-key-scope value.
-//
-// Active bindings are de-duplicated by account: an account bound to one group
-// appears once, and history rows are kept separate.
+// ChannelBindingStats reads active and closed intervals from the same snapshot
+// so a rebind during the read cannot put one interval in both lists.
 func (r *UpstreamMonitorRepository) ChannelBindingStats(ctx context.Context, channelID int64, timezoneName, day string, today time.Time) (*UpmonChannelBindingStats, error) {
 	if day == "" {
 		day = naturalDayIn(today, mustLoadUpmonLocation(timezoneName))
@@ -552,15 +557,15 @@ func (r *UpstreamMonitorRepository) ChannelBindingStats(ctx context.Context, cha
 		CoverageEnd:     dayEnd,
 		WindowBound:     true,
 	}
-	rows, err := r.db.QueryContext(ctx, `
+	rows, err := upmonBindingReadExecutor(ctx, r.db).QueryContext(ctx, `
 		SELECT b.id, b.account_id, COALESCE(a.name, ''), b.group_id, COALESCE(g.name, ''),
-		       b.remote_key_id, COALESCE(k.masked_ref, ''), b.started_at, b.ended_at
+		       b.remote_key_id, COALESCE(k.masked_ref, ''), b.started_at, COALESCE(b.ended_at, a.deleted_at)
 		FROM upmon_bindings b
 		JOIN upmon_groups g ON g.id = b.group_id AND g.channel_id = b.channel_id
 		LEFT JOIN upmon_remote_keys k ON k.id = b.remote_key_id AND k.channel_id = b.channel_id
-		JOIN accounts a ON a.id = b.account_id AND a.deleted_at IS NULL
-		WHERE b.channel_id = $1 AND b.ended_at IS NULL
-		ORDER BY b.account_id ASC, b.group_id ASC
+		JOIN accounts a ON a.id = b.account_id
+		WHERE b.channel_id = $1
+		ORDER BY b.started_at ASC, b.id ASC
 	`, channelID)
 	if err != nil {
 		return nil, err
@@ -578,6 +583,14 @@ func (r *UpstreamMonitorRepository) ChannelBindingStats(ctx context.Context, cha
 		if scanErr := rows.Scan(&bindingID, &accountID, &accountName, &groupID, &groupName,
 			&remoteKeyID, &masked, &startedAt, &endedAt); scanErr != nil {
 			return nil, scanErr
+		}
+		if endedAt != nil {
+			out.History = append(out.History, UpmonBindingHistoryRow{
+				BindingID: bindingID, AccountID: accountID, AccountName: accountName,
+				GroupID: groupID, GroupName: groupName, RemoteKeyID: remoteKeyID, RemoteKeyMasked: masked,
+				StartedAt: startedAt, EndedAt: *endedAt,
+			})
+			continue
 		}
 		if _, dup := seenAccounts[accountID]; dup {
 			continue
@@ -621,7 +634,7 @@ func mustLoadUpmonLocation(name string) *time.Location {
 
 func (r *UpstreamMonitorRepository) channelCurrency(ctx context.Context, channelID int64) string {
 	var cur string
-	err := r.db.QueryRowContext(ctx, `SELECT COALESCE(currency, '') FROM upmon_channels WHERE id = $1`, channelID).Scan(&cur)
+	err := scanSingleRow(ctx, upmonBindingReadExecutor(ctx, r.db), `SELECT COALESCE(currency, '') FROM upmon_channels WHERE id = $1`, []any{channelID}, &cur)
 	if err != nil {
 		return ""
 	}

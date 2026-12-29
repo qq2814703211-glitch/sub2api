@@ -1289,6 +1289,24 @@ describe('BulkEditAccountModal', () => {
     apiKeyWrapper.unmount()
   })
 
+  it('explains a binding-owned rate conflict and keeps the bulk edit open', async () => {
+    vi.mocked(adminAPI.accounts.bulkUpdate).mockRejectedValue({
+      status: 409,
+      reason: 'UPSTREAM_MONITOR_BINDING_RATE_CONFLICT',
+      message: 'upstream monitor binding owns the multiplier'
+    })
+    const wrapper = mountModal()
+    await wrapper.get('#bulk-edit-rate-multiplier-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-rate-multiplier').setValue('2')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(showError).toHaveBeenCalledWith('admin.accounts.bulkEdit.bindingRateConflict')
+    expect(wrapper.get<HTMLInputElement>('#bulk-edit-rate-multiplier').element.value).toBe('2')
+    expect(wrapper.emitted('updated')).toBeUndefined()
+    expect(wrapper.emitted('close')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('allows clearing concurrency, priority, and rate multiplier with placeholder 1 and resolves defaults on submit', async () => {
     const wrapper = mountModal()
 

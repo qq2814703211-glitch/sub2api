@@ -1,5 +1,5 @@
 import { useI18n } from 'vue-i18n'
-import type { Money, RateChange, RefreshStatus, Summary } from '@/api/admin/upstreamMonitor'
+import type { Money, ProfitMetric, RateChange, RefreshStatus, Summary } from '@/api/admin/upstreamMonitor'
 
 export function hasGroupRateChange(change: RateChange) {
   return (change.old_ratio ?? null) !== (change.new_ratio ?? null)
@@ -80,12 +80,12 @@ export function useMonitorText() {
     return `${currency} ${whole}.${fraction.padEnd(2, '0')}`.trim()
   }
   const money = (v: Money) => amount(v.value, v.currency)
-  function time(iso?: string | null) {
+  function time(iso?: string | null, timeZone?: string) {
     if (!iso) return label('noData')
     const date = new Date(iso)
     return Number.isNaN(date.getTime())
       ? label('noData')
-      : date.toLocaleString(locale.value, { dateStyle: 'medium', timeStyle: 'medium' })
+      : date.toLocaleString(locale.value, { dateStyle: 'medium', timeStyle: 'medium', timeZone })
   }
   function interval(seconds?: number | null) {
     if (!seconds || seconds < 0) return label('defaultInterval')
@@ -103,7 +103,16 @@ export function useMonitorText() {
         : issue
     }).join(label('issueSeparator'))
   }
-  return { t, label, money, amount, problem, time, interval, refreshIssue }
+  function costDescription(metric?: ProfitMetric | null) {
+    const source = metric?.cost_source
+    if (metric?.cost_estimated) {
+      if (source === 'api_key') return label('profit.estimatedKeyProbe')
+      if (source === 'mixed') return label('profit.mixedEstimatedCost')
+      if (!source) return label('profit.estimatedCost')
+    }
+    return source ? label('profit.costSources.' + source) : ''
+  }
+  return { t, label, locale, money, amount, problem, time, interval, refreshIssue, costDescription }
 }
 
 export function currentBalance(items: { balance: Money }[]) {

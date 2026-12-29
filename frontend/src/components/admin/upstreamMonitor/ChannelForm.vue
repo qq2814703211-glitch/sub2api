@@ -2,7 +2,7 @@
   <BaseDialog :show="show" :title="label(id ? 'edit' : 'add')" width="wide" :z-index="51" @close="close">
     <p v-if="error" role="alert" class="mb-3 flex flex-wrap items-center gap-2 text-sm text-red-700 dark:text-red-300">
       {{ error }}
-      <button v-if="!ready" class="btn btn-secondary" @click="init">{{ label('retry') }}</button>
+      <button v-if="!ready" type="button" class="btn btn-secondary" @click="init">{{ label('retry') }}</button>
     </p>
     <form v-if="ready" class="space-y-5" :aria-busy="busy" @submit.prevent="save">
       <fieldset :disabled="busy" class="grid min-w-0 gap-4 sm:grid-cols-2">
@@ -111,6 +111,7 @@
           <input
             v-model.number="form.interval"
             min="1"
+            :max="maxInterval"
             type="number"
             class="input"
             :placeholder="label('defaultInterval')"
@@ -176,13 +177,14 @@
   </BaseDialog>
 </template>
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useMonitorText } from './presentation'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import { monitor, timezone, type Detail, type ChannelEdit } from '@/api/admin/upstreamMonitor'
 const props = defineProps<{ show: boolean; id?: number }>()
 const emit = defineEmits<{ close: []; saved: [refreshId?: number] }>()
 const { label, problem, t } = useMonitorText()
+const maxInterval = 2_147_483_647
 const empty = () => ({
   name: '',
   type: 'sub2api',
@@ -210,8 +212,8 @@ const form = ref(empty()),
   error = ref(''),
   busy = ref(false),
   ready = ref(false),
-  original = ref<Detail>()
-const originalMode = ref('password')
+  original = shallowRef<Detail>()
+const originalMode = ref<'password' | 'token'>('password')
 const hasCredential = ref(false)
 const tokenRequired = computed(() => !props.id || originalMode.value !== 'token' || Boolean(
   form.value.credential.trim() || form.value.refreshToken.trim() || form.value.newAPIUserId
@@ -221,13 +223,14 @@ const secretLabel = computed(() => {
   if (form.value.type === 'sub2api') return 'token'
   return form.value.tokenKind === 'cookie' ? 'sessionCookie' : 'newapiAccessToken'
 })
-watch(() => [form.value.type, form.value.credential_mode, form.value.tokenKind], () => {
+watch([() => form.value.type, () => form.value.credential_mode, () => form.value.tokenKind], () => {
   form.value.credential = ''
   form.value.refreshToken = ''
   form.value.newAPIUserId = ''
   error.value = ''
 })
 let seq = 0
+onBeforeUnmount(() => { seq++ })
 function close() {
   if (!busy.value) emit('close')
 }
@@ -247,7 +250,7 @@ async function init() {
         monitor.credential(props.id)
       ])
       if (n !== seq) return
-      originalMode.value = secret.credential_mode
+      originalMode.value = secret.credential_mode === 'token' ? 'token' : 'password'
       hasCredential.value = secret.has_credential
       original.value = d
       form.value = {
@@ -261,7 +264,7 @@ async function init() {
         monitor_enabled: d.MonitorEnabled,
         notes: d.Notes,
         credential: '',
-        credential_mode: secret.credential_mode,
+        credential_mode: originalMode.value,
         tags: (d.Tags || []).join(', '),
         threshold: d.BalanceThreshold ?? '',
         multiplier: d.RechargeMultiplier ?? '',
@@ -277,15 +280,16 @@ async function init() {
     if (n === seq) error.value = problem(e)
   }
 }
-watch(() => [props.show, props.id], init, { immediate: true })
+watch([() => props.show, () => props.id], init, { immediate: true })
 async function save(event: SubmitEvent) {
   if (busy.value || !ready.value) return
   busy.value = true
   error.value = ''
   const f = form.value,
     d = original.value
+  const request = seq
+  const body: ChannelEdit = { monitor_enabled: f.monitor_enabled, notes: f.notes }
   try {
-    const body: ChannelEdit = { monitor_enabled: f.monitor_enabled, notes: f.notes }
     if (f.credential_mode === 'password' && f.username) body.username = f.username
     if (f.credential_mode === 'token' && tokenRequired.value) {
       const secret = f.credential.trim()
@@ -294,7 +298,8 @@ async function save(event: SubmitEvent) {
         return
       }
       if (f.type === 'newapi') {
-        if (!/^\d*[1-9]\d*$/.test(f.newAPIUserId)) {
+        const userId = /^\d+$/.test(f.newAPIUserId) ? BigInt(f.newAPIUserId) : 0n
+        if (userId === 0n || userId > 9_223_372_036_854_775_807n) {
           error.value = label('validNewAPIId')
           return
         }
@@ -324,8 +329,13 @@ async function save(event: SubmitEvent) {
     body.subscription_enabled = f.type === 'sub2api' && f.subscription_enabled
     body.only_created_key_groups_enabled = f.only_created_key_groups_enabled
     body.ignore_announcements = f.ignore_announcements
-    if (f.interval !== '') body.refresh_interval_seconds = f.interval
-    else if (d?.RefreshIntervalSeconds) body.refresh_interval_seconds = null
+    if (f.interval !== '') {
+      if (!Number.isInteger(f.interval) || f.interval < 1 || f.interval > maxInterval) {
+        error.value = label('defaultRefreshInvalid', { max: maxInterval })
+        return
+      }
+      if (f.interval !== d?.RefreshIntervalSeconds) body.refresh_interval_seconds = f.interval
+    } else if (d?.RefreshIntervalSeconds != null) body.refresh_interval_seconds = null
     if (d?.Name !== f.name) body.name = f.name
     if (d?.SiteURL !== f.site_url) body.site_url = f.site_url
     let savedId = d?.ID
@@ -340,13 +350,15 @@ async function save(event: SubmitEvent) {
       })
       savedId = created.data?.ID
     }
+    if (request !== seq) return
     f.credential = ''
     f.refreshToken = ''
     const refreshAfterSave = (event.submitter as HTMLButtonElement | null)?.value === 'refresh'
     emit('saved', refreshAfterSave && f.monitor_enabled ? savedId : undefined)
   } catch (e) {
+    if (request !== seq) return
     const status = (e as { status?: number })?.status
-    error.value = f.credential && status !== 409 && status !== 0 ? label('credentialSaveFailed') : problem(e)
+    error.value = body.credential && status !== 409 && status !== 0 ? label('credentialSaveFailed') : problem(e)
   } finally {
     busy.value = false
   }

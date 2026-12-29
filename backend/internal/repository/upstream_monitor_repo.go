@@ -932,14 +932,32 @@ func (r *UpstreamMonitorRepository) updateChannel(ctx context.Context, id, expec
 }
 
 func (r *UpstreamMonitorRepository) DeleteChannel(ctx context.Context, id int64) error {
-	res, err := r.db.ExecContext(ctx, `DELETE FROM upmon_channels WHERE id = $1`, id)
-	if err != nil {
+	return r.channelTransaction(ctx, func(repo *UpstreamMonitorRepository) error {
+		// Refresh writers lock the lease before the channel. Refuse a busy lease
+		// before deleting the channel, whose cascade also deletes that lease.
+		var leaseID int64
+		const lockLease = `SELECT channel_id FROM upmon_refresh_leases WHERE channel_id = $1 FOR UPDATE NOWAIT`
+		err := repo.db.QueryRowContext(ctx, lockLease, id).Scan(&leaseID)
+		leaseMissing := errors.Is(err, sql.ErrNoRows)
+		if err != nil && !leaseMissing {
+			return upmonBindingLockError(err)
+		}
+		var lockedID int64
+		if err := repo.db.QueryRowContext(ctx, `SELECT id FROM upmon_channels WHERE id = $1 FOR UPDATE NOWAIT`, id).Scan(&lockedID); err != nil {
+			return upmonBindingLockError(upmonErrNoRows(err))
+		}
+		if leaseMissing {
+			// A first refresh could have inserted its lease before the channel lock.
+			if err := repo.db.QueryRowContext(ctx, lockLease, id).Scan(&leaseID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return upmonBindingLockError(err)
+			}
+		}
+		if err := repo.restoreDeletedChannelBindingRates(ctx, lockedID); err != nil {
+			return err
+		}
+		_, err = repo.db.ExecContext(ctx, `DELETE FROM upmon_channels WHERE id = $1`, lockedID)
 		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrUpmonNotFound
-	}
-	return nil
+	})
 }
 
 func (r *UpstreamMonitorRepository) insertImportedChannel(ctx context.Context, in UpmonChannelInput, fingerprint string, st map[string]any, now time.Time) (int64, error) {
@@ -2124,6 +2142,10 @@ func (r *UpstreamMonitorRepository) EnqueueMail(ctx context.Context, in UpmonMai
 // ClaimDueMail leases due pending rows with SKIP LOCKED and increments
 // attempt_count for the attempt that is about to be made.
 func (r *UpstreamMonitorRepository) ClaimDueMail(ctx context.Context, owner string, limit int, leaseTTL time.Duration, now time.Time) ([]UpmonMailOutbox, error) {
+	return r.claimDueMail(ctx, owner, limit, leaseTTL, now, now)
+}
+
+func (r *UpstreamMonitorRepository) claimDueMail(ctx context.Context, owner string, limit int, leaseTTL time.Duration, dueAt, now time.Time) ([]UpmonMailOutbox, error) {
 	if owner == "" {
 		return nil, errors.New("upmon: mail lease owner is required")
 	}
@@ -2133,9 +2155,12 @@ func (r *UpstreamMonitorRepository) ClaimDueMail(ctx context.Context, owner stri
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	if dueAt.IsZero() {
+		dueAt = now
+	}
 	rows, err := r.db.QueryContext(ctx, `WITH due AS (
 			SELECT id FROM upmon_mail_outbox
-			WHERE status='pending' AND next_attempt_at <= $2
+			WHERE status='pending' AND next_attempt_at <= $5
 			  AND (lease_until IS NULL OR lease_until < $2 OR lease_owner = '')
 			ORDER BY next_attempt_at ASC, id ASC
 			LIMIT $3
@@ -2147,7 +2172,7 @@ func (r *UpstreamMonitorRepository) ClaimDueMail(ctx context.Context, owner stri
 		RETURNING o.id, o.dedup_key, o.event_id, o.channel_id, o.recipient, o.mail_type, o.template_key, o.template_vars,
 			o.status, o.attempt_count, o.max_attempts, o.next_attempt_at, o.last_attempt_at, o.sent_at, o.last_error,
 			o.lease_owner, o.lease_until, o.created_at, o.updated_at`,
-		owner, now, limit, now.Add(leaseTTL))
+		owner, now, limit, now.Add(leaseTTL), dueAt)
 	if err != nil {
 		return nil, err
 	}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -270,6 +271,151 @@ func TestUpMonRefreshReadsAreSharedOnlyWithTheSameCredentials(t *testing.T) {
 	_, err = conn.GetBalance(withUpMonReads(context.Background()), cfg, first)
 	require.NoError(t, err)
 	require.Equal(t, int32(3), hits.Load())
+}
+
+func TestUpMonCanceledReadDoesNotPoisonSharedResult(t *testing.T) {
+	root := withUpMonReads(context.Background())
+	ctx, cancel := context.WithCancel(root)
+	defer cancel()
+	start := make(chan struct{})
+	first := make(chan *UpMonError, 1)
+	go func() {
+		_, err := upMonSharedRead(ctx, upMonDefaultHTTPClient, "https://newapi.test/api/status", nil, true, func() ([]byte, *UpMonError) {
+			close(start)
+			<-ctx.Done()
+			return nil, upMonTransportError(ctx, "", ctx.Err())
+		})
+		first <- err
+	}()
+	<-start
+	cancel()
+	data, err := upMonSharedRead(root, upMonDefaultHTTPClient, "https://newapi.test/api/status", nil, true, func() ([]byte, *UpMonError) {
+		return []byte("fresh"), nil
+	})
+	require.Nil(t, err)
+	require.Equal(t, "fresh", string(data))
+	require.Equal(t, UpMonErrNetwork, (<-first).Kind)
+}
+
+func TestUpMonCachedNewAPIKeysRespectSessionAndOrigin(t *testing.T) {
+	var hits int
+	client := &http.Client{Transport: upMonTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		hits++
+		require.Equal(t, "/api/token/", r.URL.Path)
+		w := httptest.NewRecorder()
+		values := []string{r.URL.Host, r.Header.Get("Authorization"), r.Header.Get("New-Api-User"), r.Header.Get("Cookie")}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{
+			"total": 1, "items": []map[string]any{{"id": 1, "name": strings.Join(values, ":")}},
+		}})
+		return w.Result(), nil
+	})}
+	cfg := &UpMonChannelConfig{Type: UpMonTypeNewAPI, SiteURL: "https://newapi.test", HTTPClient: client}
+	conn := &upMonNewAPIConnector{}
+	ctx := withUpMonReads(context.Background())
+	session := &UpMonSession{AccessToken: "dashboard-pat", UserID: "1"}
+	read := func(ctx context.Context) []UpMonKeyReference {
+		t.Helper()
+		refs, err := conn.listKeyReferences(ctx, cfg, session)
+		require.NoError(t, err)
+		require.Len(t, refs, 1)
+		return refs
+	}
+	refs := read(ctx)
+	require.Equal(t, "newapi.test:Bearer dashboard-pat:1:", refs[0].Name)
+	refs[0].Name = "caller mutation"
+	require.Equal(t, "newapi.test:Bearer dashboard-pat:1:", read(ctx)[0].Name)
+	require.Equal(t, 1, hits)
+	session.UserID = "2"
+	require.Equal(t, "newapi.test:Bearer dashboard-pat:2:", read(ctx)[0].Name)
+	session.RefreshToken = "rotated-refresh-token"
+	require.Equal(t, "newapi.test:Bearer dashboard-pat:2:", read(ctx)[0].Name)
+	session.AccessToken, session.Cookie = "", "session=dashboard-cookie"
+	require.Equal(t, "newapi.test::2:session=dashboard-cookie", read(ctx)[0].Name)
+	cfg.SiteURL = "https://another.test"
+	require.Equal(t, "another.test::2:session=dashboard-cookie", read(ctx)[0].Name)
+	require.Equal(t, "another.test::2:session=dashboard-cookie", read(withUpMonReads(context.Background()))[0].Name)
+	require.Equal(t, 6, hits)
+	_, err := conn.listKeyReferences(ctx, cfg, nil)
+	require.Equal(t, UpMonErrSessionInvalid, UpMonErrorKindOf(err))
+	require.Equal(t, 6, hits)
+}
+
+func TestUpMonCachedSessionRateLimitStopsCollection(t *testing.T) {
+	for _, tt := range []struct {
+		name, path string
+		kind       UpMonChannelType
+		session    UpMonSession
+	}{
+		{"access token", "/api/v1/auth/me", UpMonTypeSub2API, UpMonSession{AccessToken: "session-token"}},
+		{"cookie", "/api/user/self", UpMonTypeNewAPI, UpMonSession{Cookie: "session=dashboard-cookie", UserID: "1"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var hits atomic.Int32
+			client := &http.Client{Transport: upMonTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				hits.Add(1)
+				require.Equal(t, tt.path, r.URL.Path)
+				w := httptest.NewRecorder()
+				w.WriteHeader(http.StatusTooManyRequests)
+				return w.Result(), nil
+			})}
+			service := &UpMonRefreshService{ComponentConcurrency: 1}
+			cfg := UpMonChannelConfig{Type: tt.kind, SiteURL: "https://upstream.test", HTTPClient: client}
+			result := service.collect(context.Background(), &UpMonRefreshChannel{Config: cfg, Session: &tt.session}, "test")
+			require.True(t, result.SessionStageFailed)
+			require.Equal(t, UpMonErrRateLimited, result.SessionErrorKind)
+			require.False(t, result.LoginFailed)
+			require.EqualValues(t, 1, hits.Load())
+		})
+	}
+}
+
+func TestUpMonRefreshVerifiesSessionBeforeRecovery(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		accountStatus   int
+		dashboardStatus int
+		verified        bool
+		failed          bool
+		accountReads    int
+	}{
+		{"401 with another endpoint limited", http.StatusUnauthorized, http.StatusTooManyRequests, false, false, 1},
+		{"account confirms 401", http.StatusUnauthorized, http.StatusServiceUnavailable, false, true, 2},
+		{"account confirms authenticated session", http.StatusOK, http.StatusServiceUnavailable, true, false, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var loginCalls, accountReads int
+			client := &http.Client{Transport: upMonTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				w := httptest.NewRecorder()
+				switch r.URL.Path {
+				case "/api/v1/auth/login":
+					loginCalls++
+					_, _ = io.WriteString(w, `{"code":0,"data":{"access_token":"test-session","expires_in":3600}}`)
+				case "/api/v1/auth/me":
+					accountReads++
+					w.WriteHeader(tt.accountStatus)
+					if tt.accountStatus == http.StatusOK {
+						_, _ = io.WriteString(w, `{"code":0,"data":{"id":7,"balance":1}}`)
+					}
+				case "/api/v1/usage/dashboard/stats":
+					w.WriteHeader(tt.dashboardStatus)
+				case "/api/v1/groups/available":
+					w.WriteHeader(http.StatusUnauthorized)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+				return w.Result(), nil
+			})}
+			svc := &UpMonRefreshService{ComponentConcurrency: 1}
+			cfg := UpMonChannelConfig{Type: UpMonTypeSub2API, SiteURL: "https://upstream.test", HTTPClient: client, Username: "test", Password: "password"}
+			result := svc.collect(context.Background(), &UpMonRefreshChannel{Config: cfg, IgnoreAnnouncements: true}, "test")
+			require.False(t, result.SessionStageFailed)
+			require.Equal(t, UpMonErrSessionInvalid, result.RatesKind)
+			require.Equal(t, tt.verified, result.SessionVerified)
+			require.Equal(t, tt.failed, result.LoginFailed)
+			require.Equal(t, 1, loginCalls)
+			require.Equal(t, tt.accountReads, accountReads)
+		})
+	}
 }
 
 func TestUpMonBalanceSeparatesMissingMalformedZeroAndQuota(t *testing.T) {

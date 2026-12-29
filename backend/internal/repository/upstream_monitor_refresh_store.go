@@ -105,17 +105,15 @@ func (s *UpMonRefreshStore) ListDueForRefresh(ctx context.Context) ([]service.Up
 	return s.listForRefresh(ctx, true)
 }
 
-const upmonDueForRefresh = `NOT (` + upmonAutoRefreshPaused + `) AND (last_checked_at IS NULL OR
-	last_checked_at + COALESCE(NULLIF(GREATEST(refresh_interval_seconds, 0), 0), $1) * INTERVAL '1 second' <= %s)`
+var upmonDueForRefresh = `NOT (` + upmonAutoRefreshPaused + `) AND (last_checked_at IS NULL OR
+	last_checked_at + COALESCE(NULLIF(GREATEST(refresh_interval_seconds, 0), 0), ` + upmonRefreshIntervalSQL + `) * INTERVAL '1 second' <= %s)`
 
 func (s *UpMonRefreshStore) listForRefresh(ctx context.Context, dueOnly bool) ([]service.UpMonRefreshChannel, error) {
 	query := `SELECT id FROM upmon_channels WHERE monitor_enabled`
-	var args []any
 	if dueOnly {
 		query += ` AND ` + fmt.Sprintf(upmonDueForRefresh, "NOW()")
-		args = append(args, service.UpMonDefaultRefreshIntervalSeconds)
 	}
-	rows, err := s.repo.db.QueryContext(ctx, query+` ORDER BY sort_order DESC, id ASC`, args...)
+	rows, err := s.repo.db.QueryContext(ctx, query+` ORDER BY sort_order DESC, id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -137,9 +135,9 @@ func (s *UpMonRefreshStore) LoadRefreshChannel(ctx context.Context, channelID ui
 }
 
 func (s *UpMonRefreshStore) LoadRefreshChannelAt(ctx context.Context, channelID uint, dueOnly bool, attemptedAt time.Time) (*service.UpMonRefreshChannel, error) {
-	query := `SELECT ` + upmonChannelColumns + ` FROM upmon_channels WHERE id=$2 AND monitor_enabled AND (NOT $3::boolean OR (` +
-		fmt.Sprintf(upmonDueForRefresh, "$4::timestamptz") + `))`
-	ch, err := scanUpmonChannel(s.repo.db.QueryRowContext(ctx, query, service.UpMonDefaultRefreshIntervalSeconds, channelID, dueOnly, attemptedAt))
+	query := `SELECT ` + upmonChannelColumns + ` FROM upmon_channels WHERE id=$1 AND monitor_enabled AND (NOT $2::boolean OR (` +
+		fmt.Sprintf(upmonDueForRefresh, "$3::timestamptz") + `))`
+	ch, err := scanUpmonChannel(s.repo.db.QueryRowContext(ctx, query, channelID, dueOnly, attemptedAt))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

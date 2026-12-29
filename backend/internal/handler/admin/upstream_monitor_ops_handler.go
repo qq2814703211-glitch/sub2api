@@ -151,14 +151,15 @@ func (h *UpstreamMonitorHandler) ChannelAnnouncements(c *gin.Context) {
 	response.Success(c, out)
 }
 
-// ChannelRateChanges GET /api/v1/admin/upstream-monitor/channels/:id/rate-changes?page=&page_size=
+// ChannelRateChanges GET /api/v1/admin/upstream-monitor/channels/:id/rate-changes?page=&page_size=&group_only=1
 func (h *UpstreamMonitorHandler) ChannelRateChanges(c *gin.Context) {
 	channelID, ok := upMonPathID(c)
 	if !ok {
 		return
 	}
 	page, pageSize := upMonPageQuery(c)
-	out, err := h.service.ChannelRateChanges(c.Request.Context(), channelID, page, pageSize)
+	groupOnly, _ := strconv.ParseBool(strings.TrimSpace(c.Query("group_only")))
+	out, err := h.service.ChannelRateChanges(c.Request.Context(), channelID, page, pageSize, groupOnly)
 	if err != nil {
 		writeUpMonError(c, err)
 		return

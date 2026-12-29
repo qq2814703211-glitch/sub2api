@@ -68,7 +68,7 @@ func upMonSub2Get(ctx context.Context, httpClient *http.Client, site, path strin
 	}
 	switch path {
 	case "/api/v1/auth/me":
-		return upMonReadOnce(ctx, httpClient, target, session, fetch)
+		return upMonSharedRead(ctx, httpClient, target, session, false, fetch)
 	case upMonSub2CheckoutInfoPath:
 		// A failed multiplier lookup must yield the same fallback for every amount in this refresh.
 		return upMonSharedRead(ctx, httpClient, target, session, true, fetch)
@@ -205,20 +205,13 @@ func (c *upMonSub2APIConnector) fetchMe(ctx context.Context, cfg *UpMonChannelCo
 }
 
 func upMonSub2RechargeMultiplier(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) *float64 {
-	if cfg.RechargeMultiplier != nil && *cfg.RechargeMultiplier > 0 {
-		return cfg.RechargeMultiplier
+	if multiplier := upMonSub2CostMultiplier(ctx, cfg, session); multiplier != nil {
+		value, _ := multiplier.Float64()
+		if upMonValidAmount(&value) && value > 0 {
+			return &value
+		}
 	}
-	data, err := upMonSub2Get(ctx, upMonHTTPClient(cfg), cfg.siteURL(), upMonSub2CheckoutInfoPath, session)
-	if err != nil {
-		return nil
-	}
-	var raw struct {
-		BalanceRechargeMultiplier float64 `json:"balance_recharge_multiplier"`
-	}
-	if err := json.Unmarshal(data, &raw); err != nil || raw.BalanceRechargeMultiplier <= 0 {
-		return nil
-	}
-	return &raw.BalanceRechargeMultiplier
+	return nil
 }
 
 func upMonSub2CostMultiplier(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) *decimal.Decimal {
@@ -280,7 +273,7 @@ func (c *upMonSub2APIConnector) GetBalance(ctx context.Context, cfg *UpMonChanne
 func (c *upMonSub2APIConnector) GetCosts(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) (*UpMonCostResult, error) {
 	client, site := upMonHTTPClient(cfg), cfg.siteURL()
 	data, dashboardErr := upMonSub2Get(ctx, client, site, "/api/v1/usage/dashboard/stats", session)
-	if dashboardErr != nil && (cfg.BusinessDay == "" || UpMonIsLoginFailure(dashboardErr)) {
+	if dashboardErr != nil && (cfg.BusinessDay == "" || upMonKeyReadStopsBatch(dashboardErr.Kind)) {
 		return nil, dashboardErr
 	}
 	var dashboard map[string]json.RawMessage
@@ -333,7 +326,21 @@ func (c *upMonSub2APIConnector) rawDayCost(ctx context.Context, cfg *UpMonChanne
 	if _, err := time.Parse(time.DateOnly, day); err != nil {
 		return nil, newUpMonError(UpMonErrOutOfRange, 0, "invalid business day (want YYYY-MM-DD)")
 	}
-	q := url.Values{"start_date": {day}, "end_date": {day}, "timezone": {cfg.Timezone}}
+	return upMonSub2RangeCost(ctx, cfg, session, 0, day, day, cfg.Timezone)
+}
+
+func (c *upMonSub2APIConnector) rawKeyDayCost(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession, check UpMonDayCheck) (*decimal.Decimal, *UpMonError) {
+	return upMonSub2RangeCost(ctx, cfg, session, check.RemoteKeyID, check.Day, check.Day, cfg.Timezone)
+}
+
+func upMonSub2RangeCost(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession, remoteKeyID int64, startDate, endDate, timezone string) (*decimal.Decimal, *UpMonError) {
+	q := url.Values{"start_date": {startDate}, "end_date": {endDate}}
+	if remoteKeyID > 0 {
+		q.Set("api_key_id", strconv.FormatInt(remoteKeyID, 10))
+	}
+	if strings.TrimSpace(timezone) != "" || remoteKeyID == 0 {
+		q.Set("timezone", timezone)
+	}
 	data, err := upMonSub2Get(ctx, upMonHTTPClient(cfg), cfg.siteURL(), "/api/v1/usage/stats?"+q.Encode(), session)
 	if err != nil {
 		return nil, err
@@ -690,35 +697,23 @@ func (c *upMonSub2APIConnector) GetKeyDebit(ctx context.Context, cfg *UpMonChann
 		out.Reason = "end_date precedes start_date"
 		return out, nil
 	}
-	query := url.Values{}
-	query.Set("api_key_id", strconv.FormatInt(remoteKeyID, 10))
-	query.Set("start_date", startDate)
-	query.Set("end_date", endDate)
-	if strings.TrimSpace(timezone) != "" {
-		query.Set("timezone", timezone)
-	}
-	data, err := upMonSub2Get(ctx, upMonHTTPClient(cfg), cfg.siteURL(), "/api/v1/usage/stats?"+query.Encode(), session)
+	raw, err := upMonSub2RangeCost(ctx, cfg, session, remoteKeyID, startDate, endDate, timezone)
 	if err != nil {
+		if upMonKeyReadFailed(err.Kind, cfg.BusinessDay != "") {
+			return nil, err
+		}
 		switch err.Kind {
 		case UpMonErrForbidden:
 			out.Reason = "key filter rejected or not owned by monitoring account: " + err.Error()
 		case UpMonErrSessionInvalid:
 			out.Reason = "monitoring account not authorized: " + err.Error()
-		case UpMonErrNetwork, UpMonErrRateLimited, UpMonErrUpstream5xx:
-			return nil, err
 		default:
 			out.Reason = "upstream range stats rejected: " + err.Error()
 		}
 		return out, nil
 	}
-	fields, err := upMonReadAmounts(data)
-	if err != nil {
-		out.Reason = err.Error()
-		return out, nil
-	}
-	out.RawAmount, err = upMonReadDecimalAmount(fields["total_actual_cost"], "total_actual_cost")
-	out.AmountDecimal = out.RawAmount
-	out.Amount, err = upMonSub2CostFloat(out.AmountDecimal, err)
+	out.RawAmount, out.AmountDecimal = raw, raw
+	out.Amount, err = upMonSub2CostFloat(raw, nil)
 	if err != nil {
 		out.Reason = err.Error()
 		return out, nil

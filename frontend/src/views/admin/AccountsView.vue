@@ -509,7 +509,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, onUnmounted, toRaw, watch } from 'vue'
-import { useIntervalFn } from '@vueuse/core'
+import { useDocumentVisibility, useIntervalFn } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
@@ -676,7 +676,6 @@ const syncingUpstreamGroup = reactive(new Set<number>())
 const upstreamBillingProbeGloballyEnabled = ref<boolean | undefined>(undefined)
 const upstreamBillingNow = ref(Date.now())
 const upstreamBillingRateETag = ref<string | null>(null)
-const upstreamBillingRateRefreshing = ref(false)
 let upstreamBillingRateAbortController: AbortController | null = null
 useIntervalFn(() => { upstreamBillingNow.value = Date.now() }, 60_000)
 
@@ -776,6 +775,7 @@ const autoRefreshIntervalSeconds = ref<(typeof autoRefreshIntervals)[number]>(30
 const autoRefreshCountdown = ref(0)
 const autoRefreshETag = ref<string | null>(null)
 const autoRefreshFetching = ref(false)
+let autoRefreshAbortController: AbortController | null = null
 const AUTO_REFRESH_SILENT_WINDOW_MS = 15000
 const autoRefreshSilentUntil = ref(0)
 const hasPendingListSync = ref(false)
@@ -1277,6 +1277,8 @@ useSwipeSelect(accountTableRef, {
 }, swipeVirtualContext)
 
 const resetAutoRefreshCache = () => {
+  autoRefreshAbortController?.abort()
+  upstreamBillingRateAbortController?.abort()
   autoRefreshETag.value = null
   upstreamBillingRateETag.value = null
 }
@@ -1355,7 +1357,8 @@ const applyUpstreamBillingRateSnapshots = async (
     const binding = item.upstream_monitor_binding === undefined
       ? account.upstream_monitor_binding
       : item.upstream_monitor_binding
-    const nextRate = item.rate_multiplier ?? nextSnapshot?.synced_rate_multiplier ?? account.rate_multiplier
+    const nextRate = item.rate_multiplier ??
+      (binding ? binding.rate_applied : nextSnapshot?.synced_rate_multiplier) ?? account.rate_multiplier
     if (JSON.stringify(previousSnapshot) === JSON.stringify(nextSnapshot) &&
         JSON.stringify(account.upstream_monitor_binding) === JSON.stringify(binding) &&
         nextRate === account.rate_multiplier) return account
@@ -1381,8 +1384,11 @@ const applyUpstreamBillingRateSnapshots = async (
 }
 
 const refreshUpstreamBillingRates = async (force = false) => {
-  if (upstreamBillingRateRefreshing.value || loading.value || accounts.value.length === 0) return
+  if (loading.value || accounts.value.length === 0) return
   if (!force && (
+    !shouldPollUpstreamBillingRates.value ||
+    upstreamBillingRateAbortController ||
+    autoRefreshFetching.value ||
     probingUpstreamBilling.size > 0 ||
     isAnyModalOpen.value ||
     menu.show ||
@@ -1391,9 +1397,9 @@ const refreshUpstreamBillingRates = async (force = false) => {
     (typeof document !== 'undefined' && document.hidden)
   )) return
 
+  if (force) resetAutoRefreshCache()
   const controller = new AbortController()
   upstreamBillingRateAbortController = controller
-  upstreamBillingRateRefreshing.value = true
   try {
     syncAccountListDerivedParams()
     const requestContextKey = upstreamBillingRateContextKey()
@@ -1401,28 +1407,37 @@ const refreshUpstreamBillingRates = async (force = false) => {
       pagination.page,
       pagination.page_size,
       buildUpstreamBillingRateFilters(),
-      { etag: force ? null : upstreamBillingRateETag.value, signal: controller.signal }
+      { etag: upstreamBillingRateETag.value, signal: controller.signal }
     )
-    if (loading.value || requestContextKey !== upstreamBillingRateContextKey()) return
-    if (result.etag) upstreamBillingRateETag.value = result.etag
+    if (controller.signal.aborted || loading.value || requestContextKey !== upstreamBillingRateContextKey()) return
+    if (!result.notModified || result.etag) upstreamBillingRateETag.value = result.etag
     if (!result.notModified && result.data) await applyUpstreamBillingRateSnapshots(result.data)
   } catch (error) {
     const refreshError = error as { name?: string; code?: string }
-    if (refreshError.name !== 'AbortError' && refreshError.name !== 'CanceledError' && refreshError.code !== 'ERR_CANCELED') {
+    if (!controller.signal.aborted && refreshError.name !== 'AbortError' && refreshError.name !== 'CanceledError' && refreshError.code !== 'ERR_CANCELED') {
       console.error('Failed to refresh upstream billing rates:', error)
     }
   } finally {
     if (upstreamBillingRateAbortController === controller) upstreamBillingRateAbortController = null
-    upstreamBillingRateRefreshing.value = false
   }
 }
 
-const refreshUpstreamBillingSortedList = async (force = false) => {
-  if (!force && sortState.sort_by !== 'upstream_billing_rate') return
-  await refreshUpstreamBillingRates(force)
-}
-
-useIntervalFn(() => { void refreshUpstreamBillingRates() }, 5 * 60_000, { immediate: false })
+const documentVisibility = useDocumentVisibility()
+const shouldPollUpstreamBillingRates = computed(() =>
+  documentVisibility.value === 'visible' && !autoRefreshEnabled.value && accounts.value.length > 0 && (
+    isColumnVisible('upstream_billing_rate') || isColumnVisible('rate_multiplier') ||
+    sortState.sort_by === 'upstream_billing_rate' || sortState.sort_by === 'rate_multiplier'
+  )
+)
+const { pause: pauseRateRefresh, resume: resumeRateRefresh } = useIntervalFn(
+  () => { void refreshUpstreamBillingRates() },
+  5 * 60_000,
+  { immediate: false }
+)
+watch(shouldPollUpstreamBillingRates, (shouldPoll) => {
+  if (shouldPoll) resumeRateRefresh()
+  else pauseRateRefresh()
+}, { immediate: true })
 
 const saveAccountFilterValues = () => {
   try {
@@ -1536,6 +1551,7 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
     current.updated_at !== next.updated_at ||
     current.rate_multiplier !== next.rate_multiplier ||
     JSON.stringify(current.upstream_monitor_binding) !== JSON.stringify(next.upstream_monitor_binding) ||
+    JSON.stringify(current.extra?.upstream_billing_probe) !== JSON.stringify(next.extra?.upstream_billing_probe) ||
     current.current_concurrency !== next.current_concurrency ||
     current.current_window_cost !== next.current_window_cost ||
     current.active_sessions !== next.active_sessions ||
@@ -1590,6 +1606,8 @@ const mergeAccountsIncrementally = (nextRows: Account[]) => {
 const refreshAccountsIncrementally = async () => {
   if (autoRefreshFetching.value) return
   syncAccountListDerivedParams()
+  const controller = new AbortController()
+  autoRefreshAbortController = controller
   autoRefreshFetching.value = true
   try {
     const result = await adminAPI.accounts.listWithEtag(
@@ -1606,10 +1624,11 @@ const refreshAccountsIncrementally = async () => {
         sort_order?: AccountSortOrder
 
       },
-      { etag: autoRefreshETag.value }
+      { etag: autoRefreshETag.value, signal: controller.signal }
     )
 
-    if (result.etag) {
+    if (controller.signal.aborted) return
+    if (!result.notModified || result.etag) {
       autoRefreshETag.value = result.etag
     }
     if (!result.notModified && result.data) {
@@ -1622,8 +1641,9 @@ const refreshAccountsIncrementally = async () => {
 
     await refreshTodayStatsBatch()
   } catch (error) {
-    console.error('Auto refresh failed:', error)
+    if (!controller.signal.aborted) console.error('Auto refresh failed:', error)
   } finally {
+    autoRefreshAbortController = null
     autoRefreshFetching.value = false
   }
 }
@@ -1702,7 +1722,7 @@ const { pause: pauseAutoRefresh, resume: resumeAutoRefresh } = useIntervalFn(
   async () => {
     if (!autoRefreshEnabled.value) return
     if (document.hidden) return
-    if (loading.value || autoRefreshFetching.value) return
+    if (loading.value || autoRefreshFetching.value || upstreamBillingRateAbortController || probingUpstreamBilling.size > 0) return
     if (isAnyModalOpen.value) return
     if (menu.show || showAccountToolsDropdown.value || showAutoRefreshDropdown.value) return
     if (inAutoRefreshSilentWindow()) {
@@ -2071,6 +2091,7 @@ const handleBulkProbeUpstreamBilling = async () => {
     appStore.showError(t('admin.accounts.upstreamBilling.batchLimit'))
     return
   }
+  resetAutoRefreshCache()
   accountIDs.forEach(id => probingUpstreamBilling.add(id))
   try {
     const results = await adminAPI.accounts.probeUpstreamBillingBatch(accountIDs)
@@ -2081,7 +2102,7 @@ const handleBulkProbeUpstreamBilling = async () => {
         patched = true
       }
     })
-    if (patched) await refreshAccountsAfterUpstreamBillingProbe()
+    if (patched) await refreshUpstreamBillingRates(true)
     const failed = results.filter(result => result.error).length
     if (failed > 0) {
       appStore.showError(t('admin.accounts.upstreamBilling.batchPartial', { success: results.length - failed, failed }))
@@ -2376,23 +2397,21 @@ const patchUpstreamBillingSnapshot = (accountID: number, snapshot: UpstreamBilli
   upstreamBillingNow.value = Date.now()
   patchAccountInList({
     ...account,
-    ...(typeof snapshot.synced_rate_multiplier === 'number'
+    ...(!account.upstream_monitor_binding && typeof snapshot.synced_rate_multiplier === 'number'
       ? { rate_multiplier: snapshot.synced_rate_multiplier }
       : {}),
     extra: { ...account.extra, upstream_billing_probe: snapshot }
   })
 }
-const refreshAccountsAfterUpstreamBillingProbe = async () => {
-  await refreshUpstreamBillingSortedList(true)
-}
 const handleProbeUpstreamBilling = async (account: Account) => {
   if (probingUpstreamBilling.has(account.id)) return
+  resetAutoRefreshCache()
   probingUpstreamBilling.add(account.id)
   try {
     const result = await adminAPI.accounts.probeUpstreamBilling(account.id)
     if (result.snapshot) {
       patchUpstreamBillingSnapshot(account.id, result.snapshot)
-      await refreshAccountsAfterUpstreamBillingProbe()
+      await refreshUpstreamBillingRates(true)
     }
   } catch (error) {
     console.error('Failed to probe upstream billing:', error)
@@ -2743,7 +2762,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
-  upstreamBillingRateAbortController?.abort()
+  resetAutoRefreshCache()
   if (usageBatchFlushTimer !== null) {
     clearTimeout(usageBatchFlushTimer)
     usageBatchFlushTimer = null

@@ -105,6 +105,60 @@ function render(props: Partial<InstanceType<typeof ChannelDetails>['$props']> = 
 }
 
 describe('ChannelDetails account bindings', () => {
+  it('reuses dates while switching and rereads after a monitor refresh', async () => {
+    getBindings.mockImplementation(async (_path, options) => ({ data: {
+      ...linked,
+      selected_day: options.params.day,
+      rows: [{ ...linked.rows[0], selected_local_cost: options.params.day === currentDay ? '5' : '7' }]
+    } }))
+    const { wrapper } = render({ initialSection: 'bindings', profitDay: currentDay, readVersion: 0 })
+    await flushPromises()
+    await wrapper.setProps({ profitDay: previousDay })
+    await flushPromises()
+    await wrapper.setProps({ profitDay: currentDay })
+    expect(wrapper.get('[data-local-cost-period=selected]').text()).toBe('5.00')
+    expect(getBindings).toHaveBeenCalledTimes(2)
+    getBindings.mockResolvedValueOnce({ data: { ...linked, rows: [] } })
+    await wrapper.setProps({ readVersion: 1 })
+    await flushPromises()
+    expect(getBindings).toHaveBeenCalledTimes(3)
+    expect(wrapper.get('[data-bindings]').text()).toContain(zh.upstreamMonitor.noActiveBindings)
+    await wrapper.setProps({ profitDay: previousDay })
+    await flushPromises()
+    expect(getBindings).toHaveBeenCalledTimes(4)
+  })
+
+  it('uses a pending default response for the first reported date', async () => {
+    let finish!: (response: { data: Bindings }) => void
+    getBindings.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const { wrapper } = render({ initialSection: 'bindings', profitDay: '' })
+    await wrapper.setProps({ profitDay: currentDay, today: currentDay })
+    expect(getBindings).toHaveBeenCalledTimes(1)
+    finish({ data: linked })
+    await flushPromises()
+    expect(wrapper.get('[data-local-cost-period=selected]').text()).toBe('0.00')
+    expect(getBindings).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([false, true])('keeps cached bindings when returning before a different date finishes (tab changed: %s)', async (changeTab) => {
+    let finish!: (response: { data: Bindings }) => void
+    getBindings.mockResolvedValueOnce({ data: linked })
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const { wrapper } = render({ initialSection: 'bindings', profitDay: currentDay })
+    await flushPromises()
+
+    await wrapper.setProps({ profitDay: previousDay })
+    if (changeTab) await wrapper.get('[data-section=diagnostics]').trigger('click')
+    await wrapper.setProps({ profitDay: currentDay })
+    if (changeTab) await wrapper.get('[data-section=bindings]').trigger('click')
+    expect(wrapper.get('[data-local-cost-period=selected]').text()).toBe('0.00')
+
+    finish({ data: { ...empty, selected_day: previousDay } })
+    await flushPromises()
+    expect(wrapper.get('[data-local-cost-period=selected]').text()).toBe('0.00')
+    expect(getBindings).toHaveBeenCalledTimes(2)
+  })
+
   it.each([{ rows: null }, { rows: [] }])('renders the empty state for rows=$rows and keeps historical bindings', async ({ rows }) => {
     getBindings.mockResolvedValueOnce({ data: { ...empty, rows, history } })
     const { wrapper, errorHandler } = render()

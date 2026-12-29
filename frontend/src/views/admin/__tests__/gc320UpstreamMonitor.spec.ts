@@ -57,10 +57,11 @@ import en from '@/i18n/locales/en/admin/upstreamMonitor'
 import type { BillingSeriesPoint, DailyProfit } from '@/api/admin/upstreamMonitor'
 import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import SpendHistoryChart from '@/components/admin/upstreamMonitor/SpendHistoryChart.vue'
+import RefreshIntervalEditor from '@/components/admin/upstreamMonitor/RefreshIntervalEditor.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
 
 enableAutoUnmount(afterEach)
-const http = vi.hoisted(() => ({ get: vi.fn(), patch: vi.fn(), post: vi.fn(), delete: vi.fn() }))
+const http = vi.hoisted(() => ({ get: vi.fn(), patch: vi.fn(), post: vi.fn(), put: vi.fn(), delete: vi.fn() }))
 vi.mock('@/api/client', () => ({ apiClient: http }))
 vi.mock('@/components/layout/AppLayout.vue', () => ({
   default: { template: '<main><slot/></main>' }
@@ -518,6 +519,66 @@ it('快速切日忽略迟到日报，各处不显示上一日金额，刷新保�
   expect(historyReads()).toHaveLength(2)
 })
 
+it('已读日期往返直接显示缓存，始终显示最新总览余额', async () => {
+  const original = http.get.getMockImplementation()!
+  const earlier = '2026-11-22'
+  let balance = '17'
+  http.get.mockImplementation(async (path: string, opts) => {
+    const response = await original(path, opts)
+    if (path.endsWith('/overview')) {
+      response.data.as_of = opts.params.day === earlier ? '2026-12-01T10:00:02Z' :
+        opts.params.day === day ? '2026-12-01T10:00:01Z' : checked
+      response.data.current_balances[0].balance.value = balance
+      response.data.selected_spend[1].spent.value = opts.params.day === day ? '21' : '33'
+    }
+    return response
+  })
+  const w = await render()
+  const date = w.get('[data-profit-overview] [data-profit-date]')
+  await date.setValue(day)
+  await flushPromises()
+  balance = '64'
+  await date.setValue(earlier)
+  await flushPromises()
+  await date.setValue(day)
+  expect(w.get('[data-profit-overview] [data-profit-field=site_spend]').text()).toBe('USD 4.00')
+  expect(w.get('[data-billing-channel="5"] [data-billing-raw]').text()).toContain('USD 21.00')
+  expect(w.get('[data-balances]').text()).toContain('USD 64.00')
+  await date.setValue(today)
+  expect(w.get('[data-profit-overview] [data-profit-field=site_spend]').text()).toBe('USD 9007199254740993.000000000001')
+  expect(w.get('[data-balances]').text()).toContain('USD 64.00')
+  expect(overviewQueries()).toEqual(['', 'day=' + day, 'day=' + earlier])
+  expect(profitReads().map(([, { params }]) => params)).toEqual([{}, { day }, { day: earlier }])
+  expect(historyReads()).toHaveLength(1)
+})
+
+it('快速回到仍在飞行的日报和总览只读一次', async () => {
+  const original = http.get.getMockImplementation()!
+  const earlier = '2026-11-22'
+  let resolveDay!: (value: unknown) => void
+  let resolveOverview!: (value: unknown) => void
+  http.get.mockImplementation((path: string, opts) => {
+    if (opts?.params?.day === day && path.endsWith('/daily-profit')) {
+      return new Promise(resolve => { resolveDay = resolve })
+    }
+    if (opts?.params?.day === day && path.endsWith('/overview')) {
+      return new Promise(resolve => { resolveOverview = resolve })
+    }
+    return original(path, opts)
+  })
+  const w = await render()
+  const date = w.get('[data-profit-overview] [data-profit-date]')
+  await date.setValue(day)
+  await date.setValue(earlier)
+  await date.setValue(day)
+  expect(profitReads().map(([, { params }]) => params)).toEqual([{}, { day }, { day: earlier }])
+  expect(overviewQueries()).toEqual(['', 'day=' + day, 'day=' + earlier])
+  resolveDay({ data: profitFixture(day) })
+  resolveOverview(await original('/admin/upstream-monitor/overview', { params: { day } }))
+  await flushPromises()
+  expect(w.get('[data-billing-channel="4"] [data-profit-field=site_spend]').text()).toBe('USD 6.00*')
+})
+
 it('切走后历史柱保留同日更新的日报金额', async () => {
   const original = http.get.getMockImplementation()!
   http.get.mockImplementation(async (path: string, opts) => {
@@ -573,6 +634,45 @@ it('历史账单刷新后，迟到的旧日报不会覆盖同日新账单', asyn
   expect(sale()).toBe('12')
 })
 
+it('新版历史快照先返回时，迟到旧日报触发一次补读', async () => {
+  const original = http.get.getMockImplementation()!
+  const oldSnapshot = '2026-12-01T10:00:00.000000001Z'
+  const newSnapshot = '2026-12-01T10:00:00.000000002Z'
+  let finishOld!: (response: { data: DailyProfit }) => void
+  const oldRequest = new Promise<{ data: DailyProfit }>(resolve => { finishOld = resolve })
+  let refreshing = false
+  http.get.mockImplementation(async (path: string, opts) => {
+    if (path.endsWith('/daily-profit')) {
+      if (profitReads().length === 2) return oldRequest
+      const report = profitFixture()
+      report.snapshot_at = refreshing ? newSnapshot : oldSnapshot
+      report.total.site_spend = refreshing ? '12' : '9'
+      return { data: report }
+    }
+    const response = await original(path, opts)
+    if (path.endsWith('/billing-history')) {
+      const point = response.data.billing_series.find((point: BillingSeriesPoint) => point.day === today)
+      point.snapshot_at = refreshing ? newSnapshot : oldSnapshot
+      if (refreshing) point.total.site_spend = '12'
+    }
+    return response
+  })
+  http.post.mockResolvedValueOnce({ data: { items: [{ channel_id: 4, applied: true }] } })
+  const w = await render()
+  refreshing = true
+  await w.findAll('button').find(button => button.text().includes(copy.allRefresh))!.trigger('click')
+  await flushPromises()
+  expect(profitReads()).toHaveLength(2)
+
+  const old = profitFixture()
+  old.snapshot_at = oldSnapshot
+  old.total.site_spend = '10'
+  finishOld({ data: old })
+  await flushPromises()
+  expect(w.get('[data-profit-overview] [data-profit-field=site_spend]').text()).toBe('USD 12.00')
+  expect(profitReads()).toHaveLength(3)
+})
+
 it('自定义范围联动选日，旧范围的迟到回包不会替换最新图表', async () => {
   const original = http.get.getMockImplementation()!
   let finishOld!: (response: Awaited<ReturnType<typeof original>>) => void
@@ -618,7 +718,7 @@ it('日期范围超出 366 天时保留原先选日和图表', async () => {
   expect(profitReads()).toHaveLength(1)
 })
 
-it('历史账单从最近七天分批读取，失败日期重试前不列入图表', async () => {
+it('历史账单扩展范围时复用正在读取的块，失败日期可单独重试', async () => {
   const original = http.get.getMockImplementation()!
   const newest = { from: '2026-11-25', to: today }
   const missing = { from: '2026-11-18', to: '2026-11-24' }
@@ -646,8 +746,8 @@ it('历史账单从最近七天分批读取，失败日期重试前不列入图�
   await flushPromises()
   resolveLatest(await original('/admin/upstream-monitor/billing-history', { params: newest }))
   await flushPromises()
-  expect(historyReads().map(([, { params }]) => params)).toEqual([newest, newest, missing, oldest])
-  expect(historyReads()[0][1].signal.aborted).toBe(true)
+  expect(historyReads().map(([, { params }]) => params)).toEqual([newest, missing, oldest])
+  expect(historyReads()[0][1].signal.aborted).toBe(false)
   expect(w.get('[data-billing-history] [role=alert]').text()).toBe(copy.billViewPartial)
   const chart = w.getComponent(SpendHistoryChart)
   expect(chart.props('days')).toHaveLength(10)
@@ -658,11 +758,28 @@ it('历史账单从最近七天分批读取，失败日期重试前不列入图�
   failMissing = false
   await w.get('[data-billing-retry]').trigger('click')
   await flushPromises()
-  expect(historyReads().map(([, { params }]) => params)).toEqual([newest, newest, missing, oldest, missing])
+  expect(historyReads().map(([, { params }]) => params)).toEqual([newest, missing, oldest, missing])
   expect(chart.props('days')).toHaveLength(17)
   expect(w.find('[data-billing-retry]').exists()).toBe(false)
   expect(overviewQueries()).toEqual([''])
   expect(profitReads()).toHaveLength(1)
+})
+
+it('重复范围复用已读成功的日期，只补读取尚未获取的连续日期', async () => {
+  const w = await render()
+  const picker = w.getComponent(DateRangePicker)
+  for (const [startDate, endDate] of [['2026-11-17', '2026-11-21'], ['2026-11-20', day], ['2026-11-17', '2026-11-21']]) {
+    picker.vm.$emit('change', { startDate, endDate, preset: null })
+    await flushPromises()
+  }
+  expect(historyReads().map(([, { params }]) => params)).toEqual([
+    { from: '2026-11-25', to: today },
+    { from: '2026-11-17', to: '2026-11-21' },
+    { from: '2026-11-22', to: '2026-11-24' }
+  ])
+  expect(w.getComponent(SpendHistoryChart).props('days')).toEqual([
+    '2026-11-17', '2026-11-18', '2026-11-19', '2026-11-20', '2026-11-21'
+  ])
 })
 
 it('成本因时区不一致缺失时补充所选日的原币扣费', async () => {
@@ -740,6 +857,214 @@ it('站点跨日时跟随今日，历史日期固定且可重新回到今日', a
   await flushPromises()
   expect(date.element.value).toBe(siteToday)
   expect(profitReads().map(([, { params }]) => params)).toEqual([{}, {}, { day }, { day }, {}])
+})
+
+it('站点零点先于默认周期更新今日与当前余额', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  vi.setSystemTime(new Date('2026-12-01T15:59:58Z'))
+  const original = http.get.getMockImplementation()!
+  const midnight = Date.parse('2026-12-01T16:00:00Z')
+  http.get.mockImplementation(async (path: string, opts) => {
+    const current = Date.now() < midnight ? today : '2026-12-02'
+    const asOf = new Date().toISOString()
+    if (path.endsWith('/daily-profit')) {
+      const report = profitFixture(opts.params.day || current, current)
+      report.as_of = asOf
+      return { data: report }
+    }
+    const response = await original(path, opts)
+    if (path.endsWith('/overview')) {
+      response.data.today = current
+      response.data.as_of = asOf
+      response.data.selected_day = opts.params.day || current
+      response.data.current_balances[0].balance.value = current === today ? '10' : '30'
+    }
+    return response
+  })
+  const w = await render()
+  try {
+    expect(w.get('[data-balances]').text()).toContain('USD 10.00')
+    await vi.advanceTimersByTimeAsync(1_999)
+    expect(profitReads()).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(1)
+    await flushPromises()
+    expect(w.get<HTMLInputElement>('[data-profit-overview] [data-profit-date]').element.value).toBe('2026-12-02')
+    expect(w.get('[data-balances]').text()).toContain('USD 30.00')
+    expect(profitReads().map(([, { params }]) => params)).toEqual([{}, {}])
+    expect(overviewQueries()).toEqual(['', ''])
+  } finally {
+    w.unmount()
+    vi.useRealTimers()
+  }
+})
+
+it('跨零点时，重试已经在途且返回昨日的默认总览', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  vi.setSystemTime(new Date('2026-12-01T15:59:59Z'))
+  const tomorrow = '2026-12-02'
+  const midnight = Date.parse('2026-12-01T16:00:00Z')
+  const original = http.get.getMockImplementation()!
+  let finishOld!: () => void
+  http.get.mockImplementation(async (path: string, opts) => {
+    const current = Date.now() < midnight ? today : tomorrow
+    const asOf = new Date().toISOString()
+    if (path.endsWith('/daily-profit')) {
+      const report = profitFixture(current, current)
+      report.as_of = asOf
+      report.channels[4].upstream_cost = null
+      return { data: report }
+    }
+    const response = await original(path, opts)
+    if (path.endsWith('/overview')) {
+      response.data.today = response.data.selected_day = current
+      response.data.as_of = asOf
+      response.data.selected_spend[0].spent = amount(current === today ? '20' : '30')
+      if (current === today) return new Promise(resolve => { finishOld = () => resolve(response) })
+    }
+    return response
+  })
+  const w = await render()
+  try {
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(w.get<HTMLInputElement>('[data-profit-overview] [data-profit-date]').element.value).toBe(tomorrow)
+    finishOld()
+    await flushPromises()
+    expect(w.get('[data-billing-channel="4"] [data-billing-raw]').text()).toContain('USD 30.00')
+    expect(overviewQueries()).toEqual(['', ''])
+  } finally {
+    w.unmount()
+    vi.useRealTimers()
+  }
+})
+
+it('今日快照到期时刷新，定时读取追上较晚补扣的历史日', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  vi.setSystemTime(new Date(checked))
+  const original = http.get.getMockImplementation()!
+  const expiry = Date.parse(checked) + 2_000
+  http.get.mockImplementation(async (path: string, opts) => {
+    const response = await original(path, opts)
+    const changed = Date.now() >= expiry
+    if (path.endsWith('/daily-profit')) {
+      response.data.as_of = new Date().toISOString()
+      response.data.snapshot_at = response.data.as_of
+      if (!opts.params.day) response.data.expires_at = new Date(changed ? expiry + 300_000 : expiry).toISOString()
+      if (opts.params.day === day) response.data.total.site_spend = changed ? '17' : '7.25'
+    }
+    if (path.endsWith('/billing-history')) {
+      response.data.as_of = new Date().toISOString()
+      for (const point of response.data.billing_series) {
+        point.snapshot_at = response.data.as_of
+        if (point.day === day && changed) point.total.site_spend = '17'
+      }
+    }
+    if (path.endsWith('/overview')) response.data.as_of = new Date().toISOString()
+    return response
+  })
+  const w = await render()
+  try {
+    const date = w.get('[data-profit-overview] [data-profit-date]')
+    await date.setValue(day)
+    await flushPromises()
+    await date.setValue(today)
+    expect(profitReads()).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(2_000)
+    await flushPromises()
+    expect(profitReads().map(([, { params }]) => params)).toEqual([{}, { day }, {}])
+    await date.setValue(day)
+    await flushPromises()
+    expect(w.get('[data-profit-overview] [data-profit-field=site_spend]').text()).toBe('USD 17.00')
+    expect(profitReads().map(([, { params }]) => params)).toEqual([{}, { day }, {}, { day }])
+  } finally {
+    w.unmount()
+    vi.useRealTimers()
+  }
+})
+
+it.each([
+  { selected: '', overviewFirst: true },
+  { selected: day, overviewFirst: true },
+  { selected: '', overviewFirst: false },
+  { selected: day, overviewFirst: false }
+])('自动刷新只读一次总览（日期 $selected，总览先返回 $overviewFirst）', async ({ selected, overviewFirst }) => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  vi.setSystemTime(new Date(checked))
+  const original = http.get.getMockImplementation()!
+  const initialSnapshot = '2026-12-01T10:00:00.000000001Z'
+  const nextSnapshot = '2026-12-01T10:05:00.000000001Z'
+  const current = selected || today
+  let finishLastRequest: (() => void) | undefined
+  let refresh = false
+  http.get.mockImplementation(async (path: string, opts) => {
+    const response = await original(path, opts)
+    if (path.endsWith('/overview')) {
+      response.data.as_of = refresh ? due : checked
+      if (refresh && !overviewFirst) return new Promise(resolve => { finishLastRequest = () => resolve(response) })
+    }
+    if (path.endsWith('/daily-profit')) response.data.snapshot_at = refresh ? nextSnapshot : initialSnapshot
+    if (path.endsWith('/billing-history')) {
+      for (const point of response.data.billing_series) point.snapshot_at = refresh ? nextSnapshot : initialSnapshot
+      if (refresh && overviewFirst) return new Promise(resolve => { finishLastRequest = () => resolve(response) })
+    }
+    return response
+  })
+  const w = await render()
+  try {
+    if (selected) {
+      await w.get('[data-profit-overview] [data-profit-date]').setValue(selected)
+      await flushPromises()
+    }
+    const before = overviewQueries().length
+    refresh = true
+    await vi.advanceTimersByTimeAsync(300_000)
+    await flushPromises()
+    expect(overviewQueries().slice(before)).toEqual([selected ? 'day=' + selected : ''])
+    expect(w.get('[aria-labelledby=upmon-overview-title]').attributes('aria-busy')).toBe(String(!overviewFirst))
+    expect(finishLastRequest).toBeDefined()
+    finishLastRequest!()
+    await flushPromises()
+    expect(overviewQueries().slice(before)).toEqual([selected ? 'day=' + selected : ''])
+    expect(w.get<HTMLInputElement>('[data-profit-overview] [data-profit-date]').element.value).toBe(current)
+  } finally {
+    w.unmount()
+    vi.useRealTimers()
+  }
+})
+
+it('图表回包后保留自动总览错误，重试一次恢复', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  vi.setSystemTime(new Date(checked))
+  const original = http.get.getMockImplementation()!
+  let failOverview = false
+  let finishHistory: (() => void) | undefined
+  http.get.mockImplementation(async (path: string, opts) => {
+    if (path.endsWith('/overview') && failOverview) throw { status: 503, message: 'Overview unavailable' }
+    const response = await original(path, opts)
+    if (path.endsWith('/billing-history') && failOverview) {
+      for (const point of response.data.billing_series) point.snapshot_at = due
+      return new Promise(resolve => { finishHistory = () => resolve(response) })
+    }
+    return response
+  })
+  const w = await render('en')
+  try {
+    failOverview = true
+    await vi.advanceTimersByTimeAsync(300_000)
+    await flushPromises()
+    finishHistory!()
+    await flushPromises()
+    const overview = w.get('[aria-labelledby=upmon-overview-title]')
+    expect(overviewQueries()).toEqual(['', ''])
+    expect(overview.get('[role=alert]').text()).toContain('Overview unavailable')
+    failOverview = false
+    await overview.get('[role=alert] button').trigger('click')
+    await flushPromises()
+    expect(overviewQueries()).toEqual(['', '', ''])
+    expect(overview.find('[role=alert]').exists()).toBe(false)
+  } finally {
+    w.unmount()
+    vi.useRealTimers()
+  }
 })
 
 it('日报读取失败时，历史图和余额可用，重试读取所选日期', async () => {
@@ -850,6 +1175,49 @@ it('O06 显示默认周期、每渠道下次刷新时间，以及检查失败的
   await flushPromises()
   expect(w.get('[role=dialog] dl').text()).toContain('Next refresh')
   w.unmount()
+})
+
+it.each([2, 2_147_483_647])('保存默认周期 %i 秒后刷新列表，定时器按新周期执行', async seconds => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  vi.setSystemTime(new Date(checked))
+  const original = http.get.getMockImplementation()!
+  let interval = 300
+  http.get.mockImplementation(async (path: string, opts) => {
+    const response = await original(path, opts)
+    if (path.endsWith('/overview')) {
+      response.data.default_refresh_interval_seconds = interval
+      // Leave calendar scheduling out of this test of the interval itself.
+      response.data.as_of = '2026-10-01T00:00:00Z'
+    }
+    if (path.endsWith('/daily-profit')) response.data.as_of = '2026-10-01T00:00:00Z'
+    return response
+  })
+  http.put.mockImplementationOnce(async () => ({ data: { default_refresh_interval_seconds: (interval = seconds) } }))
+  const w = await render('en')
+  try {
+    const editor = w.getComponent(RefreshIntervalEditor)
+    await editor.get('button').trigger('click')
+    await editor.get('select').setValue('seconds')
+    await editor.get('input').setValue(String(seconds))
+    await editor.get('form').trigger('submit')
+    await flushPromises()
+    const channelReads = () => http.get.mock.calls.filter(([path]) => path.endsWith('/channels')).length
+    expect(http.put).toHaveBeenCalledWith('/admin/upstream-monitor/refresh-interval', { default_refresh_interval_seconds: seconds })
+    expect(editor.props('seconds')).toBe(seconds)
+    expect(channelReads()).toBe(2)
+    expect(overviewQueries()).toEqual([''])
+    const elapsed = seconds === 2 ? 1_999 : 2_147_483_647
+    await vi.advanceTimersByTimeAsync(elapsed)
+    expect(channelReads()).toBe(2)
+    await vi.advanceTimersByTimeAsync(seconds * 1000 - elapsed)
+    await flushPromises()
+    expect(channelReads()).toBe(3)
+    expect(overviewQueries()).toEqual(['', ''])
+    expect(http.post).not.toHaveBeenCalled()
+  } finally {
+    w.unmount()
+    vi.useRealTimers()
+  }
 })
 it('O02 单渠道刷新失败不展示上游内部连接信息，保留其他成功结果', async () => {
   http.post.mockResolvedValueOnce({

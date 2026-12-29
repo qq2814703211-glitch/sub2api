@@ -4,6 +4,8 @@ package repository
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -13,6 +15,35 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
+
+// Compare the persisted report with an independent, uncached read of the
+// underlying rows, including all bindings, group/key costs and coverage flags.
+func checkUpmonProfitInputs(t *testing.T, adapter *UpMonAdminRepositoryAdapter, start, end time.Time) *service.UpMonDailyProfitData {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := integrationDB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	day := upmonProfitDay{label: start.Format(upmonDayLayout), start: start, end: end}
+	data := &service.UpMonDailyProfitData{MismatchedChannels: make(map[int64]bool)}
+	require.NoError(t, tx.QueryRowContext(ctx, `SELECT retained_from > $1 OR COALESCE((SELECT min(created_at) FROM usage_logs) >= $2,false) FROM usage_key_daily_state WHERE id=1`, start, end).Scan(&data.HistoryUnavailable))
+	days := []upmonProfitDay{day}
+	require.NoError(t, readUpmonProfitInputs(ctx, tx, days, map[string]*service.UpMonDailyProfitData{day.label: data}, days))
+	require.NoError(t, tx.Commit())
+	got, err := adapter.ReadDailyProfit(ctx, start, end)
+	require.NoError(t, err)
+	require.NotNil(t, got.SnapshotAt)
+	require.Nil(t, got.ExpiresAt)
+	want := data.BuildReport()
+	want.Day = day.label
+	want.SnapshotAt = got.SnapshotAt
+	a, err := json.Marshal(want)
+	require.NoError(t, err)
+	b, err := json.Marshal(got)
+	require.NoError(t, err)
+	require.JSONEq(t, string(a), string(b))
+	return data
+}
 
 func TestUpmonReadDailyProfit(t *testing.T) {
 	ctx := context.Background()
@@ -123,8 +154,7 @@ func TestUpmonReadDailyProfit(t *testing.T) {
 	}
 	t.Cleanup(func() { setRetention(previousRetention) })
 	setRetention(start)
-	data, err := adapter.ReadDailyProfit(ctx, start, end)
-	require.NoError(t, err)
+	data := checkUpmonProfitInputs(t, adapter, start, end)
 	require.False(t, data.HistoryUnavailable)
 	require.Contains(t, data.Channels, service.UpMonProfitChannel{ID: channel.ID, Kind: "sub2api"})
 	require.Contains(t, data.Channels, service.UpMonProfitChannel{ID: disabled.ID, Kind: "sub2api"})
@@ -183,15 +213,16 @@ func TestUpmonReadDailyProfit(t *testing.T) {
 	rangeData, err := adapter.ReadDailyProfitRange(ctx, start, rangeEnd)
 	require.NoError(t, err)
 	require.Len(t, rangeData, 2)
-	require.Equal(t, data, rangeData[day])
+	firstData, err := adapter.ReadDailyProfit(ctx, start, end)
+	require.NoError(t, err)
+	require.Equal(t, firstData.UpMonBillingSeriesPoint, rangeData[0])
 	nextData, err := adapter.ReadDailyProfit(ctx, end, rangeEnd)
 	require.NoError(t, err)
-	require.Equal(t, nextData, rangeData[tomorrow])
-	require.Contains(t, rangeData[tomorrow].Spends, service.UpMonProfitSpend{BindingID: current, Amount: decimal.RequireFromString("8.0800000000")})
+	require.Equal(t, nextData.UpMonBillingSeriesPoint, rangeData[1])
+	require.Contains(t, checkUpmonProfitInputs(t, adapter, end, rangeEnd).Spends, service.UpMonProfitSpend{BindingID: current, Amount: decimal.RequireFromString("8.0800000000")})
 
 	setRetention(at(1))
-	data, err = adapter.ReadDailyProfit(ctx, start, end)
-	require.NoError(t, err)
+	data = checkUpmonProfitInputs(t, adapter, start, end)
 	require.True(t, data.HistoryUnavailable, "a partially retained day must be marked unavailable")
 	require.NotEmpty(t, data.Spends)
 
@@ -201,8 +232,7 @@ func TestUpmonReadDailyProfit(t *testing.T) {
 	firstDayStart := time.Date(firstYear, firstMonth, firstDay, 0, 0, 0, 0, loc)
 	prehistory := firstDayStart.AddDate(0, 0, -1)
 	setRetention(prehistory)
-	data, err = adapter.ReadDailyProfit(ctx, prehistory, firstDayStart)
-	require.NoError(t, err)
+	data = checkUpmonProfitInputs(t, adapter, prehistory, firstDayStart)
 	require.True(t, data.HistoryUnavailable, "a day older than every raw log must be marked unavailable")
 	require.Empty(t, data.Spends)
 
@@ -221,49 +251,54 @@ func TestUpmonReadDailyProfit(t *testing.T) {
 			_, err := integrationDB.ExecContext(ctx, "UPDATE usage_key_daily_state SET closed_before=$1::date, timezone_name=$2, enabled=true WHERE id=1", tomorrow, loc.String())
 			require.NoError(t, err)
 		}
-		read := func() *service.UpMonDailyProfitData {
+		read := func() *service.UpMonDailyProfit {
 			t.Helper()
-			rangeData, err := adapter.ReadDailyProfitRange(ctx, start, rangeEnd)
+			points, err := adapter.ReadDailyProfitRange(ctx, start, rangeEnd)
 			require.NoError(t, err)
-			return rangeData[day]
+			// Use a new adapter every time: the cache must survive process replacement.
+			other := NewUpMonAdminRepositoryAdapter(NewUpstreamMonitorRepository(integrationDB), nil)
+			result, err := other.ReadDailyProfit(ctx, start, end)
+			require.NoError(t, err)
+			require.Equal(t, points[0], result.UpMonBillingSeriesPoint)
+			return result
 		}
-		amount := func(data *service.UpMonDailyProfitData, bindingID int64) string {
+		usageAt := func() time.Time {
 			t.Helper()
-			for _, row := range data.Spends {
-				if row.BindingID == bindingID && !row.Inferred {
-					return row.Amount.String()
-				}
-			}
-			t.Fatalf("binding %d has no spend", bindingID)
-			return ""
+			var stamp time.Time
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT usage_at FROM upmon_profit_snapshots WHERE day_start=$1 AND day_end=$2`, start, end).Scan(&stamp))
+			return stamp
 		}
 		closeDay()
-		cacheDay := upmonProfitDay{label: day, start: start.UTC(), end: end.UTC()}
-		// The at(-1) log predates the cutoff. A single update may span it
-		// and the closed day without advancing the rollup epoch.
-		require.Equal(t, "5.05", amount(read(), first))
-		require.NotContains(t, adapter.profitSpends.days, cacheDay)
+		require.Equal(t, "5.05", read().Bindings[first].AccountSpend.String())
+		// A single write spans a pre-retention log and this day. The key
+		// rollup checks only the oldest timestamp, the profit snapshot must
+		// catch every affected business day independently.
+		_, err = integrationDB.ExecContext(ctx, `UPDATE usage_logs SET actual_cost=actual_cost+0.5 WHERE user_id=$1 AND created_at IN ($2,$3)`, user.ID, at(-1), at(2))
+		require.NoError(t, err)
+		require.Equal(t, "5.55", read().Bindings[first].AccountSpend.String())
+		_, err = integrationDB.ExecContext(ctx, `UPDATE usage_logs SET actual_cost=actual_cost-0.5 WHERE user_id=$1 AND created_at IN ($2,$3)`, user.ID, at(-1), at(2))
+		require.NoError(t, err)
 		setRetention(prehistory)
 		warm := read()
-		entry, ok := adapter.profitSpends.days[cacheDay]
-		require.True(t, ok, "published day should be cached")
-		require.Equal(t, "5.05", amount(warm, first))
-
+		stamp := usageAt()
+		require.Equal(t, "5.05", warm.Bindings[first].AccountSpend.String())
+		require.Equal(t, warm.SnapshotAt, read().SnapshotAt)
 		// The async closing path can change only the upstream daily data.
 		_, err = integrationDB.ExecContext(ctx, `UPDATE upmon_daily SET final_value=55.5 WHERE business_day=$1::date AND timezone=$2 AND channel_id=$3 AND scope='channel'`, day, loc.String(), channel.ID)
 		require.NoError(t, err)
 		corrected := read()
-		require.Contains(t, corrected.Costs, service.UpMonProfitCost{ChannelID: channel.ID, Amount: decimal.RequireFromString("55.5"), Currency: "USD", Source: "upstream_ops_snapshots"})
-		require.Equal(t, entry.expires, adapter.profitSpends.days[cacheDay].expires, "upstream corrections should not force a usage scan")
-
-		// Pricing attribution changes even when the request's business day stays the same.
+		require.Equal(t, "55.5", corrected.Channels[channel.ID].UpstreamCost.String())
+		require.True(t, corrected.SnapshotAt.After(*warm.SnapshotAt))
+		require.Equal(t, stamp, usageAt(), "upstream corrections should not force a usage scan")
 		_, err = integrationDB.ExecContext(ctx, `UPDATE upmon_bindings SET ended_at=$1 WHERE id=$2`, at(3), first)
 		require.NoError(t, err)
-		require.Equal(t, "2.02", amount(read(), first))
-
-		// A late historical insert rolls the usage watermark back through the real trigger.
+		require.Equal(t, "2.02", read().Bindings[first].AccountSpend.String())
+		require.True(t, usageAt().After(stamp))
 		logUsage(account.ID, "7.77", at(2).Add(30*time.Minute), nil)
-		require.Equal(t, "9.79", amount(read(), first))
+		require.Equal(t, "9.79", read().Bindings[first].AccountSpend.String())
+		_, err = integrationDB.ExecContext(ctx, `DELETE FROM usage_logs WHERE user_id=$1 AND request_id=$2`, user.ID, suffix+"-7.77")
+		require.NoError(t, err)
+		require.Equal(t, "2.02", read().Bindings[first].AccountSpend.String())
 		var closed string
 		require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT closed_before::text FROM usage_key_daily_state WHERE id=1").Scan(&closed))
 		require.Equal(t, day, closed)
@@ -298,8 +333,7 @@ func TestUpmonReadDailyProfitChannelTimezones(t *testing.T) {
 		t.Helper()
 		start, end, _, err := service.SharedUpMonDayRange(zone, day, day)
 		require.NoError(t, err)
-		data, err := adapter.ReadDailyProfit(ctx, start, end)
-		require.NoError(t, err)
+		data := checkUpmonProfitInputs(t, adapter, start, end)
 		check(data)
 	}
 	costsFor := func(data *service.UpMonDailyProfitData, channel *UpmonChannel) []service.UpMonProfitCost {
@@ -371,7 +405,91 @@ func TestUpmonReadDailyProfitChannelTimezones(t *testing.T) {
 		for i, begin := range bounds[:len(bounds)-1] {
 			want, err := adapter.ReadDailyProfit(ctx, begin, bounds[i+1])
 			require.NoError(t, err)
-			require.Equal(t, want, got[begin.Format(time.DateOnly)])
+			require.Equal(t, want.UpMonBillingSeriesPoint, got[i])
 		}
 	})
+}
+
+func TestUpmonProfitSnapshotLiveCycle(t *testing.T) {
+	ctx := context.Background()
+	repo := NewUpstreamMonitorRepository(integrationDB)
+	writer := NewUpMonAdminRepositoryAdapter(repo, nil)
+	channel := upmonBindingTestChannel(t, repo, fmt.Sprintf("cycle-%d", time.Now().UnixNano()))
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	require.NoError(t, err)
+	// Pin the test to a complete live interval even when CI crosses local midnight.
+	now := time.Now().In(loc)
+	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 0, 1)
+	if end.Sub(now) < 2*time.Minute {
+		loc = time.UTC
+		start = now.UTC().Truncate(24 * time.Hour)
+		end = start.AddDate(0, 0, 1)
+		_, err = integrationDB.ExecContext(ctx, "UPDATE upmon_channels SET timezone='UTC' WHERE id=$1", channel.ID)
+		require.NoError(t, err)
+	}
+	label := start.Format(time.DateOnly)
+	t.Cleanup(func() {
+		_, err := integrationDB.ExecContext(ctx, "DELETE FROM settings WHERE key=$1", upmonRefreshIntervalSettingKey)
+		require.NoError(t, err)
+	})
+	require.NoError(t, writer.SetDefaultRefreshInterval(ctx, 60))
+	debit := decimal.NewFromInt(42)
+	_, err = repo.RecordDaily(ctx, UpmonDailyInput{ChannelID: channel.ID, BusinessDay: label, Timezone: loc.String(), Currency: "USD", LatestValue: &debit, Completeness: "complete"})
+	require.NoError(t, err)
+	read := func() *service.UpMonDailyProfit {
+		t.Helper()
+		report, err := writer.ReadDailyProfit(ctx, start, end)
+		require.NoError(t, err)
+		require.NotNil(t, report.SnapshotAt)
+		require.NotNil(t, report.ExpiresAt)
+		return report
+	}
+	first := read()
+	require.Equal(t, first.SnapshotAt.Add(time.Minute), *first.ExpiresAt)
+	require.Equal(t, "42", first.Channels[channel.ID].UpstreamCost.String())
+	_, err = integrationDB.ExecContext(ctx, `UPDATE upmon_daily SET latest_value=52 WHERE channel_id=$1 AND business_day=$2`, channel.ID, label)
+	require.NoError(t, err)
+	require.Equal(t, first, read(), "cost and revenue must share the same cycle")
+	_, err = integrationDB.ExecContext(ctx, `UPDATE upmon_profit_snapshots SET snapshot_at=now()-interval '45 seconds' WHERE day_start=$1 AND day_end=$2`, start, end)
+	require.NoError(t, err)
+	require.NoError(t, writer.SetDefaultRefreshInterval(ctx, 30))
+	readers, err := sql.Open("postgres", integrationDSN)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, readers.Close()) })
+	const count = 8
+	startRead := make(chan struct{})
+	type response struct {
+		report *service.UpMonDailyProfit
+		err    error
+	}
+	results := make(chan response, count)
+	for i := 0; i < count; i++ {
+		go func() {
+			reader := NewUpMonAdminRepositoryAdapter(NewUpstreamMonitorRepository(readers), nil)
+			<-startRead
+			report, err := reader.ReadDailyProfit(ctx, start, end)
+			results <- response{report, err}
+		}()
+	}
+	close(startRead)
+	var stamp time.Time
+	for i := 0; i < count; i++ {
+		result := <-results
+		require.NoError(t, result.err)
+		report := result.report
+		if i == 0 {
+			stamp = *report.SnapshotAt
+		}
+		require.Equal(t, stamp, *report.SnapshotAt)
+		require.Equal(t, stamp.Add(30*time.Second), *report.ExpiresAt)
+		require.Equal(t, "52", report.Channels[channel.ID].UpstreamCost.String())
+	}
+	require.NoError(t, writer.SetDefaultRefreshInterval(ctx, 60))
+	points, err := writer.ReadDailyProfitRange(ctx, start, end)
+	require.NoError(t, err)
+	require.Equal(t, stamp, *points[0].SnapshotAt)
+	require.Equal(t, stamp.Add(time.Minute), *points[0].ExpiresAt)
+	require.NoError(t, writer.ExpireOpenProfit(ctx, label))
+	require.True(t, read().SnapshotAt.After(stamp))
 }

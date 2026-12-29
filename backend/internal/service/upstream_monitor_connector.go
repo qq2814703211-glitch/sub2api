@@ -255,89 +255,119 @@ func upMonDoRequest(ctx context.Context, client *http.Client, method, target str
 type upMonReadsKey struct{}
 
 type upMonReadKey struct {
-	client *http.Client
-	target string
-	auth   string
-	userID string
-	cookie string
+	client    *http.Client
+	target    string
+	auth      string
+	refresh   string
+	userID    string
+	cookie    string
+	expiresAt time.Time
 }
 
-type upMonRead struct {
-	done chan struct{}
-	data []byte
-	err  *UpMonError
+type upMonRead[T any] struct {
+	done     chan struct{}
+	data     T
+	err      *UpMonError
+	canceled bool
+}
+
+type upMonReadCache[T any] struct {
+	mu      sync.Mutex
+	entries map[upMonReadKey]*upMonRead[T]
 }
 
 type upMonReads struct {
-	mu      sync.Mutex
-	entries map[upMonReadKey]*upMonRead
+	responses    upMonReadCache[[]byte]
+	newAPIKeys   upMonReadCache[*upMonNewAPIKeyIndex]
+	newAPIStatus upMonReadCache[*upMonNewAPIStatus]
 }
 
 // withUpMonReads shares repeated GETs within one refresh attempt.
 func withUpMonReads(ctx context.Context) context.Context {
-	return context.WithValue(ctx, upMonReadsKey{}, &upMonReads{entries: make(map[upMonReadKey]*upMonRead)})
-}
-
-func upMonReadOnce(ctx context.Context, client *http.Client, target string, session *UpMonSession, fetch func() ([]byte, *UpMonError)) ([]byte, *UpMonError) {
-	return upMonSharedRead(ctx, client, target, session, false, fetch)
+	return context.WithValue(ctx, upMonReadsKey{}, &upMonReads{})
 }
 
 func upMonSharedRead(ctx context.Context, client *http.Client, target string, session *UpMonSession, retainFailure bool, fetch func() ([]byte, *UpMonError)) ([]byte, *UpMonError) {
-	if err := ctx.Err(); err != nil {
-		return nil, upMonTransportError(ctx, "", err)
-	}
-	reads, ok := ctx.Value(upMonReadsKey{}).(*upMonReads)
-	if !ok {
+	reads := upMonRequestReads(ctx, client)
+	if reads == nil {
 		return fetch()
 	}
-	key := newUpMonReadKey(client, target, session)
-	reads.mu.Lock()
-	if existing, ok := reads.entries[key]; ok {
-		reads.mu.Unlock()
-		select {
-		case <-existing.done:
-			return existing.data, existing.err
-		case <-ctx.Done():
-			return nil, upMonTransportError(ctx, "", ctx.Err())
+	return reads.responses.read(ctx, newUpMonReadKey(client, target, session), retainFailure, fetch)
+}
+
+func upMonRequestReads(ctx context.Context, client *http.Client) *upMonReads {
+	// A cookie jar can change the authentication headers between requests.
+	if client.Jar != nil {
+		return nil
+	}
+	reads, _ := ctx.Value(upMonReadsKey{}).(*upMonReads)
+	return reads
+}
+
+func (cache *upMonReadCache[T]) read(ctx context.Context, key upMonReadKey, retainFailure bool, fetch func() (T, *UpMonError)) (T, *UpMonError) {
+	var zero T
+	for ctx.Err() == nil {
+		cache.mu.Lock()
+		if existing := cache.entries[key]; existing != nil {
+			cache.mu.Unlock()
+			select {
+			case <-existing.done:
+				if ctx.Err() == nil && !existing.canceled {
+					return existing.data, existing.err
+				}
+			case <-ctx.Done():
+			}
+			continue
+		}
+		entry := &upMonRead[T]{done: make(chan struct{})}
+		if cache.entries == nil {
+			cache.entries = make(map[upMonReadKey]*upMonRead[T])
+		}
+		cache.entries[key] = entry
+		cache.mu.Unlock()
+
+		entry.data, entry.err = fetch()
+		entry.canceled = ctx.Err() != nil
+		cache.mu.Lock()
+		if entry.canceled || (entry.err != nil && !retainFailure && entry.err.Kind != UpMonErrRateLimited) {
+			delete(cache.entries, key)
+		}
+		close(entry.done)
+		cache.mu.Unlock()
+		if !entry.canceled {
+			return entry.data, entry.err
 		}
 	}
-	entry := &upMonRead{done: make(chan struct{})}
-	reads.entries[key] = entry
-	reads.mu.Unlock()
-	entry.data, entry.err = fetch()
-	reads.mu.Lock()
-	if entry.err != nil && !retainFailure {
-		delete(reads.entries, key)
-	}
-	close(entry.done)
-	reads.mu.Unlock()
-	return entry.data, entry.err
+	return zero, upMonTransportError(ctx, "", ctx.Err())
 }
 
 func newUpMonReadKey(client *http.Client, target string, session *UpMonSession) upMonReadKey {
 	key := upMonReadKey{client: client, target: target}
 	if session != nil {
 		key.auth = session.AccessToken
+		key.refresh = session.RefreshToken
 		key.userID = session.UserID
 		key.cookie = session.Cookie
+		key.expiresAt = session.ExpiresAt
 	}
 	return key
 }
 
 func upMonObservedRead(ctx context.Context, key upMonReadKey) []byte {
-	reads, ok := ctx.Value(upMonReadsKey{}).(*upMonReads)
-	if !ok {
+	reads := upMonRequestReads(ctx, key.client)
+	if reads == nil || ctx.Err() != nil {
 		return nil
 	}
-	reads.mu.Lock()
-	entry := reads.entries[key]
-	reads.mu.Unlock()
+	cache := &reads.responses
+	cache.mu.Lock()
+	entry := cache.entries[key]
+	cache.mu.Unlock()
 	if entry == nil {
 		return nil
 	}
 	select {
 	case <-entry.done:
-		if entry.err == nil {
+		if entry.err == nil && !entry.canceled {
 			return entry.data
 		}
 	default:
@@ -475,9 +505,28 @@ func UpMonErrorKindOf(err error) UpMonErrorKind {
 // UpMonIsLoginFailure 判断该错误是否属于登录阶段/刷新鉴权失效，
 // 供 Notify 统一触发 login_failed 事件（K06/N03）。
 func UpMonIsLoginFailure(err error) bool {
-	kind := UpMonErrorKindOf(err)
+	return upMonIsLoginFailure(UpMonErrorKindOf(err))
+}
+
+func upMonIsLoginFailure(kind UpMonErrorKind) bool {
 	return kind == UpMonErrLoginFailed || kind == UpMonErrTwoFactorRequired ||
 		kind == UpMonErrCaptchaRequired || kind == UpMonErrSessionInvalid
+}
+
+func upMonRetryLimited(kind UpMonErrorKind) bool {
+	return kind == UpMonErrRateLimited || kind == UpMonErrSessionLimit
+}
+
+func upMonKeyReadStopsBatch(kind UpMonErrorKind) bool {
+	return upMonRetryLimited(kind) || upMonIsLoginFailure(kind)
+}
+
+func upMonKeyReadFailed(kind UpMonErrorKind, refreshing bool) bool {
+	return upMonKeyReadTransient(kind) || (refreshing && upMonIsLoginFailure(kind))
+}
+
+func upMonKeyReadTransient(kind UpMonErrorKind) bool {
+	return kind == UpMonErrNetwork || kind == UpMonErrUpstream5xx || upMonRetryLimited(kind)
 }
 
 func upMonTransportError(ctx context.Context, prefix string, err error) *UpMonError {

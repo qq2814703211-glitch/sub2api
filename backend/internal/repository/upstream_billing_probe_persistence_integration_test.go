@@ -5,9 +5,11 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -524,6 +526,98 @@ func TestSweepExpiredProxyFallbackRerouteDeletesProbeSnapshot(t *testing.T) {
 	require.Nil(t, got.ProxyID)
 	require.NotContains(t, got.Extra, service.UpstreamBillingProbeExtraKey)
 	require.Equal(t, []int64{account.ID}, latestBulkAccountOutboxPayload(t, ctx, tx))
+}
+
+func TestProxyChangesPreserveUpmonBindingDeclaration(t *testing.T) {
+	upmon := NewUpstreamMonitorRepository(integrationDB)
+	channel := upmonBindingTestChannel(t, upmon, fmt.Sprint(time.Now().UnixNano()))
+	group := upmonBindingTestGroup(t, upmon, channel.ID, "proxy-binding", "0.4", true)
+	for _, tc := range []struct {
+		name string
+		mode string
+		edit bool
+	}{
+		{name: "identity edit", mode: service.FallbackModeNone, edit: true},
+		{name: "expire in place", mode: service.FallbackModeNone},
+		{name: "fallback to direct", mode: service.FallbackModeDirect},
+		{name: "fallback to backup", mode: service.FallbackModeProxy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := testEntTx(t)
+			ctx := dbent.NewTxContext(context.Background(), tx)
+			proxyRepo := newProxyRepositoryWithSQL(tx.Client(), tx)
+			accountRepo := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
+			now := time.Now()
+			past := now.Add(-time.Hour)
+			proxy := &service.Proxy{
+				Name: "binding proxy", Host: "proxy.example.test", Port: 8080, Protocol: "http",
+				Status: service.StatusActive, ExpiresAt: &past, FallbackMode: tc.mode,
+			}
+			require.NoError(t, proxyRepo.Create(ctx, proxy))
+			var wantProxyID *int64
+			if tc.mode != service.FallbackModeDirect {
+				wantProxyID = &proxy.ID
+			}
+			if tc.mode == service.FallbackModeProxy {
+				backup := &service.Proxy{
+					Name: "backup", Host: "backup.example.test", Port: 8080, Protocol: "http",
+					Status: service.StatusActive, FallbackMode: service.FallbackModeNone,
+				}
+				require.NoError(t, proxyRepo.Create(ctx, backup))
+				_, err := tx.ExecContext(ctx, "UPDATE proxies SET backup_proxy_id=$1 WHERE id=$2", backup.ID, proxy.ID)
+				require.NoError(t, err)
+				wantProxyID = &backup.ID
+			}
+			createAccount := func(name string) *service.Account {
+				return mustCreateAccount(t, tx.Client(), &service.Account{
+					Name: name, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, ProxyID: &proxy.ID,
+					Extra: map[string]any{service.UpstreamBillingProbeExtraKey: map[string]any{"status": "ok"}},
+				})
+			}
+			bound, unbound := createAccount("bound"), createAccount("unbound")
+			before := upmonLoadAccountForEdit(t, accountRepo, bound.ID)
+			require.NoError(t, accountRepo.UpdateWithAccountBillingSettings(ctx, before, service.AccountBillingSettingsUpdate{
+				Binding: &service.UpstreamMonitorBindingUpdate{Target: &service.UpstreamMonitorBindingTarget{GroupID: group.ID, Revision: group.Revision}},
+			}))
+			before = upmonLoadAccountForEdit(t, accountRepo, bound.ID)
+			declaration := before.Extra[service.UpstreamBillingProbeExtraKey]
+			require.NotNil(t, declaration)
+			require.NotNil(t, before.UpstreamMonitorBinding)
+
+			var wantOutboxIDs []int64
+			if tc.edit {
+				proxy.Host = "updated.example.test"
+				require.NoError(t, proxyRepo.Update(ctx, proxy))
+				wantOutboxIDs = []int64{unbound.ID}
+			} else {
+				changed, err := proxyRepo.SweepExpiredProxies(ctx, now)
+				require.NoError(t, err)
+				if tc.mode == service.FallbackModeNone {
+					require.Zero(t, changed)
+					wantOutboxIDs = []int64{unbound.ID}
+				} else {
+					require.EqualValues(t, 2, changed)
+					wantOutboxIDs = []int64{bound.ID, unbound.ID}
+				}
+			}
+			require.ElementsMatch(t, wantOutboxIDs, latestBulkAccountOutboxPayload(t, ctx, tx))
+			after := upmonLoadAccountForEdit(t, accountRepo, bound.ID)
+			require.Equal(t, wantProxyID, after.ProxyID)
+			require.Equal(t, before.UpstreamMonitorBinding, after.UpstreamMonitorBinding)
+			require.Equal(t, 0.4, after.BillingRateMultiplier())
+			require.Equal(t, declaration, after.Extra[service.UpstreamBillingProbeExtraKey])
+			unboundAfter := upmonLoadAccountForEdit(t, accountRepo, unbound.ID)
+			require.Equal(t, wantProxyID, unboundAfter.ProxyID)
+			require.NotContains(t, unboundAfter.Extra, service.UpstreamBillingProbeExtraKey)
+
+			if tc.mode != service.FallbackModeNone {
+				require.NoError(t, accountRepo.RevertProxyFallback(ctx, bound.ID))
+				reverted := upmonLoadAccountForEdit(t, accountRepo, bound.ID)
+				require.Equal(t, &proxy.ID, reverted.ProxyID)
+				require.Equal(t, declaration, reverted.Extra[service.UpstreamBillingProbeExtraKey])
+			}
+		})
+	}
 }
 
 func latestBulkAccountOutboxPayload(t *testing.T, ctx context.Context, tx sqlQueryer) []int64 {

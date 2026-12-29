@@ -26,10 +26,8 @@ type upstreamBillingRatesResponse struct {
 }
 
 // upstreamBillingRateItem is the snapshot plus the binding relation the account
-// list shows. Both come from the same loaded account row (accountsToService ->
-// loadUpstreamMonitorBindingStates), so the quick refresh repaints the binding
-// columns, the effective rate, the anomaly badge and the last-success time with
-// exactly what a full list load would show (P01/P03).
+// list shows. The quick refresh shares snapshot decoding and binding loading
+// with the account list.
 type upstreamBillingRateItem struct {
 	AccountID int64                                 `json:"account_id"`
 	Snapshot  *service.UpstreamBillingProbeSnapshot `json:"snapshot"`
@@ -78,7 +76,7 @@ func (h *AccountHandler) GetUpstreamBillingRates(c *gin.Context) {
 	}
 
 	accounts, total, err := h.adminService.ListAccounts(
-		c.Request.Context(), page, pageSize, platform, accountType, status,
+		service.WithUpstreamBillingRatesProjection(c.Request.Context()), page, pageSize, platform, accountType, status,
 		search, groupID, privacyMode, sortBy, sortOrder,
 	)
 	if err != nil {

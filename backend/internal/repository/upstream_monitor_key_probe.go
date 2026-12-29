@@ -75,7 +75,7 @@ func (r *accountRepository) ListDueUpMonKeyProbes(ctx context.Context, now time.
 		WITH due_keys AS (
 			SELECT DISTINCT ON (k.id) `+upmonProbeTargetColumns+upmonProbeTargetJoin+`
 				AND (k.last_seen_at IS NULL OR k.last_seen_at +
-					COALESCE(NULLIF(GREATEST(c.refresh_interval_seconds, 0), 0), $3) * INTERVAL '1 second' <= $2)
+					COALESCE(NULLIF(GREATEST(c.refresh_interval_seconds, 0), 0), `+upmonRefreshIntervalSQL+`) * INTERVAL '1 second' <= $2)
 			ORDER BY k.id, a.id
 		), ranked AS (
 			SELECT *, row_number() OVER (ORDER BY key_id) - 1 AS position, count(*) OVER () AS total
@@ -84,8 +84,8 @@ func (r *accountRepository) ListDueUpMonKeyProbes(ctx context.Context, now time.
 		SELECT account_id, binding_id, channel_id, group_id, key_id, site_url, source_key,
 			group_name, timezone, effective_base_ratio, channel_revision
 		FROM ranked
-		ORDER BY (position + total - (floor(extract(epoch FROM $2::timestamptz) / 60)::bigint * $4::bigint) % total) % total
-		LIMIT $4`, service.UpMonProbeSource, now.UTC(), service.UpMonDefaultRefreshIntervalSeconds, limit)
+		ORDER BY (position + total - (floor(extract(epoch FROM $2::timestamptz) / 60)::bigint * $3::bigint) % total) % total
+		LIMIT $3`, service.UpMonProbeSource, now.UTC(), limit)
 	if err != nil {
 		return nil, err
 	}

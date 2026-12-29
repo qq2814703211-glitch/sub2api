@@ -5,9 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/lib/pq"
@@ -31,83 +29,7 @@ type upmonProfitChannelRow struct {
 	timezone string
 }
 
-type upmonProfitHistory struct {
-	first, retained        sql.NullTime
-	closedBefore, timezone sql.NullString
-	enabled                sql.NullBool
-	epoch                  sql.NullInt64
-}
-
-// The existing key rollup lacks account and pricing-time dimensions. Its
-// watermark and epoch still track ordinary changes to the underlying logs.
-// Cache only closed, fully retained days. The TTL bounds staleness for imports
-// or maintenance operations outside the paths that invalidate the watermark.
-const upmonProfitCacheTTL = 15 * time.Minute
-
-type upmonProfitCacheEntry struct {
-	spends  []service.UpMonProfitSpend
-	expires time.Time
-}
-
-type upmonProfitSpendCache struct {
-	mu       sync.Mutex
-	history  upmonProfitHistory
-	bindings []upmonProfitBindingRow
-	days     map[upmonProfitDay]upmonProfitCacheEntry
-}
-
-func (day upmonProfitDay) cacheKey() upmonProfitDay {
-	day.start, day.end = day.start.UTC(), day.end.UTC()
-	return day
-}
-
-func (c *upmonProfitSpendCache) load(history upmonProfitHistory, bindings []upmonProfitBindingRow, days []upmonProfitDay, now time.Time) map[upmonProfitDay][]service.UpMonProfitSpend {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.history != history || !slices.Equal(c.bindings, bindings) {
-		return nil
-	}
-	out := make(map[upmonProfitDay][]service.UpMonProfitSpend, len(days))
-	for _, day := range days {
-		if entry, ok := c.days[day.cacheKey()]; ok && now.Before(entry.expires) {
-			out[day] = slices.Clone(entry.spends)
-		}
-	}
-	return out
-}
-
-func (c *upmonProfitSpendCache) store(history upmonProfitHistory, bindings []upmonProfitBindingRow, days map[upmonProfitDay][]service.UpMonProfitSpend, fetchedAt time.Time) {
-	if len(days) == 0 {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.history != history || !slices.Equal(c.bindings, bindings) || c.days == nil {
-		c.history, c.bindings = history, bindings
-		c.days = make(map[upmonProfitDay]upmonProfitCacheEntry, len(days))
-	}
-	for day, entry := range c.days {
-		if !fetchedAt.Before(entry.expires) {
-			delete(c.days, day)
-		}
-	}
-	if len(c.days)+len(days) > service.UpMonBillingMaxDays {
-		clear(c.days)
-	}
-	for day, spends := range days {
-		c.days[day.cacheKey()] = upmonProfitCacheEntry{spends: slices.Clone(spends), expires: fetchedAt.Add(upmonProfitCacheTTL)}
-	}
-}
-
-// ReadDailyProfit captures usage and upstream observations under one snapshot.
-func (r *UpMonAdminRepositoryAdapter) ReadDailyProfit(ctx context.Context, start, end time.Time) (*service.UpMonDailyProfitData, error) {
-	day := upmonProfitDay{label: start.Format(upmonDayLayout), start: start, end: end}
-	data, err := r.readDailyProfitDays(ctx, []upmonProfitDay{day})
-	return data[day.label], err
-}
-
-// ReadDailyProfitRange returns one ledger per site day in [start, end).
-func (r *UpMonAdminRepositoryAdapter) ReadDailyProfitRange(ctx context.Context, start, end time.Time) (map[string]*service.UpMonDailyProfitData, error) {
+func upmonProfitDays(start, end time.Time) ([]upmonProfitDay, error) {
 	loc := start.Location()
 	year, month, day := start.Date()
 	date := time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
@@ -124,37 +46,13 @@ func (r *UpMonAdminRepositoryAdapter) ReadDailyProfitRange(ctx context.Context, 
 		}
 		date, first = nextDate, next
 	}
-	return r.readDailyProfitDays(ctx, days)
+	return days, nil
 }
 
-func (r *UpMonAdminRepositoryAdapter) readDailyProfitDays(ctx context.Context, days []upmonProfitDay) (map[string]*service.UpMonDailyProfitData, error) {
-	out := make(map[string]*service.UpMonDailyProfitData, len(days))
-	if len(days) == 0 {
-		return out, nil
-	}
-	db, ok := r.Upmon.db.(upmonBeginner)
-	if !ok {
-		return nil, errors.New("upmon daily profit: database does not support transactions")
-	}
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
-	if err != nil {
-		return nil, fmt.Errorf("upmon daily profit: begin snapshot: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	// Bound parallel shared memory use under frequent dashboard polling.
-	if _, err := tx.ExecContext(ctx, "SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL jit = off"); err != nil {
-		return nil, fmt.Errorf("upmon daily profit: configure snapshot: %w", err)
-	}
-	fetchedAt := time.Now()
-	var history upmonProfitHistory
-	if err := tx.QueryRowContext(ctx, upmonDailyProfitHistorySQL).Scan(&history.first, &history.retained, &history.closedBefore, &history.timezone, &history.enabled, &history.epoch); err != nil {
-		return nil, fmt.Errorf("upmon daily profit: read usage retention: %w", err)
-	}
-	// lib/pq may load separate time.Location instances across pool connections.
-	// Compare all cache timestamps by instant.
-	history.first.Time = history.first.Time.UTC()
-	history.retained.Time = history.retained.Time.UTC()
+// readUpmonProfitInputs reads only the days being published, under the same
+// snapshot used to check the usage revisions and bill versions. A correction
+// to the upstream bill can reuse the site's attributed daily totals.
+func readUpmonProfitInputs(ctx context.Context, tx *sql.Tx, days []upmonProfitDay, out map[string]*service.UpMonDailyProfitData, missing []upmonProfitDay) error {
 	var bindings []upmonProfitBindingRow
 	if err := readUpmonProfitRows(ctx, tx, &bindings, "bindings", upmonDailyProfitBindingsSQL, func(rows *sql.Rows, row *upmonProfitBindingRow) error {
 		if err := rows.Scan(&row.ID, &row.AccountID, &row.ChannelID, &row.GroupID, &row.KeyID, &row.Active, &row.start, &row.end); err != nil {
@@ -163,53 +61,32 @@ func (r *UpMonAdminRepositoryAdapter) readDailyProfitDays(ctx context.Context, d
 		row.start, row.end.Time = row.start.UTC(), row.end.Time.UTC()
 		return nil
 	}); err != nil {
-		return nil, err
+		return err
 	}
-	for _, day := range days {
-		out[day.label] = &service.UpMonDailyProfitData{
-			HistoryUnavailable: (history.retained.Valid && history.retained.Time.After(day.start)) || (history.first.Valid && !history.first.Time.Before(day.end)),
-			MismatchedChannels: make(map[int64]bool),
+	// Sparse misses must not scan the intervening cached days.
+	for len(missing) != 0 {
+		n := 1
+		for n < len(missing) && missing[n-1].end.Equal(missing[n].start) {
+			n++
 		}
-	}
-	cached := r.profitSpends.load(history, bindings, days, fetchedAt)
-	if err := readUpmonProfitSpends(ctx, tx, days, history.first, cached, out); err != nil {
-		return nil, err
+		if err := readUpmonProfitSpends(ctx, tx, missing[:n], out); err != nil {
+			return err
+		}
+		missing = missing[n:]
 	}
 	for _, day := range days {
 		data := out[day.label]
 		data.Bindings = upmonProfitBindingsForDay(bindings, day, data.Spends)
 	}
-	if err := readUpmonProfitCosts(ctx, tx, days, out); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("upmon daily profit: commit snapshot: %w", err)
-	}
-	r.profitSpends.store(history, bindings, cacheableUpmonProfitSpends(history, days, cached, out, fetchedAt), fetchedAt)
-	return out, nil
+	return readUpmonProfitCosts(ctx, tx, days, out)
 }
 
-func readUpmonProfitSpends(ctx context.Context, tx *sql.Tx, days []upmonProfitDay, firstLog sql.NullTime, cached map[upmonProfitDay][]service.UpMonProfitSpend, out map[string]*service.UpMonDailyProfitData) error {
-	var uncached []int64
+func readUpmonProfitSpends(ctx context.Context, tx *sql.Tx, days []upmonProfitDay, out map[string]*service.UpMonDailyProfitData) error {
 	bounds := make([]string, len(days))
 	for i, day := range days {
 		bounds[i] = day.start.UTC().Format(time.RFC3339Nano)
-		if spends, ok := cached[day]; ok {
-			out[day.label].Spends = spends
-		} else if firstLog.Valid && firstLog.Time.Before(day.end) {
-			uncached = append(uncached, int64(i+1)) // width_bucket is 1-based.
-		}
 	}
-	if len(uncached) == 0 {
-		return nil
-	}
-	firstIndex, lastIndex := uncached[0], uncached[len(uncached)-1]
-	first, last := days[firstIndex-1], days[lastIndex-1]
-	var indexFilter any
-	if lastIndex-firstIndex+1 != int64(len(uncached)) {
-		indexFilter = pq.Array(uncached)
-	}
-	rows, err := tx.QueryContext(ctx, upmonDailyProfitSpendSQL, first.start, last.end, pq.Array(bounds), indexFilter)
+	rows, err := tx.QueryContext(ctx, upmonDailyProfitSpendSQL, days[0].start, days[len(days)-1].end, pq.Array(bounds))
 	if err != nil {
 		return fmt.Errorf("upmon daily profit: query usage: %w", err)
 	}
@@ -237,36 +114,6 @@ func readUpmonProfitSpends(ctx context.Context, tx *sql.Tx, days []upmonProfitDa
 		})
 	}
 	return nil
-}
-
-func cacheableUpmonProfitSpends(history upmonProfitHistory, days []upmonProfitDay, cached map[upmonProfitDay][]service.UpMonProfitSpend, out map[string]*service.UpMonDailyProfitData, fetchedAt time.Time) map[upmonProfitDay][]service.UpMonProfitSpend {
-	if !history.enabled.Bool || !history.closedBefore.Valid || !history.timezone.Valid || !history.epoch.Valid {
-		return nil
-	}
-	// Rollup triggers check the earliest timestamp in a write batch. While
-	// pre-retention logs exist, a batch spanning the cutoff can bypass them.
-	if !history.retained.Valid || (history.first.Valid && history.first.Time.Before(history.retained.Time)) {
-		return nil
-	}
-	loc, err := time.LoadLocation(history.timezone.String)
-	if err != nil {
-		return nil
-	}
-	closedBefore, err := time.Parse(upmonDayLayout, history.closedBefore.String)
-	if err != nil {
-		return nil
-	}
-	closedAt := service.UpMonBusinessDayStart(closedBefore, loc)
-	if closedAt.After(fetchedAt) {
-		closedAt = fetchedAt
-	}
-	entries := make(map[upmonProfitDay][]service.UpMonProfitSpend)
-	for _, day := range days {
-		if _, ok := cached[day]; !ok && !day.end.After(closedAt) && !out[day.label].HistoryUnavailable {
-			entries[day] = out[day.label].Spends
-		}
-	}
-	return entries
 }
 
 // Keep intersecting bindings and those referenced by the day's charges. An

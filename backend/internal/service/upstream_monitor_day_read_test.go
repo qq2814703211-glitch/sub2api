@@ -216,8 +216,6 @@ func TestUpMonNewAPIKeyDebitRetainsVerifiedNameAndRawQuota(t *testing.T) {
 			var data string
 			status := http.StatusOK
 			switch r.URL.Path {
-			case "/api/token/12":
-				data = `{"id":12,"name":"billing key"}`
 			case "/api/token/":
 				data = `{"page":1,"total":1,"items":[{"id":12,"name":"billing key"}]}`
 			case "/api/log/self/stat":
@@ -232,7 +230,7 @@ func TestUpMonNewAPIKeyDebitRetainsVerifiedNameAndRawQuota(t *testing.T) {
 			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(`{"success":true,"data":` + data + "}"))}, nil
 		}),
 	}}
-	key, err := (&upMonNewAPIConnector{}).GetKeyDebit(context.Background(), cfg, &UpMonSession{}, 12, day, day, cfg.Timezone)
+	key, err := (&upMonNewAPIConnector{}).GetKeyDebit(context.Background(), cfg, &UpMonSession{AccessToken: "session-token"}, 12, day, day, cfg.Timezone)
 	require.NoError(t, err)
 	require.Nil(t, key.Amount)
 	require.Contains(t, key.Reason, "quota unit conversion")
@@ -267,7 +265,7 @@ func TestUpMonCheckPreviousDayNewAPI(t *testing.T) {
 	var keys []string
 	cfg := &UpMonChannelConfig{Type: UpMonTypeNewAPI, SiteURL: "https://newapi.test", Timezone: "Asia/Shanghai", BusinessDay: "2026-12-29", HTTPClient: &http.Client{
 		Transport: upMonTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
-			data := `{"quota_per_unit":1000,"price":10}`
+			var data string
 			status := http.StatusOK
 			switch r.URL.Path {
 			case "/api/token/":
@@ -282,18 +280,13 @@ func TestUpMonCheckPreviousDayNewAPI(t *testing.T) {
 					data = `{"quota":0}`
 				case "b":
 					data = `{"quota":150}`
-				case "c":
-					data = `{"quota":200}`
 				case "d":
 					status = http.StatusTooManyRequests
 				default:
 					t.Fatal("query after rate limit")
 				}
-			case "/api/status":
 			default:
-				id, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/api/token/"))
-				require.NoError(t, err)
-				data = `{"id":` + strconv.Itoa(id) + `,"name":"` + string(rune('a'+id-1)) + `"}`
+				t.Fatalf("unexpected historical read %s", r.URL.Path)
 			}
 			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(`{"success":true,"data":` + data + "}"))}, nil
 		}),
@@ -305,18 +298,105 @@ func TestUpMonCheckPreviousDayNewAPI(t *testing.T) {
 		basis.TokenNameHash = upMonSHA256Hex(name)
 		checks = append(checks, UpMonDayCheck{Day: day, Basis: basis, RemoteKeyID: int64(i + 1)})
 	}
-	r := UpMonRefreshResult{ChannelRevision: 3, ChannelType: string(cfg.Type), Costs: &UpMonCostResult{TodayCost: new(0.0)}}
-	r.checkPreviousDay(withUpMonReads(context.Background()), &upMonNewAPIConnector{}, cfg, &UpMonSession{}, checks)
-	require.Equal(t, []string{"", "a", "b", "c", "d"}, keys)
+	r := UpMonRefreshResult{ChannelRevision: 3, ChannelType: string(cfg.Type), CostsError: "today's status unavailable"}
+	r.checkPreviousDay(withUpMonReads(context.Background()), &upMonNewAPIConnector{}, cfg, &UpMonSession{AccessToken: "session-token"}, checks)
+	require.Equal(t, []string{"", "a", "b", "d"}, keys)
 	require.Len(t, r.ClosedDebits, 2)
 	require.Zero(t, r.ClosedDebits[0].Check.RemoteKeyID)
 	require.Equal(t, "5", r.ClosedDebits[0].Amount.String())
 	require.EqualValues(t, 2, r.ClosedDebits[1].Check.RemoteKeyID)
 	require.Equal(t, "3", r.ClosedDebits[1].Amount.String())
-	require.Equal(t, 0.0, *r.Costs.TodayCost)
 	require.False(t, r.LoginFailed)
-	require.Empty(t, r.CostsError)
+	require.Equal(t, "today's status unavailable", r.CostsError)
 	encoded, err := json.Marshal(r)
 	require.NoError(t, err)
 	require.NotContains(t, string(encoded), "token_name_hash")
+}
+
+func TestUpMonNewAPIRefreshSharesKeyInventoryAndPinsUsageWindow(t *testing.T) {
+	const day = "2026-12-29"
+	const yesterday = "2026-12-28"
+	now := time.Date(2026, 12, 29, 2, 31, 0, 0, time.UTC)
+	start := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	pages, statusHits := 0, 0
+	var windows, names []string
+	cfg := UpMonChannelConfig{Type: UpMonTypeNewAPI, SiteURL: "https://newapi.test", Timezone: "UTC", CredentialMode: "token", Password: "dashboard-pat", Username: "1"}
+	cfg.HTTPClient = &http.Client{Transport: upMonTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		q := r.URL.Query()
+		var data string
+		switch r.URL.Path {
+		case "/api/user/self":
+			data = `{"id":1,"quota":100,"used_quota":400,"group":"default"}`
+		case "/api/user/self/groups":
+			data = `{"default":{"ratio":1}}`
+		case "/api/status":
+			statusHits++
+			data = `{"quota_per_unit":10,"price":2}`
+		case "/api/token/":
+			pages++
+			require.Equal(t, "Bearer dashboard-pat", r.Header.Get("Authorization"))
+			require.Equal(t, "1", r.Header.Get("New-Api-User"))
+			switch q.Get("p") {
+			case "1":
+				data = `{"page":1,"total":4,"items":[{"id":1,"name":"alpha"},{"id":2,"name":"duplicate"}]}`
+			case "2":
+				data = `{"page":2,"total":4,"items":[{"id":3,"name":"duplicate"},{"id":4,"name":"beta","group":"custom"}]}`
+			default:
+				t.Fatalf("unexpected page %s", q.Get("p"))
+			}
+		case "/api/log/self/stat":
+			require.Equal(t, "Bearer dashboard-pat", r.Header.Get("Authorization"))
+			windows = append(windows, q.Get("start_timestamp")+"/"+q.Get("end_timestamp"))
+			names = append(names, q.Get("token_name"))
+			data = `{"quota":30}`
+		default:
+			t.Fatalf("unexpected request %s", r.URL.Path)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"success":true,"data":` + data + "}"))}, nil
+	})}
+	unit := decimal.NewFromInt(100)
+	basis := UpMonDebitBasis{
+		ChannelRevision: 3, Raw: decimal.NewFromInt(20), TokenNameHash: upMonSHA256Hex("alpha"),
+		Conversion: UpMonCostConversion{Multiplier: decimal.NewFromInt(2), Mode: "multiply", QuotaPerUnit: &unit},
+	}
+	service := &UpMonRefreshService{Now: func() time.Time { return now }, ComponentConcurrency: 1}
+	result := service.collect(context.Background(), &UpMonRefreshChannel{
+		Config: cfg, ChannelRevision: 3, BoundRemoteIDs: []int64{1, 2, 4, 99}, IgnoreAnnouncements: true,
+		DayChecks: []UpMonDayCheck{{Day: yesterday, Basis: basis, RemoteKeyID: 1}},
+	}, "test")
+	require.Equal(t, 2, pages)
+	require.Equal(t, 1, statusHits)
+	require.Len(t, result.KeyReferences, 4)
+	require.Equal(t, "name:default", result.KeyReferences[0].GroupKey)
+	require.Equal(t, "name:custom", result.KeyReferences[3].GroupKey)
+	require.Equal(t, []string{"alpha", "beta", "", "alpha"}, names)
+	todayWindow := strconv.FormatInt(start.Unix(), 10) + "/" + strconv.FormatInt(now.Unix(), 10)
+	yesterdayWindow := strconv.FormatInt(start.AddDate(0, 0, -1).Unix(), 10) + "/" + strconv.FormatInt(start.Unix()-1, 10)
+	require.Equal(t, []string{todayWindow, todayWindow, todayWindow, yesterdayWindow}, windows)
+	require.Len(t, result.KeyDebits, 2)
+	require.Equal(t, day, result.KeyDebits[0].EndDate)
+	require.Equal(t, "6", result.KeyDebits[0].AmountDecimal.String())
+	require.Equal(t, "6", result.Costs.TodayCostDecimal.String())
+	require.Len(t, result.ClosedDebits, 1)
+	require.Equal(t, "0.6", result.ClosedDebits[0].Amount.String())
+}
+
+func TestUpMonSub2DayCloseStopsOnRejectedSession(t *testing.T) {
+	const day = "2026-12-28"
+	var ids []string
+	cfg := &UpMonChannelConfig{Type: UpMonTypeSub2API, SiteURL: "https://sub2api.test", Timezone: "UTC", BusinessDay: "2026-12-29"}
+	cfg.HTTPClient = &http.Client{Transport: upMonTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		require.Equal(t, "/api/v1/usage/stats", r.URL.Path)
+		require.Equal(t, day, r.URL.Query().Get("start_date"))
+		ids = append(ids, r.URL.Query().Get("api_key_id"))
+		return &http.Response{StatusCode: http.StatusUnauthorized, Body: io.NopCloser(strings.NewReader(`{"code":401}`))}, nil
+	})}
+	basis := UpMonDebitBasis{ChannelRevision: 3}
+	r := UpMonRefreshResult{ChannelRevision: 3}
+	r.checkPreviousDay(context.Background(), &upMonSub2APIConnector{}, cfg, &UpMonSession{AccessToken: "session-token"}, []UpMonDayCheck{
+		{Day: day, Basis: basis, RemoteKeyID: 1},
+		{Day: day, Basis: basis, RemoteKeyID: 2},
+	})
+	require.Equal(t, []string{"1"}, ids)
+	require.Empty(t, r.ClosedDebits)
 }

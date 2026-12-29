@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -16,9 +18,9 @@ type dailyProfitReaderStub struct {
 	start, end time.Time
 }
 
-func (r *dailyProfitReaderStub) ReadDailyProfit(_ context.Context, start, end time.Time) (*UpMonDailyProfitData, error) {
+func (r *dailyProfitReaderStub) ReadDailyProfit(_ context.Context, start, end time.Time) (*UpMonDailyProfit, error) {
 	r.start, r.end = start, end
-	return &UpMonDailyProfitData{}, nil
+	return (&UpMonDailyProfitData{}).BuildReport(), nil
 }
 
 func TestUpMonDailyProfitSiteDay(t *testing.T) {
@@ -57,15 +59,21 @@ func (r *overviewProfitReaderStub) ListChannels(context.Context) ([]UpMonAdminCh
 	return nil, nil
 }
 
-func (r *overviewProfitReaderStub) ReadDailyProfitRange(_ context.Context, start, end time.Time) (map[string]*UpMonDailyProfitData, error) {
+func (r *overviewProfitReaderStub) ReadDailyProfitRange(_ context.Context, start, end time.Time) ([]UpMonBillingSeriesPoint, error) {
 	r.start, r.end = start, end
 	r.rangeReads++
-	return r.days, nil
+	points := make([]UpMonBillingSeriesPoint, 0, len(r.days))
+	for _, day := range slices.Sorted(maps.Keys(r.days)) {
+		point := r.days[day].BuildReport().UpMonBillingSeriesPoint
+		point.Day = day
+		points = append(points, point)
+	}
+	return points, nil
 }
 
-func (r *overviewProfitReaderStub) ReadDailyProfit(_ context.Context, start, _ time.Time) (*UpMonDailyProfitData, error) {
+func (r *overviewProfitReaderStub) ReadDailyProfit(_ context.Context, start, _ time.Time) (*UpMonDailyProfit, error) {
 	r.dailyReads++
-	return r.days[GroupUsageDate(start)], nil
+	return r.days[GroupUsageDate(start)].BuildReport(), nil
 }
 
 func TestUpMonBillingHistoryMatchesSiteDailyProfit(t *testing.T) {
@@ -192,7 +200,7 @@ func TestUpMonDailyProfitSeparatesMissingUpstreamCosts(t *testing.T) {
 		Spends: []UpMonProfitSpend{{BindingID: 1, Amount: d("10")}, {BindingID: 2, Amount: d("100")}},
 		Costs:  []UpMonProfitCost{{ChannelID: 1, Amount: d("12"), Currency: "USD", Source: "upstream_refresh_normalized"}},
 	}
-	report := data.aggregate()
+	report := data.BuildReport()
 	require.Equal(t, "110", report.Total.SiteSpend.String())
 	require.Equal(t, "12", report.Total.UpstreamCost.String())
 	require.Equal(t, "98", report.Total.Profit.String())
@@ -205,25 +213,25 @@ func TestUpMonDailyProfitSeparatesMissingUpstreamCosts(t *testing.T) {
 	require.False(t, report.Total.CostEstimated)
 
 	data.Spends = append(data.Spends, UpMonProfitSpend{Amount: d("3.25")})
-	report = data.aggregate()
+	report = data.BuildReport()
 	require.Equal(t, "3.25", report.UnattributedSpend.String())
 	require.Equal(t, "100", report.UnresolvedSpend.String())
 	require.True(t, report.PartialCosts)
 
 	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 2, KeyID: 201, Amount: d("0"), Currency: "USD", Source: UpMonProbeSource})
-	report = data.aggregate()
+	report = data.BuildReport()
 	require.Equal(t, "0", report.UnresolvedSpend.String())
 	require.True(t, report.PartialCosts)
 	require.False(t, report.Total.CostEstimated)
 
 	data.Costs[1].KeyID, data.Costs[1].Source = 0, "upstream_refresh_normalized"
-	report = data.aggregate()
+	report = data.BuildReport()
 	require.True(t, report.Total.Partial)
 	require.False(t, report.PartialCosts)
 	require.Equal(t, "0", report.UnresolvedSpend.String())
 
 	data.Costs[0].Source = "upstream_ops_snapshots"
-	report = data.aggregate()
+	report = data.BuildReport()
 	require.True(t, report.PartialCosts)
 	require.True(t, report.Total.CostEstimated)
 	require.Equal(t, "0", report.UnresolvedSpend.String())
@@ -240,7 +248,7 @@ func TestUpMonDailyProfitStandaloneKeyDebitWithoutSiteSales(t *testing.T) {
 			{ChannelID: 1, KeyID: 104, Amount: d("30"), Currency: "CNY", Source: UpMonProbeSource},
 		},
 	}
-	report := data.aggregate()
+	report := data.BuildReport()
 	require.Equal(t, "0", report.Total.SiteSpend.String())
 	require.Equal(t, "0.125", report.Total.UpstreamCost.String())
 	require.Equal(t, "-0.125", report.Total.Profit.String())
@@ -250,7 +258,7 @@ func TestUpMonDailyProfitStandaloneKeyDebitWithoutSiteSales(t *testing.T) {
 	require.Equal(t, 1, report.KeyOnlyChannels)
 	require.Empty(t, report.Keys)
 	data.Costs = data.Costs[1:]
-	report = data.aggregate()
+	report = data.BuildReport()
 	require.Nil(t, report.Total.UpstreamCost)
 	require.Nil(t, report.Total.Profit)
 	require.Zero(t, report.ObservedChannels)
@@ -276,7 +284,7 @@ func TestUpMonDailyProfitKeyDebitsCoverOnlySalesOnObservedKeys(t *testing.T) {
 			{ChannelID: 1, KeyID: 103, Amount: d("0.4"), Currency: "USD", Source: UpMonProbeSource},
 		},
 	}
-	report := data.aggregate()
+	report := data.BuildReport()
 	require.Equal(t, "1.5900000001", report.Total.SiteSpend.String())
 	require.Equal(t, "0.05", report.UnattributedSpend.String())
 	require.Equal(t, "1.24", report.UnresolvedSpend.String())
@@ -285,7 +293,7 @@ func TestUpMonDailyProfitKeyDebitsCoverOnlySalesOnObservedKeys(t *testing.T) {
 	require.Equal(t, "-0.1199999999", covered.Sub(*report.Total.UpstreamCost).String())
 
 	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 1, Amount: d("2.5"), Currency: "USD", Source: "upstream_refresh_normalized"})
-	report = data.aggregate()
+	report = data.BuildReport()
 	require.Equal(t, "0", report.UnresolvedSpend.String())
 	require.Equal(t, "2.5", report.Total.UpstreamCost.String())
 	require.Equal(t, "-0.9099999999", report.Total.Profit.String())
@@ -316,7 +324,7 @@ func TestUpMonDailyProfitSharedKeysAndRebinding(t *testing.T) {
 			{ChannelID: 2, Amount: d("3.2"), Currency: "USD", Source: "upstream_refresh"},
 		},
 	}
-	r := data.aggregate()
+	r := data.BuildReport()
 	require.Equal(t, "12.2250000001", r.Total.SiteSpend.String())
 	require.Equal(t, "0.125", r.UnattributedSpend.String())
 	require.Equal(t, "3.6200400005", r.Total.UpstreamCost.String())
@@ -352,7 +360,7 @@ func TestUpMonDailyProfitSharedKeysAndRebinding(t *testing.T) {
 	}
 	// A panel bill, including a real zero, always takes precedence.
 	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 1, Amount: decimal.Zero, Currency: "USD", Source: "upstream_refresh_normalized"})
-	r = data.aggregate()
+	r = data.BuildReport()
 	require.Zero(t, r.KeyOnlyChannels)
 	require.Equal(t, "3.2", r.Total.UpstreamCost.String())
 	require.False(t, r.Channels[1].KeyOnly)
@@ -382,7 +390,7 @@ func TestUpMonDailyProfitCostSources(t *testing.T) {
 					{ChannelID: 1, Amount: decimal.NewFromInt(3), Currency: "USD", Source: tc.source, Partial: true},
 				},
 			}
-			r := data.aggregate()
+			r := data.BuildReport()
 			for _, m := range []UpMonProfitMetric{r.Total, r.Channels[1], r.Groups[10], r.Keys[101], r.Bindings[1]} {
 				require.True(t, m.Partial)
 				require.False(t, m.Inferred)
@@ -395,7 +403,7 @@ func TestUpMonDailyProfitCostSources(t *testing.T) {
 			require.Equal(t, "-2", r.Bindings[1].Profit.String())
 			data.Costs[0].Amount = decimal.Zero
 			data.Costs[1].Amount = decimal.Zero
-			r = data.aggregate()
+			r = data.BuildReport()
 			require.False(t, r.Total.CostEstimated)
 			require.False(t, r.Bindings[1].CostEstimated)
 		})
@@ -415,7 +423,7 @@ func TestUpMonDailyProfitEstimateFollowsSelectedBill(t *testing.T) {
 			{ChannelID: 1, KeyID: 102, Amount: decimal.NewFromInt(1), Currency: "USD", Source: "sub2api_closed_day_estimate"},
 		},
 	}
-	r := data.aggregate()
+	r := data.BuildReport()
 	require.False(t, r.Keys[101].CostEstimated)
 	require.True(t, r.Bindings[2].CostEstimated)
 	for _, m := range []UpMonProfitMetric{r.Total, r.Channels[1], r.Groups[10]} {
@@ -425,14 +433,14 @@ func TestUpMonDailyProfitEstimateFollowsSelectedBill(t *testing.T) {
 	}
 	// A direct account bill displaces the estimate at channel and site level.
 	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 1, Amount: decimal.NewFromInt(4), Currency: "USD", Source: "upstream_refresh_normalized"})
-	r = data.aggregate()
+	r = data.BuildReport()
 	require.True(t, r.Total.Partial) // No bill from channel 2.
 	require.False(t, r.Total.CostEstimated)
 	require.False(t, r.Channels[1].CostEstimated)
 	require.True(t, r.Groups[10].CostEstimated)
 	require.Equal(t, "4", r.Total.UpstreamCost.String())
 	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 2, Amount: decimal.NewFromInt(5), Source: "upstream_ops_snapshots"})
-	r = data.aggregate()
+	r = data.BuildReport()
 	require.True(t, r.Total.CostEstimated)
 	require.Equal(t, "snapshot", r.Channels[2].CostSource)
 	require.Equal(t, "-5", r.Channels[2].Profit.String())
@@ -451,7 +459,7 @@ func TestUpMonDailyProfitMissingKeyIsCoverageOnly(t *testing.T) {
 		Spends: []UpMonProfitSpend{{BindingID: 2, Amount: decimal.NewFromInt(7)}},
 		Costs:  []UpMonProfitCost{{ChannelID: 1, KeyID: 101, Amount: decimal.NewFromInt(2), Currency: "USD", Source: UpMonProbeSource}},
 	}
-	r := data.aggregate()
+	r := data.BuildReport()
 	require.Equal(t, "2", r.Groups[10].UpstreamCost.String())
 	require.False(t, r.Bindings[2].MissingCosts)
 	require.Nil(t, r.Keys[102].Profit)
@@ -461,7 +469,7 @@ func TestUpMonDailyProfitMissingKeyIsCoverageOnly(t *testing.T) {
 		require.Equal(t, "5", m.Profit.String())
 	}
 	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 1, KeyID: 102, Amount: decimal.NewFromInt(1), Currency: "USD", Source: UpMonProbeHistoricalRate})
-	r = data.aggregate()
+	r = data.BuildReport()
 	require.False(t, r.Bindings[2].CostEstimated)
 	for _, m := range []UpMonProfitMetric{r.Total, r.Channels[1], r.Groups[10], r.Bindings[3]} {
 		require.False(t, m.MissingCosts)
@@ -480,7 +488,7 @@ func TestUpMonDailyProfitIncompleteLedgers(t *testing.T) {
 		},
 		Costs: []UpMonProfitCost{{ChannelID: 1, KeyID: 101, Amount: decimal.NewFromInt(4), Currency: "USD", Source: "upstream_refresh_normalized"}},
 	}
-	r := data.aggregate()
+	r := data.BuildReport()
 	for _, id := range []int64{10, 11} {
 		require.Equal(t, "shared_group", r.Groups[id].Reason)
 		require.Nil(t, r.Groups[id].Profit)
@@ -489,7 +497,7 @@ func TestUpMonDailyProfitIncompleteLedgers(t *testing.T) {
 	require.Equal(t, "no_binding", r.Channels[2].Reason)
 	require.Nil(t, r.Groups[20].SiteSpend)
 	data.HistoryUnavailable = true
-	r = data.aggregate()
+	r = data.BuildReport()
 	require.Nil(t, r.UnattributedSpend)
 	require.Nil(t, r.Total.Profit)
 	require.Nil(t, r.Bindings[1].AccountSpend)
@@ -504,7 +512,7 @@ func TestUpMonDailyProfitIncompleteLedgers(t *testing.T) {
 		{"upstream_refresh_normalized", "CNY", "currency_mismatch"},
 	} {
 		data.Costs[0].Source, data.Costs[0].Currency = tc.source, tc.unit
-		r = data.aggregate()
+		r = data.BuildReport()
 		require.Equal(t, tc.want, r.Bindings[1].Reason)
 		require.Nil(t, r.Total.UpstreamCost)
 		require.Nil(t, r.Total.Profit)
@@ -512,15 +520,15 @@ func TestUpMonDailyProfitIncompleteLedgers(t *testing.T) {
 	}
 	data.Costs[0].Currency = "USD"
 	data.MismatchedChannels = map[int64]bool{1: true}
-	r = data.aggregate()
+	r = data.BuildReport()
 	require.Nil(t, r.Total.UpstreamCost)
 	require.Equal(t, "timezone_mismatch", r.Groups[10].Reason)
 	data.MismatchedChannels = nil
 	data.Costs = nil
-	r = data.aggregate()
+	r = data.BuildReport()
 	require.Equal(t, "missing_cost", r.Bindings[1].Reason)
 	data.Bindings[0].KeyID = 0
-	r = data.aggregate()
+	r = data.BuildReport()
 	require.Equal(t, "no_key", r.Groups[10].Reason)
 	encoded, err := json.Marshal(r.Bindings[1])
 	require.NoError(t, err)

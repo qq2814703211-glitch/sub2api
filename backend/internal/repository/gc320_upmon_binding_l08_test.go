@@ -329,11 +329,10 @@ func TestUpMonBindingUpstreamDebitEstimates(t *testing.T) {
 
 func TestGC320M05MixedUnits(t *testing.T) {
 	money := decimal.NewFromInt(7)
-	days := map[string]service.UpMonAdminRemoteKeyDay{
-		"2026-12-28": {Value: &money, Currency: "quota"},
-		"2026-12-29": {Value: &money, Currency: "USD", Estimated: true},
-	}
-	value, reason, _, _, _, estimated := keyRangeSum(days)
+	var rangeSum upmonMoneySum
+	rangeSum.add(&money, "quota", "", false)
+	rangeSum.add(&money, "USD", "", true)
+	value, reason, _, estimated := rangeSum.result()
 	require.Nil(t, value)
 	require.Equal(t, "currency_mismatch", reason)
 	require.False(t, estimated)

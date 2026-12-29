@@ -326,6 +326,33 @@ func TestGC320R15AdminOpsHTTP(t *testing.T) {
 	require.EqualValues(t, 1.5, cr["old_completion_ratio"])
 	require.EqualValues(t, 1.0, cr["new_completion_ratio"])
 	require.NotEmpty(t, cr["changed_at"])
+	_, _, err = upmon.UpsertEvent(ctx, repository.UpmonEventInput{
+		ChannelID: chID, DedupKey: "rate_change_log:42", EventType: "rate_changed",
+		OccurredAt: time.Date(2026, 6, 10, 3, 0, 0, 0, time.UTC), Summary: "completion only",
+		Payload: map[string]any{"model_name": "completion only", "old_ratio": 2, "new_ratio": 2.0,
+			"old_completion_ratio": 1, "new_completion_ratio": 3},
+		SourceTable: "rate_change_logs",
+	})
+	require.NoError(t, err)
+	code, payload, raw = r15Do(t, router, http.MethodGet, base+"/rate-changes?page=1&page_size=1", nil)
+	require.Equal(t, http.StatusOK, code, raw)
+	data = r15Data(t, payload, raw)
+	require.EqualValues(t, 2, data["total"])
+	require.Equal(t, "completion only", data["items"].([]any)[0].(map[string]any)["model_name"])
+	code, payload, raw = r15Do(t, router, http.MethodGet, base+"/rate-changes?page=1&page_size=1&group_only=1", nil)
+	require.Equal(t, http.StatusOK, code, raw)
+	data = r15Data(t, payload, raw)
+	require.EqualValues(t, 1, data["total"])
+	require.EqualValues(t, 1, data["pages"])
+	require.Equal(t, cr, data["items"].([]any)[0])
+	for _, path := range []string{
+		"/rate-changes?page=9223372036854775807&page_size=100&group_only=1",
+		"/announcements?page=9223372036854775807&page_size=100&live=0",
+	} {
+		code, payload, raw = r15Do(t, router, http.MethodGet, base+path, nil)
+		require.Equal(t, http.StatusOK, code, raw)
+		require.Equal(t, []any{}, r15Data(t, payload, raw)["items"])
+	}
 
 	// ── subscription usage: live read from the upstream ─────────────────────
 	code, payload, raw = r15Do(t, router, http.MethodGet, base+"/subscription-usage", nil)
@@ -466,6 +493,14 @@ func TestGC320R15GlobalEventsHTTP(t *testing.T) {
 	require.EqualValues(t, 0, row["old_ratio"])
 	require.Equal(t, "visible", row["model_name"])
 	require.Empty(t, get("rate-changes?page=9223372036854775807&page_size=100")["items"])
+
+	channelPath := fmt.Sprintf("channels/%d/rate-changes?group_only=1&page_size=1", alpha)
+	channelPage := get(channelPath + "&page=1")
+	require.EqualValues(t, 1, channelPage["total"])
+	require.EqualValues(t, 1, channelPage["pages"])
+	row = channelPage["items"].([]any)[0].(map[string]any)
+	require.EqualValues(t, imported, row["id"])
+	require.Empty(t, get(channelPath + "&page=2")["items"])
 
 	annPage := get("announcements?page=1&page_size=1&live=1")
 	require.EqualValues(t, announcementBaseline+2, annPage["total"])

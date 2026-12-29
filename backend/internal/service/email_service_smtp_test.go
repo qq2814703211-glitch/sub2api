@@ -4,14 +4,18 @@ package service
 
 import (
 	"bufio"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
+	"io"
 	"math/big"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,6 +61,7 @@ type fakeSMTPServer struct {
 	listener          net.Listener
 	tlsConfig         *tls.Config
 	advertiseStartTLS bool
+	beforeReply       func(string, *bufio.Reader) bool
 
 	mu       sync.Mutex
 	commands []string
@@ -65,6 +70,10 @@ type fakeSMTPServer struct {
 }
 
 func startFakeSMTPServer(t *testing.T, implicitTLS, advertiseStartTLS bool) (*fakeSMTPServer, int) {
+	return startFakeSMTPServerWithReplyHook(t, implicitTLS, advertiseStartTLS, nil)
+}
+
+func startFakeSMTPServerWithReplyHook(t *testing.T, implicitTLS, advertiseStartTLS bool, beforeReply func(string, *bufio.Reader) bool) (*fakeSMTPServer, int) {
 	t.Helper()
 	cert, pool := newSMTPTestCert(t)
 	prevPool := smtpTestRootCAs
@@ -79,6 +88,7 @@ func startFakeSMTPServer(t *testing.T, implicitTLS, advertiseStartTLS bool) (*fa
 		listener:          listener,
 		tlsConfig:         &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
 		advertiseStartTLS: advertiseStartTLS,
+		beforeReply:       beforeReply,
 	}
 	if implicitTLS {
 		srv.listener = tls.NewListener(listener, srv.tlsConfig)
@@ -148,6 +158,9 @@ func (srv *fakeSMTPServer) serve(conn net.Conn, allowStartTLS bool) {
 		cmd := strings.TrimSpace(line)
 		srv.record(cmd)
 		upper := strings.ToUpper(cmd)
+		if srv.beforeReply != nil && !srv.beforeReply(upper, reader) {
+			return
+		}
 		switch {
 		case strings.HasPrefix(upper, "EHLO"), strings.HasPrefix(upper, "HELO"):
 			ok := writeLine("250-fake.test")
@@ -379,5 +392,80 @@ func TestSendEmailWithConfigImplicitTLS(t *testing.T) {
 	}
 	if !srv.sawCommand("DATA") {
 		t.Fatal("expected send path to reach DATA")
+	}
+}
+
+func TestSendEmailContextStopsSMTP(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		stallAt     string
+		implicitTLS bool
+		wantErr     error
+	}{
+		{name: "deadline during DATA over TLS", stallAt: "DATA", implicitTLS: true, wantErr: context.DeadlineExceeded},
+		{name: "cancellation during DATA", stallAt: "DATA", wantErr: context.Canceled},
+		{name: "cancellation during QUIT after acceptance", stallAt: "QUIT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stalled := make(chan struct{})
+			peerErr := make(chan error, 1)
+			_, port := startFakeSMTPServerWithReplyHook(t, tc.implicitTLS, false, func(cmd string, reader *bufio.Reader) bool {
+				if cmd != tc.stallAt {
+					return true
+				}
+				close(stalled)
+				_, err := reader.ReadByte()
+				peerErr <- err
+				return false
+			})
+			svc := NewEmailService(&inMemorySettingRepo{values: map[string]string{
+				SettingKeySMTPHost:     "127.0.0.1",
+				SettingKeySMTPPort:     strconv.Itoa(port),
+				SettingKeySMTPUsername: "user",
+				SettingKeySMTPPassword: "pass",
+				SettingKeySMTPFrom:     "noreply@example.com",
+				SettingKeySMTPUseTLS:   strconv.FormatBool(tc.implicitTLS),
+			}}, nil)
+
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if tc.wantErr == context.DeadlineExceeded {
+				ctx, cancel = context.WithTimeout(context.Background(), 500*time.Millisecond)
+			} else {
+				ctx, cancel = context.WithCancel(context.Background())
+			}
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				result <- svc.SendEmail(ctx, "rcpt@example.com", "subject", "<p>body</p>")
+			}()
+
+			select {
+			case <-stalled:
+			case err := <-result:
+				t.Fatalf("send returned before reaching %s: %v", tc.stallAt, err)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("session did not reach %s", tc.stallAt)
+			}
+			if tc.wantErr != context.DeadlineExceeded {
+				cancel()
+			}
+			select {
+			case err := <-result:
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("SendEmail error = %v, want %v", err, tc.wantErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("send did not stop after the context ended")
+			}
+			select {
+			case err := <-peerErr:
+				if !errors.Is(err, io.EOF) {
+					t.Fatalf("server read error = %v, want EOF from closed SMTP connection", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("server connection stayed open after send returned")
+			}
+		})
 	}
 }

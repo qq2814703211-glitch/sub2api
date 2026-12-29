@@ -3,8 +3,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"maps"
-	"slices"
 	"strings"
 	"time"
 
@@ -51,14 +49,14 @@ type UpMonProfitSpend struct {
 }
 
 type upMonDailyProfitReader interface {
-	ReadDailyProfit(ctx context.Context, start, end time.Time) (*UpMonDailyProfitData, error)
+	ReadDailyProfit(ctx context.Context, start, end time.Time) (*UpMonDailyProfit, error)
 }
 
 // UpMonBillingMaxDays bounds one billing history request.
 const UpMonBillingMaxDays = 366
 
 type upMonDailyProfitRangeReader interface {
-	ReadDailyProfitRange(ctx context.Context, start, end time.Time) (map[string]*UpMonDailyProfitData, error)
+	ReadDailyProfitRange(ctx context.Context, start, end time.Time) ([]UpMonBillingSeriesPoint, error)
 }
 
 type UpMonProfitMetric struct {
@@ -80,6 +78,8 @@ type UpMonProfitMetric struct {
 
 type UpMonBillingSeriesPoint struct {
 	Day               string            `json:"day"`
+	SnapshotAt        *time.Time        `json:"snapshot_at,omitempty"`
+	ExpiresAt         *time.Time        `json:"expires_at,omitempty"`
 	Total             UpMonProfitMetric `json:"total"`
 	ObservedChannels  int               `json:"observed_channels"`
 	KeyOnlyChannels   int               `json:"key_only_channels"`
@@ -126,11 +126,10 @@ func (s *UpMonAdminService) DailyProfit(ctx context.Context, day string) (*UpMon
 		return nil, UpMonAdminError(UpMonAdminErrInvalid, "day must be a valid site date through today (YYYY-MM-DD)")
 	}
 	end := groupUsageDayStart(start.Year(), start.Month(), start.Day()+1)
-	data, err := reader.ReadDailyProfit(ctx, start, end)
+	result, err := reader.ReadDailyProfit(ctx, start, end)
 	if err != nil {
 		return nil, err
 	}
-	result := data.aggregate()
 	result.Day, result.Today, result.Timezone, result.AsOf = day, today, tz, now.UTC()
 	return result, nil
 }
@@ -173,19 +172,11 @@ func (s *UpMonAdminService) BillingHistory(ctx context.Context, fromDay, toDay s
 	}
 	start := groupUsageDayStart(first.Year(), first.Month(), first.Day())
 	end := groupUsageDayStart(last.Year(), last.Month(), last.Day()+1)
-	days, err := reader.ReadDailyProfitRange(ctx, start, end)
+	points, err := reader.ReadDailyProfitRange(ctx, start, end)
 	if err != nil {
 		return nil, err
 	}
-	result.BillingSeries = make([]UpMonBillingSeriesPoint, 0, len(days))
-	for _, day := range slices.Sorted(maps.Keys(days)) {
-		data := days[day]
-		ledger := data.ledger()
-		ledger.addKeyDebits(data, nil)
-		point := ledger.billingPoint(data, nil)
-		point.Day = day
-		result.BillingSeries = append(result.BillingSeries, point)
-	}
+	result.BillingSeries = points
 	return result, nil
 }
 
@@ -449,9 +440,9 @@ func (l *upMonProfitLedger) addSpend(row UpMonProfitSpend) {
 	}
 }
 
-// Count each key once per group. Always prefer the full channel bill to
+// BuildReport counts each key once per group. Always prefer the full channel bill to
 // partial coverage from the subset of upstream keys used by this site.
-func (d *UpMonDailyProfitData) aggregate() *UpMonDailyProfit {
+func (d *UpMonDailyProfitData) BuildReport() *UpMonDailyProfit {
 	l := d.ledger()
 	report := &UpMonDailyProfit{
 		Currency: "USD",

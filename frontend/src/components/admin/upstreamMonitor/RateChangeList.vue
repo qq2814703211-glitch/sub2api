@@ -15,9 +15,10 @@
             {{ change.channel_name || channelName || label('channelNumber', { id: change.channel_id ?? '' }) }}
           </span>
         </div>
-        <time :datetime="change.changed_at" class="block text-xs tabular-nums text-gray-600 dark:text-gray-300">
+        <time v-if="change.changed_at" :datetime="change.changed_at" class="block text-xs tabular-nums text-gray-600 dark:text-gray-300">
           {{ time(change.changed_at) }}
         </time>
+        <span v-else class="block text-xs text-gray-600 dark:text-gray-300">{{ label('noData') }}</span>
       </div>
       <div class="flex min-w-0 flex-wrap items-center gap-x-2 rounded-md bg-gray-100 px-2 py-1 font-medium tabular-nums dark:bg-dark-700">
         <span class="text-gray-700 dark:text-gray-300">{{ change.old_ratio ?? label('noData') }}</span>

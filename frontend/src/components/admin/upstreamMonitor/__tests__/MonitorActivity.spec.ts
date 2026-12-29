@@ -114,3 +114,22 @@ it('retries only the failed page and ignores a stale response after a version ch
   expect(rates.text()).toContain('3→0')
   expect(rates.text()).toContain('2 / 2')
 })
+
+it('returns to the first page without another request when history becomes empty', async () => {
+  const empty = { ...page([], 2, 1), total: 0 }
+  api.rateChanges.mockResolvedValueOnce(page([{ ...change, old_ratio: 0, new_ratio: 2 }], 1, 2))
+    .mockResolvedValueOnce(page([{ ...change, old_ratio: 2, new_ratio: 3 }], 2, 2))
+    .mockResolvedValueOnce(empty)
+  const wrapper = render()
+  await flushPromises()
+  const rates = wrapper.get('[data-monitor-rates]')
+  await rates.get('[data-activity-next]').trigger('click')
+  await flushPromises()
+  await wrapper.setProps({ version: 1 })
+  await flushPromises()
+  expect(api.rateChanges).toHaveBeenCalledTimes(3)
+  expect(rates.text()).toContain(zh.upstreamMonitor.activityRatesEmpty)
+  await wrapper.setProps({ version: 2 })
+  await flushPromises()
+  expect(api.rateChanges).toHaveBeenLastCalledWith(1, 6)
+})

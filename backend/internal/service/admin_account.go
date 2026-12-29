@@ -21,6 +21,22 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 )
 
+type upstreamBillingRatesProjectionKey struct{}
+
+// WithUpstreamBillingRatesProjection limits ListAccounts to the fields used by
+// the upstream billing rates endpoint. Callers must only read the account ID,
+// stored rate multiplier, billing snapshot and upstream monitor binding.
+func WithUpstreamBillingRatesProjection(ctx context.Context) context.Context {
+	return context.WithValue(ctx, upstreamBillingRatesProjectionKey{}, true)
+}
+
+// UsesUpstreamBillingRatesProjection reports whether ListAccounts requested the
+// upstream billing rates projection.
+func UsesUpstreamBillingRatesProjection(ctx context.Context) bool {
+	requested, _ := ctx.Value(upstreamBillingRatesProjectionKey{}).(bool)
+	return requested
+}
+
 // Account management implementations
 func (s *adminServiceImpl) ListAccounts(ctx context.Context, page, pageSize int, platform, accountType, status, search string, groupID int64, privacyMode string, sortBy, sortOrder string) ([]Account, int64, error) {
 	if groupID > 0 {

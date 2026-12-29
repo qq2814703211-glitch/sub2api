@@ -63,6 +63,11 @@ func TestGC320R16ChannelHTTP(t *testing.T) {
 	upstream := &m10Sub2Upstream{remoteGroupID: 77, groupName: "r16-group", groupRate: 0.25}
 	mux := http.NewServeMux()
 	mux.Handle("/", upstream.handler())
+	// After clearing the local override, the upstream must supply the rate
+	// that makes the shared key's debit a verified USD amount.
+	mux.HandleFunc("/api/v1/payment/checkout-info", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"balance_recharge_multiplier": 1}})
+	})
 	mux.HandleFunc("/api/v1/keys", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer m10-access-token" {
 			w.WriteHeader(403)
@@ -132,6 +137,7 @@ func TestGC320R16ChannelHTTP(t *testing.T) {
 	require.NoError(t, err)
 	blank := call("PATCH", path, map[string]any{"revision": created["Revision"], "credential": "  ", "credential_mode": "token", "notes": "retained", "refresh_interval_seconds": nil, "ignore_announcements": false, "recharge_multiplier": nil}, 200)
 	require.Nil(t, blank["RefreshIntervalSeconds"])
+	require.Nil(t, blank["RechargeMultiplier"])
 	require.EqualValues(t, 300, blank["EffectiveRefreshIntervalSeconds"])
 	require.Equal(t, "failed", blank["RefreshStatus"])
 	require.Equal(t, "upstream session_invalid (status 401)", blank["LastError"])

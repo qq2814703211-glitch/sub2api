@@ -5,6 +5,7 @@ package admin_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -178,8 +179,8 @@ func TestGC320N05PendingLegacyAnnouncementAndRecoveryDetails(t *testing.T) {
 		ChannelID: uint(ch.ID), AttemptedAt: at.Add(time.Hour), Applied: true,
 		Session: &service.UpMonSession{AccessToken: "legacy-private"},
 		Announcements: []service.UpMonAnnouncement{{
-			SourceKey: "legacy-content", Title: "旧公告标题", PublishedAt: &at,
-			Content: "旧公告原文\n- 分条一\n- 分条二\n回显 legacy-private",
+			SourceKey: "legacy-content", Title: "旧公告标题 &lt;V2&gt;", PublishedAt: &at,
+			Content: "旧公告原文\n- 分条一\n- 分条二\n回显 legacy-\u200bprivate",
 		}},
 	}})
 	require.NoError(t, err)
@@ -195,12 +196,14 @@ func TestGC320N05PendingLegacyAnnouncementAndRecoveryDetails(t *testing.T) {
 		bySubject[gc320DecodeSubject(mail.Subject)] = gc320DecodeBody(mail.Raw)
 	}
 	require.Len(t, bySubject, 3)
-	legacy := bySubject[ch.Name+" 上游新公告｜旧公告标题"]
+	legacy := bySubject[ch.Name+" 上游新公告｜旧公告标题 <V2>"]
+	require.Contains(t, legacy, "旧公告标题 &lt;V2&gt;")
 	require.Contains(t, legacy, "旧公告原文")
 	require.Contains(t, legacy, "<li>分条一</li><li>分条二</li>")
 	require.Contains(t, legacy, "发布时间</td><td>2026-12-25 22:30:00 (UTC+8)")
 	require.Contains(t, legacy, "检测时间</td><td>2026-12-25 22:30:00")
 	require.NotContains(t, legacy, "legacy-private")
+	require.NotContains(t, legacy, "legacy-\u200bprivate")
 	require.NotContains(t, legacy, "历史库中的未筛选原文")
 	missing := bySubject[ch.Name+" 上游新公告"]
 	require.Contains(t, missing, "这条历史通知未保存公告正文")
@@ -210,4 +213,47 @@ func TestGC320N05PendingLegacyAnnouncementAndRecoveryDetails(t *testing.T) {
 	recovery := bySubject[ch.Name+" 上游账号登录已恢复"]
 	require.Contains(t, recovery, "恢复时间</td><td>2026-12-25 22:30:00")
 	require.Contains(t, recovery, "本次刷新已通过上游账号鉴权")
+}
+
+func TestGC320N04ObservedAnnouncementsWithoutRecipientsAppearInDeliveryStatus(t *testing.T) {
+	f := newGC320UpMailFixture(t)
+	defer f.db.Close()
+	ctx := context.Background()
+	f.resetNotifyState(t)
+	ch := f.seedChannel(t, "n04-observed-announce", "Observed announcements")
+	owner := "observed-announce"
+	generation, acquired, err := f.repo.AcquireRefreshLease(ctx, ch.ID, owner, time.Minute)
+	require.NoError(t, err)
+	require.True(t, acquired)
+	at := time.Now().UTC()
+	result := &service.UpMonRefreshResult{ChannelID: uint(ch.ID), LeaseOwner: owner, Generation: generation, AttemptedAt: at}
+	for i := range 21 {
+		result.Announcements = append(result.Announcements, service.UpMonAnnouncement{
+			SourceKey: fmt.Sprint(i), Title: "Maintenance", Content: "Service is under maintenance.",
+		})
+	}
+	store := repository.NewUpMonRefreshStore(f.repo, nil, nil)
+	result.Applied, result.StoredGeneration, err = store.PersistRefresh(ctx, result, generation)
+	require.NoError(t, err)
+	require.True(t, result.Applied)
+	_, err = f.notify.OnRefreshResults(ctx, []*service.UpMonRefreshResult{result})
+	require.NoError(t, err)
+	view, err := f.notify.ReadRules(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 21, view.DeliveryStatus.Undelivered)
+	require.Len(t, view.DeliveryStatus.UndeliveredEventIDs, 20)
+	require.Equal(t, "undelivered_no_recipients", view.DeliveryStatus.State)
+
+	f.seedRule(t, map[string]any{
+		"name": "Announcements", "recipients": []string{"reader@example.invalid"},
+		"mode": "all", "events": []string{"announcement"}, "enabled": true, "channel_ids": []int64{ch.ID},
+	})
+	summary, err := f.notify.OnRefreshResults(ctx, []*service.UpMonRefreshResult{result})
+	require.NoError(t, err)
+	require.Equal(t, 21, summary.MailsBackfilled)
+	view, err = f.notify.ReadRules(ctx)
+	require.NoError(t, err)
+	require.Zero(t, view.DeliveryStatus.Undelivered)
+	require.Empty(t, view.DeliveryStatus.UndeliveredEventIDs)
+	require.Equal(t, 21, view.DeliveryStatus.Pending)
 }

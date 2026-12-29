@@ -15,6 +15,7 @@ type upMonChannelFilterRepo struct {
 	UpMonAdminRepository
 	channels   []UpMonAdminChannel
 	readIDs    []int64
+	dailyReads [][]int64
 	groupReads [][]int64
 	balances   map[int64]UpMonChannelBalanceValue
 	groups     map[int64][]UpMonAdminGroup
@@ -25,7 +26,8 @@ func (r *upMonChannelFilterRepo) ListChannels(context.Context) ([]UpMonAdminChan
 	return r.channels, nil
 }
 
-func (r *upMonChannelFilterRepo) ChannelsDailyStats(context.Context, []int64, string, string, string) (map[int64]*UpMonAdminDailyStats, error) {
+func (r *upMonChannelFilterRepo) ChannelsDailyStats(_ context.Context, ids []int64, _, _, _ string) (map[int64]*UpMonAdminDailyStats, error) {
+	r.dailyReads = append(r.dailyReads, ids)
 	return r.dailyStats, nil
 }
 
@@ -96,21 +98,60 @@ func TestUpMonChannelPageFailureFilters(t *testing.T) {
 	}
 }
 
-func TestUpMonChannelPageGroupsAfterAmountSort(t *testing.T) {
-	balance := decimal.NewFromInt(100)
+func TestUpMonChannelPageReadsCompanionAmountAndGroupsAfterSort(t *testing.T) {
+	const day = "2026-12-28"
+	amount := decimal.NewFromInt(100)
+	for _, tc := range []struct {
+		sort     string
+		balances []int64
+		spends   []int64
+	}{
+		{sort: "balanceSort", balances: []int64{1, 2, 3}, spends: []int64{3}},
+		{sort: "spendSort", balances: []int64{3}, spends: []int64{1, 2, 3}},
+	} {
+		t.Run(tc.sort, func(t *testing.T) {
+			repo := &upMonChannelFilterRepo{
+				channels: []UpMonAdminChannel{{ID: 1}, {ID: 2}, {ID: 3}},
+				balances: map[int64]UpMonChannelBalanceValue{3: {Value: &amount}},
+				dailyStats: map[int64]*UpMonAdminDailyStats{3: {
+					SpentByDay: map[string]*decimal.Decimal{day: &amount},
+				}},
+				groups: map[int64][]UpMonAdminGroup{3: {{ID: 30, ChannelID: 3}}},
+			}
+			s := &UpMonAdminService{Repo: repo}
+			result, err := s.ChannelPage(context.Background(), UpMonChannelQuery{Sort: tc.sort, Day: day, Page: 1, PageSize: 1})
+			require.NoError(t, err)
+			require.Equal(t, tc.balances, repo.readIDs)
+			require.Equal(t, [][]int64{tc.spends}, repo.dailyReads)
+			require.Equal(t, [][]int64{{3}}, repo.groupReads)
+			require.Len(t, result.Items, 1)
+			require.Equal(t, int64(3), result.Items[0].ID)
+			require.Equal(t, repo.groups[3], result.Items[0].Groups)
+			require.Equal(t, amount.String(), result.Items[0].TodaySpent.Value.String())
+			require.Equal(t, amount.String(), result.Items[0].Balance.Value.String())
+		})
+	}
+
+}
+
+func TestUpMonListPinnedGroupsBatchesVisibleGroups(t *testing.T) {
+	ratio := decimal.NewFromInt(2)
 	repo := &upMonChannelFilterRepo{
-		channels: []UpMonAdminChannel{{ID: 1}, {ID: 2}, {ID: 3}},
-		balances: map[int64]UpMonChannelBalanceValue{3: {Value: &balance}},
-		groups:   map[int64][]UpMonAdminGroup{3: {{ID: 30, ChannelID: 3}}},
+		channels: []UpMonAdminChannel{{ID: 4, Name: "Four"}, {ID: 2, Name: "Two"}, {ID: 1, Name: "One"}},
+		groups: map[int64][]UpMonAdminGroup{
+			4: {{ID: 42, Name: "B", Pinned: true, Status: "removed"}, {ID: 41, Name: "A", Pinned: true}},
+			2: {{ID: 23, Pinned: false}, {ID: 21, Pinned: true, EffectiveBaseRatio: &ratio}},
+		},
 	}
 	s := &UpMonAdminService{Repo: repo}
-	result, err := s.ChannelPage(context.Background(), UpMonChannelQuery{Sort: "balanceSort", Page: 1, PageSize: 1})
+	result, err := s.ListPinnedGroups(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, []int64{1, 2, 3}, repo.readIDs)
-	require.Equal(t, [][]int64{{3}}, repo.groupReads)
-	require.Len(t, result.Items, 1)
-	require.Equal(t, int64(3), result.Items[0].ID)
-	require.Equal(t, repo.groups[3], result.Items[0].Groups)
+	require.Equal(t, [][]int64{{4, 2, 1}}, repo.groupReads)
+	require.Equal(t, []UpMonPinnedGroupView{
+		{GroupID: 21, ChannelID: 2, ChannelName: "Two", EffectiveBaseRatio: &ratio},
+		{GroupID: 41, ChannelID: 4, ChannelName: "Four", Name: "A"},
+		{GroupID: 42, ChannelID: 4, ChannelName: "Four", Name: "B", Status: "removed"},
+	}, result)
 }
 
 func TestUpMonOverviewMarksOnlySpendWithAnEstimate(t *testing.T) {
@@ -137,8 +178,9 @@ func TestUpMonOverviewMarksOnlySpendWithAnEstimate(t *testing.T) {
 	}
 	svc := &UpMonAdminService{Repo: repo}
 	ctx := context.Background()
-	overview, err := svc.Overview(ctx, "UTC", selected, missing, selected)
+	overview, err := svc.Overview(ctx, "UTC", " "+selected+" ", " "+missing+" ", selected)
 	require.NoError(t, err)
+	require.Equal(t, [][]int64{{1, 2, 3}}, repo.dailyReads, "reuse chart data for a selected day in its range")
 	require.Equal(t, []string{"CNY", "USD"}, overview.Currencies)
 	require.Len(t, overview.Series, 6)
 	for _, point := range overview.Series {

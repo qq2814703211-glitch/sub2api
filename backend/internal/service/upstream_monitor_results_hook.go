@@ -89,6 +89,7 @@ type UpMonRefreshResultsHook struct {
 	mu        sync.Mutex
 	delivered map[string]time.Time
 	inFlight  map[string]struct{}
+	nextSweep time.Time
 }
 
 // NewUpMonRefreshResultsHook wires a sink into the hook.
@@ -125,17 +126,20 @@ func (h *UpMonRefreshResultsHook) Deliver(ctx context.Context, results []*UpMonR
 	h.mu.Lock()
 	now := h.now()
 	window := h.dedupWindow()
-	for key, at := range h.delivered {
-		if now.Sub(at) > window {
-			delete(h.delivered, key)
+	if !now.Before(h.nextSweep) {
+		for key, at := range h.delivered {
+			if now.Sub(at) > window {
+				delete(h.delivered, key)
+			}
 		}
+		h.nextSweep = now.Add(window)
 	}
 	for _, result := range results {
 		key, ok := UpMonRefreshResultDeliverable(result)
 		if !ok {
 			continue
 		}
-		if _, done := h.delivered[key]; done {
+		if at, done := h.delivered[key]; done && now.Sub(at) <= window {
 			continue
 		}
 		if _, busy := h.inFlight[key]; busy {
@@ -144,9 +148,6 @@ func (h *UpMonRefreshResultsHook) Deliver(ctx context.Context, results []*UpMonR
 		}
 		if h.inFlight == nil {
 			h.inFlight = map[string]struct{}{}
-		}
-		if h.delivered == nil {
-			h.delivered = map[string]time.Time{}
 		}
 		h.inFlight[key] = struct{}{}
 		accepted = append(accepted, result)
@@ -160,25 +161,29 @@ func (h *UpMonRefreshResultsHook) Deliver(ctx context.Context, results []*UpMonR
 
 	// The sink is called outside the lock: a mail/outbox transaction must never
 	// block a concurrent refresh from reading the delivery state.
-	err := h.Sink.OnRefreshResults(ctx, accepted)
-
-	h.mu.Lock()
-	finishedAt := h.now()
-	for _, key := range keys {
-		delete(h.inFlight, key)
-		if err == nil {
-			if h.delivered == nil {
-				h.delivered = map[string]time.Time{}
-			}
-			h.delivered[key] = finishedAt
+	delivered := false
+	defer func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		for _, key := range keys {
+			delete(h.inFlight, key)
 		}
-	}
-	h.mu.Unlock()
+		if delivered {
+			if h.delivered == nil {
+				h.delivered = make(map[string]time.Time)
+			}
+			finishedAt := h.now()
+			for _, key := range keys {
+				h.delivered[key] = finishedAt
+			}
+		}
+	}()
 
-	if err != nil {
+	if err := h.Sink.OnRefreshResults(ctx, accepted); err != nil {
 		// Not recorded as delivered: the same result stays retryable.
 		return nil, err
 	}
+	delivered = true
 	return accepted, nil
 }
 

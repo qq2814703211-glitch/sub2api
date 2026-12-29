@@ -4,6 +4,7 @@
       <BalanceOverview
         :version="version"
         :manual-version="manualVersion"
+        :structure-version="structureVersion"
         :day="profitDay"
         :requested-day="chosenProfitDay"
         :today="siteToday"
@@ -11,8 +12,10 @@
         :day-report="dayReport"
         :day-loading="dayLoading"
         :day-error="profitError"
-        @calendar="overviewToday = $event"
+        @calendar="updateCalendar"
         @interval="scheduleReads"
+        @interval-saved="onIntervalSaved"
+        @history-snapshot="onHistorySnapshot"
         @select="selectProfitDay"
       >
         <template #profit>
@@ -20,8 +23,12 @@
             <header class="mb-3 flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
               <div>
                 <h3 id="upmon-profit-title" class="text-sm font-semibold text-gray-900 dark:text-gray-100">{{ label('profit.title') }}</h3>
-                <p v-if="profit?.timezone" class="mt-1 text-xs text-gray-600 dark:text-gray-300">
-                  {{ label('timezone') }} {{ profit.timezone }}
+                <p v-if="dayReport?.timezone" class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-gray-600 dark:text-gray-300">
+                  <span>{{ label('timezone') }} {{ dayReport.timezone }}</span>
+                  <span v-if="dayReport.snapshot_at">
+                    {{ label('profit.updatedAt') }}
+                    <time :datetime="dayReport.snapshot_at">{{ time(dayReport.snapshot_at, dayReport.timezone) }}</time>
+                  </span>
                 </p>
               </div>
               <ProfitDayInput :day="profitDay" :today="siteToday" @change="selectProfitDay" />
@@ -39,7 +46,7 @@
             <p v-if="dayLoading" role="status" class="mt-2 text-xs text-gray-600 dark:text-gray-300">{{ label('profit.loading') }}</p>
             <div v-if="profitError" class="mt-2 flex flex-wrap items-center gap-2 text-xs text-red-700 dark:text-red-300">
               <p role="alert">{{ label(dayReport ? 'profit.refreshFailed' : 'profit.failed') }}</p>
-              <button type="button" class="btn btn-secondary btn-sm min-h-11 sm:min-h-8" @click="loadProfit">{{ label('retry') }}</button>
+              <button type="button" class="btn btn-secondary btn-sm min-h-11 sm:min-h-8" @click="loadProfit()">{{ label('retry') }}</button>
             </div>
           </section>
         </template>
@@ -89,7 +96,7 @@
         </div>
         <div v-if="operationError || listError" role="alert" class="flex flex-wrap items-center gap-2 rounded-md bg-red-50 p-3 text-sm text-red-700 dark:bg-red-900/25 dark:text-red-300">
           <span>{{ label('operationErrorAt', { issue: operationError || listError, time: time(operationError ? operationFailedAt : listFailedAt) }) }}</span>
-          <button type="button" class="btn btn-secondary btn-sm" @click="reload">{{ label('reload') }}</button>
+          <button type="button" class="btn btn-secondary btn-sm" @click="reload()">{{ label('reload') }}</button>
         </div>
         <p v-if="savedNotice" role="status" class="text-sm text-gray-700 dark:text-gray-200">{{ label('savedChannel') }}</p>
         <section v-if="messages.length" role="status" class="rounded-md bg-gray-50 p-3 text-sm dark:bg-dark-800">
@@ -224,9 +231,11 @@
         :item="selected"
         :initial-section="initialDetailSection"
         :version="detailVersion"
+        :read-version="version"
         :busy="busy"
         :profit="profit"
         :profit-day="profitDay"
+        :today="siteToday"
         :profit-loading="profitLoading"
         :profit-error="profitError"
         :action-error="operationError && label('operationErrorAt', { issue: operationError, time: time(operationFailedAt) })"
@@ -252,7 +261,7 @@
   </AppLayout>
 </template>
 <script setup lang="ts">
-import { computed, ref, onMounted, onBeforeUnmount, watch } from 'vue'
+import { computed, ref, shallowRef, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useMediaQuery } from '@vueuse/core'
 import Pagination from '@/components/common/Pagination.vue'
 import DataTable from '@/components/common/DataTable.vue'
@@ -268,6 +277,7 @@ import ChannelForm from '@/components/admin/upstreamMonitor/ChannelForm.vue'
 import ChannelGroups from '@/components/admin/upstreamMonitor/ChannelGroups.vue'
 import ProfitDayInput from '@/components/admin/upstreamMonitor/ProfitDayInput.vue'
 import ProfitMetrics from '@/components/admin/upstreamMonitor/ProfitMetrics.vue'
+import { compareSnapshotTimes, createDayCache, defaultRefreshSeconds, nextBusinessDay } from '@/components/admin/upstreamMonitor/monitorReads'
 import { channelFailureKinds, checkStatus, refreshFailureKinds, statusKeys, useMonitorText } from '@/components/admin/upstreamMonitor/presentation'
 import { monitor, type DailyProfit, type Summary } from '@/api/admin/upstreamMonitor'
 
@@ -317,16 +327,13 @@ const refreshingAll = ref(false)
 const refreshingId = ref<number>()
 const version = ref(0)
 const manualVersion = ref(0)
+const structureVersion = ref(0)
 const detailVersion = ref(0)
-const profit = ref<DailyProfit | null>(null)
-const overviewToday = ref('')
+const profit = shallowRef<DailyProfit | null>(null)
+const siteToday = ref('')
 const chosenProfitDay = ref('') // Empty follows the site's current business day.
 const profitLoading = ref(true)
 const profitError = ref(false)
-const siteToday = computed(() => {
-  const reportToday = profit.value?.today || ''
-  return reportToday > overviewToday.value ? reportToday : overviewToday.value
-})
 const profitDay = computed(() => chosenProfitDay.value || siteToday.value)
 const dayReport = computed(() => profit.value?.day === profitDay.value ? profit.value : null)
 const dayLoading = computed(() => profitLoading.value && !dayReport.value)
@@ -364,10 +371,16 @@ const visible = computed(() => {
   return showing
 })
 let seq = 0
-let profitRequest: AbortController | undefined
+const profitCache = createDayCache<DailyProfit>()
+const historySnapshots = createDayCache<string>(2 * 366)
+let profitRead = 0
 let readTimer: number | undefined
-let readInterval = 0
+let readInterval = defaultRefreshSeconds * 1000
 let nextReadAt = 0
+let rolloverAt = Infinity
+let profitExpiresAt = Infinity
+let calendarAsOf = ''
+let intervalRevision = 0
 function changePageSize(size: number) {
   pageSize.value = size
   page.value = 1
@@ -379,64 +392,143 @@ watch([search, status, failureKind, sort], () => {
 })
 watch([page, pageSize], () => void list())
 onMounted(() => {
+  resetReadTimer()
   void list()
   void loadProfit()
   document.addEventListener('visibilitychange', readIfDue)
 })
 onBeforeUnmount(() => {
   seq++
-  profitRequest?.abort()
+  profitRead++
+  profitCache.clear()
   window.clearTimeout(readTimer)
   document.removeEventListener('visibilitychange', readIfDue)
 })
 function queueRead() {
   window.clearTimeout(readTimer)
-  if (readInterval && !document.hidden) {
-    readTimer = window.setTimeout(readIfDue, Math.max(1000, nextReadAt - Date.now()))
+  if (nextReadAt && !document.hidden) {
+    const deadline = Math.min(nextReadAt, rolloverAt, profitExpiresAt)
+    readTimer = window.setTimeout(readIfDue, Math.max(1, Math.min(2_147_483_647, deadline - Date.now())))
   }
 }
 function readIfDue() {
-  if (!readInterval || document.hidden) {
-    window.clearTimeout(readTimer)
-    return
-  }
-  if (Date.now() >= nextReadAt && !busy.value && !loading.value && !editing.value && !removing.value) {
-    nextReadAt = Date.now() + readInterval
+  window.clearTimeout(readTimer)
+  if (!nextReadAt || document.hidden || busy.value || loading.value || editing.value || removing.value) return
+  const now = Date.now()
+  if (now >= Math.min(nextReadAt, rolloverAt, profitExpiresAt)) {
+    const rollover = now >= rolloverAt
+    if (rollover) {
+      rolloverAt = Infinity
+      if (!chosenProfitDay.value) profit.value = null
+    }
+    invalidateActiveProfit(rollover)
+    resetReadTimer()
     version.value++
     void list()
     void loadProfit()
+    return
   }
-  // A pending read resumes when the edit, confirmation, or request finishes.
-  if (Date.now() < nextReadAt) queueRead()
+  queueRead()
 }
-function scheduleReads(seconds: number) {
-  const interval = seconds * 1000
-  if (interval === readInterval || !Number.isFinite(interval) || interval <= 0) return
-  readInterval = interval
+function resetReadTimer() {
   nextReadAt = Date.now() + readInterval
   queueRead()
+}
+function scheduleReads(seconds: number, restart = false) {
+  const interval = seconds * 1000
+  if ((!restart && interval === readInterval) || !Number.isFinite(interval) || interval <= 0) return
+  readInterval = interval
+  resetReadTimer()
+}
+function onIntervalSaved(seconds: number) {
+  intervalRevision++
+  profitCache.invalidate('', false)
+  profitExpiresAt = Infinity
+  scheduleReads(seconds, true)
+  void list()
+}
+function updateCalendar(today: string, timezone: string, asOf: string) {
+  if (today < siteToday.value) return
+  if (today !== siteToday.value) {
+    if (siteToday.value) profitCache.invalidate(siteToday.value)
+    siteToday.value = today
+  }
+  if (compareSnapshotTimes(asOf, calendarAsOf) <= 0) return
+  calendarAsOf = asOf
+  const untilRollover = nextBusinessDay(today, timezone, asOf)
+  rolloverAt = untilRollover === undefined ? Infinity : Date.now() + untilRollover
+  queueRead()
+}
+function invalidateActiveProfit(rollover: boolean) {
+  profitExpiresAt = Infinity
+  profitCache.invalidate('', rollover)
+  if (chosenProfitDay.value) profitCache.invalidate(chosenProfitDay.value, false)
+}
+function onHistorySnapshot(day: string, snapshotAt: string) {
+  const previous = historySnapshots.get(day)
+  if (previous && compareSnapshotTimes(snapshotAt, previous) <= 0) return
+  historySnapshots.set(day, snapshotAt)
+  const requested = day === siteToday.value ? '' : day
+  const cached = profitCache.get(requested)
+  if (cached?.day !== day || !isOlderThanHistory(cached)) return
+  profitCache.invalidate(requested, false)
+  if (chosenProfitDay.value === requested) void loadProfit()
+}
+function isOlderThanHistory(report: DailyProfit) {
+  const historySnapshot = historySnapshots.get(report.day)
+  return !!historySnapshot && !!report.snapshot_at && compareSnapshotTimes(report.snapshot_at, historySnapshot) < 0
 }
 watch([busy, loading, editing, removing], readIfDue)
 function selectProfitDay(day: string) {
   const requested = day === siteToday.value ? '' : day
-  if (requested === chosenProfitDay.value && (profitLoading.value || (requested && !profitError.value))) return
+  if (requested === chosenProfitDay.value && !profitError.value) return
   chosenProfitDay.value = requested
+  // A hidden or busy tab can reach a scheduled read just before a date change.
+  if (Date.now() >= Math.min(rolloverAt, nextReadAt, profitExpiresAt)) {
+    const previousVersion = version.value
+    readIfDue()
+    if (version.value !== previousVersion) return
+  }
   void loadProfit()
 }
-async function loadProfit() {
-  profitRequest?.abort()
-  const request = new AbortController()
-  profitRequest = request
-  profitLoading.value = true
+async function loadProfit(retryStale = true) {
+  const requested = chosenProfitDay.value
+  const read = ++profitRead
+  const cached = profitCache.get(requested)
   profitError.value = false
+  if (cached && !isOlderThanHistory(cached) &&
+      (requested || (cached.day === siteToday.value && Date.now() < Math.min(nextReadAt, rolloverAt, profitExpiresAt)))) {
+    profit.value = cached
+    profitLoading.value = false
+    return
+  }
+  profitLoading.value = true
   try {
-    const data = await monitor.dailyProfit(chosenProfitDay.value, request.signal)
-    if (request.signal.aborted) return
-    profit.value = data
+    const data = await profitCache.read(requested, async signal => {
+      const startedAt = Date.now()
+      const revision = intervalRevision
+      const report = await monitor.dailyProfit(requested, signal)
+      if (!signal.aborted) {
+        updateCalendar(report.today, report.timezone, report.as_of)
+        if (!requested && report.day === siteToday.value && revision === intervalRevision && !isOlderThanHistory(report)) {
+          const untilExpiry = Date.parse(report.expires_at ?? '') - Date.parse(report.as_of)
+          profitExpiresAt = untilExpiry > 0 ? Math.max(Date.now() + 1, startedAt + untilExpiry) : Infinity
+          queueRead()
+        }
+      }
+      return report
+    })
+    if (!data || read !== profitRead) return
+    if (data.day === (requested || siteToday.value) && !isOlderThanHistory(data)) profit.value = data
+    else {
+      profitCache.invalidate(requested)
+      if (retryStale) void loadProfit(false)
+      else profitError.value = true
+    }
   } catch {
-    if (!request.signal.aborted) profitError.value = true
+    if (read === profitRead) profitError.value = true
   } finally {
-    if (!request.signal.aborted) profitLoading.value = false
+    if (read === profitRead) profitLoading.value = false
   }
 }
 async function list() {
@@ -477,22 +569,28 @@ async function list() {
 }
 function onSaved(refreshId?: number) {
   editing.value = false
-  if (refreshId == null) void reload()
+  if (refreshId == null) void reload(true)
   else void refresh(refreshId, true)
   savedNotice.value = true
 }
-function reload() {
-  if (readInterval) nextReadAt = Date.now() + readInterval
-  version.value++
-  manualVersion.value++
-  detailVersion.value++
+function reload(structureChanged = false) {
   messages.value = []
   savedNotice.value = false
   operationError.value = ''
+  return reloadMonitorData(structureChanged)
+}
+function reloadMonitorData(structureChanged = false) {
+  profitCache.clear()
+  profitExpiresAt = Infinity
+  resetReadTimer()
+  version.value++
+  manualVersion.value++
+  if (structureChanged) structureVersion.value++
+  detailVersion.value++
   void loadProfit()
   return list()
 }
-async function perform(work: () => Promise<unknown>) {
+async function perform(work: () => Promise<unknown>, structureChanged = false) {
   if (busy.value) return
   busy.value = true
   messages.value = []
@@ -500,12 +598,7 @@ async function perform(work: () => Promise<unknown>) {
   operationError.value = ''
   try {
     await work()
-    if (readInterval) nextReadAt = Date.now() + readInterval
-    version.value++
-    manualVersion.value++
-    detailVersion.value++
-    void loadProfit()
-    await list()
+    await reloadMonitorData(structureChanged)
   } catch (e) {
     operationError.value = problem(e)
     operationFailedAt.value = new Date().toISOString()
@@ -523,13 +616,7 @@ function refresh(id?: number, afterSave = false) {
     try {
       results = await monitor.refresh(id)
     } catch (e) {
-      if (afterSave) {
-        version.value++
-        manualVersion.value++
-        detailVersion.value++
-        void loadProfit()
-        await list()
-      }
+      if (afterSave) await reloadMonitorData(true)
       const status = (e as { status?: number })?.status
       throw { message: label('refreshRequestFailed', { issue: problem({ status }) }) }
     }
@@ -554,7 +641,7 @@ function refresh(id?: number, afterSave = false) {
       return label('channelRefreshResult', { name, state, time: time(at) })
     })
     if (!results.length) messages.value = [label('noRefreshTargets')]
-  })
+  }, afterSave)
 }
 function openForm(id?: number) {
   savedNotice.value = false
@@ -567,7 +654,7 @@ function openDetails(item: Summary, initialSection: 'diagnostics' | 'groups' = '
   selected.value = item
 }
 function toggle(item: Summary) {
-  return perform(() => monitor.patch(item.id, item.revision, { monitor_enabled: !item.monitor_enabled }))
+  return perform(() => monitor.patch(item.id, item.revision, { monitor_enabled: !item.monitor_enabled }), true)
 }
 function remove() {
   const id = removing.value?.id
@@ -579,7 +666,7 @@ function remove() {
     } finally {
       removing.value = undefined
     }
-  })
+  }, true)
 }
 </script>
 <style scoped>

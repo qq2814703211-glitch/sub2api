@@ -77,7 +77,15 @@ const props = defineProps<{
 const emit = defineEmits<{ manage: [] }>()
 const { label } = useMonitorText()
 
-const orderedGroups = computed(() => [...(props.groups ?? [])].sort((a, b) => Number(b.pinned) - Number(a.pinned)))
+const orderedGroups = computed(() => {
+  const pinned: ChannelGroup[] = []
+  const others: ChannelGroup[] = []
+  for (const group of props.groups ?? []) {
+    const destination = group.pinned ? pinned : others
+    destination.push(group)
+  }
+  return pinned.concat(others)
+})
 const scrollable = computed(() => orderedGroups.value.length > 3)
 
 function groupStatus(status: string) {

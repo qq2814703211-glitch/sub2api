@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -118,6 +117,8 @@ type UpMonRefreshResult struct {
 	SessionStageFailed bool
 	SessionErrorKind   UpMonErrorKind
 	SessionError       string
+	// SessionVerified allows a notification to close an existing login fault cycle.
+	SessionVerified bool `json:"-"`
 	// SessionRefreshed marks a newly authenticated password-mode session.
 	SessionRefreshed bool
 	// Session may be reused for password-mode polling in this process.
@@ -220,8 +221,9 @@ type UpMonRefreshService struct {
 	// once per adopted result and never for canceled/superseded ones.
 	Results *UpMonRefreshResultsHook
 
-	sessionMu sync.Mutex
-	sessions  map[uint]upMonCachedSession
+	sessionMu     sync.Mutex
+	sessions      map[uint]upMonCachedSession
+	nextSessionGC time.Time
 }
 
 type upMonCachedSession struct {
@@ -488,9 +490,10 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 			result.notifySecrets = append(result.notifySecrets, upMonNotifySessionSecrets(provided)...)
 		}
 	}
-	session, sessionErr := s.ensureSession(ctx, conn, &cfg, prior)
+	session, verified, sessionErr := s.ensureSession(ctx, conn, &cfg, prior)
 	if sessionErr != nil && cfg.Type == UpMonTypeSub2API && cfg.CredentialMode == "token" {
 		session, sessionErr = s.rotateCredential(ctx, conn, &cfg, target, owner, sessionErr)
+		verified = sessionErr == nil
 	}
 	if sessionErr != nil {
 		result.SessionStageFailed = true
@@ -507,6 +510,7 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 		}
 		return result
 	}
+	result.SessionVerified = verified
 	result.notifySecrets = append(result.notifySecrets, upMonNotifySessionSecrets(session)...)
 	if cfg.CredentialMode != "token" {
 		result.SessionRefreshed = prior != session
@@ -517,7 +521,7 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 	if compConc <= 0 {
 		compConc = 4
 	}
-	var keyRateLimited bool
+	var keyKind UpMonErrorKind
 	type component func()
 	components := []component{
 		func() {
@@ -527,25 +531,33 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 			}
 			// Optional read capability: a failed enumeration keeps prior references.
 			refs, err := reader.listKeyReferences(ctx, &cfg, session)
-			if UpMonErrorKindOf(err) == UpMonErrRateLimited {
-				keyRateLimited = true
-				return
-			}
 			if err == nil {
 				result.KeyReferences = refs
+			} else if cfg.Type == UpMonTypeNewAPI || upMonKeyReadStopsBatch(UpMonErrorKindOf(err)) {
+				keyKind = UpMonErrorKindOf(err)
+				return
 			}
 			day := cfg.BusinessDay
 			var multiplier *decimal.Decimal
-			if cfg.Type == UpMonTypeSub2API && len(target.BoundRemoteIDs) > 0 {
+			if len(target.BoundRemoteIDs) == 0 {
+				return
+			}
+			if cfg.Type == UpMonTypeSub2API {
 				multiplier = upMonSub2CostMultiplier(ctx, &cfg, session)
+			} else if _, ok := conn.(*upMonNewAPIConnector); ok {
+				// Key debits cannot be persisted when the shared status read fails.
+				if _, err := upMonNewAPIFetchStatus(ctx, upMonHTTPClient(&cfg), cfg.siteURL()); err != nil {
+					keyKind = err.Kind
+					return
+				}
 			}
 			for _, remoteID := range target.BoundRemoteIDs {
 				if ctx.Err() != nil {
 					return
 				}
 				debit, err := conn.GetKeyDebit(ctx, &cfg, session, remoteID, day, day, cfg.Timezone)
-				if UpMonErrorKindOf(err) == UpMonErrRateLimited {
-					keyRateLimited = true
+				if kind := UpMonErrorKindOf(err); upMonKeyReadStopsBatch(kind) {
+					keyKind = kind
 					return
 				}
 				if err != nil || !debit.matchesDay(remoteID, day, cfg.Timezone) {
@@ -705,28 +717,37 @@ compLoop:
 		go func(run component) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			run()
+			if ctx.Err() == nil {
+				run()
+			}
 		}(fn)
 	}
 	wg.Wait()
-	kinds := []UpMonErrorKind{result.BalanceKind, result.CostsKind, result.RatesKind, result.AnnouncementsKind, result.SubscriptionsKind}
+	kinds := []UpMonErrorKind{result.BalanceKind, result.CostsKind, result.RatesKind, result.AnnouncementsKind, result.SubscriptionsKind, keyKind}
 	if result.Costs != nil {
 		kinds = append(kinds, result.Costs.TodayKind, result.Costs.TotalKind)
 	}
+	var loginFailure, retryLimited bool
 	for _, kind := range kinds {
-		if UpMonIsLoginFailure(&UpMonError{Kind: kind}) {
-			// The account endpoint determines whether a single read's 401 is
-			// also a session failure. A successful account read is cached.
-			if err := conn.CheckAuth(ctx, &cfg, session); UpMonIsLoginFailure(err) {
-				result.LoginFailed = true
-				result.SessionErrorKind = UpMonErrorKindOf(err)
-				result.SessionError = upMonPublicError(err)
-			}
-			break
+		loginFailure = loginFailure || upMonIsLoginFailure(kind)
+		retryLimited = retryLimited || upMonRetryLimited(kind)
+	}
+	if loginFailure {
+		result.SessionVerified = false
+	}
+	if !result.SessionVerified && !retryLimited && (loginFailure || result.Balance != nil) {
+		// The account endpoint determines whether a single read's 401 is
+		// also a session failure. A successful account read is cached.
+		err := conn.CheckAuth(ctx, &cfg, session)
+		result.SessionVerified = err == nil
+		if UpMonIsLoginFailure(err) {
+			result.LoginFailed = true
+			result.SessionErrorKind = UpMonErrorKindOf(err)
+			result.SessionError = upMonPublicError(err)
 		}
 	}
 	inheritUpMonKeyGroups(ctx, &cfg, session, result.KeyReferences)
-	if len(target.DayChecks) != 0 && !keyRateLimited && !slices.Contains(kinds, UpMonErrRateLimited) {
+	if len(target.DayChecks) != 0 && !retryLimited {
 		result.checkPreviousDay(ctx, conn, &cfg, session, target.DayChecks)
 	}
 	return result
@@ -769,13 +790,16 @@ func upMonAmountErrorMessage(kind UpMonErrorKind, reason string) string {
 func (s *UpMonRefreshService) cachedSession(target *UpMonRefreshChannel, now time.Time) *UpMonSession {
 	s.sessionMu.Lock()
 	defer s.sessionMu.Unlock()
-	for id, cached := range s.sessions {
-		if !cached.until.After(now) {
-			delete(s.sessions, id)
+	if !now.Before(s.nextSessionGC) {
+		for id, cached := range s.sessions {
+			if !cached.until.After(now) {
+				delete(s.sessions, id)
+			}
 		}
+		s.nextSessionGC = now.Add(time.Hour)
 	}
 	cached, ok := s.sessions[target.Config.ID]
-	if !ok || cached.revision != target.ChannelRevision {
+	if !ok || !cached.until.After(now) || cached.revision != target.ChannelRevision {
 		return nil
 	}
 	return &cached.session
@@ -823,33 +847,26 @@ func (s *UpMonRefreshService) rotateCredential(ctx context.Context, conn UpMonCo
 
 // ensureSession 检查给定会话；过期则刷新；刷新鉴权失效或缺失会话时回退密码登录。
 // 所有失败均带 UpMonErrorKind；登录/2FA/验证码/会话失效统一可被 UpMonIsLoginFailure 识别。
-func (s *UpMonRefreshService) ensureSession(ctx context.Context, conn UpMonConnector, cfg *UpMonChannelConfig, existing *UpMonSession) (*UpMonSession, error) {
-	if cfg.CredentialMode == "token" {
-		return s.login(ctx, conn, cfg)
-	}
-	now := cfg.now()
-	if existing != nil && strings.TrimSpace(existing.AccessToken) != "" {
-		if existing.ExpiresAt.IsZero() || existing.ExpiresAt.After(now) {
+func (s *UpMonRefreshService) ensureSession(ctx context.Context, conn UpMonConnector, cfg *UpMonChannelConfig, existing *UpMonSession) (*UpMonSession, bool, error) {
+	if cfg.CredentialMode != "token" && upMonUsableSession(existing) {
+		if existing.ExpiresAt.IsZero() || existing.ExpiresAt.After(cfg.now()) {
 			// 先校验一次，发现失效再刷新/登录。
-			if err := conn.CheckAuth(ctx, cfg, existing); UpMonIsLoginFailure(err) {
-				return s.refreshOrLogin(ctx, conn, cfg, existing)
+			err := conn.CheckAuth(ctx, cfg, existing)
+			if upMonRetryLimited(UpMonErrorKindOf(err)) {
+				return nil, false, err
 			}
-			// A probe failure may affect one endpoint only. The reads keep
-			// their own error classifications without a second password login.
-			return existing, nil
+			if !UpMonIsLoginFailure(err) {
+				// Keep collecting independent observations after a probe failure.
+				return existing, err == nil, nil
+			}
 		}
-		// 已过期仍可尝试 refresh_token
-		if strings.TrimSpace(existing.RefreshToken) != "" {
-			return s.refreshOrLogin(ctx, conn, cfg, existing)
-		}
-	}
-	if existing != nil && strings.TrimSpace(existing.Cookie) != "" && (existing.ExpiresAt.IsZero() || existing.ExpiresAt.After(now)) {
-		// 老版本 NewAPI Cookie 会话
-		if err := conn.CheckAuth(ctx, cfg, existing); !UpMonIsLoginFailure(err) {
-			return existing, nil
+		if strings.TrimSpace(existing.AccessToken) != "" && strings.TrimSpace(existing.RefreshToken) != "" {
+			session, err := s.refreshOrLogin(ctx, conn, cfg, existing)
+			return session, err == nil, err
 		}
 	}
-	return s.login(ctx, conn, cfg)
+	session, err := s.login(ctx, conn, cfg)
+	return session, err == nil, err
 }
 
 func (s *UpMonRefreshService) refreshOrLogin(ctx context.Context, conn UpMonConnector, cfg *UpMonChannelConfig, existing *UpMonSession) (*UpMonSession, error) {

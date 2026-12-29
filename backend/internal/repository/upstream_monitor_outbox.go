@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -349,50 +348,30 @@ func (s *UpstreamMonitorNotifyStore) NotifyEventExists(ctx context.Context, chan
 	return true, nil
 }
 
-// CountUndeliveredNotifyEvents 统计「已落库但没有任何投递行」的通知事件数。
-//
-// 这是 N04「没有地址时显示未送达」的可查询出口：没有收件人时事件照常落库
-// （payload.delivery_status=undelivered_no_recipients），outbox 里没有行，
-// 界面靠这个计数与事件 payload 显示未送达，而不是把事件静默吞掉。
-func (s *UpstreamMonitorNotifyStore) CountUndeliveredNotifyEvents(ctx context.Context) (int, error) {
+// ReadNotifyDeliveryStatus returns counters and a bounded sample from one snapshot.
+func (s *UpstreamMonitorNotifyStore) ReadNotifyDeliveryStatus(ctx context.Context) (service.UpMonNotifyDeliveryStatusView, error) {
+	out := service.UpMonNotifyDeliveryStatusView{UndeliveredEventIDs: []int64{}}
 	if s.db() == nil {
-		return 0, errors.New("upmon: notify store is not configured")
+		return out, errors.New("upmon: notify store is not configured")
 	}
-	var n int
-	err := s.db().QueryRowContext(ctx, `SELECT COUNT(*) FROM upmon_events e
-		WHERE e.source='upmon_notify'
-		  AND e.payload->>'delivery_status'='undelivered_no_recipients'
-		  AND NOT EXISTS (SELECT 1 FROM upmon_mail_outbox o WHERE o.event_id=e.id)`).Scan(&n)
-	return n, err
-}
-
-// ListUndeliveredNotifyEventIDs 返回上述未送达事件的 id（升序，最多 limit 条），
-// 供管理员设置响应的 delivery_status 回读用；与 CountUndeliveredNotifyEvents 同一口径。
-func (s *UpstreamMonitorNotifyStore) ListUndeliveredNotifyEventIDs(ctx context.Context, limit int) ([]int64, error) {
-	if s.db() == nil {
-		return nil, errors.New("upmon: notify store is not configured")
-	}
-	if limit <= 0 {
-		limit = 20
-	}
-	rows, err := s.db().QueryContext(ctx, `SELECT e.id FROM upmon_events e
-		WHERE e.source='upmon_notify'
+	err := s.db().QueryRowContext(ctx, `WITH undelivered AS (
+		SELECT e.id, COUNT(*) OVER () AS total
+		FROM upmon_events e
+		WHERE e.source IN ('upmon_notify', 'upstream_refresh')
 		  AND e.payload->>'delivery_status'='undelivered_no_recipients'
 		  AND NOT EXISTS (SELECT 1 FROM upmon_mail_outbox o WHERE o.event_id=e.id)
-		ORDER BY e.id ASC LIMIT $1`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	out := []int64{}
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
+		ORDER BY e.id LIMIT 20
+	)
+	SELECT COUNT(*) FILTER (WHERE status='pending'),
+		COUNT(*) FILTER (WHERE status='dead'), COUNT(*) FILTER (WHERE status='sent'),
+		COALESCE((SELECT last_error FROM upmon_mail_outbox
+			WHERE status IN ('pending', 'dead') AND last_error<>''
+			ORDER BY last_attempt_at DESC NULLS LAST, id DESC LIMIT 1), ''),
+		COALESCE((SELECT MAX(total) FROM undelivered), 0),
+		ARRAY(SELECT id FROM undelivered ORDER BY id)
+	FROM upmon_mail_outbox`).Scan(&out.Pending, &out.Dead, &out.Sent, &out.LastError,
+		&out.Undelivered, pq.Array(&out.UndeliveredEventIDs))
+	return out, err
 }
 
 // EnqueueNotifyEvent 单事务写事件与其收件人行。
@@ -446,11 +425,11 @@ func (s *UpstreamMonitorNotifyStore) EnqueueNotifyEvent(ctx context.Context, in 
 		if source != "upstream_refresh" && source != "upmon_notify" {
 			return eventID, false, 0, tx.Commit()
 		}
-		var existingRows int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM upmon_mail_outbox WHERE event_id=$1`, eventID).Scan(&existingRows); err != nil {
+		var hasMail bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM upmon_mail_outbox WHERE event_id=$1)`, eventID).Scan(&hasMail); err != nil {
 			return 0, false, 0, err
 		}
-		if existingRows > 0 && in.EventType == service.UpMonNotifyEventAnnouncement && in.AnnouncementSnapshot != nil {
+		if hasMail && in.EventType == service.UpMonNotifyEventAnnouncement && in.AnnouncementSnapshot != nil {
 			// Only a current, sanitized observation may upgrade an old draft.
 			// Leave claimed, sent and dead rows alone.
 			snapshot, err := json.Marshal(sanitizeTemplateVars(in.AnnouncementSnapshot))
@@ -464,12 +443,13 @@ func (s *UpstreamMonitorNotifyStore) EnqueueNotifyEvent(ctx context.Context, in 
 				return 0, false, 0, err
 			}
 		}
-		if existingRows == 0 && len(mails) == 0 && source == "upstream_refresh" {
-			if _, err := tx.ExecContext(ctx, `UPDATE upmon_events SET payload = payload || '{"delivery_status":"undelivered_no_recipients"}'::jsonb WHERE id=$1`, eventID); err != nil {
+		if !hasMail && len(mails) == 0 && source == "upstream_refresh" {
+			if _, err := tx.ExecContext(ctx, `UPDATE upmon_events SET payload = payload || '{"delivery_status":"undelivered_no_recipients"}'::jsonb
+				WHERE id=$1 AND payload->>'delivery_status' IS DISTINCT FROM 'undelivered_no_recipients'`, eventID); err != nil {
 				return 0, false, 0, err
 			}
 		}
-		if existingRows > 0 || len(mails) == 0 {
+		if hasMail || len(mails) == 0 {
 			if err := tx.Commit(); err != nil {
 				return 0, false, 0, err
 			}
@@ -525,11 +505,11 @@ func (s *UpstreamMonitorNotifyStore) EnqueueNotifyEvent(ctx context.Context, in 
 	return eventID, created, enqueued, nil
 }
 
-func (s *UpstreamMonitorNotifyStore) ClaimDueNotifyMail(ctx context.Context, owner string, limit int, leaseTTL time.Duration, now time.Time) ([]service.UpMonNotifyMail, error) {
+func (s *UpstreamMonitorNotifyStore) ClaimDueNotifyMail(ctx context.Context, owner string, limit int, leaseTTL time.Duration, dueAt, now time.Time) ([]service.UpMonNotifyMail, error) {
 	if s.db() == nil {
 		return nil, errors.New("upmon: notify store is not configured")
 	}
-	rows, err := s.repo.ClaimDueMail(ctx, owner, limit, leaseTTL, now)
+	rows, err := s.repo.claimDueMail(ctx, owner, limit, leaseTTL, dueAt, now)
 	if err != nil {
 		return nil, err
 	}
@@ -559,7 +539,6 @@ func (s *UpstreamMonitorNotifyStore) ListNotifyMail(ctx context.Context, status 
 	for _, m := range rows {
 		out = append(out, toServiceMail(m))
 	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
 }
 

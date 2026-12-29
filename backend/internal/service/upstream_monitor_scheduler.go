@@ -5,17 +5,13 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 )
 
-// UpMonDefaultRefreshIntervalSeconds is the per-channel default. The scheduler
-// polls for due channels at its own, shorter interval.
-const UpMonDefaultRefreshIntervalSeconds = 300
-
-func UpMonEffectiveRefreshIntervalSeconds(configured *int) int {
-	if configured != nil && *configured > 0 {
-		return *configured
-	}
-	return UpMonDefaultRefreshIntervalSeconds
+type upMonBillingWarmer interface {
+	BillingHistory(ctx context.Context, fromDay, toDay string) (*UpMonBillingHistory, error)
+	defaultRefreshInterval(ctx context.Context) (int, error)
 }
 
 // UpMonScheduler 周期刷新到期渠道（K07）。手动/全量/周期共用同一个
@@ -28,6 +24,7 @@ type UpMonScheduler struct {
 	OnCycleError func(ctx context.Context, err error)
 
 	locks   LeaderLockCache
+	billing upMonBillingWarmer
 	mu      sync.Mutex
 	running bool
 	cancel  context.CancelFunc
@@ -62,7 +59,9 @@ func (s *UpMonScheduler) Start(parent context.Context) {
 }
 
 func (s *UpMonScheduler) loop(ctx context.Context, done chan struct{}) {
+	var workers sync.WaitGroup
 	defer func() {
+		workers.Wait()
 		s.mu.Lock()
 		s.running = false
 		s.cancel = nil
@@ -70,6 +69,9 @@ func (s *UpMonScheduler) loop(ctx context.Context, done chan struct{}) {
 		close(done)
 		s.mu.Unlock()
 	}()
+	if s.billing != nil {
+		workers.Go(func() { s.warmBilling(ctx) })
+	}
 	if delay := s.InitialDelay; delay > 0 {
 		timer := time.NewTimer(delay)
 		select {
@@ -119,6 +121,100 @@ func (s *UpMonScheduler) loop(ctx context.Context, done chan struct{}) {
 			}
 		}
 	}
+}
+
+const (
+	upMonBillingSettingsPoll = time.Minute
+	upMonBillingEmptyPoll    = 5 * time.Minute
+	upMonBillingMinBackoff   = 30 * time.Second
+	upMonBillingMaxBackoff   = 5 * time.Minute
+)
+
+// warmBilling uses a single worker so a slow report never delays channel collection
+// and a new report cannot start until the previous request has returned.
+func (s *UpMonScheduler) warmBilling(ctx context.Context) {
+	var day, fromDay string
+	var refreshAt, settingsAt, nextDayStart time.Time
+	var interval int
+	var backoff time.Duration
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			if ctx.Err() != nil {
+				return
+			}
+		}
+		now := time.Now()
+		if !now.Before(settingsAt) {
+			seconds, err := s.billing.defaultRefreshInterval(ctx)
+			now = time.Now()
+			settingsAt = now.Add(upMonBillingSettingsPoll)
+			if ctx.Err() != nil {
+				return
+			}
+			if err == nil && interval != seconds {
+				interval = seconds
+				if backoff == 0 {
+					refreshAt = now
+				}
+			}
+		}
+		if today := GroupUsageDate(now); day != today {
+			day, fromDay = today, GroupUsageDate(GroupUsageYesterdayStart(now))
+			nextDayStart = upMonBillingNextDayStart(now)
+			refreshAt, backoff = now, 0
+		}
+		if !now.Before(refreshAt) {
+			report, err := s.billing.BillingHistory(ctx, fromDay, day)
+			if ctx.Err() != nil {
+				return
+			}
+			completed := time.Now()
+			if err != nil {
+				if backoff == 0 {
+					backoff = upMonBillingMinBackoff
+				} else {
+					backoff = min(2*backoff, upMonBillingMaxBackoff)
+				}
+				refreshAt = completed.Add(backoff)
+				slog.Warn("upstream_monitor_billing_warm_failed", "err", upMonSanitizeMessage(err.Error()))
+			} else {
+				fromDay, backoff = day, 0
+				refreshAt = upMonBillingNextRefresh(report, day, completed)
+			}
+		}
+		wakeAt := refreshAt
+		if settingsAt.Before(wakeAt) {
+			wakeAt = settingsAt
+		}
+		if nextDayStart.Before(wakeAt) {
+			wakeAt = nextDayStart
+		}
+		timer.Reset(time.Until(wakeAt))
+	}
+}
+
+func upMonBillingNextDayStart(now time.Time) time.Time {
+	year, month, day := now.In(timezone.Location()).Date()
+	return groupUsageDayStart(year, month, day+1)
+}
+
+func upMonBillingNextRefresh(report *UpMonBillingHistory, day string, completed time.Time) time.Time {
+	for _, point := range report.BillingSeries {
+		if point.Day == day && point.TotalChannels > 0 && point.ExpiresAt != nil {
+			if point.ExpiresAt.After(completed) {
+				return *point.ExpiresAt
+			}
+			// A short-lived point can expire while the range request is still running.
+			return completed.Add(time.Second)
+		}
+	}
+	return completed.Add(upMonBillingEmptyPoll)
 }
 
 // Stop 停止周期循环并等待当前轮次退出。

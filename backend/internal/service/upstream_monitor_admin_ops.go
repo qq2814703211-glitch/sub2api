@@ -179,7 +179,7 @@ type UpMonAdminOpsRepository interface {
 	// import-compatible dedup key; it returns how many were newly inserted.
 	RecordAnnouncements(ctx context.Context, channelID int64, items []UpMonAnnouncement) (int, error)
 	ListAnnouncementEvents(ctx context.Context, channelID int64, page, pageSize int) ([]UpMonAdminAnnouncement, int, error)
-	ListRateChangeEvents(ctx context.Context, channelID int64, page, pageSize int) ([]UpMonAdminRateChange, int, error)
+	ListRateChangeEvents(ctx context.Context, channelID int64, page, pageSize int, groupOnly bool) ([]UpMonAdminRateChange, int, error)
 	ListGlobalAnnouncementEvents(ctx context.Context, page, pageSize int) ([]UpMonAdminAnnouncement, int, error)
 	ListGlobalRateChangeEvents(ctx context.Context, page, pageSize int) ([]UpMonAdminRateChange, int, error)
 }
@@ -237,8 +237,11 @@ func (s *UpMonAdminService) saveChannel(ctx context.Context, credential UpMonAdm
 	if s == nil || s.Repo == nil {
 		return nil, UpMonAdminError(UpMonAdminErrUnavailable, "upstream monitor is not configured")
 	}
+	defaultInterval, err := s.defaultRefreshInterval(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var saved *UpMonAdminChannel
-	var err error
 	if credential.Credential == nil || strings.TrimSpace(*credential.Credential) == "" {
 		saved, err = write(s.Repo)
 	} else {
@@ -262,7 +265,7 @@ func (s *UpMonAdminService) saveChannel(ctx context.Context, credential UpMonAdm
 	if err != nil {
 		return nil, err
 	}
-	saved.refreshDetails(s.now())
+	saved.refreshDetails(s.now(), defaultInterval)
 	return saved, nil
 }
 
@@ -490,14 +493,14 @@ func (s *UpMonAdminService) GlobalRateChanges(ctx context.Context, page, pageSiz
 	}, nil
 }
 
-// ChannelRateChanges GET /channels/:id/rate-changes?page=&page_size=
-func (s *UpMonAdminService) ChannelRateChanges(ctx context.Context, channelID int64, page, pageSize int) (*UpMonAdminRateChangePage, error) {
+// ChannelRateChanges includes recorded completion-only changes unless groupOnly is set.
+func (s *UpMonAdminService) ChannelRateChanges(ctx context.Context, channelID int64, page, pageSize int, groupOnly bool) (*UpMonAdminRateChangePage, error) {
 	repo, err := s.opsRepo()
 	if err != nil {
 		return nil, err
 	}
 	page, pageSize, _ = upMonPageNorm(page, pageSize)
-	rows, total, err := repo.ListRateChangeEvents(ctx, channelID, page, pageSize)
+	rows, total, err := repo.ListRateChangeEvents(ctx, channelID, page, pageSize, groupOnly)
 	if err != nil {
 		return nil, err
 	}

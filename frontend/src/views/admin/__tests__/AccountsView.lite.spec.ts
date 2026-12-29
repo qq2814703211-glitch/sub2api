@@ -9,6 +9,8 @@ import * as accountApi from '@/api/admin/accounts'
 const {
   listAccounts,
   listWithEtag,
+  getUpstreamBillingRatesWithEtag,
+  probeUpstreamBilling,
   getById,
   getBatchTodayStats,
   getBatchUsage,
@@ -23,6 +25,8 @@ const {
 } = vi.hoisted(() => ({
   listAccounts: vi.fn(),
   listWithEtag: vi.fn(),
+  getUpstreamBillingRatesWithEtag: vi.fn(),
+  probeUpstreamBilling: vi.fn(),
   getById: vi.fn(),
   getBatchTodayStats: vi.fn(),
   getBatchUsage: vi.fn(),
@@ -42,6 +46,8 @@ vi.mock('@/api/admin', () => ({
       list: listAccounts,
       getById,
       listWithEtag,
+      getUpstreamBillingRatesWithEtag,
+      probeUpstreamBilling,
       getBatchTodayStats,
       getBatchUsage,
       getUpstreamBillingProbeSettings,
@@ -81,6 +87,8 @@ const DataTableStub = defineComponent({
         <slot name="cell-schedulable" :row="row" />
         <slot name="cell-groups" :row="row" />
         <slot name="cell-usage" :row="row" />
+        <slot name="cell-rate_multiplier" :row="row" />
+        <slot name="cell-upstream_billing_rate" :row="row" />
         <slot name="cell-actions" :row="row" />
       </div></template>
     </div>
@@ -175,6 +183,8 @@ describe('admin AccountsView lite account list', () => {
     localStorage.clear()
     listAccounts.mockReset().mockResolvedValue({ items: [listRow], total: 1, page: 1, page_size: 20, pages: 1 })
     listWithEtag.mockReset().mockResolvedValue({ notModified: true, etag: 'compact-etag', data: null })
+    getUpstreamBillingRatesWithEtag.mockReset().mockResolvedValue({ notModified: true, etag: null, data: null })
+    probeUpstreamBilling.mockReset()
     getById.mockReset().mockResolvedValue(fullAccount)
     getBatchTodayStats.mockReset().mockResolvedValue({ stats: {} })
     getBatchUsage.mockReset().mockResolvedValue({ usage: { '42': { five_hour: { utilization: 21 }, seven_day: { utilization: 31 } } }, errors: {} })
@@ -541,6 +551,98 @@ describe('admin AccountsView lite account list', () => {
       expect.objectContaining({ lite: '1' }),
       expect.objectContaining({ etag: null })
     )
+    wrapper.unmount()
+  })
+
+  it('polls upstream rates every five visible minutes and reuses the compact ETag', async () => {
+    vi.useFakeTimers()
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    const binding = { group_name: 'Pinned group', rate_applied: 1.25 }
+    getUpstreamBillingRatesWithEtag.mockResolvedValueOnce({
+      notModified: false,
+      etag: 'rates-v1',
+      data: { total: 1, items: [{ account_id: 42, upstream_monitor_binding: binding }] }
+    })
+    const wrapper = mountView()
+    await flushPromises()
+
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(getUpstreamBillingRatesWithEtag).not.toHaveBeenCalled()
+    visibility.mockReturnValue('visible')
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(299_999)
+    expect(getUpstreamBillingRatesWithEtag).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(getUpstreamBillingRatesWithEtag).toHaveBeenCalledTimes(1)
+    expect(getUpstreamBillingRatesWithEtag).toHaveBeenLastCalledWith(1, 20, expect.anything(), expect.objectContaining({ etag: null }))
+    expect(wrapper.get('[title="Pinned group"]').text()).toBe('admin.upstreamMonitor.bound')
+    expect(wrapper.text()).toContain('1.25x')
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(getUpstreamBillingRatesWithEtag).toHaveBeenLastCalledWith(1, 20, expect.anything(), expect.objectContaining({ etag: 'rates-v1' }))
+    expect(listWithEtag).not.toHaveBeenCalled()
+    expect(listAccounts).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('updates a changed probe snapshot through full-list polling without a compact request', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 30 }))
+    const nextRow = { ...listRow, extra: { upstream_billing_probe: { status: 'success' } } }
+    listWithEtag.mockResolvedValue({ notModified: false, etag: 'list-v2', data: { total: 1, pages: 1, items: [nextRow] } })
+    const wrapper = mountView()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(listWithEtag).toHaveBeenCalled()
+    expect(getUpstreamBillingRatesWithEtag).not.toHaveBeenCalled()
+    expect(wrapper.getComponent({ name: 'UpstreamBillingRateCell' }).props('account')).toEqual(nextRow)
+    wrapper.unmount()
+  })
+
+  it('skips compact rate requests when neither rate column is visible or used for sorting', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    localStorage.setItem('account-hidden-columns', JSON.stringify(['upstream_billing_rate', 'rate_multiplier']))
+    const wrapper = mountView()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(getUpstreamBillingRatesWithEtag).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('lets a manual probe replace an in-flight poll without overwriting the binding rate', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    const binding = { group_name: 'Pinned group', rate_applied: 1.25 }
+    const row = { ...listRow, rate_multiplier: 1.25, upstream_monitor_binding: binding }
+    listAccounts.mockResolvedValue({ items: [row], total: 1, page: 1, page_size: 20, pages: 1 })
+    let finishStalePoll!: (result: unknown) => void
+    let finishManualRead!: (result: unknown) => void
+    getUpstreamBillingRatesWithEtag
+      .mockReturnValueOnce(new Promise(resolve => { finishStalePoll = resolve }))
+      .mockReturnValueOnce(new Promise(resolve => { finishManualRead = resolve }))
+    const snapshot = { synced_rate_multiplier: 3 }
+    probeUpstreamBilling.mockResolvedValue({ snapshot })
+    const wrapper = mountView()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(300_000)
+    const pollSignal = getUpstreamBillingRatesWithEtag.mock.calls[0][3].signal
+    const cell = wrapper.getComponent({ name: 'UpstreamBillingRateCell' })
+    cell.vm.$emit('probe')
+    await flushPromises()
+    expect(pollSignal.aborted).toBe(true)
+    expect(probeUpstreamBilling).toHaveBeenCalledWith(42)
+    expect(cell.props('account')).toMatchObject({ rate_multiplier: 1.25, extra: { upstream_billing_probe: snapshot } })
+    expect(getUpstreamBillingRatesWithEtag).toHaveBeenCalledTimes(2)
+    expect(getUpstreamBillingRatesWithEtag.mock.calls[1][3].etag).toBeNull()
+    finishManualRead({ notModified: false, etag: 'after-probe', data: { total: 1, items: [{ account_id: 42, snapshot, rate_multiplier: 1.5, upstream_monitor_binding: { ...binding, rate_applied: 1.5 } }] } })
+    finishStalePoll({ notModified: false, etag: 'before-probe', data: { total: 1, items: [{ account_id: 42, snapshot: null, rate_multiplier: 1.25, upstream_monitor_binding: binding }] } })
+    await flushPromises()
+    expect(cell.props('account')).toMatchObject({ rate_multiplier: 1.5, extra: { upstream_billing_probe: snapshot } })
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(getUpstreamBillingRatesWithEtag.mock.calls[2][3].etag).toBe('after-probe')
     wrapper.unmount()
   })
 

@@ -185,7 +185,14 @@ func (a *UpMonAdminOpsAdapter) ClearLoginInfo(ctx context.Context, channelID int
 // the import-compatible dedup key (announcement:<source_key>, event_type
 // announcement), so a live fetch and an import never duplicate each other.
 func (a *UpMonAdminOpsAdapter) RecordAnnouncements(ctx context.Context, channelID int64, items []service.UpMonAnnouncement) (int, error) {
-	inserted := 0
+	type announcementEvent struct {
+		Position   int            `json:"position"`
+		SourceKey  string         `json:"source_key"`
+		OccurredAt time.Time      `json:"occurred_at"`
+		Summary    string         `json:"summary"`
+		Payload    map[string]any `json:"payload"`
+	}
+	events := make([]announcementEvent, 0, len(items))
 	for _, it := range items {
 		sourceKey := strings.TrimSpace(it.SourceKey)
 		if sourceKey == "" {
@@ -205,25 +212,38 @@ func (a *UpMonAdminOpsAdapter) RecordAnnouncements(ctx context.Context, channelI
 			"published_at":      timeAny(it.PublishedAt),
 			"source_updated_at": timeAny(it.SourceUpdatedAt),
 		}
-		_, isNew, err := a.Upmon.UpsertEvent(ctx, UpmonEventInput{
-			ChannelID:  channelID,
-			DedupKey:   "announcement:" + sourceKey,
-			EventType:  "announcement",
+		events = append(events, announcementEvent{
+			Position:   len(events),
 			SourceKey:  sourceKey,
 			OccurredAt: occurred,
 			Summary:    it.Title,
 			Payload:    payload,
-			Severity:   "info",
-			Source:     "upstream_refresh",
 		})
-		if err != nil {
-			return inserted, a.opsError(err, "announcement event")
-		}
-		if isNew {
-			inserted++
-		}
 	}
-	return inserted, nil
+	if len(events) == 0 {
+		return 0, nil
+	}
+	encoded, err := json.Marshal(events)
+	if err != nil {
+		return 0, a.opsError(err, "announcement events")
+	}
+	// Lock the channel first, as the refresh transaction does, before taking
+	// any event locks. Concurrent live batches also follow the same order.
+	result, err := a.Upmon.db.ExecContext(ctx, `WITH channel_lock AS MATERIALIZED (
+		SELECT id FROM upmon_channels WHERE id=$1 FOR NO KEY UPDATE
+	)
+	INSERT INTO upmon_events
+		(channel_id, dedup_key, event_type, source_key, occurred_at, summary, payload, severity, source)
+		SELECT COALESCE((SELECT id FROM channel_lock), $1), 'announcement:' || source_key, 'announcement',
+			source_key, occurred_at, summary, payload, 'info', 'upstream_refresh'
+		FROM jsonb_to_recordset($2::jsonb) AS event(position integer, source_key text, occurred_at timestamptz, summary text, payload jsonb)
+		ORDER BY position
+		ON CONFLICT (channel_id, dedup_key) DO NOTHING`, channelID, string(encoded))
+	if err != nil {
+		return 0, a.opsError(err, "announcement events")
+	}
+	inserted, err := result.RowsAffected()
+	return int(inserted), a.opsError(err, "announcement events")
 }
 
 func timeAny(t *time.Time) any {
@@ -235,14 +255,16 @@ func timeAny(t *time.Time) any {
 
 // ListAnnouncementEvents pages the stored announcement events of a channel.
 func (a *UpMonAdminOpsAdapter) ListAnnouncementEvents(ctx context.Context, channelID int64, page, pageSize int) ([]service.UpMonAdminAnnouncement, int, error) {
-	total, err := a.countEvents(ctx, channelID, "announcement")
-	if err != nil {
-		return nil, 0, err
+	const filter = ` FROM upmon_events WHERE channel_id=$1 AND event_type='announcement'`
+	var total int
+	if err := a.Upmon.db.QueryRowContext(ctx, "SELECT COUNT(*)"+filter, channelID).Scan(&total); err != nil {
+		return nil, 0, a.opsError(err, "announcement count")
 	}
-	offset := (page - 1) * pageSize
-	rows, err := a.Upmon.db.QueryContext(ctx, `SELECT id, channel_id, NULL::text, source_key, occurred_at, summary, payload
-		FROM upmon_events WHERE channel_id = $1 AND event_type = 'announcement'
-		ORDER BY occurred_at DESC, id DESC LIMIT $2 OFFSET $3`, channelID, pageSize, offset)
+	if total == 0 || page > 1+(total-1)/pageSize {
+		return []service.UpMonAdminAnnouncement{}, total, nil
+	}
+	rows, err := a.Upmon.db.QueryContext(ctx, `SELECT id, channel_id, NULL::text, source_key, occurred_at, summary, payload`+filter+
+		` ORDER BY occurred_at DESC, id DESC LIMIT $2 OFFSET $3`, channelID, pageSize, (page-1)*pageSize)
 	if err != nil {
 		return nil, 0, a.opsError(err, "announcement events")
 	}
@@ -308,47 +330,14 @@ func scanUpMonAnnouncementEvents(rows *sql.Rows) ([]service.UpMonAdminAnnounceme
 	return out, rows.Err()
 }
 
-func (a *UpMonAdminOpsAdapter) countEvents(ctx context.Context, channelID int64, eventType string) (int, error) {
-	var total int
-	if err := a.Upmon.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM upmon_events WHERE channel_id = $1 AND event_type = $2`,
-		channelID, eventType).Scan(&total); err != nil {
-		return 0, a.opsError(err, "events")
-	}
-	return total, nil
-}
-
-// ListRateChangeEvents pages the stored rate_changed events of a channel.
-// Imported rows (source_table=rate_change_logs) and refresh-derived rows share
-// the same event_type, so the endpoint has one shape regardless of origin.
-func (a *UpMonAdminOpsAdapter) ListRateChangeEvents(ctx context.Context, channelID int64, page, pageSize int) ([]service.UpMonAdminRateChange, int, error) {
-	const filter = ` FROM upmon_events e JOIN upmon_channels c ON c.id=e.channel_id
-        LEFT JOIN upmon_groups g ON g.id=e.group_id AND g.channel_id=e.channel_id
-        WHERE e.channel_id=$1 AND e.event_type='rate_changed'
-        AND (NOT c.only_created_key_groups_enabled OR c.key_group_keys IS NULL
-             OR COALESCE(g.stable_key,e.source_key)=ANY(c.key_group_keys))`
-	var total int
-	if err := a.Upmon.db.QueryRowContext(ctx, "SELECT COUNT(*)"+filter, channelID).Scan(&total); err != nil {
-		return nil, 0, a.opsError(err, "rate change count")
-	}
-	offset := (page - 1) * pageSize
-	rows, err := a.Upmon.db.QueryContext(ctx, `SELECT e.id,e.channel_id,NULL::text,e.occurred_at,e.summary,e.payload`+filter+
-		` ORDER BY e.occurred_at DESC, e.id DESC LIMIT $2 OFFSET $3`, channelID, pageSize, offset)
-	if err != nil {
-		return nil, 0, a.opsError(err, "rate change events")
-	}
-	out, err := scanUpMonRateChangeEvents(rows, true)
-	return out, total, a.opsError(err, "rate change events")
-}
-
-func (a *UpMonAdminOpsAdapter) ListGlobalRateChangeEvents(ctx context.Context, page, pageSize int) ([]service.UpMonAdminRateChange, int, error) {
-	// Imported rate_change_logs have a group name in the payload and no group ID.
-	// Refresh events refer directly to the group and keep its stable key as source_key.
-	const filter = ` FROM upmon_events e JOIN upmon_channels c ON c.id=e.channel_id
-		LEFT JOIN upmon_groups g ON g.id=e.group_id AND g.channel_id=e.channel_id
-		WHERE e.event_type='rate_changed' AND c.monitor_enabled
+// Match numeric ratios as JSONB and treat missing or nonnumeric values as NULL.
+const upmonGroupRatioChanged = `
 		AND (CASE WHEN jsonb_typeof(e.payload->'old_ratio') = 'number' THEN e.payload->'old_ratio' END)
 		    IS DISTINCT FROM
-		    (CASE WHEN jsonb_typeof(e.payload->'new_ratio') = 'number' THEN e.payload->'new_ratio' END)
+		    (CASE WHEN jsonb_typeof(e.payload->'new_ratio') = 'number' THEN e.payload->'new_ratio' END)`
+
+// Imported rate changes carry a group name in the payload instead of a group ID.
+const upmonRateChangeInKeyGroups = `
 		AND (NOT c.only_created_key_groups_enabled OR c.key_group_keys IS NULL
 		     OR COALESCE(g.stable_key,e.source_key)=ANY(c.key_group_keys)
 		     OR (e.group_id IS NULL AND e.source_table='rate_change_logs' AND (
@@ -358,6 +347,37 @@ func (a *UpMonAdminOpsAdapter) ListGlobalRateChangeEvents(ctx context.Context, p
 		             AND imported_group.name=e.payload->>'model_name'
 		             AND imported_group.stable_key=ANY(c.key_group_keys))
 		     )))`
+
+// ListRateChangeEvents pages the stored rate_changed events of a channel.
+// Imported rows (source_table=rate_change_logs) and refresh-derived rows share
+// the same event_type, so the endpoint has one shape regardless of origin.
+func (a *UpMonAdminOpsAdapter) ListRateChangeEvents(ctx context.Context, channelID int64, page, pageSize int, groupOnly bool) ([]service.UpMonAdminRateChange, int, error) {
+	filter := ` FROM upmon_events e JOIN upmon_channels c ON c.id=e.channel_id
+        LEFT JOIN upmon_groups g ON g.id=e.group_id AND g.channel_id=e.channel_id
+        WHERE e.channel_id=$1 AND e.event_type='rate_changed'` + upmonRateChangeInKeyGroups
+	if groupOnly {
+		filter += upmonGroupRatioChanged
+	}
+	var total int
+	if err := a.Upmon.db.QueryRowContext(ctx, "SELECT COUNT(*)"+filter, channelID).Scan(&total); err != nil {
+		return nil, 0, a.opsError(err, "rate change count")
+	}
+	if total == 0 || page > 1+(total-1)/pageSize {
+		return []service.UpMonAdminRateChange{}, total, nil
+	}
+	rows, err := a.Upmon.db.QueryContext(ctx, `SELECT e.id,e.channel_id,NULL::text,e.occurred_at,e.summary,e.payload`+filter+
+		` ORDER BY e.occurred_at DESC, e.id DESC LIMIT $2 OFFSET $3`, channelID, pageSize, (page-1)*pageSize)
+	if err != nil {
+		return nil, 0, a.opsError(err, "rate change events")
+	}
+	out, err := scanUpMonRateChangeEvents(rows, true)
+	return out, total, a.opsError(err, "rate change events")
+}
+
+func (a *UpMonAdminOpsAdapter) ListGlobalRateChangeEvents(ctx context.Context, page, pageSize int) ([]service.UpMonAdminRateChange, int, error) {
+	const filter = ` FROM upmon_events e JOIN upmon_channels c ON c.id=e.channel_id
+		LEFT JOIN upmon_groups g ON g.id=e.group_id AND g.channel_id=e.channel_id
+		WHERE e.event_type='rate_changed' AND c.monitor_enabled` + upmonGroupRatioChanged + upmonRateChangeInKeyGroups
 	var total int
 	if err := a.Upmon.db.QueryRowContext(ctx, "SELECT COUNT(*)"+filter).Scan(&total); err != nil {
 		return nil, 0, a.opsError(err, "rate change count")

@@ -83,13 +83,8 @@ func (r *UpMonRefreshResult) upMonNotifySecrets() []string {
 	return upMonNotifySessionSecrets(r.Session)
 }
 
-func upMonNotifyRedactMailText(text string, secrets []string) string {
-	for _, secret := range secrets {
-		if secret != "" {
-			text = strings.ReplaceAll(text, secret, upMonNotifyRedacted)
-		}
-	}
-	text = strings.Map(func(r rune) rune {
+func upMonNotifyNormalizeMailText(text string) string {
+	return strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\t' {
 			return r
 		}
@@ -98,6 +93,15 @@ func upMonNotifyRedactMailText(text string, secrets []string) string {
 		}
 		return r
 	}, strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n"))
+}
+
+func upMonNotifyRedactMailText(text string, secrets []string) string {
+	text = upMonNotifyNormalizeMailText(text)
+	for _, secret := range secrets {
+		if secret := upMonNotifyNormalizeMailText(secret); secret != "" {
+			text = strings.ReplaceAll(text, secret, upMonNotifyRedacted)
+		}
+	}
 	text = upMonNotifyMailURL.ReplaceAllString(text, "[链接已省略]")
 	text = upMonNotifyMailHeaders.ReplaceAllString(text, upMonNotifyRedacted)
 	text = upMonNotifyMailCredentials.ReplaceAllString(text, upMonNotifyRedacted)
@@ -106,10 +110,6 @@ func upMonNotifyRedactMailText(text string, secrets []string) string {
 	text = upMonNotifyMailShortKey.ReplaceAllString(text, upMonNotifyRedacted)
 	text = upMonNotifyMailEmail.ReplaceAllString(text, upMonNotifyRedacted)
 	return redactContentModerationSecrets(text)
-}
-
-func upMonNotifyMailInline(raw string) string {
-	return upMonNotifyMailInlineWithSecrets(raw, nil)
 }
 
 func upMonNotifyMailInlineWithSecrets(raw string, secrets []string) string {
@@ -200,7 +200,11 @@ func upMonNotifyMailVar(m UpMonNotifyMail, key string) string {
 }
 
 func (s *UpMonNotifyService) upMonNotifyRender(m UpMonNotifyMail) (string, string) {
-	get := func(key string) string { return upMonNotifyMailInline(upMonNotifyMailVar(m, key)) }
+	get := func(key string) string {
+		// Snapshots already contain visible text. Interpret it as HTML only at
+		// the input boundary so literal angle brackets survive the round trip.
+		return strings.Join(strings.Fields(upMonNotifyRedactMailText(upMonNotifyMailVar(m, key), nil)), " ")
+	}
 	name := get("channel_name")
 	if name == "" {
 		name = fmt.Sprintf("渠道 %d", m.ChannelID)
@@ -220,10 +224,13 @@ func (s *UpMonNotifyService) upMonNotifyRender(m UpMonNotifyMail) (string, strin
 	if label == "" {
 		label = "上游监控告警"
 	}
-	announcementTitle := get("announcement_title")
-	announcementBody := upMonNotifyRedactMailText(upMonNotifyMailVar(m, "announcement_body"), nil)
-	publishedAt := get("announcement_published_at")
-	updatedAt := get("announcement_updated_at")
+	var announcementTitle, announcementBody, publishedAt, updatedAt string
+	if m.TemplateKey == UpMonNotifyEventAnnouncement {
+		announcementTitle = get("announcement_title")
+		announcementBody = upMonNotifyRedactMailText(upMonNotifyMailVar(m, "announcement_body"), nil)
+		publishedAt = get("announcement_published_at")
+		updatedAt = get("announcement_updated_at")
+	}
 
 	subject := upMonNotifyLimitText(name, 80, "…") + " " + label
 	if m.TemplateKey == UpMonNotifyEventAnnouncement && announcementTitle != "" {

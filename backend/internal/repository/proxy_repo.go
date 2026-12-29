@@ -221,18 +221,24 @@ func lockProxyProbeIdentity(ctx context.Context, client *dbent.Client, proxyID i
 	return identity, rows.Err()
 }
 
+// A binding declaration describes the upstream group independently of the proxy.
+// Check the source on the account row so PostgreSQL also sees a new declaration
+// if this UPDATE has to wait for a concurrent account bind to commit.
+const proxyCanClearBillingProbeSQL = `extra ? 'upstream_billing_probe' AND ` + upmonBindingDeclarationSourceSQL +
+	` IS DISTINCT FROM ` + upmonBindingDeclarationSourceValueSQL
+
 func invalidateProxyProbeSnapshots(ctx context.Context, exec sqlExecutor, proxyID int64) ([]int64, error) {
 	rows, err := exec.QueryContext(ctx, `
 		UPDATE accounts
-		SET extra = COALESCE(extra, '{}'::jsonb)
-				- 'upstream_billing_probe'
+		SET extra = COALESCE(CASE WHEN `+proxyCanClearBillingProbeSQL+`
+				THEN extra - 'upstream_billing_probe' ELSE extra END, '{}'::jsonb)
 				- 'ollama_cloud_usage_snapshot'
 				- 'opencode_go_usage_snapshot',
 			updated_at = NOW()
 		WHERE proxy_id = $1
 			AND type = 'apikey'
 			AND (
-				(extra ? 'upstream_billing_probe'
+				(`+proxyCanClearBillingProbeSQL+`
 					AND extra -> 'upstream_billing_probe' <> 'null'::jsonb)
 				OR (platform IN (`+ollamaCloudUsagePlatformsSQL+`)
 					AND extra ? 'ollama_cloud_usage_snapshot'
@@ -758,32 +764,15 @@ func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec s
 		}
 		return nil, nil
 	}
-	var rows *sql.Rows
 	// Match the current proxy even after an earlier fallback. Keep the first
 	// origin so manual revert still restores the originally assigned proxy.
-	if target == nil {
-		rows, err = exec.QueryContext(ctx, `
-			UPDATE accounts SET proxy_id=NULL, proxy_fallback_origin_id=COALESCE(proxy_fallback_origin_id,$1),
-				extra=CASE
-					WHEN type='apikey' AND extra ? 'upstream_billing_probe'
-					THEN extra - 'upstream_billing_probe'
-					ELSE extra
-				END,
-				updated_at=NOW()
-			WHERE proxy_id=$1 AND deleted_at IS NULL
-			RETURNING id`, proxyID)
-	} else {
-		rows, err = exec.QueryContext(ctx, `
-			UPDATE accounts SET proxy_id=$2, proxy_fallback_origin_id=COALESCE(proxy_fallback_origin_id,$1),
-				extra=CASE
-					WHEN type='apikey' AND extra ? 'upstream_billing_probe'
-					THEN extra - 'upstream_billing_probe'
-					ELSE extra
-				END,
-				updated_at=NOW()
-			WHERE proxy_id=$1 AND deleted_at IS NULL
-			RETURNING id`, proxyID, *target)
-	}
+	rows, err := exec.QueryContext(ctx, `
+		UPDATE accounts SET proxy_id=$2, proxy_fallback_origin_id=COALESCE(proxy_fallback_origin_id,$1),
+			extra=CASE WHEN type='apikey' AND `+proxyCanClearBillingProbeSQL+`
+				THEN extra - 'upstream_billing_probe' ELSE extra END,
+			updated_at=NOW()
+		WHERE proxy_id=$1 AND deleted_at IS NULL
+		RETURNING id`, proxyID, target)
 	if err != nil {
 		return nil, err
 	}

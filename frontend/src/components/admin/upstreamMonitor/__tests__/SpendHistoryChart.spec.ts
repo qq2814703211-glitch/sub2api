@@ -169,6 +169,19 @@ it('marks cost-only days separately from zero sales and supports preview, click 
   expect(wrapper.emitted('select')).toEqual([[days[2]], [days[2]], [days[5]]])
 })
 
+it('shows pending sales for legacy points without a cost split and keeps detail in the displayed range', async () => {
+  const wrapper = render([
+    point(days[0], '10', '2', '1', {}, { unresolved_spend: undefined, partial_costs: true }),
+    point(days[1], '8', '2', '1'),
+    point(days[5], '123', '2', '1')
+  ])
+  expect(wrapper.get(field('unresolved')).text()).toBe('USD 9.00')
+  await wrapper.setProps({ days: days.slice(0, 2), selectedDay: days[5] })
+  expect(wrapper.get('[data-bill-chart-detail] time').text()).toBe(days[1])
+  expect(wrapper.get(field('sale')).text()).toBe('USD 8.00')
+  expect(wrapper.get('[aria-live]').text()).toBe('Selected: ' + days[1])
+})
+
 it('shows an empty state for missing bills and renders a range with only cost observations', async () => {
   const wrapper = render([point(days[0], null, null, null)])
   expect(wrapper.find('canvas').exists()).toBe(false)

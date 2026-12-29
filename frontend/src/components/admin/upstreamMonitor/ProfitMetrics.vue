@@ -56,7 +56,7 @@ const props = defineProps<{
   binding?: boolean
   inline?: boolean
 }>()
-const { label } = useMonitorText()
+const { label, costDescription } = useMonitorText()
 
 const layout = computed(() => {
   if (props.billing) return 'grid grid-cols-3 gap-x-2 sm:gap-x-4'
@@ -67,21 +67,10 @@ const layout = computed(() => {
     : 'grid gap-x-3 gap-y-1 sm:grid-cols-3'
 })
 
-function costDescription(metric?: ProfitMetric | null) {
-  const source = metric?.cost_source
-  if (metric?.cost_estimated) {
-    if (source === 'api_key') return label('profit.estimatedKeyProbe')
-    if (source === 'mixed') return label('profit.mixedEstimatedCost')
-    if (!source) return label('profit.estimatedCost')
-  }
-  return source ? label('profit.costSources.' + source) : ''
-}
-
 const fields = computed(() => {
   const metric = props.metric
   const shared = props.binding && metric?.shared
   const inferred = metric?.inferred ? label('profit.inferred') : ''
-  const accountInferred = metric?.account_inferred ? label('profit.inferred') : ''
   const cost = costDescription(metric)
   const totalLabel = metric?.missing_costs ? 'profit.knownProfit' : 'profit.totalProfit'
 
@@ -91,7 +80,8 @@ const fields = computed(() => {
       estimated: metric?.inferred, description: inferred
     },
     ...(shared ? [{
-      key: 'account_spend', label: 'profit.accountSpend', estimated: metric?.account_inferred, description: accountInferred
+      key: 'account_spend', label: 'profit.accountSpend', estimated: metric?.account_inferred,
+      description: metric?.account_inferred ? label('profit.inferred') : ''
     } as const] : []),
     {
       key: 'upstream_cost', label: 'profit.upstreamCost',

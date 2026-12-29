@@ -105,8 +105,8 @@ type UpMonClosedDebit struct {
 }
 
 type upMonDayReader interface {
-	UpMonConnector
 	RawDayCost(context.Context, *UpMonChannelConfig, *UpMonSession, string) (*decimal.Decimal, error)
+	rawKeyDayCost(context.Context, *UpMonChannelConfig, *UpMonSession, UpMonDayCheck) (*decimal.Decimal, *UpMonError)
 }
 
 // A Sub2API server parses local midnight and adds a calendar day to it. Around
@@ -146,7 +146,7 @@ func upMonCheckDay(cfg *UpMonChannelConfig) string {
 
 func (r *UpMonRefreshResult) checkPreviousDay(ctx context.Context, conn UpMonConnector, cfg *UpMonChannelConfig, session *UpMonSession, checks []UpMonDayCheck) {
 	reader, ok := conn.(upMonDayReader)
-	if !ok || r.LoginFailed || r.Costs == nil || !upMonValidAmount(r.Costs.TodayCost) || ctx.Err() != nil {
+	if !ok || r.LoginFailed || ctx.Err() != nil {
 		return
 	}
 	day := upMonCheckDay(cfg)
@@ -165,7 +165,7 @@ func (r *UpMonRefreshResult) checkPreviousDay(ctx context.Context, conn UpMonCon
 		}
 		raw, err := check.read(ctx, reader, cfg, session)
 		if err != nil {
-			if upMonStopDayChecks(err) {
+			if upMonKeyReadFailed(UpMonErrorKindOf(err), true) {
 				return
 			}
 			continue
@@ -187,20 +187,9 @@ func (c UpMonDayCheck) read(ctx context.Context, reader upMonDayReader, cfg *UpM
 	if c.RemoteKeyID == 0 {
 		return reader.RawDayCost(ctx, cfg, session, c.Day)
 	}
-	d, err := reader.GetKeyDebit(ctx, cfg, session, c.RemoteKeyID, c.Day, c.Day, cfg.Timezone)
-	if err != nil || !d.matchesDay(c.RemoteKeyID, c.Day, cfg.Timezone) || d.Reason != "" {
+	raw, err := reader.rawKeyDayCost(ctx, cfg, session, c)
+	if err != nil {
 		return nil, err
 	}
-	if cfg.Type == UpMonTypeNewAPI && (d.TokenName == "" || upMonSHA256Hex(d.TokenName) != c.Basis.TokenNameHash) {
-		return nil, nil
-	}
-	return d.RawAmount, nil
-}
-
-func upMonStopDayChecks(err error) bool {
-	switch UpMonErrorKindOf(err) {
-	case UpMonErrRateLimited, UpMonErrSessionLimit, UpMonErrNetwork, UpMonErrUpstream5xx:
-		return true
-	}
-	return UpMonIsLoginFailure(err)
+	return raw, nil
 }

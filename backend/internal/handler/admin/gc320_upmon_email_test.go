@@ -17,6 +17,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -773,6 +774,7 @@ func gc320HealthyResult(channelID uint, at time.Time) *service.UpMonRefreshResul
 		ChannelType:      "sub2api",
 		Generation:       4,
 		AttemptedAt:      at,
+		SessionVerified:  true,
 		Balance:          &service.UpMonBalanceResult{Balance: &bal, Currency: "USD", SampledAt: at},
 		Applied:          true,
 		StoredGeneration: 5,
@@ -911,10 +913,14 @@ func TestGC320N03NonAdoptedResultsNeverNotify(t *testing.T) {
 	adopted5xx.Applied = true
 	adopted5xx.LoginFailed = false
 
-	summary, err = f.notify.OnRefreshResults(ctx, []*service.UpMonRefreshResult{adoptedNet, adoptedRL, adopted5xx})
+	uncertain := &service.UpMonRefreshResult{
+		ChannelID: uint(ch.ID), Applied: true, AttemptedAt: base.Add(9 * time.Minute),
+		RatesKind: service.UpMonErrSessionInvalid, CostsKind: service.UpMonErrRateLimited,
+	}
+	summary, err = f.notify.OnRefreshResults(ctx, []*service.UpMonRefreshResult{adoptedNet, adoptedRL, adopted5xx, uncertain})
 	require.NoError(t, err)
-	require.Equal(t, 3, summary.Adopted)
-	require.Equal(t, 3, summary.NonLoginErrors, "network/rate-limit/5xx counted as non-login errors")
+	require.Equal(t, 4, summary.Adopted)
+	require.Equal(t, 4, summary.NonLoginErrors, "inconclusive sessions leave the fault cycle open")
 	require.Zero(t, summary.EventsCreated, "network/rate-limit/5xx must not create login_failed events")
 	require.Zero(t, summary.MailsEnqueued)
 	require.Zero(t, summary.Recovered, "a fault round must not be read as recovery")
@@ -925,7 +931,7 @@ func TestGC320N03NonAdoptedResultsNeverNotify(t *testing.T) {
 	require.Len(t, outbox, 1, "only the real failure notified")
 
 	summary, err = f.notify.OnRefreshResults(ctx, []*service.UpMonRefreshResult{
-		gc320HealthyResult(uint(ch.ID), base.Add(9*time.Minute)),
+		gc320HealthyResult(uint(ch.ID), base.Add(10*time.Minute)),
 	})
 	require.NoError(t, err)
 	require.Equal(t, 1, summary.Recovered, "real healthy round closes the cycle")
@@ -1226,6 +1232,115 @@ func TestGC320N04PartialRecipientFailureRetriesOnlyFailed(t *testing.T) {
 	}
 	require.Equal(t, 1, attempts["good@example.com"], "good recipient attempted once")
 	require.Equal(t, 2, attempts["bad@example.com"], "bad recipient attempted twice")
+}
+
+type gc320UpMonMailerFunc func(context.Context, string, string, string) error
+
+func (f gc320UpMonMailerFunc) SendEmail(ctx context.Context, to, subject, body string) error {
+	return f(ctx, to, subject, body)
+}
+
+func TestGC320N04ConcurrentMailClaimsAndRetryCutoff(t *testing.T) {
+	f := newGC320UpMailFixture(t)
+	defer f.db.Close()
+	ctx := context.Background()
+	f.resetNotifyState(t)
+	channel := f.seedChannel(t, "n04-concurrent-mail", "Concurrent delivery")
+	at := time.Now().UTC()
+	_, _, count, err := f.store.EnqueueNotifyEvent(ctx, service.UpMonNotifyEvent{
+		ChannelID: channel.ID, DedupKey: "concurrent-mail", EventType: service.UpMonNotifyEventLoginFailed, OccurredAt: at,
+	}, []service.UpMonNotifyMailDraft{
+		{Recipient: "first@example.invalid", NextAttemptAt: &at},
+		{Recipient: "retry@example.invalid", NextAttemptAt: &at},
+		{Recipient: "third@example.invalid", NextAttemptAt: &at},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 3, count)
+
+	entered := make(chan string, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	first := &service.UpMonNotifyService{Store: f.store, Owner: "shared-prefix", Now: func() time.Time { return at }, BatchSize: 1}
+	first.Mailer = gc320UpMonMailerFunc(func(_ context.Context, to, _, _ string) error {
+		entered <- to
+		<-release
+		return nil
+	})
+	firstCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type deliveryResult struct {
+		summary service.UpMonNotifyDeliverySummary
+		err     error
+	}
+	firstDone := make(chan deliveryResult, 1)
+	go func() {
+		summary, err := first.DeliverDue(firstCtx)
+		firstDone <- deliveryResult{summary, err}
+	}()
+	select {
+	case to := <-entered:
+		require.Equal(t, "first@example.invalid", to)
+	case result := <-firstDone:
+		t.Fatalf("first worker exited before sending: %+v, %v", result.summary, result.err)
+	}
+
+	clock := at.Add(10 * time.Second)
+	calls := []string{}
+	second := &service.UpMonNotifyService{
+		Store: f.store, Owner: "shared-prefix", Now: func() time.Time { return clock }, BatchSize: 5, RetryBackoff: time.Second,
+	}
+	second.Mailer = gc320UpMonMailerFunc(func(_ context.Context, to, _, _ string) error {
+		calls = append(calls, to)
+		clock = clock.Add(2 * time.Second)
+		if to == "retry@example.invalid" && len(calls) == 1 {
+			return errors.New("temporary SMTP error")
+		}
+		return nil
+	})
+	secondResult, err := second.DeliverDue(ctx)
+	require.NoError(t, err)
+	require.Equal(t, service.UpMonNotifyDeliverySummary{Claimed: 2, Sent: 1, Failed: 1}, secondResult)
+	require.Equal(t, []string{"retry@example.invalid", "third@example.invalid"}, calls)
+	cancel()
+	unblock()
+	firstResult := <-firstDone
+	require.NoError(t, firstResult.err, "a confirmed SMTP send survives delivery shutdown")
+	require.Equal(t, service.UpMonNotifyDeliverySummary{Claimed: 1, Sent: 1}, firstResult.summary)
+
+	secondResult, err = second.DeliverDue(ctx)
+	require.NoError(t, err)
+	require.Equal(t, service.UpMonNotifyDeliverySummary{Claimed: 1, Sent: 1}, secondResult)
+	require.Equal(t, []string{"retry@example.invalid", "third@example.invalid", "retry@example.invalid"}, calls)
+	rows, err := f.store.ListNotifyMail(ctx, "sent")
+	require.NoError(t, err)
+	require.Len(t, rows, 3)
+	require.Equal(t, 1, rows[0].AttemptCount)
+	require.Equal(t, 2, rows[1].AttemptCount)
+	require.Equal(t, 1, rows[2].AttemptCount)
+}
+
+func TestGC320N04ExpiredOwnerCannotMarkNewLease(t *testing.T) {
+	f := newGC320UpMailFixture(t)
+	defer f.db.Close()
+	ctx := context.Background()
+	f.resetNotifyState(t)
+	ch := f.seedChannel(t, "n04-mail-lease", "Mail lease")
+	at := time.Now().UTC()
+	_, _, _, err := f.store.EnqueueNotifyEvent(ctx, service.UpMonNotifyEvent{
+		ChannelID: ch.ID, DedupKey: "stale-lease", EventType: service.UpMonNotifyEventLoginFailed, OccurredAt: at,
+	}, []service.UpMonNotifyMailDraft{{Recipient: "reader@example.invalid", NextAttemptAt: &at}})
+	require.NoError(t, err)
+	first, err := f.store.ClaimDueNotifyMail(ctx, "worker:first", 1, time.Second, at, at)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	second, err := f.store.ClaimDueNotifyMail(ctx, "worker:second", 1, time.Second, at, at.Add(2*time.Second))
+	require.NoError(t, err)
+	require.Len(t, second, 1)
+	require.Equal(t, first[0].ID, second[0].ID)
+	require.ErrorIs(t, f.store.MarkNotifyMailResult(ctx, first[0].ID, "worker:first", true, "", nil), repository.ErrUpmonMailLeaseLost)
+	require.NoError(t, f.store.MarkNotifyMailResult(ctx, second[0].ID, "worker:second", true, "", nil))
 }
 
 // TestGC320N04NoSMTPStillKeepsMonitorWorking 验证没有 SMTP 配置时：

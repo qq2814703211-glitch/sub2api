@@ -61,10 +61,11 @@ export interface Detail {
   RechargeMultiplier: string | null
   RechargeMultiplierMode: 'multiply' | 'divide'
 }
+type CredentialMode = 'password' | 'token'
 export interface Credential {
   has_credential: boolean
   state: 'wrapped' | 'missing' | 'needs_reauth'
-  credential_mode: 'password' | 'token'
+  credential_mode: CredentialMode | ''
 }
 export interface RemoteKey {
   id: number
@@ -120,7 +121,7 @@ export interface ChannelEdit {
   monitor_enabled?: boolean
   notes?: string
   refresh_interval_seconds?: number | null
-  credential_mode?: Credential['credential_mode']
+  credential_mode?: CredentialMode
   credential?: string
   tags?: string[]
   balance_threshold?: string | null
@@ -184,6 +185,8 @@ export interface ProfitMetric {
 
 export interface BillingSeriesPoint {
   day: string
+  snapshot_at?: string
+  expires_at?: string
   total: ProfitMetric
   observed_channels: number
   total_channels: number
@@ -349,6 +352,10 @@ async function getOnSiteCalendar<T>(path: string, params: Record<string, string>
 export const monitor = {
   overview: (from: string, to: string, day: string, signal?: AbortSignal) =>
     getOnSiteCalendar<Overview>(root + '/overview', { from, to, day }, signal),
+  saveRefreshInterval: async (seconds: number) =>
+    (await apiClient.put<{ default_refresh_interval_seconds: number }>(root + '/refresh-interval', {
+      default_refresh_interval_seconds: seconds
+    })).data,
   billingHistory: (from: string, to: string, signal?: AbortSignal) =>
     getOnSiteCalendar<BillingHistory>(root + '/billing-history', { from, to }, signal),
   dailyProfit: (day: string, signal?: AbortSignal) =>
@@ -386,11 +393,11 @@ export const monitor = {
       page_size: String(pageSize)
     }),
   changes: (id: number, page: number) =>
-    get<HistoryPage<RateChange>>(`${channels}/${id}/rate-changes`, { page: String(page) }),
-  announcements: (id: number, page: number) =>
+    get<HistoryPage<RateChange>>(`${channels}/${id}/rate-changes`, { page: String(page), group_only: '1' }),
+  announcements: (id: number, page: number, live = page === 1) =>
     get<HistoryPage<Announcement>>(`${channels}/${id}/announcements`, {
       page: String(page),
-      live: page === 1 ? '1' : '0'
+      live: live ? '1' : '0'
     }),
   subscriptions: (id: number) =>
     get<{ items: Subscription[] }>(`${channels}/${id}/subscription-usage`),

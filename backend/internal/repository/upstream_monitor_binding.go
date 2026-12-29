@@ -54,6 +54,19 @@ var errUpmonProbeBindingInvalid = infraerrors.BadRequest(
 	"upstream billing probe binding requires a verified key and group for this account on the same Sub2API site",
 )
 
+var errUpmonBindingBusy = infraerrors.Conflict(
+	"UPSTREAM_MONITOR_BINDING_BUSY",
+	"upstream monitor binding or group is changing; retry the account edit",
+)
+
+func upmonBindingLockError(err error) error {
+	var pgErr interface{ SQLState() string }
+	if errors.As(err, &pgErr) && pgErr.SQLState() == "55P03" {
+		return errUpmonBindingBusy
+	}
+	return err
+}
+
 type upmonActiveBinding struct {
 	ID              int64
 	GroupID         int64
@@ -99,18 +112,20 @@ func (r *upmonSingleRow) Scan(dest ...any) error {
 
 func lockUpmonBindingGroup(ctx context.Context, client *dbent.Client, groupID int64) (*upmonBindingTarget, error) {
 	var out upmonBindingTarget
+	// Account edits already hold the account row. A refresh holds the channel
+	// and group first, so waiting on either here can deadlock with that refresh.
 	err := upmonQuerySingleRow(ctx, client, `
-		SELECT id, channel_id, name, stable_key, pinned, status, revision, effective_base_ratio::text, rate_source,
-		       COALESCE(raw_ratio = effective_base_ratio, false)
-		FROM upmon_groups WHERE id = $1
-		FOR UPDATE
+		SELECT g.id, g.channel_id, g.name, g.stable_key, g.pinned, g.status, g.revision, g.effective_base_ratio::text, g.rate_source,
+		       COALESCE(g.raw_ratio = g.effective_base_ratio, false)
+		FROM upmon_groups g JOIN upmon_channels c ON c.id = g.channel_id WHERE g.id = $1
+		FOR UPDATE OF g NOWAIT FOR KEY SHARE OF c NOWAIT
 	`, groupID).Scan(&out.GroupID, &out.ChannelID, &out.Name, &out.StableKey, &out.Pinned, &out.Status,
 		&out.Revision, &out.BaseRatio, &out.RateSource, &out.RawRateMatchesBase)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: group %d does not exist", service.ErrUpstreamMonitorGroupNotBindable, groupID)
 	}
 	if err != nil {
-		return nil, err
+		return nil, upmonBindingLockError(err)
 	}
 	return &out, nil
 }
@@ -133,6 +148,8 @@ func upmonBindingGroupRate(base sql.NullString, source string) (float64, string)
 	return service.UpstreamMonitorBindingBaseRate(&ratio)
 }
 
+const upmonBindingRestoreRateMax = 999999.9999
+
 func upmonBindingRestoreRate(prior sql.NullString) *float64 {
 	if !prior.Valid {
 		return nil
@@ -140,7 +157,7 @@ func upmonBindingRestoreRate(prior sql.NullString) *float64 {
 	// The saved manual value comes from accounts.rate_multiplier (DECIMAL(10,4)).
 	// Manual rates can be zero or exceed the automatic write-back limit of 100.
 	rate, err := strconv.ParseFloat(prior.String, 64)
-	if err != nil || !(rate >= 0 && rate <= 999999.9999) {
+	if err != nil || !(rate >= 0 && rate <= upmonBindingRestoreRateMax) {
 		return nil
 	}
 	return &rate
@@ -220,12 +237,24 @@ func validateUpmonProbeBinding(ctx context.Context, client *dbent.Client, accoun
 	return nil
 }
 
-func lockUpmonActiveBinding(ctx context.Context, client *dbent.Client, accountID int64) (*int64, error) {
-	active, err := lockUpmonActiveBindingDetail(ctx, client, accountID)
-	if err != nil || active == nil {
-		return nil, err
-	}
-	return &active.ID, nil
+func hasActiveUpmonBinding(ctx context.Context, q sqlQueryer, accountIDs []int64) (bool, error) {
+	var bound bool
+	err := scanSingleRow(ctx, q, `
+		SELECT EXISTS (SELECT 1 FROM upmon_bindings WHERE account_id = ANY($1) AND ended_at IS NULL)
+	`, []any{pq.Array(accountIDs)}, &bound)
+	return bound, err
+}
+
+const upmonBindingDeclarationSourceSQL = `extra #>> '{upstream_billing_probe,source}'`
+const upmonBindingDeclarationSourceValueSQL = `'` + service.UpMonBindingRateSourceBinding + `'`
+
+// Read the declaration's source from the account row being updated. After a
+// row-lock wait, PostgreSQL can see a new declaration on that row before a
+// subquery can see the new binding in the UPDATE's statement snapshot.
+func preserveUpmonBindingDeclarationSQL(nextExtra string) string {
+	return `CASE WHEN ` + upmonBindingDeclarationSourceSQL + ` = ` + upmonBindingDeclarationSourceValueSQL + `
+		THEN jsonb_set(` + nextExtra + `, '{upstream_billing_probe}', extra -> 'upstream_billing_probe')
+		ELSE ` + nextExtra + ` END`
 }
 
 const upmonProbeBindingJoin = `
@@ -275,27 +304,28 @@ func upmonProbeCredentialsMayChange(credentials map[string]any) bool {
 	return false
 }
 
-func checkBulkUpmonProbeBindingIdentity(ctx context.Context, exec sqlExecutor, ids []int64, credentials map[string]any, payload []byte) error {
+func lockBulkUpmonAccounts(ctx context.Context, exec sqlExecutor, ids []int64) error {
 	// Lock every target before reading bindings in a separate statement. An
-	// initially unbound target may have gained a binding while we waited.
+	// initially unbound target may have gained a binding before we locked it.
+	// A refresh can lock accounts across groups in a different order.
 	rows, err := exec.QueryContext(ctx, `
-		SELECT id FROM accounts WHERE id = ANY($1) AND deleted_at IS NULL ORDER BY id FOR NO KEY UPDATE
+		SELECT id FROM accounts WHERE id = ANY($1) AND deleted_at IS NULL ORDER BY id FOR NO KEY UPDATE NOWAIT
 	`, pq.Array(ids))
 	if err != nil {
-		return err
+		return upmonBindingLockError(err)
 	}
 	for rows.Next() {
 		// Drain the result to acquire each row lock.
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return err
+		return upmonBindingLockError(err)
 	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
+	return rows.Close()
+}
 
-	rows, err = exec.QueryContext(ctx, `
+func checkBulkUpmonProbeBindingIdentity(ctx context.Context, exec sqlExecutor, ids []int64, credentials map[string]any, payload []byte) error {
+	rows, err := exec.QueryContext(ctx, `
 		SELECT a.id, a.platform, a.type, a.credentials, `+bulkAccountCredentialsSQL(credentials, "$3")+`
 		FROM accounts a`+upmonProbeBindingJoin+`
 		WHERE a.id = ANY($1) AND a.deleted_at IS NULL AND `+upmonProbeBindingCondition+`
@@ -326,18 +356,19 @@ func checkBulkUpmonProbeBindingIdentity(ctx context.Context, exec sqlExecutor, i
 }
 
 func lockUpmonActiveBindingDetail(ctx context.Context, client *dbent.Client, accountID int64) (*upmonActiveBinding, error) {
+	// A refresh may hold this binding while waiting for our account row.
 	var active upmonActiveBinding
 	err := upmonQuerySingleRow(ctx, client, `
 		SELECT id, group_id, remote_key_id, prior_rate_multiplier::text, prior_rate_source, base_rate_source
 		FROM upmon_bindings
 		WHERE account_id = $1 AND ended_at IS NULL
-		FOR UPDATE
+		FOR UPDATE NOWAIT
 	`, accountID).Scan(&active.ID, &active.GroupID, &active.RemoteKeyID, &active.PriorRate, &active.PriorRateSource, &active.BaseRateSource)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, upmonBindingLockError(err)
 	}
 	return &active, nil
 }
@@ -413,10 +444,7 @@ func (r *accountRepository) bindUpstreamMonitorGroup(
 	if target.OnlyIfUnbound {
 		// updateLockedAccount already holds the account row lock. A read is
 		// enough here because this path never updates an existing binding.
-		var bound bool
-		err := upmonQuerySingleRow(ctx, client, `
-			SELECT EXISTS (SELECT 1 FROM upmon_bindings WHERE account_id = $1 AND ended_at IS NULL)
-		`, account.ID).Scan(&bound)
+		bound, err := hasActiveUpmonBinding(ctx, client, []int64{account.ID})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -577,6 +605,47 @@ func (r *accountRepository) unbindUpstreamMonitorBinding(
 	return restored, &service.UpstreamMonitorBindingState{BindingID: active.ID, RateApplied: restored}, nil
 }
 
+// Channel deletion cascades its intervals. Restore the account half of an
+// explicit unbind before deleting them. Lock accounts first and recheck their
+// active channel after acquiring the locks, as an account may have moved.
+func (r *UpstreamMonitorRepository) restoreDeletedChannelBindingRates(ctx context.Context, channelID int64) error {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT a.id FROM upmon_bindings b JOIN accounts a ON a.id = b.account_id
+		WHERE b.channel_id = $1 AND b.ended_at IS NULL AND a.deleted_at IS NULL
+		ORDER BY a.id FOR NO KEY UPDATE OF a NOWAIT`, channelID)
+	if err != nil {
+		return upmonBindingLockError(err)
+	}
+	ids, err := scanIDs(rows)
+	if err != nil {
+		return upmonBindingLockError(err)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err = r.db.QueryContext(ctx, `
+		UPDATE accounts a
+		SET rate_multiplier = CASE WHEN b.prior_rate_multiplier BETWEEN 0 AND $3
+			THEN b.prior_rate_multiplier ELSE a.rate_multiplier END,
+			extra = a.extra - 'upstream_billing_probe', updated_at = NOW()
+		FROM upmon_bindings b
+		WHERE a.id = ANY($2::bigint[]) AND b.account_id = a.id AND b.channel_id = $1 AND b.ended_at IS NULL
+		RETURNING a.id`, channelID, pq.Array(ids), upmonBindingRestoreRateMax)
+	if err != nil {
+		return err
+	}
+	idUpdates, err := scanIDs(rows)
+	if err != nil {
+		return err
+	}
+	for _, id := range idUpdates {
+		if err := enqueueSchedulerOutbox(ctx, r.db, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ListActiveBindingStates projects the relation in force for the given
 // accounts. The account list and the rate quick-refresh share this single
 // source, so both report the same effective origin.
@@ -728,24 +797,20 @@ func (r *UpstreamMonitorRepository) syncBoundGroupRates(ctx context.Context, gro
 		// last trusted value; the relation is flagged by the read path.
 		return []int64{}, nil
 	}
-	var ratio *decimal.Decimal
-	if baseText.Valid && strings.TrimSpace(baseText.String) != "" {
-		parsed, parseErr := decimal.NewFromString(baseText.String)
-		if parseErr != nil {
-			return nil, parseErr
-		}
-		ratio = &parsed
-	}
-	rate, anomaly := service.UpstreamMonitorBindingBaseRate(ratio)
+	rate, anomaly := upmonBindingGroupRate(baseText, rateSource)
 	if anomaly != "" {
 		return []int64{}, nil
 	}
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT account_id FROM upmon_bindings
-		WHERE group_id = $1 AND channel_id = $2 AND ended_at IS NULL
-		ORDER BY account_id ASC
-		FOR UPDATE
+		SELECT b.account_id FROM upmon_bindings b
+		WHERE b.group_id = $1 AND b.channel_id = $2 AND b.ended_at IS NULL
+		  AND (b.remote_key_id IS NULL OR EXISTS (
+			  SELECT 1 FROM upmon_remote_keys k
+			  WHERE k.id = b.remote_key_id AND k.channel_id = b.channel_id AND k.status = 'active'
+		  ))
+		ORDER BY b.account_id ASC
+		FOR UPDATE OF b
 	`, groupID, groupChannel)
 	if err != nil {
 		return nil, err

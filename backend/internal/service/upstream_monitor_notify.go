@@ -25,6 +25,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // UpMonNotifyEvent* 是保留的邮件事件类型。取值沿用参考实现
@@ -211,15 +213,10 @@ type UpMonNotifyStore interface {
 
 	CountNotifyEvents(ctx context.Context, channelID int64, eventType string) (int64, error)
 	NotifyEventExists(ctx context.Context, channelID int64, dedupKey string) (bool, error)
-	// CountUndeliveredNotifyEvents 统计「已落库事件但没有任何投递行」的条数
-	// （没有收件人时事件照常落库并标 delivery_status，便于界面显示未送达）。
-	CountUndeliveredNotifyEvents(ctx context.Context) (int, error)
-	// ListUndeliveredNotifyEventIDs 返回未送达事件 id（升序，最多 limit 条），
-	// 与 CountUndeliveredNotifyEvents 同一口径，供设置回读展示。
-	ListUndeliveredNotifyEventIDs(ctx context.Context, limit int) ([]int64, error)
+	ReadNotifyDeliveryStatus(ctx context.Context) (UpMonNotifyDeliveryStatusView, error)
 	EnqueueNotifyEvent(ctx context.Context, in UpMonNotifyEvent, mails []UpMonNotifyMailDraft) (eventID int64, created bool, enqueued int, err error)
 
-	ClaimDueNotifyMail(ctx context.Context, owner string, limit int, leaseTTL time.Duration, now time.Time) ([]UpMonNotifyMail, error)
+	ClaimDueNotifyMail(ctx context.Context, owner string, limit int, leaseTTL time.Duration, dueAt, now time.Time) ([]UpMonNotifyMail, error)
 	MarkNotifyMailResult(ctx context.Context, id int64, owner string, success bool, errText string, nextAttemptAt *time.Time) error
 	ListNotifyMail(ctx context.Context, status string) ([]UpMonNotifyMail, error)
 }
@@ -533,59 +530,12 @@ func (s *UpMonNotifyService) ReadRules(ctx context.Context) (*UpMonNotifySetting
 	return view, nil
 }
 
-// upMonNotifyDeliveryStatus 汇总 N04 的两条未送达分支，全部读真实库：
-//   - 「没有收件人」：CountUndeliveredNotifyEvents / ListUndeliveredNotifyEventIDs；
-//   - 「没有 SMTP 或等待重试」：outbox 的 pending/dead 计数 + 未送达行中最近一条脱敏 last_error。
-//
-// last_error 再做一次清理：upMonNotifySanitizeText 去空白与凭据片段，并把任何
-// 邮箱地址换成脱敏形式，保证这个 HTTP 可读字段不含明文收件人或凭据。
 func (s *UpMonNotifyService) upMonNotifyDeliveryStatus(ctx context.Context) (UpMonNotifyDeliveryStatusView, error) {
-	out := UpMonNotifyDeliveryStatusView{
-		State:               upMonNotifyDeliveryStateOK,
-		UndeliveredEventIDs: []int64{},
-	}
-	if s == nil || s.Store == nil {
-		return out, errors.New("upmon notify: store is not configured")
-	}
-	undelivered, err := s.Store.CountUndeliveredNotifyEvents(ctx)
+	out, err := s.Store.ReadNotifyDeliveryStatus(ctx)
 	if err != nil {
 		return out, err
 	}
-	out.Undelivered = undelivered
-	if undelivered > 0 {
-		ids, err := s.Store.ListUndeliveredNotifyEventIDs(ctx, 20)
-		if err != nil {
-			return out, err
-		}
-		if len(ids) > 0 {
-			out.UndeliveredEventIDs = ids
-		}
-	}
-	rows, err := s.Store.ListNotifyMail(ctx, "")
-	if err != nil {
-		return out, err
-	}
-	var lastErrRow *UpMonNotifyMail
-	for i := range rows {
-		m := rows[i]
-		switch m.Status {
-		case "pending":
-			out.Pending++
-		case "dead":
-			out.Dead++
-		case "sent":
-			out.Sent++
-		}
-		if m.Status == "pending" || m.Status == "dead" {
-			if lastErrRow == nil || upMonNotifyMailNewer(m, *lastErrRow) {
-				cp := m
-				lastErrRow = &cp
-			}
-		}
-	}
-	if lastErrRow != nil && strings.TrimSpace(lastErrRow.LastError) != "" {
-		out.LastError = upMonNotifyStatusErrorText(lastErrRow.LastError)
-	}
+	out.LastError = upMonNotifyStatusErrorText(out.LastError)
 	switch {
 	case out.Undelivered > 0:
 		out.State = upMonNotifyDeliveryStateUndelivered
@@ -607,14 +557,6 @@ const (
 	upMonNotifyDeliveryStateUndelivered = "undelivered_no_recipients"
 	upMonNotifyDeliveryStatePending     = "pending"
 )
-
-// upMonNotifyMailNewer 比较两条未送达行谁更"近"：按 CreatedAt，其次 ID。
-func upMonNotifyMailNewer(a, b UpMonNotifyMail) bool {
-	if !a.CreatedAt.Equal(b.CreatedAt) {
-		return a.CreatedAt.After(b.CreatedAt)
-	}
-	return a.ID > b.ID
-}
 
 // upMonNotifyStatusErrorText 把 outbox.last_error 清理成可安全放进 HTTP 响应的文本：
 //   - upMonNotifySanitizeText 去掉换行、压缩空白、砍掉凭据片段；
@@ -731,29 +673,6 @@ func (s *UpMonNotifyService) WriteRules(ctx context.Context, in UpMonNotifyRules
 // ---------------------------------------------------------------------------
 // 事件判定：只认"成功采用"的刷新结果
 // ---------------------------------------------------------------------------
-
-// upMonNotifyAdopted 判断一轮刷新结果是否"成功采用"，只有它才能开/关故障周期。
-//
-// 采用条件（任一不满足即不参与事件判定）：
-//   - 结果非 nil；
-//   - Canceled=false（取消的轮次不写库、也不作为有效快照）；
-//   - Applied=true（代次过期未落库的轮次不算采用）；
-//   - PersistError 为空。
-func upMonNotifyAdopted(r *UpMonRefreshResult) bool {
-	if r == nil {
-		return false
-	}
-	if r.Canceled {
-		return false
-	}
-	if !r.Applied {
-		return false
-	}
-	if strings.TrimSpace(r.PersistError) != "" {
-		return false
-	}
-	return true
-}
 
 // upMonNotifyLoginFailureKind 判断会话阶段的错误类别是否真的属于"登录失败"。
 //
@@ -874,11 +793,7 @@ func upMonNotifyRuleMatches(rule UpMonNotifyRule, event string, channelID int64,
 //
 // 登录失败一律并入"共用收件人"，这是 N03 的硬要求：单次手动/周期失败
 // 都通知同一批人，不因规则命中差异而漏发。
-func (s *UpMonNotifyService) upMonNotifyResolveRecipients(ctx context.Context, event string, channelID int64, groupNames map[string]bool) ([]string, error) {
-	rules, err := s.Store.ListNotifyRules(ctx)
-	if err != nil {
-		return nil, err
-	}
+func upMonNotifyResolveRecipients(rules []UpMonNotifyRule, event string, channelID int64, groupNames map[string]bool) []string {
 	set := []string{}
 	seen := map[string]struct{}{}
 	add := func(list []string) {
@@ -910,7 +825,7 @@ func (s *UpMonNotifyService) upMonNotifyResolveRecipients(ctx context.Context, e
 		add(shared)
 	}
 	sort.Strings(set)
-	return set, nil
+	return set
 }
 
 // ---------------------------------------------------------------------------
@@ -922,11 +837,11 @@ func (s *UpMonNotifyService) upMonNotifyResolveRecipients(ctx context.Context, e
 type UpMonNotifyService struct {
 	Store  UpMonNotifyStore
 	Mailer UpMonNotifyMailer
-	// Owner 是箱子租约持有者标识；为空取 "upmon-notify"。
+	// Owner is the optional prefix for each delivery run's lease owner.
 	Owner string
 	// Now 允许测试固定时间。
 	Now func() time.Time
-	// RetryBackoff 是投递失败后的重试间隔基准（指数退避）；<=0 取 2 分钟。
+	// RetryBackoff 是投递失败后的重试间隔；<=0 取 2 分钟。
 	RetryBackoff time.Duration
 	// LeaseTTL 是箱子租约时长；<=0 取 2 分钟。
 	LeaseTTL time.Duration
@@ -987,16 +902,19 @@ func (s *UpMonNotifyService) OnRefreshResults(ctx context.Context, results []*Up
 	if s == nil || s.Store == nil {
 		return summary, errors.New("upmon notify: store is not configured")
 	}
+	loadRules := sync.OnceValues(func() ([]UpMonNotifyRule, error) {
+		return s.Store.ListNotifyRules(ctx)
+	})
 	for _, r := range results {
-		if !upMonNotifyAdopted(r) {
+		if r == nil || r.Canceled || !r.Applied || strings.TrimSpace(r.PersistError) != "" {
 			summary.Skipped++
 			continue
 		}
 		summary.Adopted++
-		if err := s.upMonNotifyApplyLoginState(ctx, r, &summary); err != nil {
+		if err := s.upMonNotifyApplyLoginState(ctx, r, loadRules, &summary); err != nil {
 			return summary, err
 		}
-		if err := s.upMonNotifyApplySubscriptions(ctx, r, &summary); err != nil {
+		if err := s.upMonNotifyApplySubscriptions(ctx, r, loadRules, &summary); err != nil {
 			return summary, err
 		}
 	}
@@ -1009,13 +927,12 @@ func (s *UpMonNotifyService) OnRefreshResults(ctx context.Context, results []*Up
 //   - 周期号 = 该渠道已记录的"恢复"事件数；
 //   - 本轮鉴权失败且本周期尚未记录失败事件 → 写事件（同周期重复自动去重）；
 //   - 本轮鉴权健康且之前有失败周期、本周期尚未记录恢复 → 写恢复事件，周期号 +1。
-func (s *UpMonNotifyService) upMonNotifyApplyLoginState(ctx context.Context, r *UpMonRefreshResult, summary *UpMonNotifyCycleSummary) error {
+func (s *UpMonNotifyService) upMonNotifyApplyLoginState(ctx context.Context, r *UpMonRefreshResult, loadRules func() ([]UpMonNotifyRule, error), summary *UpMonNotifyCycleSummary) error {
 	channelID := int64(r.ChannelID)
 	if channelID <= 0 {
 		return nil
 	}
 	failed := upMonNotifyIsLoginFailure(r)
-	sessionOK := !r.SessionStageFailed
 
 	if failed {
 		cycle, err := s.Store.CountNotifyEvents(ctx, channelID, UpMonNotifyEventLoginRecovered)
@@ -1023,12 +940,6 @@ func (s *UpMonNotifyService) upMonNotifyApplyLoginState(ctx context.Context, r *
 			return err
 		}
 		dedup := fmt.Sprintf("%s:cycle:%d", UpMonNotifyEventLoginFailed, cycle)
-		// 先看已有事件：若同周期已记录失败事件，本次只尝试"补投"
-		// （首次失败时没有任何收件人 → 事件以未送达落库；补齐收件人后同一周期可补发）。
-		exists, err := s.Store.NotifyEventExists(ctx, channelID, dedup)
-		if err != nil {
-			return err
-		}
 		ch, err := s.Store.GetNotifyChannel(ctx, channelID)
 		if err != nil {
 			if errors.Is(err, ErrUpMonNotifyNotFound) {
@@ -1038,54 +949,11 @@ func (s *UpMonNotifyService) upMonNotifyApplyLoginState(ctx context.Context, r *
 			}
 			return err
 		}
-		if exists {
-			recipients, err := s.upMonNotifyResolveRecipients(ctx, UpMonNotifyEventLoginFailed, channelID, nil)
-			if err != nil {
-				return err
-			}
-			if len(recipients) == 0 {
-				summary.Deduped++
-				return nil
-			}
-			occurred := r.AttemptedAt
-			if occurred.IsZero() {
-				occurred = s.now()
-			}
-			reason := upMonNotifyReasonText(r.SessionErrorKind, r.SessionError, r.upMonNotifySecrets())
-			vars := s.upMonNotifyTemplateVars(ch, r, occurred, reason)
-			_, _, enqueued, err := s.Store.EnqueueNotifyEvent(ctx, UpMonNotifyEvent{
-				ChannelID:  channelID,
-				DedupKey:   dedup,
-				EventType:  UpMonNotifyEventLoginFailed,
-				OccurredAt: occurred,
-				Summary:    upMonNotifyMailInlineWithSecrets(ch.Name, r.upMonNotifySecrets()) + " 登录失败：" + reason,
-				Payload: map[string]any{
-					"session_error_kind": string(r.SessionErrorKind),
-					"reason":             reason,
-					"attempted_at":       occurred.UTC().Format(time.RFC3339),
-					"channel_type":       r.ChannelType,
-					"fault_cycle":        cycle,
-					"recipients":         len(recipients),
-					"delivery_status":    "enqueued",
-				},
-				Severity: "error",
-			}, s.upMonNotifyDrafts(recipients, vars))
-			if err != nil {
-				return err
-			}
-			if enqueued > 0 {
-				// 同周期补齐收件人后的补投：不算新事件，但要如实计入投递数。
-				summary.MailsBackfilled += enqueued
-				summary.MailsEnqueued += enqueued
-				return nil
-			}
-			summary.Deduped++
-			return nil
-		}
-		recipients, err := s.upMonNotifyResolveRecipients(ctx, UpMonNotifyEventLoginFailed, channelID, nil)
+		rules, err := loadRules()
 		if err != nil {
 			return err
 		}
+		recipients := upMonNotifyResolveRecipients(rules, UpMonNotifyEventLoginFailed, channelID, nil)
 		occurred := r.AttemptedAt
 		if occurred.IsZero() {
 			occurred = s.now()
@@ -1117,22 +985,23 @@ func (s *UpMonNotifyService) upMonNotifyApplyLoginState(ctx context.Context, r *
 		if err != nil {
 			return err
 		}
-		summary.EventsCreated++
 		summary.MailsEnqueued += enqueued
-		if len(recipients) == 0 {
-			// 没有收件人：事件照常落库并标未送达，监控本身不受影响；
-			// 补齐收件人后同一故障周期会补投（见上面的 exists 分支）。
-			summary.Undelivered++
-			summary.UndeliveredEventIDs = append(summary.UndeliveredEventIDs, eventID)
-		}
-		_ = eventID
-		if !created {
+		switch {
+		case created:
+			summary.EventsCreated++
+			if len(recipients) == 0 {
+				summary.Undelivered++
+				summary.UndeliveredEventIDs = append(summary.UndeliveredEventIDs, eventID)
+			}
+		case enqueued > 0:
+			summary.MailsBackfilled += enqueued
+		default:
 			summary.Deduped++
 		}
 		return nil
 	}
 
-	if !sessionOK {
+	if !r.SessionVerified {
 		// 非登录失败类（网络/限流/5xx/未知）不改变周期状态：
 		// 既不开新的失败周期，也不能把已有失败周期误判成恢复。
 		summary.NonLoginErrors++
@@ -1153,13 +1022,6 @@ func (s *UpMonNotifyService) upMonNotifyApplyLoginState(ctx context.Context, r *
 		return nil
 	}
 	recoverDedup := fmt.Sprintf("%s:cycle:%d", UpMonNotifyEventLoginRecovered, cycle)
-	exists, err := s.Store.NotifyEventExists(ctx, channelID, recoverDedup)
-	if err != nil {
-		return err
-	}
-	if exists {
-		return nil
-	}
 	occurred := r.AttemptedAt
 	if occurred.IsZero() {
 		occurred = s.now()
@@ -1188,9 +1050,9 @@ func (s *UpMonNotifyService) upMonNotifyApplyLoginState(ctx context.Context, r *
 // upMonNotifyApplySubscriptions 处理低余额/倍率/公告/订阅阈值事件。
 //
 // 同一公告、分组倍率变化或订阅窗口按各自的去重键只投递一次。
-func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, r *UpMonRefreshResult, summary *UpMonNotifyCycleSummary) error {
+func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, r *UpMonRefreshResult, loadRules func() ([]UpMonNotifyRule, error), summary *UpMonNotifyCycleSummary) error {
 	channelID := int64(r.ChannelID)
-	if channelID <= 0 {
+	if channelID <= 0 || (r.Balance == nil && r.Rates == nil && len(r.Announcements) == 0 && len(r.Subscriptions) == 0) {
 		return nil
 	}
 	ch, err := s.Store.GetNotifyChannel(ctx, channelID)
@@ -1206,7 +1068,7 @@ func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, 
 	}
 	dayBucket := occurred.Format("2006-01-02")
 
-	rules, err := s.Store.ListNotifyRules(ctx)
+	rules, err := loadRules()
 	if err != nil {
 		return err
 	}
@@ -1222,11 +1084,11 @@ func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, 
 				}
 				reason := fmt.Sprintf("当前余额 %s%s，低于阈值 %s%s", upMonNotifyTrimFloat(*r.Balance.Balance), currency, upMonNotifyTrimFloat(threshold), currency)
 				dedup := fmt.Sprintf("%s:%s", UpMonNotifyEventBalanceLow, dayBucket)
-				if th.BalanceCooldown > 0 {
-					bucket := occurred.UTC().Unix() / int64(th.BalanceCooldown/time.Second)
+				if seconds := int64(th.BalanceCooldown / time.Second); seconds > 0 {
+					bucket := occurred.UTC().Unix() / seconds
 					dedup = fmt.Sprintf("%s:cd:%d", UpMonNotifyEventBalanceLow, bucket)
 				}
-				if err := s.upMonNotifyEmitSimple(ctx, channelID, ch, r, UpMonNotifyEventBalanceLow,
+				if err := s.upMonNotifyEmitSimple(ctx, rules, ch, r, occurred, UpMonNotifyEventBalanceLow,
 					dedup, ch.Name+" 余额不足", reason, "warning", nil, summary); err != nil {
 					return err
 				}
@@ -1265,7 +1127,7 @@ func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, 
 			reason := fmt.Sprintf("分组 %s 倍率由 %s 变为 %s", g.Name, upMonNotifyTrimFloat(oldRate), upMonNotifyTrimFloat(newRate))
 			dedup := g.ChangeDedupKey
 			groupNames := map[string]bool{key: true}
-			if err := s.upMonNotifyEmitSimple(ctx, channelID, ch, r, UpMonNotifyEventRateChanged,
+			if err := s.upMonNotifyEmitSimple(ctx, rules, ch, r, occurred, UpMonNotifyEventRateChanged,
 				dedup, ch.Name+" 分组倍率变化", reason, "warning", groupNames, summary); err != nil {
 				return err
 			}
@@ -1274,7 +1136,7 @@ func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, 
 
 	// 公告：按 source_key 去重；已导入过的公告在 upmon_events 中已有同键事件，
 	// 因此导入/启用/重启都不会回放旧公告。
-	if len(r.Announcements) > 0 && !ch.IgnoreAnnouncements {
+	if len(r.Announcements) > 0 && r.AnnouncementsError == "" && !ch.IgnoreAnnouncements {
 		for _, a := range r.Announcements {
 			title := strings.TrimSpace(a.Title)
 			if title == "" {
@@ -1298,7 +1160,7 @@ func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, 
 			if a.SourceUpdatedAt != nil && !a.SourceUpdatedAt.IsZero() {
 				vars["announcement_updated_at"] = upMonNotifyDisplayTime(*a.SourceUpdatedAt)
 			}
-			if err := s.upMonNotifyEmit(ctx, channelID, UpMonNotifyEventAnnouncement, dedup,
+			if err := s.upMonNotifyEmit(ctx, rules, channelID, UpMonNotifyEventAnnouncement, dedup,
 				upMonNotifyMailInlineWithSecrets(ch.Name, r.upMonNotifySecrets())+" 上游公告", "info", nil, occurred, vars, summary); err != nil {
 				return err
 			}
@@ -1316,7 +1178,7 @@ func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, 
 					if remaining <= th.DailyRemainingPct {
 						dedup := fmt.Sprintf("%s:%s:%s", UpMonNotifyEventSubDailyLow, subKey, upMonNotifyWindowKey(w, dayBucket))
 						reason := upMonNotifySubscriptionReason(sub, "每日", w, remaining, th.DailyRemainingPct)
-						if err := s.upMonNotifyEmitSimple(ctx, channelID, ch, r, UpMonNotifyEventSubDailyLow,
+						if err := s.upMonNotifyEmitSimple(ctx, rules, ch, r, occurred, UpMonNotifyEventSubDailyLow,
 							dedup, ch.Name+" 订阅每日剩余额度不足", reason, "warning", nil, summary); err != nil {
 							return err
 						}
@@ -1329,7 +1191,7 @@ func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, 
 					if remaining <= th.WeeklyRemainingPct {
 						dedup := fmt.Sprintf("%s:%s:%s", UpMonNotifyEventSubWeeklyLow, subKey, upMonNotifyWindowKey(w, dayBucket))
 						reason := upMonNotifySubscriptionReason(sub, "每周", w, remaining, th.WeeklyRemainingPct)
-						if err := s.upMonNotifyEmitSimple(ctx, channelID, ch, r, UpMonNotifyEventSubWeeklyLow,
+						if err := s.upMonNotifyEmitSimple(ctx, rules, ch, r, occurred, UpMonNotifyEventSubWeeklyLow,
 							dedup, ch.Name+" 订阅每周剩余额度不足", reason, "warning", nil, summary); err != nil {
 							return err
 						}
@@ -1342,7 +1204,7 @@ func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, 
 					if remaining <= th.MonthlyRemainingPct {
 						dedup := fmt.Sprintf("%s:%s:%s", UpMonNotifyEventSubMonthlyLow, subKey, upMonNotifyWindowKey(w, dayBucket))
 						reason := upMonNotifySubscriptionReason(sub, "每月", w, remaining, th.MonthlyRemainingPct)
-						if err := s.upMonNotifyEmitSimple(ctx, channelID, ch, r, UpMonNotifyEventSubMonthlyLow,
+						if err := s.upMonNotifyEmitSimple(ctx, rules, ch, r, occurred, UpMonNotifyEventSubMonthlyLow,
 							dedup, ch.Name+" 订阅每月剩余额度不足", reason, "warning", nil, summary); err != nil {
 							return err
 						}
@@ -1358,7 +1220,7 @@ func (s *UpMonNotifyService) upMonNotifyApplySubscriptions(ctx context.Context, 
 						status = "已于"
 					}
 					reason := fmt.Sprintf("订阅 %s %s %s 到期", upMonNotifySubscriptionName(sub), status, upMonNotifyDisplayTime(*sub.ExpiresAt))
-					if err := s.upMonNotifyEmitSimple(ctx, channelID, ch, r, UpMonNotifyEventSubExpiring,
+					if err := s.upMonNotifyEmitSimple(ctx, rules, ch, r, occurred, UpMonNotifyEventSubExpiring,
 						dedup, ch.Name+" 订阅即将到期", reason, "warning", nil, summary); err != nil {
 						return err
 					}
@@ -1521,20 +1383,13 @@ func upMonNotifyThresholdsFor(rules []UpMonNotifyRule, channelID int64) upMonNot
 	return out
 }
 
-func (s *UpMonNotifyService) upMonNotifyEmitSimple(ctx context.Context, channelID int64, ch *UpMonNotifyChannel, r *UpMonRefreshResult, event, dedup, summary, reason, severity string, groupNames map[string]bool, out *UpMonNotifyCycleSummary) error {
-	occurred := r.AttemptedAt
-	if occurred.IsZero() {
-		occurred = s.now()
-	}
+func (s *UpMonNotifyService) upMonNotifyEmitSimple(ctx context.Context, rules []UpMonNotifyRule, ch *UpMonNotifyChannel, r *UpMonRefreshResult, occurred time.Time, event, dedup, summary, reason, severity string, groupNames map[string]bool, out *UpMonNotifyCycleSummary) error {
 	vars := s.upMonNotifyTemplateVars(ch, r, occurred, reason)
-	return s.upMonNotifyEmit(ctx, channelID, event, dedup, upMonNotifyMailInlineWithSecrets(summary, r.upMonNotifySecrets()), severity, groupNames, occurred, vars, out)
+	return s.upMonNotifyEmit(ctx, rules, ch.ID, event, dedup, upMonNotifyMailInlineWithSecrets(summary, r.upMonNotifySecrets()), severity, groupNames, occurred, vars, out)
 }
 
-func (s *UpMonNotifyService) upMonNotifyEmit(ctx context.Context, channelID int64, event, dedup, summary, severity string, groupNames map[string]bool, occurred time.Time, vars map[string]any, out *UpMonNotifyCycleSummary) error {
-	recipients, err := s.upMonNotifyResolveRecipients(ctx, event, channelID, groupNames)
-	if err != nil {
-		return err
-	}
+func (s *UpMonNotifyService) upMonNotifyEmit(ctx context.Context, rules []UpMonNotifyRule, channelID int64, event, dedup, summary, severity string, groupNames map[string]bool, occurred time.Time, vars map[string]any, out *UpMonNotifyCycleSummary) error {
+	recipients := upMonNotifyResolveRecipients(rules, event, channelID, groupNames)
 	deliveryStatus := "enqueued"
 	payload := map[string]any{
 		"reason":          vars["reason"],
@@ -1653,35 +1508,51 @@ func (s *UpMonNotifyService) DeliverDue(ctx context.Context) (UpMonNotifyDeliver
 	if s == nil || s.Store == nil {
 		return out, errors.New("upmon notify: store is not configured")
 	}
-	rows, err := s.Store.ClaimDueNotifyMail(ctx, s.owner(), s.batchSize(), s.leaseTTL(), s.now())
-	if err != nil {
-		return out, err
-	}
-	out.Claimed = len(rows)
-	for _, m := range rows {
-		if s.Mailer == nil {
-			out.NoMailer++
-			// 没有发信能力时如实标未送达，监控本身仍可用；下轮重试。
-			next := s.now().Add(s.retryBackoff())
-			_ = s.Store.MarkNotifyMailResult(ctx, m.ID, s.owner(), false, ErrUpMonNotifyEmailNotConfig.Error(), &next)
-			out.Failed++
-			continue
-		}
-		subject, body := s.upMonNotifyRender(m)
-		sendErr := s.Mailer.SendEmail(ctx, m.Recipient, subject, body)
-		if sendErr == nil {
-			if err := s.Store.MarkNotifyMailResult(ctx, m.ID, s.owner(), true, "", nil); err != nil {
-				return out, err
-			}
-			out.Sent++
-			continue
-		}
-		next := s.now().Add(s.retryBackoff())
-		text := upMonNotifySanitizeText(sendErr.Error())
-		if err := s.Store.MarkNotifyMailResult(ctx, m.ID, s.owner(), false, text, &next); err != nil {
+	owner := s.owner() + ":" + uuid.NewString()
+	dueAt := s.now()
+	leaseTTL := s.leaseTTL()
+	limit := s.batchSize()
+	for out.Claimed < limit {
+		// Give this recipient a fresh lease immediately before sending. Keep
+		// the cutoff fixed so a failed row is retried by the next delivery run.
+		rows, err := s.Store.ClaimDueNotifyMail(ctx, owner, 1, leaseTTL, dueAt, s.now())
+		if err != nil {
 			return out, err
 		}
-		out.Failed++
+		if len(rows) == 0 {
+			break
+		}
+		m := rows[0]
+		out.Claimed++
+		var sendErr error
+		if s.Mailer == nil {
+			out.NoMailer++
+			sendErr = ErrUpMonNotifyEmailNotConfig
+		} else {
+			subject, body := s.upMonNotifyRender(m)
+			sendCtx, cancel := context.WithTimeout(ctx, leaseTTL*3/4)
+			sendErr = s.Mailer.SendEmail(sendCtx, m.Recipient, subject, body)
+			cancel()
+		}
+		var next *time.Time
+		var errorText string
+		if sendErr != nil {
+			retryAt := s.now().Add(s.retryBackoff())
+			next = &retryAt
+			errorText = upMonNotifySanitizeText(sendErr.Error())
+		}
+		// Persist the SMTP outcome even if shutdown canceled the delivery loop.
+		markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		err = s.Store.MarkNotifyMailResult(markCtx, m.ID, owner, sendErr == nil, errorText, next)
+		cancel()
+		if err != nil {
+			return out, err
+		}
+		if sendErr != nil {
+			out.Failed++
+		} else {
+			out.Sent++
+		}
 	}
 	return out, nil
 }

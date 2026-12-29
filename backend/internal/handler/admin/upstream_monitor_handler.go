@@ -93,7 +93,7 @@ func (i *upMonInterval) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &seconds); err != nil {
 		return err
 	}
-	if seconds != nil && (*seconds <= 0 || *seconds > 2147483647) {
+	if seconds != nil && (*seconds <= 0 || *seconds > service.UpMonMaxRefreshIntervalSeconds) {
 		return errors.New("invalid refresh interval")
 	}
 	i.patch = &seconds
@@ -192,6 +192,22 @@ func (h *UpstreamMonitorHandler) Overview(c *gin.Context) {
 		return
 	}
 	response.Success(c, overview)
+}
+
+// UpdateDefaultRefreshInterval PUT /api/v1/admin/upstream-monitor/refresh-interval
+func (h *UpstreamMonitorHandler) UpdateDefaultRefreshInterval(c *gin.Context) {
+	var settings struct {
+		DefaultRefreshIntervalSeconds int `json:"default_refresh_interval_seconds"`
+	}
+	if err := c.ShouldBindJSON(&settings); err != nil {
+		writeUpMonError(c, service.UpMonAdminError(service.UpMonAdminErrInvalid, "invalid refresh interval"))
+		return
+	}
+	if err := h.service.SetDefaultRefreshInterval(c.Request.Context(), settings.DefaultRefreshIntervalSeconds); err != nil {
+		writeUpMonError(c, err)
+		return
+	}
+	response.Success(c, settings)
 }
 
 // BillingHistory reads a range of site days independently of live balances.
@@ -465,6 +481,7 @@ func RegisterUpstreamMonitorRoutes(admin *gin.RouterGroup, h *UpstreamMonitorHan
 	monitor := admin.Group("/upstream-monitor")
 	{
 		monitor.GET("/overview", h.Overview)
+		monitor.PUT("/refresh-interval", h.UpdateDefaultRefreshInterval)
 		monitor.GET("/billing-history", h.BillingHistory)
 		monitor.GET("/daily-profit", h.DailyProfit)
 		monitor.GET("/announcements", h.GlobalAnnouncements)

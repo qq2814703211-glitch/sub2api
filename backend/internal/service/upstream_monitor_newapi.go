@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -69,8 +70,11 @@ func upMonNewAPIGetJSON(ctx context.Context, httpClient *http.Client, site, path
 		}
 		return upMonNewAPIDecode(resp, "")
 	}
-	if path == "/api/user/self" || path == "/api/status" || strings.HasPrefix(path, "/api/token/") {
-		return upMonReadOnce(ctx, httpClient, target, session, fetch)
+	switch path {
+	case "/api/user/self":
+		return upMonSharedRead(ctx, httpClient, target, session, false, fetch)
+	case "/api/status":
+		return upMonSharedRead(ctx, httpClient, target, session, true, fetch)
 	}
 	return fetch()
 }
@@ -257,6 +261,16 @@ type upMonNewAPIStatus struct {
 }
 
 func upMonNewAPIFetchStatus(ctx context.Context, httpClient *http.Client, site string) (*upMonNewAPIStatus, *UpMonError) {
+	if reads := upMonRequestReads(ctx, httpClient); reads != nil {
+		key := newUpMonReadKey(httpClient, site+"/api/status", nil)
+		return reads.newAPIStatus.read(ctx, key, true, func() (*upMonNewAPIStatus, *UpMonError) {
+			return upMonNewAPIReadStatus(ctx, httpClient, site)
+		})
+	}
+	return upMonNewAPIReadStatus(ctx, httpClient, site)
+}
+
+func upMonNewAPIReadStatus(ctx context.Context, httpClient *http.Client, site string) (*upMonNewAPIStatus, *UpMonError) {
 	data, err := upMonNewAPIGetJSON(ctx, httpClient, site, "/api/status", nil)
 	if err != nil {
 		return nil, err
@@ -388,21 +402,29 @@ func (c *upMonNewAPIConnector) GetCosts(ctx context.Context, cfg *UpMonChannelCo
 
 // RawDayCost reads one complete business day in the original quota units.
 func (c *upMonNewAPIConnector) RawDayCost(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession, day string) (*decimal.Decimal, error) {
-	date, err := time.Parse(time.DateOnly, day)
+	start, end, err := upMonNewAPIDayBounds(day, cfg.Timezone)
 	if err != nil {
-		return nil, newUpMonError(UpMonErrOutOfRange, 0, "invalid business day (want YYYY-MM-DD)")
+		return nil, err
 	}
-	loc := upMonLocation(cfg.Timezone)
-	start := UpMonBusinessDayStart(date, loc)
-	next := UpMonBusinessDayStart(date.AddDate(0, 0, 1), loc)
-	if !next.After(start) {
-		return nil, newUpMonError(UpMonErrOutOfRange, 0, "business day does not exist in the configured timezone")
-	}
-	amount, statErr := c.selfStatQuota(ctx, upMonHTTPClient(cfg), cfg.siteURL(), session, 0, start.Unix(), next.Unix()-1, "")
+	amount, statErr := c.selfStatQuota(ctx, upMonHTTPClient(cfg), cfg.siteURL(), session, 0, start, end, "")
 	if statErr != nil {
 		return nil, statErr
 	}
 	return amount, nil
+}
+
+func upMonNewAPIDayBounds(day, timezone string) (int64, int64, *UpMonError) {
+	date, err := time.Parse(time.DateOnly, day)
+	if err != nil {
+		return 0, 0, newUpMonError(UpMonErrOutOfRange, 0, "invalid business day (want YYYY-MM-DD)")
+	}
+	loc := upMonLocation(timezone)
+	start := UpMonBusinessDayStart(date, loc)
+	next := UpMonBusinessDayStart(date.AddDate(0, 0, 1), loc)
+	if !next.After(start) {
+		return 0, 0, newUpMonError(UpMonErrOutOfRange, 0, "business day does not exist in the configured timezone")
+	}
+	return start.Unix(), next.Unix() - 1, nil
 }
 
 func (s *upMonNewAPIStatus) readAmount(data []byte, field string, cfg *UpMonChannelConfig) (*float64, *UpMonError) {
@@ -495,6 +517,9 @@ func (c *upMonNewAPIConnector) GetAnnouncements(ctx context.Context, cfg *UpMonC
 	out := make([]UpMonAnnouncement, 0)
 	// /api/status 可匿名读取，携带 announcements 数组。
 	data, statusErr := upMonNewAPIGetJSON(ctx, httpClient, site, "/api/status", nil)
+	if statusErr != nil && statusErr.Kind == UpMonErrRateLimited {
+		return nil, statusErr
+	}
 	if statusErr == nil {
 		var status *struct {
 			Announcements []struct {
@@ -604,55 +629,46 @@ func (c *upMonNewAPIConnector) GetSubscriptionUsage(ctx context.Context, cfg *Up
 	return nil, newUpMonError(UpMonErrUnavailable, 0, "newapi has no subscription usage endpoint")
 }
 
-// upMonNewAPIToken 是 NewAPI /api/token 返回的脱敏 token 项（buildMaskedTokenResponse）。
-func upMonNewAPITokenNameByID(ctx context.Context, httpClient *http.Client, site string, session *UpMonSession, tokenID int64) (string, *UpMonError) {
-	data, err := upMonNewAPIGetJSON(ctx, httpClient, site, "/api/token/"+strconv.FormatInt(tokenID, 10), session)
-	if err != nil {
-		if err.Kind == UpMonErrNotFound || err.Kind == UpMonErrForbidden {
-			return "", newUpMonError(err.Kind, err.Status, "newapi token not owned by monitoring account or missing: "+err.Message)
-		}
-		return "", err
-	}
-	var tok struct {
-		ID   int64  `json:"id"`
-		Name string `json:"name"`
-	}
-	if err := json.Unmarshal(data, &tok); err != nil {
-		return "", newUpMonError(UpMonErrInvalidResponse, 0, "invalid NewAPI key data")
-	}
-	if tok.ID != tokenID {
-		return "", newUpMonError(UpMonErrInvalidResponse, 0, "NewAPI key ID does not match the requested key")
-	}
-	if strings.TrimSpace(tok.Name) == "" {
-		return "", newUpMonError(UpMonErrMissingField, 0, "newapi token has empty name")
-	}
-	return tok.Name, nil
+type upMonNewAPIKeyIndex struct {
+	refs   []UpMonKeyReference
+	byID   map[int64]string
+	byName map[string]int
 }
 
-// upMonNewAPITokenNameUnique 检查 token 名称在该账号下是否唯一。
-// NewAPI 的 /api/log/self/stat 只能按 token_name 过滤，同名 token 会串计，
-// 所以只有名称唯一时才允许用它作为逐 Key 口径；否则必须返回 null + 原因。
-func upMonNewAPITokenNameUnique(ctx context.Context, httpClient *http.Client, site string, session *UpMonSession, tokenID int64, name string) (bool, *UpMonError) {
-	cfg := &UpMonChannelConfig{Type: UpMonTypeNewAPI, SiteURL: site, HTTPClient: httpClient}
-	refs, err := readUpMonKeyReferences(ctx, cfg, session)
-	if err != nil {
-		return false, UpMonErrorOf(err)
+func upMonNewAPIReadKeyIndex(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) (*upMonNewAPIKeyIndex, *UpMonError) {
+	if session == nil || (strings.TrimSpace(session.AccessToken) == "" && strings.TrimSpace(session.Cookie) == "") {
+		return nil, newUpMonError(UpMonErrSessionInvalid, 0, "missing newapi credential")
 	}
-	found := false
-	for _, ref := range refs {
-		if ref.Name != name {
-			continue
+	// NewAPI lists the current user's tokens under the same api_key:read
+	// permission as the detail route. Only index a complete enumeration.
+	fetch := func() (*upMonNewAPIKeyIndex, *UpMonError) {
+		listCfg := *cfg
+		listCfg.Type = UpMonTypeNewAPI
+		refs, err := readUpMonKeyReferences(ctx, &listCfg, session)
+		if err != nil {
+			return nil, UpMonErrorOf(err)
 		}
-		if ref.ID != tokenID {
-			return false, nil
+		index := &upMonNewAPIKeyIndex{
+			refs:   refs,
+			byID:   make(map[int64]string, len(refs)),
+			byName: make(map[string]int, len(refs)),
 		}
-		found = true
+		for _, ref := range refs {
+			index.byID[ref.ID] = ref.Name
+			index.byName[ref.Name]++
+		}
+		return index, nil
 	}
-	return found, nil
+	client := upMonHTTPClient(cfg)
+	if reads := upMonRequestReads(ctx, client); reads != nil {
+		key := newUpMonReadKey(client, cfg.siteURL()+"/api/token/", session)
+		return reads.newAPIKeys.read(ctx, key, true, fetch)
+	}
+	return fetch()
 }
 
 // GetKeyDebit 取单个 NewAPI token 在 [startDate, endDate] 的实扣（quota 消耗换算）。
-// 由于 NewAPI 没有按 token id 的日志过滤，只能先按 id 取名称再按 token_name 汇总；
+// 由于 NewAPI 没有按 token id 的日志过滤，先从完整账号列表确认名称再按 token_name 汇总；
 // 若名称不唯一、无权限、缺字段或超出 log_setting.max_range_days，返回 Amount=nil + Reason。
 func (c *upMonNewAPIConnector) GetKeyDebit(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession, remoteKeyID int64, startDate, endDate, timezone string) (*UpMonKeyDebit, error) {
 	out := &UpMonKeyDebit{
@@ -684,49 +700,31 @@ func (c *upMonNewAPIConnector) GetKeyDebit(ctx context.Context, cfg *UpMonChanne
 		out.Reason = "end_date precedes start_date"
 		return out, nil
 	}
-	httpClient := upMonHTTPClient(cfg)
-	site := cfg.siteURL()
 	loc := upMonLocation(timezone)
 	startUnix := UpMonBusinessDayStart(startT, loc).Unix()
 	endUnix := UpMonBusinessDayStart(endT.AddDate(0, 0, 1), loc).Unix() - 1
+	if cfg.BusinessDay == endDate && cfg.Timezone == timezone {
+		// A refresh counts account and key usage through the same instant.
+		endUnix = min(endUnix, cfg.now().Unix())
+	}
 	if endUnix < startUnix {
 		out.Reason = "date range does not exist in the configured timezone"
 		return out, nil
 	}
 
-	name, nameErr := upMonNewAPITokenNameByID(ctx, httpClient, site, session, remoteKeyID)
-	if nameErr != nil {
-		if nameErr.Kind == UpMonErrNetwork || nameErr.Kind == UpMonErrRateLimited || nameErr.Kind == UpMonErrUpstream5xx {
-			return nil, nameErr
+	quota, name, rawErr := c.rawKeyQuota(ctx, cfg, session, remoteKeyID, startUnix, endUnix, "")
+	if rawErr != nil {
+		if upMonKeyReadFailed(rawErr.Kind, cfg.BusinessDay != "") {
+			return nil, rawErr
 		}
-		out.Reason = nameErr.Error()
-		return out, nil
-	}
-	unique, uniqErr := upMonNewAPITokenNameUnique(ctx, httpClient, site, session, remoteKeyID, name)
-	if uniqErr != nil {
-		if uniqErr.Kind == UpMonErrNetwork || uniqErr.Kind == UpMonErrRateLimited || uniqErr.Kind == UpMonErrUpstream5xx {
-			return nil, uniqErr
-		}
-		out.Reason = "cannot verify token name uniqueness: " + uniqErr.Error()
-		return out, nil
-	}
-	if !unique {
-		out.Reason = "newapi token_name is not unique in this account; per-key debit would conflate same-named tokens"
-		return out, nil
-	}
-	quota, statErr := c.selfStatQuota(ctx, httpClient, site, session, 2 /* LogTypeConsume */, startUnix, endUnix, name)
-	if statErr != nil {
-		if statErr.Kind == UpMonErrNetwork || statErr.Kind == UpMonErrRateLimited || statErr.Kind == UpMonErrUpstream5xx {
-			return nil, statErr
-		}
-		out.Reason = "newapi per-key stat rejected or out of allowed range: " + statErr.Error()
+		out.Reason = rawErr.Error()
 		return out, nil
 	}
 	out.RawAmount = quota
 	out.TokenName = name
-	status, statusErr := upMonNewAPIFetchStatus(ctx, httpClient, site)
+	status, statusErr := upMonNewAPIFetchStatus(ctx, upMonHTTPClient(cfg), cfg.siteURL())
 	if statusErr != nil {
-		if statusErr.Kind == UpMonErrNetwork || statusErr.Kind == UpMonErrRateLimited || statusErr.Kind == UpMonErrUpstream5xx {
+		if upMonKeyReadTransient(statusErr.Kind) {
 			return nil, statusErr
 		}
 		out.Reason = "newapi status unavailable for quota unit conversion: " + statusErr.Error()
@@ -746,6 +744,41 @@ func (c *upMonNewAPIConnector) GetKeyDebit(ctx context.Context, cfg *UpMonChanne
 		out.Note = strings.TrimSpace(out.Note + " 缺 quota_per_unit 换算依据，金额以原单位 quota 表示")
 	}
 	return out, nil
+}
+
+func (c *upMonNewAPIConnector) rawKeyQuota(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession, remoteKeyID, startUnix, endUnix int64, nameHash string) (*decimal.Decimal, string, *UpMonError) {
+	index, err := upMonNewAPIReadKeyIndex(ctx, cfg, session)
+	if err != nil {
+		return nil, "", newUpMonError(err.Kind, err.Status, "cannot verify token name uniqueness: "+err.Message)
+	}
+	name, exists := index.byID[remoteKeyID]
+	switch {
+	case !exists:
+		return nil, "", newUpMonError(UpMonErrNotFound, 0, "newapi token not owned by monitoring account or missing")
+	case strings.TrimSpace(name) == "":
+		return nil, "", newUpMonError(UpMonErrMissingField, 0, "newapi token has empty name")
+	case index.byName[name] != 1:
+		return nil, "", newUpMonError(UpMonErrInvalidResponse, 0, "newapi token_name is not unique in this account; per-key debit would conflate same-named tokens")
+	case nameHash != "" && upMonSHA256Hex(name) != nameHash:
+		return nil, "", nil
+	}
+	quota, err := c.selfStatQuota(ctx, upMonHTTPClient(cfg), cfg.siteURL(), session, 2 /* LogTypeConsume */, startUnix, endUnix, name)
+	if err != nil {
+		return nil, "", newUpMonError(err.Kind, err.Status, "newapi per-key stat rejected or out of allowed range: "+err.Message)
+	}
+	return quota, name, nil
+}
+
+func (c *upMonNewAPIConnector) rawKeyDayCost(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession, check UpMonDayCheck) (*decimal.Decimal, *UpMonError) {
+	if check.Basis.TokenNameHash == "" {
+		return nil, nil
+	}
+	start, end, err := upMonNewAPIDayBounds(check.Day, cfg.Timezone)
+	if err != nil {
+		return nil, err
+	}
+	raw, _, err := c.rawKeyQuota(ctx, cfg, session, check.RemoteKeyID, start, end, check.Basis.TokenNameHash)
+	return raw, err
 }
 
 // GetKeyDaily NewAPI 没有逐 Key 自然日接口 → unavailable（不得返回虚构 0）。
@@ -802,9 +835,9 @@ func upMonLocation(name string) *time.Location {
 var _ UpMonConnector = (*upMonNewAPIConnector)(nil)
 
 func (c *upMonNewAPIConnector) listKeyReferences(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) ([]UpMonKeyReference, error) {
-	refs, err := readUpMonKeyReferences(ctx, cfg, session)
-	if err == nil {
-		inheritUpMonKeyGroups(ctx, cfg, session, refs)
+	index, err := upMonNewAPIReadKeyIndex(ctx, cfg, session)
+	if err != nil {
+		return nil, err
 	}
-	return refs, err
+	return slices.Clone(index.refs), nil
 }

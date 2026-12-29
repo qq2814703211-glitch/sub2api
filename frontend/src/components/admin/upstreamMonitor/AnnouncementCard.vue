@@ -1,7 +1,7 @@
 <template>
   <article data-announcement-card class="min-w-0 rounded-md border border-gray-200 bg-white px-3 py-2 text-sm [overflow-wrap:anywhere] dark:border-dark-700 dark:bg-dark-800">
     <div :id="contentId">
-      <component :is="heading" v-if="note.title" ref="title" class="font-semibold text-gray-900 dark:text-gray-100" :class="{ 'line-clamp-2': !expanded }">
+      <component :is="heading" v-if="note.title" :id="titleId" ref="title" class="font-semibold text-gray-900 dark:text-gray-100" :class="{ 'line-clamp-2': !expanded }">
         {{ note.title }}
       </component>
       <div class="flex flex-wrap items-baseline gap-x-2 text-xs text-gray-600 dark:text-gray-300">
@@ -15,10 +15,12 @@
     </div>
     <button
       v-if="expanded || clipped"
+      :id="buttonId"
       type="button"
       data-announcement-expand
       :aria-expanded="expanded"
       :aria-controls="contentId"
+      :aria-labelledby="note.title ? buttonId + ' ' + titleId : undefined"
       class="mt-1 min-h-11 rounded text-xs font-semibold text-primary-700 hover:underline focus-visible:outline-primary-600 sm:min-h-7 dark:text-primary-300"
       @click="expanded = !expanded"
     >
@@ -40,6 +42,8 @@ const props = withDefaults(defineProps<{
 const { label, t, time } = useMonitorText()
 const date = computed(() => props.note.published_at || props.note.first_seen_at)
 const contentId = useId()
+const titleId = contentId + '-title'
+const buttonId = contentId + '-toggle'
 const title = ref<HTMLElement>()
 const body = ref<HTMLElement>()
 const expanded = ref(false)

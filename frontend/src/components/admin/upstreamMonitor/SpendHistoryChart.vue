@@ -30,7 +30,7 @@
         <Bar ref="bar" class="cursor-pointer" :data="data" :options="options" :plugins="[dayMarks]" aria-hidden="true" />
       </div>
       <p :id="hintId" class="mt-1 text-xs text-gray-600 dark:text-gray-300">{{ label('billChartHint') }}</p>
-      <span class="sr-only" aria-live="polite">{{ label('billChartSelected', { day: selectedDay }) }}</span>
+      <span class="sr-only" aria-live="polite">{{ label('billChartSelected', { day: selectedChartDay }) }}</span>
       <div class="mt-3 border-t border-gray-200 pt-3 dark:border-dark-700" data-bill-chart-detail>
         <time :datetime="activeDay" class="text-sm font-semibold tabular-nums text-gray-900 dark:text-gray-100">
           {{ activeDay }}
@@ -62,11 +62,10 @@
 
 <script setup lang="ts">
 import { computed, ref, useId, watch } from 'vue'
-import { useI18n } from 'vue-i18n'
 import { useMutationObserver } from '@vueuse/core'
 import { BarElement, CategoryScale, Chart as ChartJS, LinearScale, type ChartData, type ChartOptions, type Plugin } from 'chart.js'
 import { Bar } from 'vue-chartjs'
-import type { BillingSeriesPoint, ProfitMetric } from '@/api/admin/upstreamMonitor'
+import type { BillingSeriesPoint } from '@/api/admin/upstreamMonitor'
 import { isDarkSurface } from '@/features/universe/theme'
 import { useMonitorText } from './presentation'
 import MonitorAmount from './MonitorAmount.vue'
@@ -75,8 +74,7 @@ ChartJS.register(BarElement, CategoryScale, LinearScale)
 
 const props = defineProps<{ days: string[]; billingSeries: BillingSeriesPoint[]; selectedDay: string }>()
 const emit = defineEmits<{ select: [day: string] }>()
-const { label } = useMonitorText()
-const { locale } = useI18n()
+const { label, locale, costDescription } = useMonitorText()
 const hintId = useId()
 const hoveredDay = ref('')
 const bar = ref<{ chart?: ChartJS } | null>(null)
@@ -136,51 +134,46 @@ function billingAmounts(point: BillingSeriesPoint) {
   const covered = attributed === null || pending === null || pending < 0n || attributed < pending ? null : attributed - pending
   const difference = covered === null || cost === null ? null : covered - cost
   const deficit = difference === null ? null : difference < 0n ? difference : 0n
+  const unresolved = difference === null ? attributed ?? sale : pending
   const chartValue = (value: bigint | null) => value === null ? null : Number(decimal(value))
 
   return {
     profit: decimal(sale === null || cost === null ? null : sale - cost),
-    unresolved: unresolvedSpend && pending !== null && pending > 0n ? unresolvedSpend : null,
+    unresolved: unresolved !== null && unresolved > 0n ? decimal(unresolved) : null,
     deficit: decimal(deficit),
     saleZero: sale === 0n,
     costOnly: sale === null && cost !== null,
     chart: {
       cost: chartValue(difference === null ? null : difference < 0n ? covered : cost),
       profit: chartValue(difference === null ? null : difference > 0n ? difference : 0n),
-      unresolved: chartValue(difference === null ? attributed ?? sale : pending === 0n ? null : pending),
+      unresolved: unresolved === 0n ? null : chartValue(unresolved),
       unattributed: chartValue(attributed === null ? null : unknown),
       deficit: chartValue(deficit)
     }
   }
 }
 
-const entries = computed(() => new Map(props.billingSeries.map((point) => [point.day, { point, amounts: billingAmounts(point) }])))
-const chartDays = computed(() => props.days.map((day) => entries.value.get(day)))
+const points = computed(() => new Map(props.billingSeries.map((point) => [point.day, point])))
+const chartDays = computed(() => props.days.map((day) => {
+  const point = points.value.get(day)
+  return point && { point, amounts: billingAmounts(point) }
+}))
 const hasData = computed(() => chartDays.value.some((entry) => entry &&
   (entry.point.total.site_spend !== null || entry.point.total.upstream_cost !== null)))
 const hasCostOnly = computed(() => chartDays.value.some((entry) => entry?.amounts.costOnly))
 const legend = computed(() => segments.filter((segment) => segment !== 'unresolved' ||
   chartDays.value.some((entry) => (entry?.amounts.chart.unresolved ?? 0) > 0)))
-const selectedIndex = computed(() => props.days.indexOf(props.selectedDay))
-const activeDay = computed(() => hoveredDay.value && props.days.includes(hoveredDay.value)
-  ? hoveredDay.value : props.selectedDay || props.days[props.days.length - 1])
-const activeEntry = computed(() => entries.value.get(activeDay.value))
+const dayIndices = computed(() => new Map(props.days.map((day, index) => [day, index])))
+const selectedIndex = computed(() => dayIndices.value.get(props.selectedDay) ?? props.days.length - 1)
+const selectedChartDay = computed(() => props.days[selectedIndex.value])
+const activeDay = computed(() => dayIndices.value.has(hoveredDay.value) ? hoveredDay.value : selectedChartDay.value)
+const activeEntry = computed(() => chartDays.value[dayIndices.value.get(activeDay.value) ?? -1])
 const multipleYears = computed(() => props.days[0]?.slice(0, 4) !== props.days[props.days.length - 1]?.slice(0, 4))
 const axisNumber = computed(() => new Intl.NumberFormat(locale.value, { maximumSignificantDigits: 3 }))
 const compactAxisNumber = computed(() => new Intl.NumberFormat(locale.value, {
   notation: 'scientific', maximumSignificantDigits: 2
 }))
 watch(selectedIndex, () => bar.value?.chart?.draw(), { flush: 'post' })
-
-function costDescription(metric: ProfitMetric | undefined) {
-  const source = metric?.cost_source
-  if (metric?.cost_estimated) {
-    if (source === 'api_key') return label('profit.estimatedKeyProbe')
-    if (source === 'mixed') return label('profit.mixedEstimatedCost')
-    if (!source) return label('profit.estimatedCost')
-  }
-  return source ? label('profit.costSources.' + source) : ''
-}
 
 const fields = computed(() => {
   const metric = activeEntry.value?.point.total

@@ -1249,8 +1249,11 @@ func ProvideUpMonAdminService(repo UpMonAdminRepository, ops UpMonAdminOpsReposi
 	return &UpMonAdminService{Repo: repo, Ops: ops, Refresh: refresh}
 }
 
-func ProvideUpMonScheduler(refresh *UpMonRefreshService, locks LeaderLockCache) *UpMonScheduler {
+func ProvideUpMonScheduler(refresh *UpMonRefreshService, locks LeaderLockCache, admin *UpMonAdminService) *UpMonScheduler {
 	scheduler := &UpMonScheduler{Refresh: refresh, locks: locks, Interval: time.Second}
+	if admin != nil {
+		scheduler.billing = admin
+	}
 	if BackgroundJobsEnabled() {
 		scheduler.Start(context.Background())
 	}

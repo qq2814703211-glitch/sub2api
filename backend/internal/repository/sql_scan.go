@@ -10,6 +10,19 @@ type sqlQueryer interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
+func scanIDs(rows *sql.Rows) ([]int64, error) {
+	defer func() { _ = rows.Close() }()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // scanSingleRow 执行查询并扫描第一行到 dest。
 // 若无结果，可通过 errors.Is(err, sql.ErrNoRows) 判断。
 // 如果 Close 失败，会与原始错误合并返回。

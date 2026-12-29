@@ -566,11 +566,11 @@ func (r *accountRepository) updateLockedAccount(
 	// without asking to unbind must be refused while a binding is in force, so
 	// the manual value can never silently outlive the relation that owns it.
 	if settings.RateMultiplier != nil && settings.Binding == nil {
-		locked, err := lockUpmonActiveBinding(ctx, client, account.ID)
+		bound, err := hasActiveUpmonBinding(ctx, client, []int64{account.ID})
 		if err != nil {
 			return nil, err
 		}
-		if locked != nil {
+		if bound {
 			return nil, service.ErrUpstreamMonitorBindingRateConflict
 		}
 	}
@@ -784,6 +784,9 @@ func lockAndMergeAccountProbeExtra(
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
 
 	extra := copyJSONMap(normalizeJSONMap(account.Extra))
 	for _, key := range []string{
@@ -857,10 +860,21 @@ func lockAndMergeAccountProbeExtra(
 		}
 	}
 	probeExplicitlyDisabled := probeEnabledPresent && !probeEnabled
-	if identityUnchanged && !probeExplicitlyDisabled {
-		if snapshot, ok, err := decodeAccountExtraJSON(currentSnapshot); err != nil {
-			return nil, err
-		} else if ok {
+	snapshot, hasSnapshot, err := decodeAccountExtraJSON(currentSnapshot)
+	if err != nil {
+		return nil, err
+	}
+	if hasSnapshot {
+		keepSnapshot := identityUnchanged && !probeExplicitlyDisabled
+		declaration, _ := snapshot.(map[string]any)
+		source, _ := declaration["source"].(string)
+		if !keepSnapshot && source == service.UpMonBindingRateSourceBinding {
+			keepSnapshot, err = hasActiveUpmonBinding(ctx, client, []int64{account.ID})
+			if err != nil {
+				return nil, err
+			}
+		}
+		if keepSnapshot {
 			extra[service.UpstreamBillingProbeExtraKey] = snapshot
 		}
 	}
@@ -955,11 +969,7 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 			client = tx.Client()
 		}
 	}
-	result, err := client.ExecContext(ctx, `
-		UPDATE accounts
-		SET
-			credentials = $1::jsonb,
-			extra = CASE
+	nextExtra := `CASE
 				-- 正确性依赖（非防御）：OpenCode 分支必须先于 Ollama 分支求值。两分支
 				-- 的 WHEN 并不互斥：Ollama 分支的守卫是宽谓词——NOT(ollamaMatch(old)
 				-- AND ollamaMatch(new)) 在旧行不匹配 ollama.com 基址时恒真，且两侧
@@ -976,8 +986,8 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 						-- 旧行按新谓词属于 OpenCode 用量身份
 						(platform = 'opencode_go'
 							AND COALESCE(btrim(credentials ->> 'account_mode') <> 'zen', true))
-						OR (platform IN (`+opencodeGoUsageMountPlatformsSQL+`)
-							AND `+opencodeGoBaseURLMatchSQLPrefix+`credentials ->> 'base_url'`+opencodeGoBaseURLMatchSQLSuffix+`)
+						OR (platform IN (` + opencodeGoUsageMountPlatformsSQL + `)
+							AND ` + opencodeGoBaseURLMatchSQLPrefix + `credentials ->> 'base_url'` + opencodeGoBaseURLMatchSQLSuffix + `)
 					)
 					AND (
 						credentials -> 'api_key' IS DISTINCT FROM $1::jsonb -> 'api_key'
@@ -988,8 +998,8 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 						-- regex(NULL) 为 NULL 时 IS NOT TRUE 把 NULL 视为不匹配。
 						OR (platform = 'opencode_go'
 							AND COALESCE(btrim($1::jsonb ->> 'account_mode') <> 'zen', true) IS NOT TRUE)
-						OR (platform IN (`+opencodeGoUsageMountPlatformsSQL+`)
-							AND (`+opencodeGoBaseURLMatchSQLPrefix+`$1::jsonb ->> 'base_url'`+opencodeGoBaseURLMatchSQLSuffix+`) IS NOT TRUE)
+						OR (platform IN (` + opencodeGoUsageMountPlatformsSQL + `)
+							AND (` + opencodeGoBaseURLMatchSQLPrefix + `$1::jsonb ->> 'base_url'` + opencodeGoBaseURLMatchSQLSuffix + `) IS NOT TRUE)
 					)
 				THEN COALESCE(extra, '{}'::jsonb)
 					- 'upstream_billing_probe'
@@ -1000,14 +1010,14 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 					- 'ollama_cloud_usage_snapshot'
 				-- 凭证整体未变化 ⇒ Ollama 组身份必然未变化；顶层 DISTINCT 守卫防止
 				-- 非 Ollama 账号的无变化持久化误清探测快照或重写 NULL extra。
-				WHEN platform IN (`+ollamaCloudUsagePlatformsSQL+`)
+				WHEN platform IN (` + ollamaCloudUsagePlatformsSQL + `)
 					AND type = 'apikey'
 					AND credentials IS DISTINCT FROM $1::jsonb
 					AND (
 						credentials -> 'api_key' IS DISTINCT FROM $1::jsonb -> 'api_key'
 						OR NOT (
-							`+ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'")+`
-							AND `+ollamaCloudBaseURLMatchesSQL("$1::jsonb ->> 'base_url'")+`
+							` + ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'") + `
+							AND ` + ollamaCloudBaseURLMatchesSQL("$1::jsonb ->> 'base_url'") + `
 						)
 					)
 				THEN COALESCE(extra, '{}'::jsonb)
@@ -1021,7 +1031,10 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 					AND credentials IS DISTINCT FROM $1::jsonb
 				THEN COALESCE(extra, '{}'::jsonb) - 'upstream_billing_probe'
 				ELSE extra
-			END,
+			END`
+	result, err := client.ExecContext(ctx, `
+		UPDATE accounts
+		SET credentials = $1::jsonb, extra = `+preserveUpmonBindingDeclarationSQL(nextExtra)+`,
 			updated_at = NOW()
 		WHERE id = $2 AND deleted_at IS NULL
 	`, string(payload), id)
@@ -1203,6 +1216,30 @@ func (r *accountRepository) accountListFilteredQuery(platform, accountType, stat
 }
 
 func (r *accountRepository) ListWithFilters(ctx context.Context, params pagination.PaginationParams, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, *pagination.PaginationResult, error) {
+	if service.UsesUpstreamBillingRatesProjection(ctx) {
+		if dbent.TxFromContext(ctx) != nil {
+			return r.accountTransactionScope(ctx).listAccountPage(ctx, params, platform, accountType, status, search, groupID, privacyMode)
+		}
+		// Keep pagination, the declaration and its binding under one database snapshot.
+		tx, err := r.client.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+		if err != nil {
+			return nil, nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		ctx = dbent.NewTxContext(ctx, tx)
+		accounts, result, err := r.accountTransactionScope(ctx).listAccountPage(ctx, params, platform, accountType, status, search, groupID, privacyMode)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, nil, err
+		}
+		return accounts, result, nil
+	}
+	return r.listAccountPage(ctx, params, platform, accountType, status, search, groupID, privacyMode)
+}
+
+func (r *accountRepository) listAccountPage(ctx context.Context, params pagination.PaginationParams, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, *pagination.PaginationResult, error) {
 	q := r.accountListFilteredQuery(platform, accountType, status, search, groupID, privacyMode)
 	// Clone before Count so interceptor-appended predicates (SoftDeleteMixin's
 	// deleted_at IS NULL) don't accumulate on the shared builder and pollute the
@@ -1220,6 +1257,14 @@ func (r *accountRepository) ListWithFilters(ctx context.Context, params paginati
 		accountsQuery = accountsQuery.Order(order)
 	}
 
+	if service.UsesUpstreamBillingRatesProjection(ctx) {
+		accounts, err := r.listUpstreamBillingRates(ctx, accountsQuery)
+		if err != nil {
+			return nil, nil, err
+		}
+		return accounts, paginationResultFromTotal(int64(total), params), nil
+	}
+
 	accounts, err := accountsQuery.All(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -1230,6 +1275,40 @@ func (r *accountRepository) ListWithFilters(ctx context.Context, params paginati
 		return nil, nil, err
 	}
 	return outAccounts, paginationResultFromTotal(int64(total), params), nil
+}
+
+func (r *accountRepository) listUpstreamBillingRates(ctx context.Context, query *dbent.AccountQuery) ([]service.Account, error) {
+	// Alias the JSON object as extra so Ent decodes it as on the full list.
+	// The qualified sort expression and WHERE predicates read the source row.
+	accounts, err := query.Where(func(s *entsql.Selector) {
+		s.Select(s.C(dbaccount.FieldID), s.C(dbaccount.FieldRateMultiplier))
+		s.AppendSelectExprAs(entsql.ExprFunc(func(b *entsql.Builder) {
+			b.S("jsonb_build_object(").Arg(service.UpstreamBillingProbeExtraKey).S("::text, ").
+				Ident(s.C(dbaccount.FieldExtra)).S(" -> ").Arg(service.UpstreamBillingProbeExtraKey).S("::text)")
+		}), dbaccount.FieldExtra)
+	}).All(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	accountIDs := make([]int64, 0, len(accounts))
+	for _, account := range accounts {
+		accountIDs = append(accountIDs, account.ID)
+	}
+	bindings, err := r.loadUpstreamMonitorBindingStates(ctx, accountIDs)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]service.Account, 0, len(accounts))
+	for _, account := range accounts {
+		rateMultiplier := account.RateMultiplier
+		row := service.Account{ID: account.ID, RateMultiplier: &rateMultiplier, Extra: account.Extra}
+		if binding, ok := bindings[account.ID]; ok {
+			row.UpstreamMonitorBinding = &binding
+		}
+		out = append(out, row)
+	}
+	return out, nil
 }
 
 func (r *accountRepository) ListAllWithFilters(ctx context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, error) {
@@ -3099,6 +3178,9 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 	if clearProbeSnapshot {
 		extraExpression = "(" + extraExpression + ") - 'upstream_billing_probe'"
 	}
+	if _, replacesProbeSnapshot := updates[service.UpstreamBillingProbeExtraKey]; clearProbeSnapshot || replacesProbeSnapshot {
+		extraExpression = preserveUpmonBindingDeclarationSQL(extraExpression)
+	}
 	if service.ShouldEnsureCodexFingerprintSeedForExtraUpdates(updates) {
 		extraExpression = ensureCodexFingerprintSeedSQL(extraExpression)
 	}
@@ -3519,6 +3601,9 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 			if upstreamBillingProbeExplicitlyDisabled(updates.Extra) || upstreamBillingProbeSnapshotClearRequested(updates.Extra) {
 				extraExpression = "(" + extraExpression + ") - 'upstream_billing_probe'"
 			}
+			if _, replacesProbeSnapshot := updates.Extra[service.UpstreamBillingProbeExtraKey]; replacesProbeSnapshot || upstreamBillingProbeExplicitlyDisabled(updates.Extra) {
+				extraExpression = preserveUpmonBindingDeclarationSQL(extraExpression)
+			}
 			if ollamaCloudUsageSnapshotClearRequested(updates.Extra) {
 				extraExpression = "(" + extraExpression + ") - 'ollama_cloud_usage_snapshot'"
 			}
@@ -3633,7 +3718,22 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 	}
 
-	if updates.ProtectUpstreamMonitorProbeBinding && upmonProbeCredentialsMayChange(updates.Credentials) {
+	checkProbeBinding := updates.ProtectUpstreamMonitorProbeBinding && upmonProbeCredentialsMayChange(updates.Credentials)
+	if updates.RateMultiplier != nil || checkProbeBinding {
+		if err := lockBulkUpmonAccounts(ctx, exec, ids); err != nil {
+			return 0, err
+		}
+	}
+	if updates.RateMultiplier != nil {
+		bound, err := hasActiveUpmonBinding(ctx, exec, ids)
+		if err != nil {
+			return 0, err
+		}
+		if bound {
+			return 0, service.ErrUpstreamMonitorBindingRateConflict
+		}
+	}
+	if checkProbeBinding {
 		if err := checkBulkUpmonProbeBindingIdentity(ctx, exec, ids, updates.Credentials, credentialPayload); err != nil {
 			return 0, err
 		}
@@ -4465,7 +4565,7 @@ func (r *accountRepository) RevertProxyFallback(ctx context.Context, accountID i
 	res, err := r.sql.ExecContext(ctx, `
 		UPDATE accounts SET
 			extra=CASE WHEN type='apikey' AND proxy_id IS DISTINCT FROM proxy_fallback_origin_id
-				THEN extra - 'upstream_billing_probe' ELSE extra END,
+				AND `+proxyCanClearBillingProbeSQL+` THEN extra - 'upstream_billing_probe' ELSE extra END,
 			proxy_id=proxy_fallback_origin_id, proxy_fallback_origin_id=NULL, updated_at=NOW()
 		WHERE id=$1 AND proxy_fallback_origin_id IS NOT NULL AND deleted_at IS NULL`, accountID)
 	if err != nil {

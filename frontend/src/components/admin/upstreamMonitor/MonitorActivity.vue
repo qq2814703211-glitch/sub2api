@@ -2,7 +2,7 @@
   <div class="grid min-w-0 gap-3 lg:grid-cols-2">
     <section
       v-for="panel in panels"
-      :key="panel.title"
+      :key="panel.kind"
       :aria-labelledby="panel.id"
       :data-monitor-rates="panel.kind === 'rates' ? '' : undefined"
       :data-monitor-news="panel.kind === 'news' ? '' : undefined"
@@ -93,7 +93,7 @@ const { label, t, problem } = useMonitorText()
 const pageSize = 6
 
 function useActivityPage<T>(
-  fetch: (page: number, size: number) => Promise<{ items: T[]; page: number; pages: number }>,
+  fetch: (page: number, size: number) => Promise<{ items: T[]; page: number; pages: number; total?: number }>,
   include?: (item: T) => boolean
 ) {
   const state = shallowReactive({
@@ -116,11 +116,12 @@ function useActivityPage<T>(
       const data = await fetch(page, pageSize)
       if (request !== sequence) return
       const pages = Math.max(1, data.pages)
-      if (page > pages) return load(1)
+      if (page > pages && data.total !== 0) return load(1)
       const items = data.items ?? []
       state.items = include ? items.filter(include) : items
-      state.page = data.page
+      state.page = data.total === 0 ? 1 : data.page
       state.pages = pages
+      state.requestedPage = state.page
     } catch (error) {
       if (request === sequence) state.error = problem(error)
     } finally {

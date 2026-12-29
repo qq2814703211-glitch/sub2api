@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"slices"
 	"sort"
@@ -468,8 +469,11 @@ func upMonTimePtr(t time.Time) *time.Time {
 	return &v
 }
 
-func (ch *UpMonAdminChannel) refreshDetails(now time.Time) {
-	ch.EffectiveRefreshIntervalSeconds = UpMonEffectiveRefreshIntervalSeconds(ch.RefreshIntervalSeconds)
+func (ch *UpMonAdminChannel) refreshDetails(now time.Time, defaultInterval int) {
+	ch.EffectiveRefreshIntervalSeconds = defaultInterval
+	if ch.RefreshIntervalSeconds != nil && validUpMonRefreshInterval(*ch.RefreshIntervalSeconds) {
+		ch.EffectiveRefreshIntervalSeconds = *ch.RefreshIntervalSeconds
+	}
 	ch.NextRefreshAt = nil
 	ch.LastError = upMonDisplayRefreshError(ch.LastError)
 	if !ch.MonitorEnabled {
@@ -717,6 +721,10 @@ func (s *UpMonAdminService) ChannelPage(ctx context.Context, q UpMonChannelQuery
 	if err != nil {
 		return nil, err
 	}
+	defaultInterval, err := s.defaultRefreshInterval(ctx)
+	if err != nil {
+		return nil, err
+	}
 	search := strings.ToLower(strings.TrimSpace(q.Search))
 	failureKind := strings.TrimSpace(q.FailureKind)
 	now := s.now()
@@ -728,7 +736,7 @@ func (s *UpMonAdminService) ChannelPage(ctx context.Context, q UpMonChannelQuery
 		if search != "" && !strings.Contains(strings.ToLower(strings.Join([]string{ch.Name, ch.DisplayName, ch.SiteURL, ch.Type}, "\n")), search) {
 			continue
 		}
-		ch.refreshDetails(now)
+		ch.refreshDetails(now, defaultInterval)
 		if q.Status == "failed" || failureKind != "" {
 			kinds := channelRefreshFailureKinds(ch)
 			if (q.Status == "failed" && len(kinds) == 0) || (failureKind != "" && !slices.Contains(kinds, failureKind)) {
@@ -755,94 +763,60 @@ func (s *UpMonAdminService) ChannelPage(ctx context.Context, q UpMonChannelQuery
 	}
 	start := (q.Page - 1) * q.PageSize
 	end := min(total, start+q.PageSize)
-	// Monetary ordering needs every matching value. For all other orders,
-	// resolve balances and daily totals only for the requested page.
-	byAmount := q.Sort == "balanceSort" || q.Sort == "spendSort"
-	if !byAmount {
-		channels = channels[start:end]
+	var spends map[int64]UpMonMoney
+	var balances map[int64]UpMonChannelBalanceValue
+	var amount func(UpMonAdminChannel) UpMonMoney
+	// Read the sort key across the matching channels. The companion amount
+	// and groups are needed only for channels that make the page.
+	switch q.Sort {
+	case "balanceSort":
+		balances, err = s.Repo.ChannelBalances(ctx, upMonChannelIDs(channels))
+		amount = func(ch UpMonAdminChannel) UpMonMoney { return upMonBalanceMoney(ch, balances[ch.ID], "") }
+	case "spendSort":
+		spends, err = s.channelSummarySpends(ctx, channels, q.Day, now)
+		amount = func(ch UpMonAdminChannel) UpMonMoney { return spends[ch.ID] }
 	}
-	items, err := s.channelSummaries(ctx, channels, q.Day, now)
 	if err != nil {
 		return nil, err
 	}
-	if byAmount {
-		amount := func(item UpMonChannelSummary) UpMonMoney {
-			if q.Sort == "balanceSort" {
-				return item.Balance
-			}
-			return item.TodaySpent
-		}
-		sort.SliceStable(items, func(i, j int) bool {
-			a, b := amount(items[i]), amount(items[j])
+	if amount != nil {
+		sort.SliceStable(channels, func(i, j int) bool {
+			a, b := amount(channels[i]), amount(channels[j])
 			if a.Currency != b.Currency {
 				return a.Currency < b.Currency
 			}
 			return a.Value != nil && (b.Value == nil || a.Value.GreaterThan(*b.Value))
 		})
-		items = items[start:end]
 	}
-	ids := make([]int64, 0, len(items))
-	for _, item := range items {
-		ids = append(ids, item.ID)
+	channels = channels[start:end]
+	ids := upMonChannelIDs(channels)
+	if q.Sort != "balanceSort" {
+		balances, err = s.Repo.ChannelBalances(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if q.Sort != "spendSort" {
+		spends, err = s.channelSummarySpends(ctx, channels, q.Day, now)
+		if err != nil {
+			return nil, err
+		}
 	}
 	groupsByChannel, err := s.Repo.ListGroupsByChannels(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
-	for i := range items {
-		items[i].Groups = groupsByChannel[items[i].ID]
-		if items[i].Groups == nil {
-			items[i].Groups = []UpMonAdminGroup{}
-		}
-	}
-	result.Items = items
-	return result, nil
-}
-
-func (s *UpMonAdminService) channelSummaries(ctx context.Context, channels []UpMonAdminChannel, day string, now time.Time) ([]UpMonChannelSummary, error) {
-	effectiveDay := strings.TrimSpace(day)
-	out := make([]UpMonChannelSummary, 0, len(channels))
-	// Every channel row is read under the CHANNEL's own configured business
-	// timezone (upmon_channels.timezone): PersistRefresh writes upmon_daily
-	// under that timezone, so a browser sending its own timezone (Asia/Shanghai
-	// for a New York channel) must never turn an existing observation into
-	// no_data. The requested day keeps its calendar meaning; a request without
-	// a day resolves "today" per channel timezone. Reads are grouped by
-	// timezone so adding channels still batches instead of one query per row.
-	groups, channelTZ := groupUpMonChannelsByTimezone(channels)
-	dayForTZ := func(ctz string) string {
-		if effectiveDay != "" {
-			return effectiveDay
-		}
-		return naturalDayInService(now, ctz)
-	}
-	statsByChannel := map[int64]*UpMonAdminDailyStats{}
-	balancesByChannel := map[int64]UpMonChannelBalanceValue{}
-	if len(channels) > 0 {
-		for configuredTZ, gids := range groups {
-			readDay := dayForTZ(channelTZ[gids[0]])
-			batched, err := s.Repo.ChannelsDailyStats(ctx, gids, configuredTZ, readDay, readDay)
-			if err != nil {
-				return nil, err
-			}
-			for id, stats := range batched {
-				statsByChannel[id] = stats
-			}
-		}
-		ids := make([]int64, 0, len(channels))
-		for _, ch := range channels {
-			ids = append(ids, ch.ID)
-		}
-		var err error
-		balancesByChannel, err = s.Repo.ChannelBalances(ctx, ids)
-		if err != nil {
-			return nil, err
-		}
-	}
 	for _, ch := range channels {
-		ctz := channelTZ[ch.ID]
-		readDay := dayForTZ(ctz)
-		summary := UpMonChannelSummary{
+		ctz, _ := UpMonChannelBusinessTimezone(ch.Timezone)
+		observed := balances[ch.ID]
+		if observed.Value == nil {
+			observed.SampledAt = nil
+		}
+		groups := groupsByChannel[ch.ID]
+		if groups == nil {
+			groups = []UpMonAdminGroup{}
+		}
+		result.Items = append(result.Items, UpMonChannelSummary{
 			ID:                     ch.ID,
 			Name:                   ch.Name,
 			DisplayName:            ch.DisplayName,
@@ -853,8 +827,8 @@ func (s *UpMonAdminService) channelSummaries(ctx context.Context, channels []UpM
 			Currency:               ch.Currency,
 			MonitorEnabled:         ch.MonitorEnabled,
 			Revision:               ch.Revision,
-			TodaySpent:             UpMonMoney{Currency: ch.Currency, Timezone: ctz, Reason: UpMonMoneyNoData},
-			Balance:                UpMonMoney{Currency: ch.Currency, Timezone: ctz, Reason: UpMonMoneyNoData},
+			TodaySpent:             spends[ch.ID],
+			Balance:                upMonBalanceMoney(ch, observed, ctz),
 			RefreshIntervalSeconds: ch.EffectiveRefreshIntervalSeconds,
 			NextRefreshAt:          ch.NextRefreshAt,
 			LastCheckedAt:          ch.LastCheckedAt,
@@ -863,19 +837,53 @@ func (s *UpMonAdminService) channelSummaries(ctx context.Context, channels []UpM
 			RefreshStatus:          ch.RefreshStatus,
 			RefreshFailureKinds:    channelRefreshFailureKinds(ch),
 			AutoRefreshPaused:      ch.AutoRefreshPaused,
-		}
-		if stats := statsByChannel[ch.ID]; stats != nil {
-			summary.TodaySpent = upMonMoneyFromDay(stats, readDay)
-		}
-		// Balance is the latest valid observation, independent of the selected
-		// day; a real zero stays 0 and no observation stays null with a reason.
-		if observed := balancesByChannel[ch.ID]; observed.Value != nil {
-			summary.Balance = UpMonMoney{Value: observed.Value, Currency: observed.Currency, Timezone: ctz}
-			summary.BalanceObservedAt = observed.SampledAt
-		}
-		out = append(out, summary)
+			BalanceObservedAt:      observed.SampledAt,
+			Groups:                 groups,
+		})
 	}
-	return out, nil
+	return result, nil
+}
+
+func upMonBalanceMoney(channel UpMonAdminChannel, observed UpMonChannelBalanceValue, timezone string) UpMonMoney {
+	if observed.Value == nil {
+		return UpMonMoney{Currency: channel.Currency, Timezone: timezone, Reason: UpMonMoneyNoData}
+	}
+	return UpMonMoney{Value: observed.Value, Currency: observed.Currency, Timezone: timezone}
+}
+
+func upMonChannelIDs(channels []UpMonAdminChannel) []int64 {
+	ids := make([]int64, 0, len(channels))
+	for _, ch := range channels {
+		ids = append(ids, ch.ID)
+	}
+	return ids
+}
+
+func (s *UpMonAdminService) channelSummarySpends(ctx context.Context, channels []UpMonAdminChannel, day string, now time.Time) (map[int64]UpMonMoney, error) {
+	day = strings.TrimSpace(day)
+	groups, channelTZ := groupUpMonChannelsByTimezone(channels)
+	spends := make(map[int64]UpMonMoney, len(channels))
+	for _, ch := range channels {
+		spends[ch.ID] = UpMonMoney{Currency: ch.Currency, Timezone: channelTZ[ch.ID], Reason: UpMonMoneyNoData}
+	}
+	// Keep the requested calendar date in each channel's business timezone.
+	// Without a date, use today in each business timezone.
+	for configuredTZ, ids := range groups {
+		readDay := day
+		if readDay == "" {
+			readDay = naturalDayInService(now, channelTZ[ids[0]])
+		}
+		stats, err := s.Repo.ChannelsDailyStats(ctx, ids, configuredTZ, readDay, readDay)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			if stats[id] != nil {
+				spends[id] = upMonMoneyFromDay(stats[id], readDay)
+			}
+		}
+	}
+	return spends, nil
 }
 
 // UpMonOverviewSeriesPoint is one day of the overview chart.
@@ -933,10 +941,12 @@ func (s *UpMonAdminService) Overview(ctx context.Context, timezoneName, fromDay,
 	if selected == "" {
 		selected = naturalDayInService(now, tz)
 	}
-	if strings.TrimSpace(fromDay) == "" {
+	fromDay = strings.TrimSpace(fromDay)
+	if fromDay == "" {
 		fromDay = selected
 	}
-	if strings.TrimSpace(toDay) == "" {
+	toDay = strings.TrimSpace(toDay)
+	if toDay == "" {
 		toDay = selected
 	}
 	start, end, loc, err := SharedUpMonDayRange(tz, fromDay, toDay)
@@ -944,6 +954,10 @@ func (s *UpMonAdminService) Overview(ctx context.Context, timezoneName, fromDay,
 		return nil, err
 	}
 	channels, err := s.Repo.ListChannels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defaultInterval, err := s.defaultRefreshInterval(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -957,7 +971,7 @@ func (s *UpMonAdminService) Overview(ctx context.Context, timezoneName, fromDay,
 		Timezone:                      tz,
 		CoverageStart:                 upMonTimePtr(start),
 		CoverageEnd:                   upMonTimePtr(end),
-		DefaultRefreshIntervalSeconds: UpMonDefaultRefreshIntervalSeconds,
+		DefaultRefreshIntervalSeconds: defaultInterval,
 	}
 	// Per-currency daily spend: different currencies are never added together.
 	// A channel reports in its own currency; a channel with no currency is kept
@@ -999,10 +1013,7 @@ func (s *UpMonAdminService) Overview(ctx context.Context, timezoneName, fromDay,
 		estimated bool
 	}
 	spendByCurrency := map[string]map[string]dailySpend{}
-	ids := make([]int64, 0, len(channels))
-	for _, ch := range channels {
-		ids = append(ids, ch.ID)
-	}
+	ids := upMonChannelIDs(channels)
 	for _, ch := range channels {
 		stats := statsByChannel[ch.ID]
 		if stats == nil {
@@ -1100,15 +1111,11 @@ func (s *UpMonAdminService) Overview(ctx context.Context, timezoneName, fromDay,
 		// Current balance: latest valid observation, independent of the chart
 		// window. A channel without any valid balance observation stays null
 		// with a reason; a real zero is 0.
-		balance := UpMonMoney{Currency: ch.Currency, Timezone: ctz, Reason: UpMonMoneyNoData}
 		observed := balancesByChannel[ch.ID]
-		if observed.Value != nil {
-			balance = UpMonMoney{Value: observed.Value, Currency: observed.Currency, Timezone: ctz}
-		}
 		overview.CurrentBalances = append(overview.CurrentBalances, UpMonChannelBalance{
 			ChannelID:         ch.ID,
 			ChannelName:       ch.Name,
-			Balance:           balance,
+			Balance:           upMonBalanceMoney(ch, observed, ctz),
 			BalanceObservedAt: observed.SampledAt,
 		})
 	}
@@ -1139,12 +1146,15 @@ func (s *UpMonAdminService) ListPinnedGroups(ctx context.Context) ([]UpMonPinned
 		return nil, err
 	}
 	out := []UpMonPinnedGroupView{}
+	if len(channels) == 0 {
+		return out, nil
+	}
+	groupsByChannel, err := s.Repo.ListGroupsByChannels(ctx, upMonChannelIDs(channels))
+	if err != nil {
+		return nil, err
+	}
 	for _, ch := range channels {
-		groups, groupErr := s.Repo.ListGroupsByChannel(ctx, ch.ID)
-		if groupErr != nil {
-			return nil, groupErr
-		}
-		for _, group := range groups {
+		for _, group := range groupsByChannel[ch.ID] {
 			if !group.Pinned {
 				continue
 			}
@@ -1267,7 +1277,11 @@ func (s *UpMonAdminService) GetChannel(ctx context.Context, id int64) (*UpMonAdm
 		channel.LastBalance = observed.Value
 		channel.BalanceObservedAt = observed.SampledAt
 	}
-	channel.refreshDetails(s.now())
+	defaultInterval, err := s.defaultRefreshInterval(ctx)
+	if err != nil {
+		return nil, err
+	}
+	channel.refreshDetails(s.now(), defaultInterval)
 	return channel, nil
 }
 
@@ -1279,7 +1293,7 @@ func (s *UpMonAdminService) CreateChannel(ctx context.Context, in UpMonAdminChan
 	if strings.TrimSpace(in.Name) == "" {
 		return nil, UpMonAdminError(UpMonAdminErrInvalid, "channel name is required")
 	}
-	if in.RefreshIntervalSeconds != nil && (*in.RefreshIntervalSeconds < 1 || *in.RefreshIntervalSeconds > 2147483647) {
+	if in.RefreshIntervalSeconds != nil && !validUpMonRefreshInterval(*in.RefreshIntervalSeconds) {
 		return nil, UpMonAdminError(UpMonAdminErrInvalid, "invalid refresh interval")
 	}
 	if in.RechargeMultiplierMode != "" && in.RechargeMultiplierMode != "multiply" && in.RechargeMultiplierMode != "divide" {
@@ -1299,6 +1313,9 @@ func (s *UpMonAdminService) CreateChannel(ctx context.Context, in UpMonAdminChan
 func (s *UpMonAdminService) UpdateChannel(ctx context.Context, id int64, expectedRevision int64, patch UpMonAdminChannelPatch) (*UpMonAdminChannel, error) {
 	if s == nil || s.Repo == nil {
 		return nil, newUpMonError(UpMonErrUnavailable, 0, "upstream monitor is not configured")
+	}
+	if patch.RefreshIntervalSeconds != nil && *patch.RefreshIntervalSeconds != nil && !validUpMonRefreshInterval(**patch.RefreshIntervalSeconds) {
+		return nil, UpMonAdminError(UpMonAdminErrInvalid, "invalid refresh interval")
 	}
 	if patch.Timezone != nil {
 		tz := strings.TrimSpace(*patch.Timezone)
@@ -1342,17 +1359,34 @@ type UpMonRefreshOutcome struct {
 	LastError string `json:"last_error,omitempty"`
 }
 
-func (outcome *UpMonRefreshOutcome) readChannel(ch *UpMonAdminChannel, now time.Time) {
+func (outcome *UpMonRefreshOutcome) readChannel(ch *UpMonAdminChannel, now time.Time, defaultInterval int) {
 	if ch == nil {
 		return
 	}
-	ch.refreshDetails(now)
+	ch.refreshDetails(now, defaultInterval)
 	outcome.LastSuccessAt = ch.LastSuccessAt
 	outcome.LastCheckedAt = ch.LastCheckedAt
 	outcome.NextRefreshAt = ch.NextRefreshAt
 	outcome.RefreshStatus = ch.RefreshStatus
 	outcome.AutoRefreshPaused = ch.AutoRefreshPaused
 	outcome.LastError = ch.LastError
+}
+
+func (s *UpMonAdminService) expireManualProfit(ctx context.Context, results ...*UpMonRefreshResult) {
+	repo, ok := s.Repo.(interface {
+		ExpireOpenProfit(context.Context, string) error
+	})
+	if !ok {
+		return
+	}
+	for _, result := range results {
+		if result != nil && result.Applied {
+			if err := repo.ExpireOpenProfit(ctx, GroupUsageDate(s.now())); err != nil {
+				slog.Warn("upstream_monitor_expire_profit_failed", "err", upMonSanitizeMessage(err.Error()))
+			}
+			return
+		}
+	}
 }
 
 // RefreshChannel triggers a manual refresh for one channel. A refresh already
@@ -1378,6 +1412,7 @@ func (s *UpMonAdminService) RefreshChannel(ctx context.Context, channelID int64)
 	if err != nil {
 		return nil, UpMonAdminError(UpMonAdminErrUnavailable, "channel refresh is unavailable")
 	}
+	s.expireManualProfit(ctx, result)
 	outcome := &UpMonRefreshOutcome{ChannelID: channelID, Accepted: took}
 	if result != nil {
 		outcome.Applied = result.Applied
@@ -1393,7 +1428,11 @@ func (s *UpMonAdminService) RefreshChannel(ctx context.Context, channelID int64)
 	if result == nil && !stored.MonitorEnabled {
 		return nil, UpMonAdminError(UpMonAdminErrInvalid, "monitor is disabled")
 	}
-	outcome.readChannel(stored, s.now())
+	defaultInterval, err := s.defaultRefreshInterval(ctx)
+	if err != nil {
+		return nil, UpMonAdminError(UpMonAdminErrUnavailable, "refresh status could not be read")
+	}
+	outcome.readChannel(stored, s.now(), defaultInterval)
 	return outcome, nil
 }
 
@@ -1409,11 +1448,16 @@ func (s *UpMonAdminService) RefreshAll(ctx context.Context) ([]*UpMonRefreshOutc
 	if err != nil {
 		return nil, UpMonAdminError(UpMonAdminErrUnavailable, "channel refresh is unavailable")
 	}
+	s.expireManualProfit(ctx, results...)
 	out := make([]*UpMonRefreshOutcome, 0, len(results))
 	if len(results) == 0 {
 		return out, nil
 	}
 	stored, err := s.Repo.ListChannels(ctx)
+	if err != nil {
+		return nil, UpMonAdminError(UpMonAdminErrUnavailable, "refresh status could not be read")
+	}
+	defaultInterval, err := s.defaultRefreshInterval(ctx)
 	if err != nil {
 		return nil, UpMonAdminError(UpMonAdminErrUnavailable, "refresh status could not be read")
 	}
@@ -1435,7 +1479,7 @@ func (s *UpMonAdminService) RefreshAll(ctx context.Context) ([]*UpMonRefreshOutc
 			StoredGeneration: result.StoredGeneration,
 			PersistError:     result.PersistError,
 		}
-		outcome.readChannel(channels[outcome.ChannelID], now)
+		outcome.readChannel(channels[outcome.ChannelID], now, defaultInterval)
 		out = append(out, outcome)
 	}
 	return out, nil

@@ -8,16 +8,6 @@ import (
 	"time"
 )
 
-// The retention watermark detects partial days. The oldest raw log also detects
-// days entirely before the observed history when the watermark predates it.
-const upmonDailyProfitHistorySQL = `
-SELECT (SELECT created_at FROM usage_logs ORDER BY created_at LIMIT 1),
-       state.retained_from, state.closed_before::text, state.timezone_name,
-       state.enabled, state.invalidation_epoch
-FROM (SELECT 1 AS id) AS singleton
-LEFT JOIN usage_key_daily_state state USING (id)
-`
-
 // Separate the binding history into disjoint intervals before joining the daily
 // usage slice. In legacy overlapping intervals, the most recent start wins.
 // The day comes from created_at, while a request's binding comes from pricing_at
@@ -55,7 +45,6 @@ LEFT JOIN assignments a ON a.account_id = u.account_id
     AND COALESCE(u.pricing_at, u.created_at) >= a.starts_at
     AND COALESCE(u.pricing_at, u.created_at) < a.ends_at
 WHERE u.created_at >= $1 AND u.created_at < $2
-  AND ($4::int[] IS NULL OR width_bucket(u.created_at, $3::timestamptz[]) = ANY($4))
 GROUP BY 1, 2, 3
 `
 
@@ -81,7 +70,7 @@ FROM (
         AND COALESCE(d.final_value, d.latest_value)::text NOT IN ('NaN', 'Infinity', '-Infinity')
     ORDER BY d.business_day, d.channel_id, d.remote_key_id, (d.source = $8) ASC, d.observed_through DESC NULLS LAST,
         CASE WHEN d.scope = 'channel' THEN d.timezone = eligible.legacy_channel_timezone
-             ELSE d.timezone = eligible.current_timezone END DESC
+             ELSE d.timezone = eligible.current_timezone END DESC, d.id DESC
 ) daily
 ORDER BY business_day, channel_id, remote_key_id NULLS FIRST
 `

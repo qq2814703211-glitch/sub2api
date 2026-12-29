@@ -16,10 +16,7 @@
         </p>
       </div>
       <dl v-if="info" class="flex flex-wrap gap-x-6 gap-y-2 text-sm">
-        <div>
-          <dt class="text-xs text-gray-600 dark:text-gray-300">{{ label('defaultRefresh') }}</dt>
-          <dd class="mt-1 font-medium">{{ interval(info.default_refresh_interval_seconds) }}</dd>
-        </div>
+        <RefreshIntervalEditor :seconds="info.default_refresh_interval_seconds || defaultRefreshSeconds" @saved="saveInterval" />
         <div v-if="info.as_of">
           <dt class="text-xs text-gray-600 dark:text-gray-300">{{ label('overviewReadAt') }}</dt>
           <dd class="mt-1 tabular-nums"><time :datetime="info.as_of">{{ time(info.as_of) }}</time></dd>
@@ -28,7 +25,7 @@
     </div>
     <p v-if="error" role="alert" class="mx-4 mb-4 flex flex-wrap items-center gap-2 text-sm text-red-700 dark:text-red-300 sm:mx-5">
       <span>{{ label('overviewError', { issue: error, time: time(failedAt) }) }}</span>
-      <button type="button" class="btn btn-secondary btn-sm" @click="loadOverview">{{ label('retry') }}</button>
+      <button type="button" class="btn btn-secondary btn-sm" @click="loadOverview()">{{ label('retry') }}</button>
     </p>
     <slot name="profit" />
     <details open data-billing-history class="border-t border-gray-200 dark:border-dark-700">
@@ -45,7 +42,7 @@
           <p v-if="historyLoading" data-billing-progress class="mt-3 text-sm text-gray-600 dark:text-gray-300" role="status">
             {{ loadedCount === totalDays ? label('billViewUpdating') : label('billViewProgress', { loaded: loadedCount, total: totalDays }) }}
           </p>
-          <div v-if="historyFailures.length" class="mt-3 flex flex-wrap items-center gap-2 text-sm text-red-700 dark:text-red-300">
+          <div v-if="historyFailures.size" class="mt-3 flex flex-wrap items-center gap-2 text-sm text-red-700 dark:text-red-300">
             <p role="alert">{{ label(loadedCount ? 'billViewPartial' : 'billViewFailed') }}</p>
             <button type="button" data-billing-retry class="btn btn-secondary btn-sm min-h-11 sm:min-h-8" :disabled="historyLoading" @click="retryHistory">{{ label('retry') }}</button>
           </div>
@@ -106,14 +103,18 @@ import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import MonitorAmount from './MonitorAmount.vue'
 import ProfitMetrics from './ProfitMetrics.vue'
 import SpendHistoryChart from './SpendHistoryChart.vue'
+import RefreshIntervalEditor from './RefreshIntervalEditor.vue'
+import { addDays, compareSnapshotTimes, countDays, createDayCache, defaultRefreshSeconds } from './monitorReads'
 
 type DateRange = { startDate: string; endDate: string }
+type SelectedSpend = Pick<Overview, 'selected_day' | 'selected_spend' | 'as_of'> & { version: number }
 // A successful range read makes the day selectable even when its point is absent.
-type BillingSnapshot = { point: BillingSeriesPoint | null; asOf: string; historyLoaded: boolean }
+type BillingSnapshot = { point: BillingSeriesPoint | null; asOf: string; historyEpoch?: number }
 
 const props = defineProps<{
   version: number
   manualVersion: number
+  structureVersion: number
   day: string
   requestedDay: string
   today?: string
@@ -122,20 +123,27 @@ const props = defineProps<{
   dayLoading: boolean
   dayError: boolean
 }>()
-const { label, t, amount, problem, time, interval } = useMonitorText()
-const emit = defineEmits<{ interval: [seconds: number]; select: [day: string]; calendar: [today: string] }>()
-const info = ref<Overview>()
+const { label, t, amount, problem, time } = useMonitorText()
+const emit = defineEmits<{
+  interval: [seconds: number]
+  intervalSaved: [seconds: number]
+  select: [day: string]
+  calendar: [today: string, timezone: string, asOf: string]
+  historySnapshot: [day: string, snapshotAt: string]
+}>()
+const info = shallowRef<Overview>()
+const selectedSpend = shallowRef<SelectedSpend>()
+const overviewCache = createDayCache<SelectedSpend>()
 const customRange = ref<DateRange>()
 const maxRangeDays = 366
 const historyBlockDays = 7
-const dayMilliseconds = 86_400_000
 const rangeError = ref('')
 const error = ref('')
 const failedAt = ref('')
 const loading = ref(true)
 const historyLoading = ref(false)
 const historyTimezone = ref('')
-const historyFailures = ref<DateRange[]>([])
+const historyFailures = ref(new Set<string>())
 const history = shallowRef(new Map<string, BillingSnapshot>())
 const calendarDay = computed(() => props.today || '')
 const from = computed(() => customRange.value?.startDate || addDays(calendarDay.value, 1 - historyBlockDays))
@@ -145,7 +153,7 @@ const balance = computed(() => currentBalance(info.value?.current_balances ?? []
 const calendarTimezone = computed(() => historyTimezone.value || props.dayReport?.timezone || info.value?.timezone)
 const totalDays = computed(() => countDays(from.value, to.value))
 const days = computed(() => [...history.value].filter(([day, snapshot]) =>
-  snapshot.historyLoaded && day >= from.value && day <= to.value).map(([day]) => day).sort())
+  snapshot.historyEpoch !== undefined && day >= from.value && day <= to.value).map(([day]) => day).sort())
 const loadedCount = computed(() => days.value.length)
 const selectableDays = computed(() => [...new Set([...days.value, selectedDay.value])].filter(Boolean).sort())
 const report = computed(() => props.dayReport?.day === selectedDay.value ? props.dayReport : null)
@@ -157,7 +165,7 @@ const billingSeries = computed(() => {
   })
 })
 const showHistory = computed(() => loadedCount.value === totalDays.value || billingSeries.value.some(point =>
-  history.value.get(point.day)?.historyLoaded && point.day >= from.value && point.day <= to.value &&
+  history.value.get(point.day)?.historyEpoch !== undefined && point.day >= from.value && point.day <= to.value &&
   (point.total.site_spend != null || point.total.upstream_cost != null)))
 const billingChannels = computed(() => {
   const names = new Map((info.value?.current_balances ?? []).map(({ channel_id, channel_name }) => [String(channel_id), channel_name]))
@@ -165,7 +173,7 @@ const billingChannels = computed(() => {
   for (const id of Object.keys(report.value?.channels ?? {})) {
     if (!names.has(id)) names.set(id, label('channelNumber', { id }))
   }
-  const rawSpends = new Map((info.value?.selected_day === selectedDay.value ? info.value.selected_spend : [])
+  const rawSpends = new Map((selectedSpend.value?.selected_day === selectedDay.value ? selectedSpend.value.selected_spend : [])
     .map(({ channel_id, spent }) => [String(channel_id), spent]))
   return Array.from(names, ([id, name]) => {
     const raw = rawSpends.get(id)
@@ -173,92 +181,162 @@ const billingChannels = computed(() => {
     return { id, name, raw: cost == null && raw?.value != null ? raw : undefined }
   })
 })
-let overviewRequest: AbortController | undefined
-let historyRequest: AbortController | undefined
+let overviewRead = 0
+let infoRead = 0
+let intervalVersion = 0
+let historyEpoch = 0
+const refreshDays = new Set<string>()
+let historyRequest: { controller: AbortController; block: DateRange } | undefined
 onBeforeUnmount(() => {
-  overviewRequest?.abort()
-  historyRequest?.abort()
+  overviewRead++
+  overviewCache.clear()
+  historyRequest?.controller.abort()
 })
 
-function addDays(day: string, delta: number) {
-  if (!day) return ''
-  return new Date(Date.parse(day) + delta * dayMilliseconds).toISOString().slice(0, 10)
-}
-
-function countDays(start: string, end: string) {
-  return (Date.parse(end) - Date.parse(start)) / dayMilliseconds + 1
-}
-
-function saveBillingSnapshot(next: Map<string, BillingSnapshot>, day: string, point: BillingSeriesPoint | null, timestamp: string, historyLoaded: boolean) {
-  // Both endpoints send UTC timestamps with up to nine fractional digits.
-  const asOf = timestamp.replace(/(?:\.(\d+))?Z$/, (_, fraction: string = '') => `.${fraction.padEnd(9, '0')}Z`)
+function saveBillingSnapshot(next: Map<string, BillingSnapshot>, day: string, point: BillingSeriesPoint | null, asOf: string, fromHistory: boolean) {
   const previous = next.get(day)
-  const latest = previous && (previous.asOf > asOf || (previous.asOf === asOf && historyLoaded)) ? previous : { point, asOf }
-  next.set(day, { ...latest, historyLoaded: historyLoaded || previous?.historyLoaded === true })
+  const comparison = previous ? compareSnapshotTimes(previous.asOf, asOf) : -1
+  const superseded = previous?.historyEpoch !== undefined && previous.historyEpoch !== historyEpoch
+  const latest = previous && !superseded && (comparison > 0 || (comparison === 0 && fromHistory)) ? previous : { point, asOf }
+  next.delete(day)
+  next.set(day, { ...latest, historyEpoch: fromHistory ? historyEpoch : previous?.historyEpoch })
 }
 
-async function loadOverview() {
-  overviewRequest?.abort()
-  const request = new AbortController()
-  overviewRequest = request
+function setHistory(next: Map<string, BillingSnapshot>) {
+  // Keep recent ranges while preserving every day in the current range.
+  for (const day of next.keys()) {
+    if (next.size <= maxRangeDays * 2) break
+    if (!inRange(day) && day !== selectedDay.value) next.delete(day)
+  }
+  history.value = next
+}
+
+async function loadOverview(retryStale = true) {
+  const read = ++overviewRead
   const day = props.requestedDay
-  loading.value = true
+  const version = props.version
+  const cached = overviewCache.get(day)
   error.value = ''
+  if (cached && (day || cached.selected_day === calendarDay.value)) {
+    selectedSpend.value = cached
+    loading.value = false
+    return
+  }
+  loading.value = true
   try {
-    const next = await monitor.overview('', '', day, request.signal)
-    if (request.signal.aborted) return
-    info.value = next
-    const today = next.today || (!day ? next.selected_day : '')
-    if (today) emit('calendar', today)
-    if (next.default_refresh_interval_seconds) emit('interval', next.default_refresh_interval_seconds)
+    const next = await overviewCache.read(day, async signal => {
+      const savedVersion = intervalVersion
+      const data = await monitor.overview('', '', day, signal)
+      if (!signal.aborted && (day || data.selected_day >= calendarDay.value)) updateOverview(data, savedVersion, day, read)
+      return { selected_day: data.selected_day, selected_spend: data.selected_spend, as_of: data.as_of, version }
+    })
+    if (!next || read !== overviewRead) return
+    if (day || next.selected_day >= calendarDay.value) selectedSpend.value = next
+    else {
+      overviewCache.invalidate(day)
+      if (retryStale) void loadOverview(false)
+      else {
+        error.value = problem(undefined)
+        failedAt.value = new Date().toISOString()
+      }
+    }
   } catch (e) {
-    if (!request.signal.aborted) {
+    if (read === overviewRead) {
       error.value = problem(e)
       failedAt.value = new Date().toISOString()
     }
   } finally {
-    if (!request.signal.aborted) loading.value = false
+    if (read === overviewRead) loading.value = false
   }
 }
 
-function rangeBlocks(start: string, end: string) {
-  const blocks: DateRange[] = []
-  for (let last = end; last >= start;) {
-    const blockStart = addDays(last, 1 - historyBlockDays)
-    const first = blockStart < start ? start : blockStart
-    blocks.push({ startDate: first, endDate: last })
-    last = addDays(first, -1)
-  }
-  return blocks
+function updateOverview(next: Overview, loadedIntervalVersion: number, requested: string, read: number) {
+  const comparison = info.value ? compareSnapshotTimes(next.as_of, info.value.as_of) : 1
+  if (comparison < 0 || (comparison === 0 && read < infoRead)) return
+  infoRead = read
+  const seconds = (loadedIntervalVersion === intervalVersion && next.default_refresh_interval_seconds) ||
+    info.value?.default_refresh_interval_seconds || defaultRefreshSeconds
+  info.value = { ...next, default_refresh_interval_seconds: seconds }
+  const today = next.today || (!requested ? next.selected_day : '')
+  if (today) emit('calendar', today, next.timezone, next.as_of)
+  emit('interval', seconds)
 }
 
-async function loadHistory(blocks: DateRange[], failures: DateRange[] = []) {
-  historyRequest?.abort()
-  const request = new AbortController()
-  historyRequest = request
-  historyLoading.value = true
-  historyFailures.value = failures
-  for (const block of blocks) {
-    try {
-      const result = await monitor.billingHistory(block.startDate, block.endDate, request.signal)
-      if (request.signal.aborted) return
-      historyTimezone.value = result.timezone
-      const points = new Map(result.billing_series.map(point => [point.day, point]))
-      const next = new Map(history.value)
-      for (let day = block.startDate; day <= block.endDate; day = addDays(day, 1)) {
-        saveBillingSnapshot(next, day, points.get(day) ?? null, result.as_of, true)
+function saveInterval(seconds: number) {
+  intervalVersion++
+  if (info.value) info.value = { ...info.value, default_refresh_interval_seconds: seconds }
+  emit('intervalSaved', seconds)
+}
+
+function inRange(day: string) {
+  return day >= from.value && day <= to.value
+}
+
+function nextHistoryBlock() {
+  const needsRead = (day: string) => !historyFailures.value.has(day) &&
+    (refreshDays.has(day) || history.value.get(day)?.historyEpoch !== historyEpoch)
+  for (let end = to.value; end && end >= from.value; end = addDays(end, -1)) {
+    if (!needsRead(end)) continue
+    let first = end
+    while (first > from.value && countDays(first, end) < historyBlockDays && needsRead(addDays(first, -1))) {
+      first = addDays(first, -1)
+    }
+    return { startDate: first, endDate: end }
+  }
+}
+
+function stopHistory() {
+  historyRequest?.controller.abort()
+  historyRequest = undefined
+}
+
+async function loadHistory() {
+  if (historyRequest) return
+  const block = nextHistoryBlock()
+  historyLoading.value = !!block
+  if (!block) return
+  const controller = new AbortController()
+  historyRequest = { block, controller }
+  const { startDate, endDate } = block
+  try {
+    const result = await monitor.billingHistory(startDate, endDate, controller.signal)
+    if (controller.signal.aborted) return
+    historyTimezone.value = result.timezone
+    const points = new Map(result.billing_series.map(point => [point.day, point]))
+    const next = new Map(history.value)
+    for (let day = startDate; day <= endDate; day = addDays(day, 1)) {
+      const point = points.get(day) ?? null
+      saveBillingSnapshot(next, day, point, point?.snapshot_at || result.as_of, true)
+      refreshDays.delete(day)
+      if (point?.snapshot_at) {
+        const requested = day === calendarDay.value ? '' : day
+        const cached = overviewCache.get(requested)
+        // Overview already refreshes alongside the chart for the active day in this cycle.
+        if (cached?.selected_day === day && cached.version !== props.version &&
+            compareSnapshotTimes(point.snapshot_at, cached.as_of) > 0) {
+          overviewCache.invalidate(requested, false)
+          if (props.requestedDay === requested) void loadOverview()
+        }
+        emit('historySnapshot', day, point.snapshot_at)
       }
-      history.value = next
-    } catch {
-      if (request.signal.aborted) return
-      historyFailures.value = [...historyFailures.value, block]
+    }
+    setHistory(next)
+  } catch {
+    if (controller.signal.aborted) return
+    for (let day = startDate; day <= endDate; day = addDays(day, 1)) {
+      if (inRange(day)) historyFailures.value.add(day)
+    }
+  } finally {
+    if (!controller.signal.aborted) {
+      historyRequest = undefined
+      void loadHistory()
     }
   }
-  historyLoading.value = false
 }
 
 function retryHistory() {
-  void loadHistory(historyFailures.value)
+  historyFailures.value.clear()
+  void loadHistory()
 }
 
 function range(r: DateRange) {
@@ -274,32 +352,66 @@ function range(r: DateRange) {
   customRange.value = r
   if (selectedDay.value < r.startDate || selectedDay.value > r.endDate) emit('select', r.endDate)
 }
-watch([() => props.version, () => props.requestedDay], () => void loadOverview(), { immediate: true })
-watch([from, to, () => props.version, () => props.manualVersion], ([start, end, , manual], [previousStart, previousEnd, , previousManual]) => {
-  if (!start || !end) return
-  const changedRange = start !== previousStart || end !== previousEnd
-  if (changedRange) {
-    history.value = new Map([...history.value].filter(([date]) => date >= start && date <= end))
+watch([() => props.version, () => props.manualVersion, () => props.requestedDay, calendarDay], ([version, manual, day, today], [previousVersion, previousManual, previousDay, previousToday]) => {
+  const rollover = !!previousToday && today !== previousToday
+  if (previousManual !== undefined && manual !== previousManual) overviewCache.clear()
+  else if (previousVersion !== undefined && version !== previousVersion) {
+    overviewCache.invalidate('', rollover)
+    if (day) overviewCache.invalidate(day, false)
+  } else if (rollover) {
+    if (overviewCache.get('')?.selected_day !== today) overviewCache.invalidate('', false)
+    overviewCache.invalidate(previousToday, false)
   }
-  if (changedRange || manual !== previousManual) {
-    void loadHistory(rangeBlocks(start, end))
-    return
+  if (previousVersion === undefined || version !== previousVersion || manual !== previousManual || day !== previousDay || (rollover && !day)) {
+    void loadOverview()
   }
-  if (historyLoading.value) return
-  const yesterday = addDays(calendarDay.value, -1)
-  if (end < yesterday) return
-  const first = start > yesterday ? start : yesterday
-  const priorFailures = historyFailures.value.flatMap(block => block.startDate < first ? [{
-    startDate: block.startDate,
-    endDate: block.endDate < first ? block.endDate : addDays(first, -1)
-  }] : [])
-  void loadHistory(rangeBlocks(first, end), priorFailures)
 }, { immediate: true })
-watch([report, from, to], ([current, start, end]) => {
-  if (!current || current.day < start || current.day > end) return
+watch([from, to, calendarDay, () => props.version, () => props.manualVersion, () => props.structureVersion], ([start, end, today, version, manual, structure], [previousStart, previousEnd, previousToday, previousVersion, previousManual, previousStructure]) => {
+  if (!start || !end) return
+  const manualRefresh = previousManual !== undefined && manual !== previousManual
+  const structureChanged = previousStructure !== undefined && structure !== previousStructure
+  const rollover = previousToday && today !== previousToday
+  if (manualRefresh || structureChanged || (historyRequest && (historyRequest.block.startDate > end || historyRequest.block.endDate < start))) {
+    stopHistory()
+  }
+  if (structureChanged) historyEpoch++
+  if (start !== previousStart || end !== previousEnd) {
+    historyFailures.value = new Set([...historyFailures.value].filter(inRange))
+    for (const day of refreshDays) if (!inRange(day)) refreshDays.delete(day)
+  }
+  if (manualRefresh || rollover || (previousVersion !== undefined && version !== previousVersion)) {
+    for (const day of [today, addDays(today, -1), selectedDay.value]) {
+      if (day && inRange(day)) {
+        refreshDays.add(day)
+        historyFailures.value.delete(day)
+      }
+    }
+  }
+  if (structureChanged) historyFailures.value.clear()
+  void loadHistory()
+}, { immediate: true })
+watch(report, current => {
+  if (!current) return
+  const timestamp = current.snapshot_at || current.as_of
+  const previous = history.value.get(current.day)
+  if (previous && (previous.historyEpoch === undefined || previous.historyEpoch === historyEpoch)) {
+    const comparison = compareSnapshotTimes(previous.asOf, timestamp)
+    if (comparison > 0 || (comparison === 0 && previous.point?.total === current.total)) return
+  }
   const next = new Map(history.value)
-  saveBillingSnapshot(next, current.day, current, current.as_of, false)
-  history.value = next
+  saveBillingSnapshot(next, current.day, {
+    day: current.day,
+    snapshot_at: current.snapshot_at,
+    expires_at: current.expires_at,
+    total: current.total,
+    observed_channels: current.observed_channels,
+    total_channels: current.total_channels,
+    key_only_channels: current.key_only_channels,
+    unattributed_spend: current.unattributed_spend,
+    unresolved_spend: current.unresolved_spend,
+    partial_costs: current.partial_costs
+  }, timestamp, false)
+  setHistory(next)
 }, { immediate: true })
 </script>
 

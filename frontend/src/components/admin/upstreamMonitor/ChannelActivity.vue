@@ -44,43 +44,48 @@
         {{ label('subscriptions') }}
       </button>
     </div>
-    <p v-if="loading" role="status">{{ t('common.loading') }}</p>
-    <p v-else-if="error" role="alert">
-      {{ error }}
-      <button type="button" class="btn btn-secondary btn-sm" @click="load(section, page)">
-        {{ label('retry') }}
-      </button>
-    </p>
-    <template v-else-if="section">
-      <p v-if="cached" role="status">{{ label('cached') }}</p>
-      <RateChangeList v-if="changes.length" :changes="changes" :channel-name="detail.DisplayName || detail.Name" />
-      <ul v-if="announcements.length" class="space-y-2">
-        <li v-for="note in announcements" :key="note.id">
-          <AnnouncementCard :note="note" :channel-name="detail.DisplayName || detail.Name" heading="h4" />
-        </li>
-      </ul>
-      <div v-for="item in subscriptions" :key="item.id">
-        <h4 class="font-semibold">
-          {{ item.group_name }} · {{ item.status }} · {{ label('expires') }}
-          {{ time(item.expires_at) }}
-        </h4>
-        <p v-for="{ key, value } in windows(item)" :key="key" class="tabular-nums">
-          {{ label(key) }} · USD {{ value.used_usd }} / {{ value.limit_usd }} ·
-          {{ label('remaining') }} {{ value.remaining_usd }}
-          <time v-if="value.resets_at"> · {{ label('resets') }} {{ time(value.resets_at) }}</time>
-        </p>
+    <template v-if="section">
+      <p v-if="loading" role="status">{{ t('common.loading') }}</p>
+      <div v-if="error" class="flex flex-wrap items-center gap-2">
+        <p role="alert">{{ error }}</p>
+        <button type="button" class="btn btn-secondary btn-sm" @click="load(section, requestedPage, requestedLive)">
+          {{ label('retry') }}
+        </button>
       </div>
-      <p v-if="!announcements.length && !changes.length && !subscriptions.length">
-        {{ label(section === 'changes' ? 'activityRatesEmpty' : section === 'news' ? 'activityNewsEmpty' : 'none') }}
-      </p>
-      <div v-if="pages > 1" class="flex items-center gap-3">
-        <button type="button" :disabled="page <= 1" @click="load(section, page - 1)">
-          {{ label('previous') }}
-        </button>
-        <span>{{ page }} / {{ pages }}</span>
-        <button type="button" :disabled="page >= pages" @click="load(section, page + 1)">
-          {{ label('next') }}
-        </button>
+      <div v-if="result" :aria-busy="loading">
+        <p v-if="result.kind === 'news' && result.cached" role="status">{{ label('cached') }}</p>
+        <p v-if="!result.items.length">
+          {{ label(result.kind === 'changes' ? 'activityRatesEmpty' : result.kind === 'news' ? 'activityNewsEmpty' : 'none') }}
+        </p>
+        <RateChangeList v-else-if="result.kind === 'changes'" :changes="result.items" :channel-name="channelName" />
+        <ul v-else-if="result.kind === 'news'" class="space-y-2">
+          <li v-for="note in result.items" :key="note.id">
+            <AnnouncementCard :note="note" :channel-name="channelName" heading="h4" />
+          </li>
+        </ul>
+        <template v-else>
+          <div v-for="item in result.items" :key="item.id">
+            <h4 class="font-semibold">
+              {{ item.group_name }} · {{ item.status }} · {{ label('expires') }}
+              <time v-if="item.expires_at" :datetime="item.expires_at">{{ time(item.expires_at) }}</time>
+              <span v-else>{{ label('noData') }}</span>
+            </h4>
+            <p v-for="{ key, value } in windows(item)" :key="key" class="tabular-nums">
+              {{ label(key) }} · USD {{ value.used_usd }} / {{ value.limit_usd }} ·
+              {{ label('remaining') }} {{ value.remaining_usd }}
+              <span v-if="value.resets_at"> · {{ label('resets') }} <time :datetime="value.resets_at">{{ time(value.resets_at) }}</time></span>
+            </p>
+          </div>
+        </template>
+        <div v-if="result.pages > 1" class="flex flex-wrap items-center gap-3">
+          <button type="button" class="btn btn-ghost btn-sm" data-channel-activity-previous :disabled="loading || result.page <= 1" @click="load(section, result.page - 1, false)">
+            {{ label('previous') }}
+          </button>
+          <span aria-live="polite">{{ result.page }} / {{ result.pages }}</span>
+          <button type="button" class="btn btn-ghost btn-sm" data-channel-activity-next :disabled="loading || result.page >= result.pages" @click="load(section, result.page + 1, false)">
+            {{ label('next') }}
+          </button>
+        </div>
       </div>
     </template>
     <ConfirmDialog
@@ -95,7 +100,7 @@
   </section>
 </template>
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import {
   monitor,
   type Announcement,
@@ -111,19 +116,22 @@ import { hasGroupRateChange, useMonitorText } from './presentation'
 const { t, label, time, problem, refreshIssue } = useMonitorText()
 const props = defineProps<{ detail: Detail }>()
 const emit = defineEmits<{ changed: [] }>()
+const channelName = computed(() => props.detail.DisplayName || props.detail.Name)
 const status = ref('')
 const confirmClear = ref(false)
 const busy = ref(false)
 const loading = ref(false)
 const error = ref('')
-const cached = ref(false)
-const changes = ref<RateChange[]>([])
-const announcements = ref<Announcement[]>([])
-const subscriptions = ref<Subscription[]>([])
-const page = ref(1)
-const pages = ref(1)
-type Section = 'changes' | 'news' | 'usage' | ''
-const section = ref<Section>('')
+type Section = 'changes' | 'news' | 'usage'
+type Result = { page: number; pages: number; total: number } & (
+  | { kind: 'changes'; items: RateChange[] }
+  | { kind: 'news'; items: Announcement[]; cached: boolean }
+  | { kind: 'usage'; items: Subscription[] }
+)
+const section = ref<Section>()
+const result = shallowRef<Result>()
+const requestedPage = ref(1)
+let requestedLive = true
 let sequence = 0
 let active = true
 onBeforeUnmount(() => {
@@ -132,6 +140,7 @@ onBeforeUnmount(() => {
 })
 
 async function probe() {
+  if (busy.value) return
   busy.value = true
   status.value = ''
   try {
@@ -167,34 +176,49 @@ function windows(item: Subscription) {
     return value && value.limit_usd > 0 ? [{ key, value }] : []
   })
 }
-async function load(next: Section, number = 1) {
+
+watch(() => props.detail.SubscriptionEnabled, (enabled) => {
+  if (!enabled && section.value === 'usage') {
+    sequence++
+    section.value = undefined
+    result.value = undefined
+    loading.value = false
+    error.value = ''
+  }
+})
+
+async function fetchActivity(kind: Section, page: number, live?: boolean): Promise<Result> {
   const id = props.detail.ID
+  if (kind === 'usage') {
+    const data = await monitor.subscriptions(id)
+    const items = data.items ?? []
+    return { kind, items, page: 1, pages: 1, total: items.length }
+  }
+  if (kind === 'changes') {
+    const data = await monitor.changes(id, page)
+    return { ...data, kind, items: (data.items ?? []).filter(hasGroupRateChange) }
+  }
+  const data = await monitor.announcements(id, page, live)
+  const cached = data.upstream_state === 'unavailable' || (
+    !data.upstream_state && result.value?.kind === 'news' && result.value.cached
+  )
+  return { ...data, kind, items: data.items ?? [], cached }
+}
+
+async function load(next: Section, page = 1, live = page === 1) {
+  if (loading.value && section.value === next && requestedPage.value === page) return
   const request = ++sequence
+  if (section.value !== next) result.value = undefined
   section.value = next
-  page.value = number
-  pages.value = 1
+  requestedPage.value = page
+  requestedLive = live
   loading.value = true
   error.value = ''
-  cached.value = false
-  changes.value = []
-  announcements.value = []
-  subscriptions.value = []
   try {
-    if (next === 'usage') {
-      const data = await monitor.subscriptions(id)
-      if (request === sequence) subscriptions.value = data.items ?? []
-    } else if (next === 'changes') {
-      const data = await monitor.changes(id, number)
-      if (request !== sequence) return
-      changes.value = (data.items ?? []).filter(hasGroupRateChange)
-      pages.value = data.pages
-    } else {
-      const data = await monitor.announcements(id, number)
-      if (request !== sequence) return
-      announcements.value = data.items ?? []
-      pages.value = data.pages
-      cached.value = data.upstream_state === 'unavailable'
-    }
+    const data = await fetchActivity(next, page, live)
+    if (request !== sequence) return
+    if (data.total !== 0 && page > Math.max(1, data.pages)) return load(next, 1, false)
+    result.value = { ...data, page: data.total === 0 ? 1 : data.page }
   } catch (e) {
     if (request === sequence) error.value = problem(e)
   } finally {

@@ -54,7 +54,7 @@
       </section>
       <section v-if="activeSection === 'groups'" data-detail-groups :aria-label="label('groups')">
         <div class="mb-3" data-detail-profit-date>
-          <ProfitDayInput :day="inputDay" :today="profit?.today" @change="changeDay" />
+          <ProfitDayInput :day="inputDay" :today="calendarDay" @change="changeDay" />
         </div>
         <p v-if="profitError" role="status" class="mb-2 text-xs text-red-700 dark:text-red-300">{{ profitErrorText }}</p>
         <p v-else-if="profitPending" role="status" class="mb-2 text-xs text-gray-600 dark:text-gray-300">{{ label('profit.loading') }}</p>
@@ -110,7 +110,7 @@
             {{ stats ? label('bindings', { count: stats.active_account_count }) : label('accountBindings') }}
           </h3>
           <div data-detail-profit-date>
-            <ProfitDayInput :day="inputDay" :today="profit?.today" @change="changeDay" />
+            <ProfitDayInput :day="inputDay" :today="calendarDay" @change="changeDay" />
           </div>
         </header>
         <p v-if="profitError" role="status" class="text-xs text-red-700 dark:text-red-300">{{ profitErrorText }}</p>
@@ -270,6 +270,7 @@
 </template>
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { createDayCache } from './monitorReads'
 import { checkStatus, statusKeys, useMonitorText } from './presentation'
 import ChannelActivity from './ChannelActivity.vue'
 import MonitorAmount from './MonitorAmount.vue'
@@ -283,6 +284,8 @@ type Section = (typeof sections)[number]
 const props = defineProps<{
   item?: Summary
   version: number
+  readVersion?: number
+  today?: string
   busy: boolean
   actionError?: string
   initialSection?: Section
@@ -317,7 +320,9 @@ const waiting = ref(false)
 const groupsLoading = ref(false)
 const pinning = ref(false)
 const loadedGroups = ref(false)
-const bindingDay = computed(() => (props.profitDay ?? day.value) || props.profit?.today || '')
+const bindingCache = createDayCache<Bindings>()
+const calendarDay = computed(() => props.today || props.profit?.today || '')
+const bindingDay = computed(() => (props.profitDay ?? day.value) || calendarDay.value)
 const selectedBindingDayReady = computed(() => !!stats.value && (
   bindingDay.value ? stats.value.selected_day === bindingDay.value : statsRequestDay.value === ''
 ))
@@ -376,27 +381,52 @@ function legacyUnsettled(row: Bindings['rows'][number]) {
 let detailRequest = 0
 let bindingRequest = 0
 let groupRequest = 0
-let lastBindingDay: string | undefined
-onBeforeUnmount(() => { detailRequest++; bindingRequest++; groupRequest++ })
+let activeBindingDay: string | undefined
+onBeforeUnmount(() => {
+  detailRequest++
+  bindingRequest++
+  groupRequest++
+  bindingCache.clear()
+})
 
 async function query() {
   const id = props.item?.id
   if (!id) return
   const request = ++bindingRequest
   const requestedDay = bindingDay.value
-  lastBindingDay = requestedDay
+  activeBindingDay = requestedDay
   queryError.value = ''
+  const cached = bindingCache.get(requestedDay)
+  if (cached) {
+    stats.value = cached
+    statsRequestDay.value = requestedDay
+    waiting.value = false
+    return
+  }
   waiting.value = true
   try {
-    const selected = await monitor.bindings(id, requestedDay)
-    if (request !== bindingRequest) return
-    // Older servers serialize a nil slice as null for channels without bindings.
-    stats.value = { ...selected, rows: selected.rows ?? [] }
-    statsRequestDay.value = requestedDay
+    const selected = await bindingCache.read(requestedDay, async () => {
+      const data = await monitor.bindings(id, requestedDay)
+      // Older servers serialize a nil slice as null for channels without bindings.
+      return { ...data, rows: data.rows ?? [] }
+    })
+    if (!selected || request !== bindingRequest) return
+    if (!requestedDay && selected.selected_day && !bindingCache.get(selected.selected_day)) {
+      bindingCache.set(selected.selected_day, selected)
+    }
+    if (!requestedDay && bindingDay.value && selected.selected_day !== bindingDay.value) {
+      void query()
+    } else {
+      stats.value = selected
+      statsRequestDay.value = requestedDay
+    }
   } catch (e) {
     if (request !== bindingRequest) return
-    queryError.value = problem(e)
-    queryErrorAt.value = new Date().toISOString()
+    if (!requestedDay && bindingDay.value) void query()
+    else {
+      queryError.value = problem(e)
+      queryErrorAt.value = new Date().toISOString()
+    }
   } finally {
     if (request === bindingRequest) waiting.value = false
   }
@@ -460,7 +490,9 @@ async function togglePin(g: ChannelGroup) {
 function showSection(section: Section) {
   activeSection.value = section
   if (section === 'groups' && !loadedGroups.value && !groupsLoading.value) void loadGroups()
-  if (section === 'bindings' && (lastBindingDay !== bindingDay.value || (!stats.value && !waiting.value))) void query()
+  if (section === 'bindings' && (waiting.value
+    ? activeBindingDay !== bindingDay.value
+    : !selectedBindingDayReady.value || queryError.value)) void query()
 }
 watch(() => props.item?.id, (id) => {
   detailRequest++
@@ -471,7 +503,7 @@ watch(() => props.item?.id, (id) => {
   error.value = ''
   loading.value = false
   day.value = ''
-  lastBindingDay = undefined
+  bindingCache.clear()
   stats.value = undefined
   statsRequestDay.value = undefined
   waiting.value = false
@@ -485,27 +517,27 @@ watch(() => props.item?.id, (id) => {
     showSection(props.initialSection ?? 'diagnostics')
   }
 }, { immediate: true })
-watch(bindingDay, (next) => {
-  if (activeSection.value !== 'bindings' || lastBindingDay === next) return
-  if (lastBindingDay === '' && stats.value?.selected_day === next && !waiting.value && !queryError.value) {
-    // The first report can supply the same explicit date as the default query.
-    lastBindingDay = next
-    return
+watch([bindingDay, calendarDay, () => props.version, () => props.readVersion], ([next, today, version, readVersion], [previousDay, previousToday, previousVersion, previousReadVersion]) => {
+  if (!props.item) return
+  const refresh = version !== previousVersion || readVersion !== previousReadVersion || (!!previousToday && today !== previousToday)
+  if (refresh) {
+    bindingCache.clear()
+    bindingRequest++
+    waiting.value = false
+    if (activeSection.value !== 'bindings') {
+      stats.value = undefined
+      statsRequestDay.value = undefined
+      queryError.value = ''
+    }
   }
-  void query()
+  // Let the pending default read answer the first date supplied by the parent.
+  const resolvingDefault = !previousDay && !activeBindingDay && waiting.value
+  if (activeSection.value === 'bindings' && (refresh || (next !== previousDay && !resolvingDefault))) void query()
 })
 watch(() => props.version, () => {
   if (!props.item) return
   void load()
   loadedGroups.value = false
   if (activeSection.value === 'groups') void loadGroups()
-  if (activeSection.value === 'bindings') void query()
-  else {
-    bindingRequest++
-    stats.value = undefined
-    statsRequestDay.value = undefined
-    waiting.value = false
-    queryError.value = ''
-  }
 })
 </script>
