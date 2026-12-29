@@ -90,6 +90,11 @@ func (h *UpstreamMonitorHandler) ClearLoginInfo(c *gin.Context) {
 }
 
 func upMonPageQuery(c *gin.Context) (page, pageSize int) {
+	page, pageSize = parseUpMonPageQuery(c)
+	return page, min(pageSize, 100)
+}
+
+func parseUpMonPageQuery(c *gin.Context) (page, pageSize int) {
 	page = 1
 	pageSize = 20
 	if raw := strings.TrimSpace(c.Query("page")); raw != "" {
@@ -101,9 +106,6 @@ func upMonPageQuery(c *gin.Context) (page, pageSize int) {
 		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
 			pageSize = v
 		}
-	}
-	if pageSize > 100 {
-		pageSize = 100
 	}
 	return page, pageSize
 }

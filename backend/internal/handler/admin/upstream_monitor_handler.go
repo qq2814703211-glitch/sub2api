@@ -247,7 +247,7 @@ func (h *UpstreamMonitorHandler) ListChannels(c *gin.Context) {
 		FailureKind: c.Query("failure_kind"),
 	}
 	if c.Query("page") != "" || c.Query("page_size") != "" {
-		query.Page, query.PageSize = upMonPageQuery(c)
+		query.Page, query.PageSize = parseUpMonPageQuery(c)
 	}
 	channels, err := h.service.ChannelPage(c.Request.Context(), query)
 	if err != nil {

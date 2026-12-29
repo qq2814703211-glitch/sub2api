@@ -54,7 +54,7 @@
       <MonitorActivity :version="version" />
       <section aria-labelledby="upmon-channels-title" class="min-w-0 space-y-4">
         <header class="flex flex-wrap items-center justify-between gap-3">
-          <h2 id="upmon-channels-title" class="text-lg font-semibold text-gray-900 dark:text-white">
+          <h2 id="upmon-channels-title" ref="channelHeading" tabindex="-1" class="scroll-mt-20 text-lg font-semibold text-gray-900 dark:text-white">
             {{ label('channels') }}
           </h2>
           <div class="flex flex-wrap gap-2" :aria-busy="busy">
@@ -115,8 +115,14 @@
             </HelpTooltip>
           </div>
         </div>
-        <div class="channel-table card min-w-0 md:overflow-hidden">
+        <div
+          class="channel-table card min-w-0 md:overflow-hidden"
+          :class="{ 'channel-table-windowed': visible.length > channelVirtualThreshold }"
+        >
           <DataTable
+            ref="channelTable"
+            :virtualize-threshold="channelVirtualThreshold"
+            :estimate-row-height="240"
             :columns="columns"
             :data="visible"
             :loading="loading && !items.length"
@@ -220,11 +226,11 @@
         </div>
         <Pagination
           v-if="total > pageSize"
-          v-model:page="page"
+          :page="page"
           :total="total"
           :page-size="pageSize"
-          :page-size-options="[12, 24, 48, 96]"
-          @update:page-size="changePageSize"
+          :show-page-size-selector="false"
+          @update:page="changePage"
         />
       </section>
       <ChannelDetails
@@ -264,6 +270,8 @@
 <script setup lang="ts">
 import { computed, ref, shallowReactive, shallowRef, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useMediaQuery } from '@vueuse/core'
+import { useAppStore } from '@/stores/app'
+import { getConfiguredTableDefaultPageSize } from '@/utils/tablePreferences'
 import Pagination from '@/components/common/Pagination.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
@@ -349,8 +357,12 @@ const status = ref('all')
 const failureKind = ref('')
 const hasFilters = computed(() => !!search.value || status.value !== 'all' || !!failureKind.value)
 const sort = ref('default')
+const appStore = useAppStore()
+const channelHeading = ref<HTMLElement>()
+const channelTable = ref<InstanceType<typeof DataTable>>()
+const channelVirtualThreshold = 100
 const page = ref(1)
-const pageSize = ref(24)
+const pageSize = ref(getConfiguredTableDefaultPageSize())
 const total = ref(0)
 // When the list fits on one page, filters can apply without a round trip.
 const serverFiltered = ref(false)
@@ -387,16 +399,24 @@ let rolloverAt = Infinity
 let profitExpiresAt = Infinity
 let calendarAsOf = ''
 let intervalRevision = 0
-function changePageSize(size: number) {
-  pageSize.value = size
-  page.value = 1
+function changePage(next: number) {
+  page.value = next
+  channelHeading.value?.focus({ preventScroll: true })
+  channelHeading.value?.scrollIntoView?.({ block: 'start', behavior: 'instant' })
 }
+watch([page, search, status, failureKind, sort], () => {
+  const wrapper = channelTable.value?.tableWrapperEl
+  if (wrapper) wrapper.scrollTop = 0
+})
 watch([search, status, failureKind, sort], () => {
   if (!serverFiltered.value) return
   if (page.value !== 1) page.value = 1
   else void list()
 })
-watch([page, pageSize], () => void list())
+watch(page, () => void list())
+watch(() => appStore.cachedPublicSettings?.table_default_page_size, () => {
+  if (getConfiguredTableDefaultPageSize() !== pageSize.value) void list()
+})
 onMounted(() => {
   resetReadTimer()
   void list()
@@ -573,6 +593,20 @@ async function list() {
   loading.value = true
   listError.value = ''
   try {
+    // Static deployments load the site preferences asynchronously on first navigation.
+    if (!appStore.publicSettingsLoaded) {
+      await appStore.fetchPublicSettings()
+      if (n !== seq) return
+    }
+    const size = getConfiguredTableDefaultPageSize()
+    if (size !== pageSize.value) {
+      pageSize.value = size
+      serverFiltered.value = false
+      if (page.value !== 1) {
+        page.value = 1
+        return
+      }
+    }
     const remote = serverFiltered.value
     const data = await monitor.channelPage(
       page.value, pageSize.value,
@@ -713,6 +747,11 @@ function remove() {
 </script>
 <style scoped>
 @media (min-width: 768px) {
+  /* The virtualizer measures this scroll container. Short tables flow with the page. */
+  .channel-table-windowed :deep(.table-wrapper) {
+    max-height: max(20rem, calc(100dvh - 16rem));
+  }
+
   .channel-table :deep(table) {
     min-width: 100%;
     table-layout: fixed;

@@ -4,8 +4,10 @@
       <p class="mb-1 text-xs font-medium text-gray-600 dark:text-gray-300">
         {{ label('groupCount', { count: orderedGroups.length }) }}
       </p>
+      <!-- Keep absolute screen-reader labels inside the scrolling group list. -->
       <div
         data-group-list
+        class="relative"
         :class="{ 'max-h-64 overflow-y-auto pr-1 [scrollbar-gutter:stable] focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-600': scrollable }"
         :tabindex="scrollable ? 0 : undefined"
         :role="scrollable ? 'region' : undefined"

@@ -41,7 +41,7 @@
           :aria-labelledby="panel.id"
           tabindex="0"
           role="group"
-          class="max-h-44 overflow-y-auto px-3 focus-visible:outline-primary-600 dark:focus-visible:outline-primary-300 sm:px-4"
+          class="relative max-h-44 overflow-y-auto px-3 focus-visible:outline-primary-600 dark:focus-visible:outline-primary-300 sm:px-4"
         >
           <RateChangeList v-if="panel.kind === 'rates'" :changes="panel.state.items" />
           <ul v-else class="space-y-2 py-2">

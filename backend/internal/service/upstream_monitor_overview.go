@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/shopspring/decimal"
 )
 
@@ -754,7 +755,8 @@ func (s *UpMonAdminService) ChannelPage(ctx context.Context, q UpMonChannelQuery
 	}
 	total := len(channels)
 	if q.PageSize > 0 {
-		q.Page, q.PageSize, _ = upMonPageNorm(q.Page, q.PageSize)
+		q.Page = max(1, q.Page)
+		q.PageSize = (pagination.PaginationParams{PageSize: q.PageSize}).Limit()
 	} else {
 		q.Page, q.PageSize = 1, total
 	}

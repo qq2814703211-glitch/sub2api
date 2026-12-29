@@ -16,7 +16,12 @@ vi.mock('vue-router', () => ({
 }))
 
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({}) }))
-vi.mock('@/stores/app', () => ({ useAppStore: () => ({}) }))
+const appStore = reactive({
+  publicSettingsLoaded: true,
+  cachedPublicSettings: null as { table_default_page_size: number } | null,
+  fetchPublicSettings: vi.fn()
+})
+vi.mock('@/stores/app', () => ({ useAppStore: () => appStore }))
 vi.mock('@/stores/adminSettings', () => ({
   useAdminSettingsStore: () => ({ customMenuItems: [] })
 }))
@@ -51,7 +56,7 @@ it('O01 上游监控和渠道监控是两个管理员页面', async () => {
 })
 import { enableAutoUnmount, mount, flushPromises } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
-import { defineComponent, nextTick } from 'vue'
+import { defineComponent, nextTick, reactive } from 'vue'
 import zh from '@/i18n/locales/zh/admin/upstreamMonitor'
 import en from '@/i18n/locales/en/admin/upstreamMonitor'
 import type { BillingHistory, BillingSeriesPoint, DailyProfit } from '@/api/admin/upstreamMonitor'
@@ -1437,6 +1442,89 @@ it('O06 登录测试读取真实结果，历史与缓存公告按需展开', asy
   expect(w.text()).toContain('New rates')
   expect(w.text()).toContain(copy.cached)
   w.unmount()
+})
+
+it.each([100, 35, 500, 1000])('渠道首屏按站点每页 %i 条加载，列表内筛选不重新请求', async size => {
+  const original = http.get.getMockImplementation()!
+  const items = Array.from({ length: 26 }, (_, id) => ({ ...channel, id: id + 1, name: 'Site-' + (id + 1) }))
+  http.get.mockImplementation(async (path: string, opts) => {
+    if (!path.endsWith('/channels')) return original(path, opts)
+    return { data: { items, total: items.length, pages: 1 } }
+  })
+  vi.stubGlobal('__APP_CONFIG__', { table_default_page_size: size, table_page_size_options: [50, 100, 500] })
+  try {
+    const w = await render()
+    expect(w.findAll('[data-channel-id]')).toHaveLength(26)
+    expect(w.find('.table-pager').exists()).toBe(false)
+    await w.get('input[type=search]').setValue('Site-26')
+    expect(w.findAll('[data-channel-id]')).toHaveLength(1)
+    const requests = http.get.mock.calls.filter(([url]) => url.endsWith('/channels'))
+    expect(requests.map(([, opts]) => opts.params.page_size)).toEqual([String(size)])
+    w.unmount()
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('没有预注入设置时，渠道首次请求等待站点默认值，翻页沿用同一条数', async () => {
+  appStore.publicSettingsLoaded = false
+  appStore.fetchPublicSettings.mockImplementationOnce(async () => {
+    const settings = { table_default_page_size: 10, table_page_size_options: [50, 100] }
+    vi.stubGlobal('__APP_CONFIG__', settings)
+    appStore.cachedPublicSettings = settings
+    appStore.publicSettingsLoaded = true
+  })
+  const original = http.get.getMockImplementation()!
+  http.get.mockImplementation(async (path: string, opts) => {
+    if (!path.endsWith('/channels')) return original(path, opts)
+    return { data: { items: [{ ...channel, id: Number(opts.params.page) }], total: 11, pages: 2 } }
+  })
+  try {
+    const w = await render()
+    const pager = w.get('.table-pager')
+    expect(pager.find('.page-size-select').exists()).toBe(false)
+    await pager.get('button:nth-of-type(2)').trigger('click')
+    await flushPromises()
+    expect(w.get('[data-channel-id]').attributes('data-channel-id')).toBe('2')
+    const requests = http.get.mock.calls.filter(([url]) => url.endsWith('/channels'))
+    expect(requests.map(([, opts]) => [opts.params.page, opts.params.page_size])).toEqual([['1', '10'], ['2', '10']])
+    expect(appStore.fetchPublicSettings).toHaveBeenCalledOnce()
+    w.unmount()
+  } finally {
+    appStore.cachedPublicSettings = null
+    appStore.publicSettingsLoaded = true
+    vi.unstubAllGlobals()
+  }
+})
+
+it('首轮公共设置不可用时先展示渠道，设置恢复后按最新默认值重载第一页', async () => {
+  appStore.publicSettingsLoaded = false
+  appStore.fetchPublicSettings.mockResolvedValue(null)
+  const original = http.get.getMockImplementation()!
+  http.get.mockImplementation(async (path: string, opts) => {
+    if (!path.endsWith('/channels')) return original(path, opts)
+    return { data: { items: [channel], total: 26, pages: Math.ceil(26 / Number(opts.params.page_size)) } }
+  })
+  try {
+    const w = await render()
+    await w.get('.table-pager button:nth-of-type(2)').trigger('click')
+    await flushPromises()
+    const settings = { table_default_page_size: 100 }
+    vi.stubGlobal('__APP_CONFIG__', settings)
+    appStore.cachedPublicSettings = settings
+    appStore.publicSettingsLoaded = true
+    await flushPromises()
+    const requests = http.get.mock.calls.filter(([url]) => url.endsWith('/channels'))
+    expect(requests.map(([, opts]) => [opts.params.page, opts.params.page_size])).toEqual([
+      ['1', '20'], ['2', '20'], ['1', '100']
+    ])
+    expect(w.find('.table-pager').exists()).toBe(false)
+    w.unmount()
+  } finally {
+    appStore.cachedPublicSettings = null
+    appStore.publicSettingsLoaded = true
+    vi.unstubAllGlobals()
+  }
 })
 
 it('M06 渠道翻页保留筛选条件，搜索重置页码且忽略迟到结果', async () => {
