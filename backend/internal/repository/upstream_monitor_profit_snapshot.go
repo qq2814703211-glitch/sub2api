@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -20,12 +21,22 @@ type upmonProfitSnapshot struct {
 	revision                                int64
 	interval                                time.Duration
 	usageAt, snapshotAt                     sql.NullTime
-	payload, spends                         []byte
+	payload, spends, overview               []byte
 }
+
+type upmonProfitProjection string
+
+const (
+	upmonProfitPoint    upmonProfitProjection = "point"
+	upmonProfitDetail   upmonProfitProjection = "detail"
+	upmonProfitOverview upmonProfitProjection = "overview"
+)
+
+const upmonProfitOverviewMaxBytes = 2 * 1024 * 1024
 
 func (r *UpMonAdminRepositoryAdapter) ReadDailyProfit(ctx context.Context, start, end time.Time) (*service.UpMonDailyProfit, error) {
 	day := upmonProfitDay{label: start.Format(upmonDayLayout), start: start, end: end}
-	rows, err := r.profitSnapshots(ctx, []upmonProfitDay{day}, true)
+	rows, err := r.profitSnapshots(ctx, []upmonProfitDay{day}, upmonProfitDetail)
 	if err != nil {
 		return nil, err
 	}
@@ -38,22 +49,59 @@ func (r *UpMonAdminRepositoryAdapter) ReadDailyProfit(ctx context.Context, start
 }
 
 func (r *UpMonAdminRepositoryAdapter) ReadDailyProfitRange(ctx context.Context, start, end time.Time) ([]service.UpMonBillingSeriesPoint, error) {
+	points, _, err := r.readDailyProfitRange(ctx, start, end, upmonProfitPoint)
+	return points, err
+}
+
+func (r *UpMonAdminRepositoryAdapter) ReadDailyProfitRangeWithOverview(ctx context.Context, start, end time.Time) ([]service.UpMonBillingSeriesPoint, map[string]service.UpMonDailyProfitOverview, error) {
+	return r.readDailyProfitRange(ctx, start, end, upmonProfitOverview)
+}
+
+func (r *UpMonAdminRepositoryAdapter) readDailyProfitRange(ctx context.Context, start, end time.Time, projection upmonProfitProjection) ([]service.UpMonBillingSeriesPoint, map[string]service.UpMonDailyProfitOverview, error) {
 	days, err := upmonProfitDays(start, end)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	rows, err := r.profitSnapshots(ctx, days, false)
+	rows, err := r.profitSnapshots(ctx, days, projection)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	points := make([]service.UpMonBillingSeriesPoint, len(rows))
 	for i, row := range rows {
 		if err := json.Unmarshal(row.payload, &points[i]); err != nil {
-			return nil, fmt.Errorf("decode billing point: %w", err)
+			return nil, nil, fmt.Errorf("decode billing point: %w", err)
 		}
 		row.stamp(&points[i])
 	}
-	return points, nil
+	if projection != upmonProfitOverview {
+		return points, nil, nil
+	}
+	overviews, err := upmonDailyProfitOverviews(rows)
+	return points, overviews, err
+}
+
+func upmonDailyProfitOverviews(rows []upmonProfitSnapshot) (map[string]service.UpMonDailyProfitOverview, error) {
+	// jsonb includes whitespace in its text representation. Count compact bytes
+	// so the limit is the same for a newly built snapshot and a subsequent hit.
+	var compact bytes.Buffer
+	size := 1 // Outer map braces, less the trailing separator counted below.
+	overviews := make(map[string]service.UpMonDailyProfitOverview, len(rows))
+	for _, row := range rows {
+		compact.Reset()
+		if err := json.Compact(&compact, row.overview); err != nil {
+			return nil, fmt.Errorf("decode billing overview for %s: %w", row.day.label, err)
+		}
+		size += len(row.day.label) + 4 + compact.Len() // Quoted date, colon and separator.
+		if size > upmonProfitOverviewMaxBytes {
+			return nil, nil
+		}
+		var overview service.UpMonDailyProfitOverview
+		if err := json.Unmarshal(compact.Bytes(), &overview); err != nil {
+			return nil, fmt.Errorf("decode billing overview for %s: %w", row.day.label, err)
+		}
+		overviews[row.day.label] = overview
+	}
+	return overviews, nil
 }
 
 func (s upmonProfitSnapshot) stamp(point *service.UpMonBillingSeriesPoint) {
@@ -68,13 +116,13 @@ func (s upmonProfitSnapshot) stamp(point *service.UpMonBillingSeriesPoint) {
 	}
 }
 
-func lookupUpmonProfit(ctx context.Context, db upmonDBTX, days []upmonProfitDay, detailed bool) ([]upmonProfitSnapshot, error) {
+func lookupUpmonProfit(ctx context.Context, db upmonDBTX, days []upmonProfitDay, projection upmonProfitProjection) ([]upmonProfitSnapshot, error) {
 	dates := upmonProfitDates(days)
 	starts, ends := make([]string, len(days)), make([]string, len(days))
 	for i, d := range days {
 		starts[i], ends[i] = d.start.UTC().Format(time.RFC3339Nano), d.end.UTC().Format(time.RFC3339Nano)
 	}
-	rows, err := db.QueryContext(ctx, upmonProfitLookupSQL, pq.Array(dates), pq.Array(starts), pq.Array(ends), detailed)
+	rows, err := db.QueryContext(ctx, upmonProfitLookupSQL, pq.Array(dates), pq.Array(starts), pq.Array(ends), projection)
 	if err != nil {
 		return nil, fmt.Errorf("check profit snapshots: %w", err)
 	}
@@ -85,7 +133,7 @@ func lookupUpmonProfit(ctx context.Context, db upmonDBTX, days []upmonProfitDay,
 		var seconds int
 		var label string
 		if err := rows.Scan(&label, &seconds, &s.closed, &s.wasClosed, &s.unavailable, &s.hasLogs,
-			&s.assignments, &s.dimensions, &s.costs, &s.revision, &s.usageAt, &s.snapshotAt, &s.payload, &s.spends); err != nil {
+			&s.assignments, &s.dimensions, &s.costs, &s.revision, &s.usageAt, &s.snapshotAt, &s.payload, &s.spends, &s.overview); err != nil {
 			return nil, fmt.Errorf("read profit snapshot: %w", err)
 		}
 		if len(result) >= len(days) || label != days[len(result)].label {
@@ -108,11 +156,11 @@ func lookupUpmonProfit(ctx context.Context, db upmonDBTX, days []upmonProfitDay,
 // so a long history backfill cannot hold up another caller's daily report.
 // Re-read the range in one statement after mixed hits or multiple batches:
 // a correction can move a charge between dates while we are building.
-func (r *UpMonAdminRepositoryAdapter) profitSnapshots(ctx context.Context, days []upmonProfitDay, detailed bool) ([]upmonProfitSnapshot, error) {
+func (r *UpMonAdminRepositoryAdapter) profitSnapshots(ctx context.Context, days []upmonProfitDay, projection upmonProfitProjection) ([]upmonProfitSnapshot, error) {
 	const batchDays = 7
 	var fencedThrough time.Time
 	for attempt := 0; attempt < 4; attempt++ {
-		rows, err := lookupUpmonProfit(ctx, r.Upmon.db, days, detailed)
+		rows, err := lookupUpmonProfit(ctx, r.Upmon.db, days, projection)
 		if err != nil {
 			return nil, err
 		}
@@ -139,7 +187,7 @@ func (r *UpMonAdminRepositoryAdapter) profitSnapshots(ctx context.Context, days 
 					break
 				}
 			}
-			fresh, err := r.buildProfitBatch(ctx, days[first:end], detailed, fencedThrough)
+			fresh, err := r.buildProfitBatch(ctx, days[first:end], projection, fencedThrough)
 			if errors.Is(err, errUpmonMidnight) {
 				break
 			}
@@ -158,13 +206,13 @@ func (r *UpMonAdminRepositoryAdapter) profitSnapshots(ctx context.Context, days 
 	return nil, errors.New("profit inputs changed repeatedly while building billing history")
 }
 
-func (r *UpMonAdminRepositoryAdapter) buildProfitBatch(ctx context.Context, days []upmonProfitDay, detailed bool, fencedThrough time.Time) ([]upmonProfitSnapshot, error) {
+func (r *UpMonAdminRepositoryAdapter) buildProfitBatch(ctx context.Context, days []upmonProfitDay, projection upmonProfitProjection, fencedThrough time.Time) ([]upmonProfitSnapshot, error) {
 	db, ok := r.Upmon.db.(upmonBeginner)
 	if !ok {
 		return nil, errors.New("profit snapshots require database transactions")
 	}
 	for {
-		result, err := buildUpmonProfit(ctx, db, days, detailed, fencedThrough)
+		result, err := buildUpmonProfit(ctx, db, days, projection, fencedThrough)
 		var pgErr *pq.Error
 		if errors.As(err, &pgErr) && pgErr.Code == "40001" {
 			continue
@@ -198,7 +246,7 @@ func upmonProfitDates(days []upmonProfitDay) []string {
 	return dates
 }
 
-func buildUpmonProfit(ctx context.Context, db upmonBeginner, days []upmonProfitDay, detailed bool, fencedThrough time.Time) ([]upmonProfitSnapshot, error) {
+func buildUpmonProfit(ctx context.Context, db upmonBeginner, days []upmonProfitDay, projection upmonProfitProjection, fencedThrough time.Time) ([]upmonProfitSnapshot, error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return nil, err
@@ -211,7 +259,7 @@ func buildUpmonProfit(ctx context.Context, db upmonBeginner, days []upmonProfitD
 	if !locked {
 		return nil, errUpmonProfitBusy
 	}
-	rows, err := lookupUpmonProfit(ctx, tx, days, detailed)
+	rows, err := lookupUpmonProfit(ctx, tx, days, projection)
 	if err != nil {
 		return nil, err
 	}
@@ -250,7 +298,7 @@ func buildUpmonProfit(ctx context.Context, db upmonBeginner, days []upmonProfitD
 	}
 	for i := range rows {
 		if item := data[rows[i].day.label]; item != nil {
-			if err := rows[i].publish(ctx, tx, item, detailed); err != nil {
+			if err := rows[i].publish(ctx, tx, item, projection); err != nil {
 				return nil, err
 			}
 		}
@@ -261,7 +309,7 @@ func buildUpmonProfit(ctx context.Context, db upmonBeginner, days []upmonProfitD
 	return rows, nil
 }
 
-func (s *upmonProfitSnapshot) publish(ctx context.Context, tx *sql.Tx, data *service.UpMonDailyProfitData, detailed bool) error {
+func (s *upmonProfitSnapshot) publish(ctx context.Context, tx *sql.Tx, data *service.UpMonDailyProfitData, projection upmonProfitProjection) error {
 	report := data.BuildReport()
 	report.Day = s.day.label
 	detail, err := json.Marshal(report)
@@ -283,8 +331,12 @@ func (s *upmonProfitSnapshot) publish(ctx context.Context, tx *sql.Tx, data *ser
 		return fmt.Errorf("publish profit snapshot for %s: %w", s.day.label, err)
 	}
 	s.payload = point
-	if detailed {
+	switch projection {
+	case upmonProfitDetail:
 		s.payload = detail
+	case upmonProfitOverview:
+		s.overview, err = json.Marshal(service.UpMonDailyProfitOverview{Channels: report.Channels, Groups: report.Groups})
+		return err
 	}
 	return nil
 }

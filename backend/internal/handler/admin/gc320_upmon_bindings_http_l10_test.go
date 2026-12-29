@@ -115,8 +115,9 @@ func TestGC320M07BindingsHTTPReadsRealLocalCosts(t *testing.T) {
 	require.NoError(t, err)
 	l10InsertUsage(t, h.db, userID, apiKeyID, accountID, "m07-b-"+suffix, 0.75, anchor.Add(1*time.Hour))
 
-	// Over HTTP, read the bindings picture for that day.
-	rec := do(http.MethodGet, fmt.Sprintf("/api/v1/admin/upstream-monitor/channels/%d/bindings?day=%s&timezone=UTC", channel.ID, day))
+	// Over HTTP, read the bindings picture for that day with the default account history.
+	path := fmt.Sprintf("/api/v1/admin/upstream-monitor/channels/%d/bindings?day=%s&timezone=UTC", channel.ID, day)
+	rec := do(http.MethodGet, path)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	payload := mDecode(t, rec)
 	data, _ := payload["data"].(map[string]any)
@@ -134,6 +135,35 @@ func TestGC320M07BindingsHTTPReadsRealLocalCosts(t *testing.T) {
 	hist, _ := history[0].(map[string]any)
 	require.EqualValues(t, groupA.ID, hist["group_id"])
 	require.Equal(t, "0.5", l10Num(t, hist["local_cost"]), "closed A keeps its own 0.50")
+	require.NotContains(t, data, "account_history_omitted")
+	require.Equal(t, "2", l10Num(t, row["account_total_cost"]))
+
+	t.Run("account_history=true", func(t *testing.T) {
+		rec := do(http.MethodGet, path+"&account_history=true")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Equal(t, data, mDecode(t, rec)["data"])
+	})
+	t.Run("account_history=false", func(t *testing.T) {
+		rec := do(http.MethodGet, path+"&account_history=false")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		limited := mDecode(t, rec)["data"].(map[string]any)
+		require.Equal(t, true, limited["account_history_omitted"])
+		limitedRows := limited["rows"].([]any)
+		require.Len(t, limitedRows, 1)
+		limitedRow := limitedRows[0].(map[string]any)
+		require.Contains(t, limitedRow, "account_total_cost")
+		require.Nil(t, limitedRow["account_total_cost"])
+		require.NotContains(t, limitedRow, "account_total_null_reason")
+
+		delete(limited, "account_history_omitted")
+		limitedRow["account_total_cost"] = row["account_total_cost"]
+		require.Equal(t, data, limited)
+	})
+	t.Run("invalid account_history", func(t *testing.T) {
+		rec := do(http.MethodGet, path+"&account_history=invalid")
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		require.Equal(t, "invalid account_history", mDecode(t, rec)["message"])
+	})
 
 	// A window with no requests is null with a reason, never 0.
 	rec = do(http.MethodGet, fmt.Sprintf("/api/v1/admin/upstream-monitor/channels/%d/bindings?day=%s&timezone=UTC", channel.ID, "2026-06-11"))

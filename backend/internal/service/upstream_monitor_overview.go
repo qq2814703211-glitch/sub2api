@@ -277,10 +277,11 @@ type UpMonAdminBindingHistoryRow struct {
 
 // UpMonAdminBindingStats is the per-channel binding picture.
 type UpMonAdminBindingStats struct {
-	ChannelID          int64                  `json:"channel_id"`
-	ActiveAccountCount int                    `json:"active_account_count"`
-	AccountsByGroup    map[int64]int          `json:"accounts_by_group"`
-	Rows               []UpMonAdminBindingRow `json:"rows"`
+	AccountHistoryOmitted bool                   `json:"account_history_omitted,omitempty"`
+	ChannelID             int64                  `json:"channel_id"`
+	ActiveAccountCount    int                    `json:"active_account_count"`
+	AccountsByGroup       map[int64]int          `json:"accounts_by_group"`
+	Rows                  []UpMonAdminBindingRow `json:"rows"`
 	// History holds closed bindings of the same channel, kept apart from the
 	// active rows so a rebind never hides where earlier requests were priced.
 	History  []UpMonAdminBindingHistoryRow `json:"history,omitempty"`
@@ -1242,6 +1243,19 @@ func (s *UpMonAdminService) ChannelRemoteKeys(ctx context.Context, channelID int
 		keys = []UpMonAdminRemoteKey{}
 	}
 	return keys, nil
+}
+
+type upMonBindingHistoryKey struct{}
+
+// WithUpMonBindingAccountHistory allows the binding panel to defer the
+// full account lifetime scan until a user asks for the pre-binding history.
+func WithUpMonBindingAccountHistory(ctx context.Context, include bool) context.Context {
+	return context.WithValue(ctx, upMonBindingHistoryKey{}, include)
+}
+
+func UpMonIncludeAccountHistory(ctx context.Context) bool {
+	include, specified := ctx.Value(upMonBindingHistoryKey{}).(bool)
+	return !specified || include
 }
 
 // ChannelBindings returns the per-account binding picture for one channel.

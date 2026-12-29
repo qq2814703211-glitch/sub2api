@@ -98,7 +98,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { currentBalance, useMonitorText } from './presentation'
-import { monitor, type BillingSeriesPoint, type DailyProfit, type Overview, type Summary } from '@/api/admin/upstreamMonitor'
+import { monitor, type BillingDayOverview, type BillingSeriesPoint, type Overview, type ProfitOverview, type Summary } from '@/api/admin/upstreamMonitor'
 import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import MonitorAmount from './MonitorAmount.vue'
 import ProfitMetrics from './ProfitMetrics.vue'
@@ -119,7 +119,7 @@ const props = defineProps<{
   requestedDay: string
   today?: string
   channels: Summary[]
-  dayReport: DailyProfit | null
+  dayReport: ProfitOverview | null
   dayLoading: boolean
   dayError: boolean
 }>()
@@ -129,7 +129,7 @@ const emit = defineEmits<{
   intervalSaved: [seconds: number]
   select: [day: string]
   calendar: [today: string, timezone: string, asOf: string]
-  historySnapshot: [day: string, snapshotAt: string]
+  historySnapshot: [point: BillingSeriesPoint, timezone: string, asOf: string, overview?: BillingDayOverview]
 }>()
 const info = shallowRef<Overview>()
 const selectedSpend = shallowRef<SelectedSpend>()
@@ -317,8 +317,8 @@ async function loadHistory() {
           overviewCache.invalidate(requested, false)
           if (props.requestedDay === requested) void loadOverview()
         }
-        emit('historySnapshot', day, point.snapshot_at)
       }
+      if (point) emit('historySnapshot', point, result.timezone, result.as_of, result.daily_overviews?.[day])
     }
     setHistory(next)
   } catch {
@@ -352,7 +352,19 @@ function range(r: DateRange) {
   customRange.value = r
   if (selectedDay.value < r.startDate || selectedDay.value > r.endDate) emit('select', r.endDate)
 }
-watch([() => props.version, () => props.manualVersion, () => props.requestedDay, calendarDay], ([version, manual, day, today], [previousVersion, previousManual, previousDay, previousToday]) => {
+const needsOriginalSpend = computed(() => {
+  const current = report.value
+  if (!current) return true
+  // Even an unbound channel may have a debit in a different accounting timezone.
+  const zones = new Map(info.value?.selected_spend.map(row => [String(row.channel_id), row.spent.timezone]))
+  for (const ch of props.channels) if (ch.business_timezone) zones.set(String(ch.id), ch.business_timezone)
+  return billingChannels.value.some(({ id }) => {
+    const metric = current.channels[id]
+    if (metric?.upstream_cost != null) return false
+    return metric?.reason !== 'no_binding' || zones.get(id) !== current.timezone
+  })
+})
+watch([() => props.version, () => props.manualVersion, () => props.requestedDay, calendarDay, needsOriginalSpend], ([version, manual, day, today, needsRaw], [previousVersion, previousManual, previousDay, previousToday, neededRaw]) => {
   const rollover = !!previousToday && today !== previousToday
   if (previousManual !== undefined && manual !== previousManual) overviewCache.clear()
   else if (previousVersion !== undefined && version !== previousVersion) {
@@ -362,8 +374,15 @@ watch([() => props.version, () => props.manualVersion, () => props.requestedDay,
     if (overviewCache.get('')?.selected_day !== today) overviewCache.invalidate('', false)
     overviewCache.invalidate(previousToday, false)
   }
-  if (previousVersion === undefined || version !== previousVersion || manual !== previousManual || day !== previousDay || (rollover && !day)) {
+  const refresh = previousVersion === undefined || version !== previousVersion || manual !== previousManual || (rollover && !day)
+  const rawBecameNecessary = !neededRaw && needsRaw && report.value && selectedSpend.value?.selected_day !== selectedDay.value
+  if (refresh || rawBecameNecessary || (day !== previousDay && (!info.value || needsRaw))) {
     void loadOverview()
+  } else if (day !== previousDay) {
+    overviewRead++
+    selectedSpend.value = undefined
+    loading.value = false
+    error.value = ''
   }
 }, { immediate: true })
 watch([from, to, calendarDay, () => props.version, () => props.manualVersion, () => props.structureVersion], ([start, end, today, version, manual, structure], [previousStart, previousEnd, previousToday, previousVersion, previousManual, previousStructure]) => {

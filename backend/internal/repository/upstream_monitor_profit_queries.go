@@ -48,8 +48,9 @@ WITH requested AS MATERIALIZED (
 )
 SELECT business_day::text, interval_seconds, closed, COALESCE(was_closed, FALSE), unavailable,
        COALESCE(first_log < day_end, FALSE), assignments, dimensions, costs, revision, usage_at, snapshot_at,
-       CASE WHEN valid THEN CASE WHEN $4 THEN report ELSE point END END,
-       CASE WHEN reusable AND NOT valid THEN spends END
+       CASE WHEN valid THEN CASE WHEN $4 = 'detail' THEN report ELSE point END END,
+       CASE WHEN reusable AND NOT valid THEN spends END,
+       CASE WHEN $4 = 'overview' AND valid THEN jsonb_build_object('channels', report->'channels', 'groups', report->'groups') END
 FROM matched ORDER BY business_day
 `
 

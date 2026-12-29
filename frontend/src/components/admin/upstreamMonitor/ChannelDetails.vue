@@ -160,8 +160,16 @@
             >
           </div>
           <p v-if="stats.rows.length" class="text-xs text-gray-600 dark:text-gray-300">{{ label('bindingCostBasis') }}</p>
+          <div v-if="canLoadAccountHistory" class="flex flex-wrap items-center gap-2 text-xs" :aria-busy="accountHistoryLoading">
+            <p v-if="accountHistoryError" role="alert" class="text-red-700 dark:text-red-300">
+              {{ label('operationErrorAt', { issue: accountHistoryError.issue, time: time(accountHistoryError.at) }) }}
+            </p>
+            <button type="button" class="btn btn-secondary btn-sm" :disabled="accountHistoryLoading" @click="loadAccountHistory">
+              {{ accountHistoryLoading ? t('common.loading') : label(accountHistoryError ? 'retry' : 'loadAccountHistory') }}
+            </button>
+          </div>
           <div
-            v-for="{ row, cells, metric, mismatchedCost } in bindingRows"
+            v-for="{ row, cells, metric, mismatchedCost, accountTotal } in bindingRows"
             :key="row.binding_id"
             :data-binding-id="row.binding_id"
             class="space-y-2 border-b border-gray-200 pb-3 dark:border-dark-700"
@@ -217,11 +225,11 @@
               </tbody>
             </table>
             <p
-              v-if="row.account_total_cost != null || row.account_total_null_reason"
+              v-if="accountTotal && (accountTotal.account_total_cost != null || accountTotal.account_total_null_reason)"
               data-local-cost-period="account_total"
               class="text-xs"
             >
-              {{ label('accountTotal') }} · {{ localCost(row.account_total_cost, row.account_total_null_reason, 'USD') }}
+              {{ label('accountTotal') }} · {{ localCost(accountTotal.account_total_cost, accountTotal.account_total_null_reason, 'USD') }}
             </p>
             <p v-if="selectedBindingDayReady && legacyUnsettled(row)" class="text-xs">
               {{ reason(row.local_null_reason) }}
@@ -264,7 +272,7 @@
   </BaseDialog>
 </template>
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { createDayCache } from './monitorReads'
 import { checkStatus, statusKeys, useMonitorText } from './presentation'
 import ChannelActivity from './ChannelActivity.vue'
@@ -276,11 +284,13 @@ import { monitor, type Detail, type Summary, type ChannelGroup, type Bindings, t
 
 const sections = ['diagnostics', 'groups', 'bindings'] as const
 type Section = (typeof sections)[number]
+type AccountTotal = Pick<Bindings['rows'][number], 'account_total_cost' | 'account_total_null_reason'>
 const props = defineProps<{
   item?: Summary
   version: number
   readVersion?: number
   today?: string
+  siteTimezone?: string
   busy: boolean
   actionError?: string
   initialSection?: Section
@@ -304,6 +314,10 @@ const groups = ref<ChannelGroup[]>([])
 const day = ref('')
 const stats = ref<Bindings>()
 const statsRequestDay = ref<string>()
+const statsRequestTimezone = ref<string>()
+const accountTotals = shallowRef(new Map<number, AccountTotal>())
+const accountHistoryLoading = ref(false)
+const accountHistoryError = ref<{ issue: string; at: string }>()
 const error = ref('')
 const errorAt = ref('')
 const queryError = ref('')
@@ -318,9 +332,13 @@ const loadedGroups = ref(false)
 const bindingCache = createDayCache<Bindings>()
 const calendarDay = computed(() => props.today || props.profit?.today || '')
 const bindingDay = computed(() => (props.profitDay ?? day.value) || calendarDay.value)
-const selectedBindingDayReady = computed(() => !!stats.value && (
+const bindingTimezone = computed(() => props.siteTimezone || props.profit?.timezone || undefined)
+const selectedBindingDayReady = computed(() => !!stats.value && statsRequestTimezone.value === bindingTimezone.value && (
   bindingDay.value ? stats.value.selected_day === bindingDay.value : statsRequestDay.value === ''
 ))
+const canLoadAccountHistory = computed(() => stats.value?.account_history_omitted &&
+  stats.value.rows.some(row => !accountTotals.value.has(row.binding_id) ||
+    accountTotals.value.get(row.binding_id)?.account_total_null_reason === 'query_failed'))
 const inputDay = computed(() => bindingDay.value || (selectedBindingDayReady.value ? stats.value?.selected_day : '') || '')
 const showProfit = computed(() => props.profitDay !== undefined || !!(props.profit || props.profitLoading || props.profitError))
 const profitReport = computed(() => props.profit?.day === bindingDay.value ? props.profit : undefined)
@@ -383,7 +401,8 @@ const bindingRows = computed(() => (stats.value?.rows ?? []).map((row) => {
   const mismatchedCost = !!(selectedBindingDayReady.value && report?.profit != null &&
     (selected.currency !== 'USD' || normalizeDecimal(selected.debit) !== normalizeDecimal(report.upstream_cost)))
   const metric = report && (!selectedBindingDayReady.value || mismatchedCost ? { ...report, profit: null } : report)
-  return { row, cells, metric, mismatchedCost }
+  const accountTotal = stats.value?.account_history_omitted ? accountTotals.value.get(row.binding_id) : row
+  return { row, cells, metric, mismatchedCost, accountTotal }
 }))
 function normalizeDecimal(value?: string | null) {
   return value?.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '')
@@ -403,11 +422,13 @@ function legacyUnsettled(row: Bindings['rows'][number]) {
 }
 let detailRequest = 0
 let bindingRequest = 0
+let accountHistoryRequest = 0
 let groupRequest = 0
 let activeBindingDay: string | undefined
 onBeforeUnmount(() => {
   detailRequest++
   bindingRequest++
+  accountHistoryRequest++
   groupRequest++
   bindingCache.clear()
 })
@@ -417,19 +438,21 @@ async function query() {
   if (!id) return
   const request = ++bindingRequest
   const requestedDay = bindingDay.value
+  const timezone = bindingTimezone.value
   activeBindingDay = requestedDay
   queryError.value = ''
   const cached = bindingCache.get(requestedDay)
   if (cached) {
     stats.value = cached
     statsRequestDay.value = requestedDay
+    statsRequestTimezone.value = timezone
     waiting.value = false
     return
   }
   waiting.value = true
   try {
     const selected = await bindingCache.read(requestedDay, async () => {
-      const data = await monitor.bindings(id, requestedDay)
+      const data = await monitor.bindings(id, requestedDay, { accountHistory: false, timezone })
       // Older servers serialize a nil slice as null for channels without bindings.
       return { ...data, rows: data.rows ?? [] }
     })
@@ -442,6 +465,7 @@ async function query() {
     } else {
       stats.value = selected
       statsRequestDay.value = requestedDay
+      statsRequestTimezone.value = timezone
     }
   } catch (e) {
     if (request !== bindingRequest) return
@@ -453,6 +477,42 @@ async function query() {
   } finally {
     if (request === bindingRequest) waiting.value = false
   }
+}
+async function loadAccountHistory() {
+  const id = props.item?.id
+  if (!id || !canLoadAccountHistory.value || accountHistoryLoading.value) return
+  const request = ++accountHistoryRequest
+  accountHistoryLoading.value = true
+  accountHistoryError.value = undefined
+  try {
+    const data = await monitor.bindings(id, bindingDay.value, { accountHistory: true, timezone: bindingTimezone.value })
+    if (request !== accountHistoryRequest) return
+    if (data.account_history_omitted) throw new Error(label('failed'))
+    // These totals are independent of the selected day. A late response can only fill in these fields.
+    const totals = new Map(accountTotals.value)
+    for (const row of data.rows ?? []) {
+      const previous = totals.get(row.binding_id)
+      if (row.account_total_null_reason === 'query_failed' && previous && previous.account_total_null_reason !== 'query_failed') continue
+      totals.set(row.binding_id, {
+        account_total_cost: row.account_total_cost,
+        account_total_null_reason: row.account_total_null_reason
+      })
+    }
+    accountTotals.value = totals
+    if (stats.value?.rows.some(row => totals.get(row.binding_id)?.account_total_null_reason === 'query_failed')) {
+      accountHistoryError.value = { issue: label('localCostReasons.query_failed'), at: new Date().toISOString() }
+    }
+  } catch (error) {
+    if (request === accountHistoryRequest) accountHistoryError.value = { issue: problem(error), at: new Date().toISOString() }
+  } finally {
+    if (request === accountHistoryRequest) accountHistoryLoading.value = false
+  }
+}
+function resetAccountHistory() {
+  accountHistoryRequest++
+  accountTotals.value = new Map()
+  accountHistoryLoading.value = false
+  accountHistoryError.value = undefined
 }
 function changeDay(next: string) {
   if (props.profitDay === undefined) day.value = next
@@ -527,8 +587,10 @@ watch(() => props.item?.id, (id) => {
   loading.value = false
   day.value = ''
   bindingCache.clear()
+  resetAccountHistory()
   stats.value = undefined
   statsRequestDay.value = undefined
+  statsRequestTimezone.value = undefined
   waiting.value = false
   queryError.value = ''
   groups.value = []
@@ -540,16 +602,19 @@ watch(() => props.item?.id, (id) => {
     showSection(props.initialSection ?? 'diagnostics')
   }
 }, { immediate: true })
-watch([bindingDay, calendarDay, () => props.version, () => props.readVersion], ([next, today, version, readVersion], [previousDay, previousToday, previousVersion, previousReadVersion]) => {
-  if (!props.item) return
-  const refresh = version !== previousVersion || readVersion !== previousReadVersion || (!!previousToday && today !== previousToday)
+watch([() => props.item?.id, bindingDay, calendarDay, bindingTimezone, () => props.version, () => props.readVersion], ([id, next, today, timezone, version, readVersion], [previousId, previousDay, previousToday, previousTimezone, previousVersion, previousReadVersion]) => {
+  if (!id || id !== previousId) return
+  const reset = version !== previousVersion || timezone !== previousTimezone
+  const refresh = reset || readVersion !== previousReadVersion || (!!previousToday && today !== previousToday)
   if (refresh) {
+    resetAccountHistory()
     bindingCache.clear()
     bindingRequest++
     waiting.value = false
     if (activeSection.value !== 'bindings') {
       stats.value = undefined
       statsRequestDay.value = undefined
+      statsRequestTimezone.value = undefined
       queryError.value = ''
     }
   }

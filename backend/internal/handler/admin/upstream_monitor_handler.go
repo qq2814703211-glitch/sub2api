@@ -212,7 +212,11 @@ func (h *UpstreamMonitorHandler) UpdateDefaultRefreshInterval(c *gin.Context) {
 
 // BillingHistory reads a range of site days independently of live balances.
 func (h *UpstreamMonitorHandler) BillingHistory(c *gin.Context) {
-	report, err := h.service.BillingHistory(c.Request.Context(), c.Query("from"), c.Query("to"))
+	read := h.service.BillingHistory
+	if c.Query("include") == "overview" {
+		read = h.service.BillingHistoryWithOverview
+	}
+	report, err := read(c.Request.Context(), c.Query("from"), c.Query("to"))
 	if err != nil {
 		writeUpMonError(c, err)
 		return
@@ -475,7 +479,16 @@ func (h *UpstreamMonitorHandler) ChannelBindings(c *gin.Context) {
 	if !ok {
 		return
 	}
-	stats, err := h.service.ChannelBindings(c.Request.Context(), channelID, timezoneName, day)
+	ctx := c.Request.Context()
+	if value, specified := c.GetQuery("account_history"); specified {
+		include, err := strconv.ParseBool(value)
+		if err != nil {
+			response.BadRequest(c, "invalid account_history")
+			return
+		}
+		ctx = service.WithUpMonBindingAccountHistory(ctx, include)
+	}
+	stats, err := h.service.ChannelBindings(ctx, channelID, timezoneName, day)
 	if err != nil {
 		writeUpMonError(c, err)
 		return

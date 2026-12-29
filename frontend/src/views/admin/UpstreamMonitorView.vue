@@ -23,30 +23,30 @@
             <header class="mb-3 flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
               <div>
                 <h3 id="upmon-profit-title" class="text-sm font-semibold text-gray-900 dark:text-gray-100">{{ label('profit.title') }}</h3>
-                <p v-if="dayReport?.timezone" class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-gray-600 dark:text-gray-300">
-                  <span>{{ label('timezone') }} {{ dayReport.timezone }}</span>
-                  <span v-if="dayReport.snapshot_at">
+                <p v-if="daySummary?.timezone" class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-gray-600 dark:text-gray-300">
+                  <span>{{ label('timezone') }} {{ daySummary.timezone }}</span>
+                  <span v-if="daySummary.snapshot_at">
                     {{ label('profit.updatedAt') }}
-                    <time :datetime="dayReport.snapshot_at">{{ time(dayReport.snapshot_at, dayReport.timezone) }}</time>
+                    <time :datetime="daySummary.snapshot_at">{{ time(daySummary.snapshot_at, daySummary.timezone) }}</time>
                   </span>
                 </p>
               </div>
               <ProfitDayInput :day="profitDay" :today="siteToday" @change="selectProfitDay" />
             </header>
-            <ProfitMetrics overview :metric="dayReport?.total" :loading="dayLoading" :error="profitError" />
-            <p v-if="dayReport?.total.partial" class="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-gray-600 dark:text-gray-300">
-              <span>{{ label('profit.coverage', { observed: dayReport.observed_channels, total: dayReport.total_channels }) }}</span>
-              <span v-if="dayReport.key_only_channels > 0" data-profit-key-coverage>
-                {{ label('profit.keyOnlyCoverage', { count: dayReport.key_only_channels }) }}
+            <ProfitMetrics overview :metric="daySummary?.total" :loading="dayLoading && !daySummary" :error="profitError" />
+            <p v-if="daySummary?.total.partial" class="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-gray-600 dark:text-gray-300">
+              <span>{{ label('profit.coverage', { observed: daySummary.observed_channels, total: daySummary.total_channels }) }}</span>
+              <span v-if="daySummary.key_only_channels > 0" data-profit-key-coverage>
+                {{ label('profit.keyOnlyCoverage', { count: daySummary.key_only_channels }) }}
               </span>
               <span class="tabular-nums [overflow-wrap:anywhere]">
-                {{ label('profit.unattributed', { amount: amount(dayReport.unattributed_spend, dayReport.currency) }) }}
+                {{ label('profit.unattributed', { amount: amount(daySummary.unattributed_spend, daySummary.currency) }) }}
               </span>
             </p>
-            <p v-if="dayLoading" role="status" class="mt-2 text-xs text-gray-600 dark:text-gray-300">{{ label('profit.loading') }}</p>
+            <p v-if="dayLoading && !daySummary" role="status" class="mt-2 text-xs text-gray-600 dark:text-gray-300">{{ label('profit.loading') }}</p>
             <div v-if="profitError" class="mt-2 flex flex-wrap items-center gap-2 text-xs text-red-700 dark:text-red-300">
               <p role="alert">{{ label(dayReport ? 'profit.refreshFailed' : 'profit.failed') }}</p>
-              <button type="button" class="btn btn-secondary btn-sm min-h-11 sm:min-h-8" @click="loadProfit()">{{ label('retry') }}</button>
+              <button type="button" class="btn btn-secondary btn-sm min-h-11 sm:min-h-8" @click="loadProfit(true, true)">{{ label('retry') }}</button>
             </div>
           </section>
         </template>
@@ -233,7 +233,8 @@
         :version="detailVersion"
         :read-version="version"
         :busy="busy"
-        :profit="profit"
+        :profit="fullReport"
+        :site-timezone="siteTimezone"
         :profit-day="profitDay"
         :today="siteToday"
         :profit-loading="profitLoading"
@@ -261,7 +262,7 @@
   </AppLayout>
 </template>
 <script setup lang="ts">
-import { computed, ref, shallowRef, onMounted, onBeforeUnmount, watch } from 'vue'
+import { computed, ref, shallowReactive, shallowRef, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useMediaQuery } from '@vueuse/core'
 import Pagination from '@/components/common/Pagination.vue'
 import DataTable from '@/components/common/DataTable.vue'
@@ -279,7 +280,7 @@ import ProfitDayInput from '@/components/admin/upstreamMonitor/ProfitDayInput.vu
 import ProfitMetrics from '@/components/admin/upstreamMonitor/ProfitMetrics.vue'
 import { compareSnapshotTimes, createDayCache, defaultRefreshSeconds, nextBusinessDay } from '@/components/admin/upstreamMonitor/monitorReads'
 import { channelFailureKinds, checkStatus, refreshFailureKinds, statusKeys, useMonitorText } from '@/components/admin/upstreamMonitor/presentation'
-import { monitor, type DailyProfit, type Summary } from '@/api/admin/upstreamMonitor'
+import { monitor, type BillingDayOverview, type BillingSeriesPoint, type DailyProfit, type ProfitOverview, type Summary } from '@/api/admin/upstreamMonitor'
 
 const { label, t, amount, money, problem, time, interval, refreshIssue } = useMonitorText()
 const statusOptions = [
@@ -331,11 +332,17 @@ const structureVersion = ref(0)
 const detailVersion = ref(0)
 const profit = shallowRef<DailyProfit | null>(null)
 const siteToday = ref('')
+const siteTimezone = ref('')
 const chosenProfitDay = ref('') // Empty follows the site's current business day.
 const profitLoading = ref(true)
 const profitError = ref(false)
 const profitDay = computed(() => chosenProfitDay.value || siteToday.value)
-const dayReport = computed(() => profit.value?.day === profitDay.value ? profit.value : null)
+type DaySummary = BillingSeriesPoint & Pick<ProfitOverview, 'timezone' | 'as_of' | 'currency'>
+const historySnapshots = shallowReactive(new Map<string, DaySummary>())
+const historyOverviews = shallowReactive(new Map<string, ProfitOverview & { manualVersion: number }>())
+const fullReport = computed(() => profit.value?.day === profitDay.value && !isOlderThanHistory(profit.value) ? profit.value : null)
+const dayReport = computed(() => fullReport.value ?? historyOverviews.get(profitDay.value) ?? null)
+const daySummary = computed(() => dayReport.value ?? historySnapshots.get(profitDay.value))
 const dayLoading = computed(() => profitLoading.value && !dayReport.value)
 const search = ref('')
 const status = ref('all')
@@ -372,7 +379,6 @@ const visible = computed(() => {
 })
 let seq = 0
 const profitCache = createDayCache<DailyProfit>()
-const historySnapshots = createDayCache<string>(2 * 366)
 let profitRead = 0
 let readTimer: number | undefined
 let readInterval = defaultRefreshSeconds * 1000
@@ -425,7 +431,7 @@ function readIfDue() {
     resetReadTimer()
     version.value++
     void list()
-    void loadProfit()
+    void loadProfit(true, true)
     return
   }
   queueRead()
@@ -455,6 +461,7 @@ function updateCalendar(today: string, timezone: string, asOf: string) {
   }
   if (compareSnapshotTimes(asOf, calendarAsOf) <= 0) return
   calendarAsOf = asOf
+  siteTimezone.value = timezone
   const untilRollover = nextBusinessDay(today, timezone, asOf)
   rolloverAt = untilRollover === undefined ? Infinity : Date.now() + untilRollover
   queueRead()
@@ -464,10 +471,27 @@ function invalidateActiveProfit(rollover: boolean) {
   profitCache.invalidate('', rollover)
   if (chosenProfitDay.value) profitCache.invalidate(chosenProfitDay.value, false)
 }
-function onHistorySnapshot(day: string, snapshotAt: string) {
+function rememberDay<T extends DaySummary>(cache: Map<string, T>, data: T, limit: number) {
+  cache.delete(data.day)
+  cache.set(data.day, data)
+  if (cache.size <= limit) return
+  for (const day of cache.keys()) {
+    if (day !== profitDay.value) {
+      cache.delete(day)
+      return
+    }
+  }
+}
+function onHistorySnapshot(point: BillingSeriesPoint, timezone: string, asOf: string, overview?: BillingDayOverview) {
+  const day = point.day
   const previous = historySnapshots.get(day)
-  if (previous && compareSnapshotTimes(snapshotAt, previous) <= 0) return
-  historySnapshots.set(day, snapshotAt)
+  const order = previous ? compareSnapshotTimes(point.snapshot_at || asOf, previous.snapshot_at || previous.as_of) : 1
+  if (order < 0) return
+  const summary = { ...point, timezone, as_of: asOf, currency: 'USD' }
+  // Keep the chart's small summaries for two years, and at most eight weeks of channel/group detail.
+  rememberDay(historySnapshots, summary, 2 * 366)
+  if (overview) rememberDay(historyOverviews, { ...summary, ...overview, manualVersion: manualVersion.value }, 8 * 7)
+  else if (order > 0) historyOverviews.delete(day)
   const requested = day === siteToday.value ? '' : day
   const cached = profitCache.get(requested)
   if (cached?.day !== day || !isOlderThanHistory(cached)) return
@@ -475,8 +499,8 @@ function onHistorySnapshot(day: string, snapshotAt: string) {
   if (chosenProfitDay.value === requested) void loadProfit()
 }
 function isOlderThanHistory(report: DailyProfit) {
-  const historySnapshot = historySnapshots.get(report.day)
-  return !!historySnapshot && !!report.snapshot_at && compareSnapshotTimes(report.snapshot_at, historySnapshot) < 0
+  const timestamp = historySnapshots.get(report.day)?.snapshot_at
+  return !!timestamp && !!report.snapshot_at && compareSnapshotTimes(report.snapshot_at, timestamp) < 0
 }
 watch([busy, loading, editing, removing], readIfDue)
 function selectProfitDay(day: string) {
@@ -491,7 +515,7 @@ function selectProfitDay(day: string) {
   }
   void loadProfit()
 }
-async function loadProfit(retryStale = true) {
+async function loadProfit(retryStale = true, refresh = false) {
   const requested = chosenProfitDay.value
   const read = ++profitRead
   const cached = profitCache.get(requested)
@@ -499,6 +523,13 @@ async function loadProfit(retryStale = true) {
   if (cached && !isOlderThanHistory(cached) &&
       (requested || (cached.day === siteToday.value && Date.now() < Math.min(nextReadAt, rolloverAt, profitExpiresAt)))) {
     profit.value = cached
+    profitLoading.value = false
+    return
+  }
+  // A chart click needs only the prefetched metrics. The drawer also needs binding and key data.
+  const overview = historyOverviews.get(profitDay.value)
+  if (!refresh && !selected.value && overview?.manualVersion === manualVersion.value) {
+    profit.value = null
     profitLoading.value = false
     return
   }
@@ -519,10 +550,16 @@ async function loadProfit(retryStale = true) {
       return report
     })
     if (!data || read !== profitRead) return
-    if (data.day === (requested || siteToday.value) && !isOlderThanHistory(data)) profit.value = data
-    else {
+    if (data.day === (requested || siteToday.value) && !isOlderThanHistory(data)) {
+      profit.value = data
+      // Keep newer drawer/refresh data when the full report leaves its smaller cache.
+      if (historyOverviews.has(data.day)) {
+        const { bindings: _bindings, keys: _keys, today: _today, groups, channels, ...summary } = data
+        onHistorySnapshot(summary, data.timezone, data.as_of, { groups, channels })
+      }
+    } else {
       profitCache.invalidate(requested)
-      if (retryStale) void loadProfit(false)
+      if (retryStale) void loadProfit(false, refresh)
       else profitError.value = true
     }
   } catch {
@@ -585,9 +622,13 @@ function reloadMonitorData(structureChanged = false) {
   resetReadTimer()
   version.value++
   manualVersion.value++
-  if (structureChanged) structureVersion.value++
+  if (structureChanged) {
+    structureVersion.value++
+    historySnapshots.clear()
+    historyOverviews.clear()
+  }
   detailVersion.value++
-  void loadProfit()
+  void loadProfit(true, true)
   return list()
 }
 async function perform(work: () => Promise<unknown>, structureChanged = false) {
@@ -652,6 +693,7 @@ function openForm(id?: number) {
 function openDetails(item: Summary, initialSection: 'diagnostics' | 'groups' = 'diagnostics') {
   initialDetailSection.value = initialSection
   selected.value = item
+  if (!fullReport.value) void loadProfit()
 }
 function toggle(item: Summary) {
   return perform(() => monitor.patch(item.id, item.revision, { monitor_enabled: !item.monitor_enabled }), true)

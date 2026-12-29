@@ -54,9 +54,14 @@ type upMonDailyProfitReader interface {
 
 // UpMonBillingMaxDays bounds one billing history request.
 const UpMonBillingMaxDays = 366
+const upMonBillingOverviewMaxDays = 7
 
 type upMonDailyProfitRangeReader interface {
 	ReadDailyProfitRange(ctx context.Context, start, end time.Time) ([]UpMonBillingSeriesPoint, error)
+}
+
+type upMonDailyProfitOverviewRangeReader interface {
+	ReadDailyProfitRangeWithOverview(ctx context.Context, start, end time.Time) ([]UpMonBillingSeriesPoint, map[string]UpMonDailyProfitOverview, error)
 }
 
 type UpMonProfitMetric struct {
@@ -91,10 +96,16 @@ type UpMonBillingSeriesPoint struct {
 	PartialCosts      bool              `json:"partial_costs"`
 }
 
+type UpMonDailyProfitOverview struct {
+	Channels map[int64]UpMonProfitMetric `json:"channels"`
+	Groups   map[int64]UpMonProfitMetric `json:"groups"`
+}
+
 type UpMonBillingHistory struct {
-	BillingSeries []UpMonBillingSeriesPoint `json:"billing_series"`
-	Timezone      string                    `json:"timezone"`
-	AsOf          time.Time                 `json:"as_of"`
+	BillingSeries  []UpMonBillingSeriesPoint           `json:"billing_series"`
+	DailyOverviews map[string]UpMonDailyProfitOverview `json:"daily_overviews,omitempty"`
+	Timezone       string                              `json:"timezone"`
+	AsOf           time.Time                           `json:"as_of"`
 }
 
 type UpMonDailyProfit struct {
@@ -138,6 +149,15 @@ func (s *UpMonAdminService) DailyProfit(ctx context.Context, day string) (*UpMon
 
 // BillingHistory reads an inclusive date range on the site accounting calendar.
 func (s *UpMonAdminService) BillingHistory(ctx context.Context, fromDay, toDay string) (*UpMonBillingHistory, error) {
+	return s.billingHistory(ctx, fromDay, toDay, false)
+}
+
+// BillingHistoryWithOverview also returns channel and group metrics for a short range.
+func (s *UpMonAdminService) BillingHistoryWithOverview(ctx context.Context, fromDay, toDay string) (*UpMonBillingHistory, error) {
+	return s.billingHistory(ctx, fromDay, toDay, true)
+}
+
+func (s *UpMonAdminService) billingHistory(ctx context.Context, fromDay, toDay string, includeOverview bool) (*UpMonBillingHistory, error) {
 	if s == nil {
 		return nil, UpMonAdminError(UpMonAdminErrUnavailable, "upstream monitor is not configured")
 	}
@@ -160,6 +180,7 @@ func (s *UpMonAdminService) BillingHistory(ctx context.Context, fromDay, toDay s
 	if last.After(first.AddDate(0, 0, UpMonBillingMaxDays-1)) {
 		return nil, UpMonAdminError(UpMonAdminErrInvalid, fmt.Sprintf("billing history supports up to %d days per request", UpMonBillingMaxDays))
 	}
+	includeOverview = includeOverview && !last.After(first.AddDate(0, 0, upMonBillingOverviewMaxDays-1))
 	now := s.now()
 	result := &UpMonBillingHistory{BillingSeries: []UpMonBillingSeriesPoint{}, Timezone: GroupUsageTimezoneName(), AsOf: now.UTC()}
 	today := GroupUsageDate(now)
@@ -174,11 +195,14 @@ func (s *UpMonAdminService) BillingHistory(ctx context.Context, fromDay, toDay s
 	}
 	start := groupUsageDayStart(first.Year(), first.Month(), first.Day())
 	end := groupUsageDayStart(last.Year(), last.Month(), last.Day()+1)
-	points, err := reader.ReadDailyProfitRange(ctx, start, end)
+	if overviewReader, ok := s.Repo.(upMonDailyProfitOverviewRangeReader); includeOverview && ok {
+		result.BillingSeries, result.DailyOverviews, err = overviewReader.ReadDailyProfitRangeWithOverview(ctx, start, end)
+	} else {
+		result.BillingSeries, err = reader.ReadDailyProfitRange(ctx, start, end)
+	}
 	if err != nil {
 		return nil, err
 	}
-	result.BillingSeries = points
 	return result, nil
 }
 

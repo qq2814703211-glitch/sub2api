@@ -88,6 +88,67 @@ func TestUpMonBindingHistoryCostCacheCoalescesReads(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestUpMonBindingHistoryCostCacheLoadsOnlyChangedSpan(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	key := upmonBindingCostCacheKey{channelID: 23, bindingHistoryOnly: true}
+	start := time.Date(2026, 3, 10, 2, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	policy := upmonBindingCostCachePolicy{ttl: time.Minute, closedBefore: end}
+	first := upmonBindingCostSpan{id: 1, accountID: 7, startedAt: start, from: start, to: end}
+	second := upmonBindingCostSpan{id: 2, accountID: 8, startedAt: start, from: start, to: end}
+	var cache upmonBindingCostCache
+	columns := []string{"bound", "account", "bound_count", "account_count"}
+	mock.ExpectQuery("SELECT cost.* FROM unnest").
+		WithArgs("{7,8}", sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), "-infinity", end).
+		WillReturnRows(sqlmock.NewRows(columns).AddRow("1", "1", 1, 1).AddRow("2", "2", 1, 1))
+	_, err = cache.load(ctx, db, key, []upmonBindingCostSpan{first, second}, policy)
+	require.NoError(t, err)
+	old := cache.entries[key]
+
+	second.to = second.to.Add(time.Minute)
+	mock.ExpectQuery("SELECT cost.* FROM unnest").
+		WithArgs("{8}", sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), "-infinity", end).
+		WillReturnRows(sqlmock.NewRows(columns).AddRow("3", "3", 1, 1))
+	amounts, err := cache.load(ctx, db, key, []upmonBindingCostSpan{second, first}, policy)
+	require.NoError(t, err)
+	require.Equal(t, "3", amounts[0].bound.String())
+	require.Equal(t, "1", amounts[1].bound.String())
+	require.Equal(t, old.expiresAt, cache.entries[key].expiresAt)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestUpMonBindingCostRemainderUsesRecentWatermarkOnly(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	now := time.Date(2026, 3, 12, 2, 0, 0, 0, time.UTC)
+	from := now.Add(-time.Hour)
+	spans := []upmonBindingCostSpan{
+		{id: 1, accountID: 7, startedAt: from, from: from, to: now},
+		{id: 2, accountID: 8, startedAt: now, from: now, to: now},
+	}
+	columns := []string{"bound", "account", "bound_count", "account_count"}
+	mock.ExpectQuery("WITH recent AS MATERIALIZED").
+		WithArgs("{7}", sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), from.Format(time.RFC3339Nano), nil).
+		WillReturnRows(sqlmock.NewRows(columns).AddRow("0", "0", 1, 1))
+	amounts, err := readUpmonBindingCostRemainder(ctx, db, spans, from, now)
+	require.NoError(t, err)
+	require.Equal(t, "0", amounts[0].bound.String())
+	require.Zero(t, amounts[1])
+
+	old := now.Add(-4 * 24 * time.Hour)
+	mock.ExpectQuery("SELECT cost.* FROM unnest").
+		WithArgs("{7}", sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), old.Format(time.RFC3339Nano), nil).
+		WillReturnRows(sqlmock.NewRows(columns).AddRow(nil, nil, 0, 0))
+	_, err = readUpmonBindingCostRemainder(ctx, db, spans, old, now)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 type bindingCostQueryStart struct{ started chan struct{} }
 
 func (s bindingCostQueryStart) Match(driver.Value) bool {

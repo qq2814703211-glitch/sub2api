@@ -27,6 +27,7 @@ import (
 	"time"
 
 	_ "github.com/lib/pq"
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 
 	"github.com/gin-gonic/gin"
@@ -250,6 +251,74 @@ func mUseSiteTimezone(t *testing.T, zone string) {
 		time.Local = previousLocation
 		require.NoError(t, timezone.Init(previous))
 	})
+}
+
+func TestGC320M02BillingHistoryOverview(t *testing.T) {
+	h := mTestHarness(t)
+	mUseSiteTimezone(t, "Asia/Shanghai")
+	ctx := context.Background()
+	channelID := h.mCreateChannel(t, fmt.Sprintf("billing-overview-%d", time.Now().UnixNano()))
+	var groupID int64
+	err := h.db.QueryRowContext(ctx, "INSERT INTO upmon_groups (channel_id, stable_key, name) VALUES ($1, 'name:billing-overview', 'Billing overview') RETURNING id", channelID).Scan(&groupID)
+	require.NoError(t, err)
+	const first, last = "2025-03-01", "2025-03-07"
+	amount := decimal.RequireFromString("12.345678901234")
+	_, err = repository.NewUpstreamMonitorRepository(h.db).RecordDaily(ctx, repository.UpmonDailyInput{
+		ChannelID: channelID, BusinessDay: first, Timezone: "Asia/Shanghai", Currency: "USD",
+		FinalValue: &amount, Completeness: "complete", Source: "upstream_refresh_normalized",
+	})
+	require.NoError(t, err)
+	now := time.Date(2025, 3, 8, 16, 30, 0, 0, time.UTC)
+	svc := &service.UpMonAdminService{Repo: h.svc.Repo, Now: func() time.Time { return now }}
+	router := r14Router(t, svc)
+	const root = "/api/v1/admin/upstream-monitor"
+	const history = root + "/billing-history?from=" + first + "&to=" + last
+	const expanded = history + "&include=overview&timezone=UTC"
+
+	cold := r14Get(t, router, expanded)
+	warm := r14Get(t, router, expanded)
+	require.Equal(t, cold, warm)
+	require.Equal(t, "Asia/Shanghai", warm["timezone"])
+	points := warm["billing_series"].([]any)
+	overviews := warm["daily_overviews"].(map[string]any)
+	require.Len(t, points, 7)
+	require.Len(t, overviews, 7)
+	point := points[0].(map[string]any)
+	require.Equal(t, first, point["day"])
+	day := r14Get(t, router, root+"/daily-profit?day="+first)
+	require.NotEmpty(t, point["snapshot_at"])
+	require.Equal(t, point["snapshot_at"], day["snapshot_at"])
+	require.Equal(t, point["total"], day["total"])
+	for _, pointData := range points {
+		data := pointData.(map[string]any)
+		require.NotContains(t, data, "channels")
+		require.NotContains(t, data, "groups")
+		require.Contains(t, overviews, data["day"])
+	}
+	require.Equal(t, map[string]any{"channels": day["channels"], "groups": day["groups"]}, overviews[first])
+	channels := day["channels"].(map[string]any)
+	groups := day["groups"].(map[string]any)
+	require.Equal(t, amount.String(), channels[fmt.Sprint(channelID)].(map[string]any)["upstream_cost"])
+	require.Contains(t, groups, fmt.Sprint(groupID))
+
+	ordinary := r14Get(t, router, history)
+	require.NotContains(t, ordinary, "daily_overviews")
+	require.Equal(t, points, ordinary["billing_series"])
+	wide := r14Get(t, router, root+"/billing-history?from="+first+"&to=2025-03-08&include=overview")
+	require.NotContains(t, wide, "daily_overviews")
+	require.Len(t, wide["billing_series"], 8)
+
+	_, err = h.db.ExecContext(ctx, "UPDATE upmon_daily SET final_value=0 WHERE channel_id=$1 AND business_day=$2", channelID, first)
+	require.NoError(t, err)
+	corrected := r14Get(t, router, expanded)
+	correctedPoints := corrected["billing_series"].([]any)
+	correctedDay := r14Get(t, router, root+"/daily-profit?day="+first)
+	require.Equal(t, correctedDay["snapshot_at"], correctedPoints[0].(map[string]any)["snapshot_at"])
+	require.NotEqual(t, point["snapshot_at"], correctedDay["snapshot_at"])
+	require.Equal(t, points[1:], correctedPoints[1:])
+	correctedOverview := corrected["daily_overviews"].(map[string]any)[first]
+	require.Equal(t, map[string]any{"channels": correctedDay["channels"], "groups": correctedDay["groups"]}, correctedOverview)
+	require.Equal(t, "0", correctedDay["channels"].(map[string]any)[fmt.Sprint(channelID)].(map[string]any)["upstream_cost"])
 }
 
 func TestGC320M02SiteCalendarWithoutRequestTimezone(t *testing.T) {

@@ -223,19 +223,26 @@ export interface BillingSeriesPoint {
   partial_costs?: boolean
 }
 
+export interface BillingDayOverview {
+  channels: Record<string, ProfitMetric>
+  groups: Record<string, ProfitMetric>
+}
+
 export interface BillingHistory {
+  daily_overviews?: Record<string, BillingDayOverview>
   billing_series: BillingSeriesPoint[]
   timezone: string
   as_of: string
 }
 
-export interface DailyProfit extends BillingSeriesPoint {
-  today: string
-  timezone: string
+export interface ProfitOverview extends BillingSeriesPoint, BillingDayOverview {
   as_of: string
+  timezone: string
   currency: string
-  channels: Record<string, ProfitMetric>
-  groups: Record<string, ProfitMetric>
+}
+
+export interface DailyProfit extends ProfitOverview {
+  today: string
   bindings: Record<string, ProfitMetric>
   keys: Record<string, ProfitMetric>
 }
@@ -254,6 +261,7 @@ interface Association {
   local_null_reason?: string
 }
 export interface Bindings {
+  account_history_omitted?: boolean
   active_account_count: number
   accounts_by_group: Record<number, number>
   selected_day: string
@@ -364,7 +372,7 @@ const root = '/admin/upstream-monitor',
   email = '/admin/settings/upstream-monitor-email'
 export const timezone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
 async function get<T>(path: string, params: Record<string, string> = {}) {
-  return (await apiClient.get<T>(path, { params: { ...params, timezone: timezone() } })).data
+  return (await apiClient.get<T>(path, { params: { timezone: timezone(), ...params } })).data
 }
 
 async function getOnSiteCalendar<T>(path: string, params: Record<string, string>, signal?: AbortSignal) {
@@ -386,7 +394,7 @@ export const monitor = {
       default_refresh_interval_seconds: seconds
     })).data,
   billingHistory: (from: string, to: string, signal?: AbortSignal) =>
-    getOnSiteCalendar<BillingHistory>(root + '/billing-history', { from, to }, signal),
+    getOnSiteCalendar<BillingHistory>(root + '/billing-history', { from, to, include: 'overview' }, signal),
   dailyProfit: (day: string, signal?: AbortSignal) =>
     getOnSiteCalendar<DailyProfit>(root + '/daily-profit', day ? { day } : {}, signal),
   channels: async () => (await get<{ items: Summary[] }>(channels)).items ?? [],
@@ -396,8 +404,12 @@ export const monitor = {
       ...(failureKind ? { failure_kind: failureKind } : {})
     }),
   detail: (id: number) => get<Detail>(`${channels}/${id}`),
-  bindings: (id: number, day: string) =>
-    get<Bindings>(`${channels}/${id}/bindings`, day ? { day } : {}),
+  bindings: (id: number, day: string, options?: { accountHistory?: boolean; timezone?: string }) =>
+    get<Bindings>(`${channels}/${id}/bindings`, {
+      ...(day ? { day } : {}),
+      ...(options?.timezone ? { timezone: options.timezone } : {}),
+      ...(options?.accountHistory !== undefined ? { account_history: String(options.accountHistory) } : {})
+    }),
   groups: async (id: number) =>
     (await get<{ items: ChannelGroup[] }>(`${channels}/${id}/groups`)).items ?? [],
   keys: async (id: number) =>

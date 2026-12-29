@@ -3,6 +3,7 @@ import type { Chart, ChartData, ChartEvent, ChartOptions, Plugin } from 'chart.j
 import { expect, it, vi } from 'vitest'
 import { createI18n } from 'vue-i18n'
 import type { BillingSeriesPoint, ProfitMetric } from '@/api/admin/upstreamMonitor'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import en from '@/i18n/locales/en/admin/upstreamMonitor'
 import SpendHistoryChart from '../SpendHistoryChart.vue'
 
@@ -121,9 +122,13 @@ it('holds sales with missing channel costs out of the profit and cost segments',
   expect(detail.get(field('deficit')).text()).toBe('USD -2.00')
   expect(detail.find('sup').exists()).toBe(false)
   expect(detail.text()).toContain('Cost coverage is partial')
+  expect(wrapper.get('ul').findAllComponents(HelpTooltip).map(tip => tip.props('content'))).toEqual([
+    en.upstreamMonitor.billChartUnresolvedHint,
+    en.upstreamMonitor.billChartUnattributedHint
+  ])
 })
 
-it('marks cost-only days separately from zero sales and supports preview, click and keyboard', async () => {
+it('keeps date and values fixed during hover and selects dates by click or keyboard', async () => {
   const wrapper = render([
     point(days[0], '12', '5', '2'),
     point(days[2], null, '0', null, { reason: 'history_unavailable' }),
@@ -147,45 +152,87 @@ it('marks cost-only days separately from zero sales and supports preview, click 
   expect(ctx.arc).toHaveBeenCalledWith(30, 100, 3, 0, Math.PI * 2)
   expect(wrapper.get('ul').text()).toContain('Cost recorded without sales data')
 
-  const event = { x: 25, type: 'mousemove' } as ChartEvent
-  plugin.afterEvent?.(chart, { event, replay: false, inChartArea: true, cancelable: false }, {})
-  await wrapper.vm.$nextTick()
+  expect(options.events).toEqual(['click'])
+  expect(plugin.afterEvent).toBeUndefined()
+  const plot = wrapper.get('[data-bill-chart-plot]')
+  await bar.get('canvas').trigger('mousemove', { clientX: 25 })
+  await bar.get('canvas').trigger('touchmove')
+  await plot.trigger('mouseleave')
   const detail = wrapper.get('[data-bill-chart-detail]')
+  expect(detail.get('time').text()).toBe(days[0])
+  expect(detail.get(field('sale')).text()).toBe('USD 12.00')
+  expect(detail.get(field('cost')).text()).toBe('USD 5.00')
+  expect(wrapper.emitted('select')).toBeUndefined()
+
+  options.onClick?.({ x: 25, type: 'click' } as ChartEvent, [], chart)
+  expect(wrapper.emitted('select')).toEqual([[days[2]]])
+  expect(detail.get('time').text()).toBe(days[0])
+  await wrapper.setProps({ selectedDay: days[2] })
   expect(detail.get('time').text()).toBe(days[2])
   expect(detail.get(field('cost')).text()).toBe('USD 0.00')
   expect(detail.get(field('sale')).text()).toBe('No data')
   expect(detail.get(field('profit')).text()).toBe('No data')
   expect(detail.get(field('deficit')).text()).toBe('No data')
   expect(detail.text()).toContain('Cost recorded without sales data')
-  expect(wrapper.emitted('select')).toBeUndefined()
-
-  const plot = wrapper.get('[data-bill-chart-plot]')
-  await plot.trigger('mouseleave')
-  expect(detail.get('time').text()).toBe(days[0])
-  options.onClick?.({ x: 25 } as ChartEvent, [], chart)
   await wrapper.setProps({ selectedDay: days[1] })
   await plot.trigger('keydown', { key: 'ArrowRight' })
   await plot.trigger('keydown', { key: 'End' })
   expect(wrapper.emitted('select')).toEqual([[days[2]], [days[2]], [days[5]]])
 })
 
-it('shows pending sales for legacy points without a cost split and keeps detail in the displayed range', async () => {
+it('keeps details on the selected date beyond the plotted range and uses the range boundary on arrow keys', async () => {
   const wrapper = render([
     point(days[0], '10', '2', '1', {}, { unresolved_spend: undefined, partial_costs: true }),
     point(days[1], '8', '2', '1'),
     point(days[5], '123', '2', '1')
   ])
   expect(wrapper.get(field('unresolved')).text()).toBe('USD 9.00')
+  const bar = wrapper.getComponent({ name: 'Bar' })
+  const [plugin] = bar.props('plugins') as Plugin<'bar'>[]
+  const ctx = { save: vi.fn(), restore: vi.fn(), fillRect: vi.fn(), beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn() }
+  const chart = {
+    ctx, chartArea: { top: 30, height: 100, width: 120 },
+    scales: { x: { getPixelForValue: () => 30 }, y: { getPixelForValue: () => 100 } }
+  } as unknown as Chart<'bar'>
+  plugin.beforeDatasetsDraw?.(chart, {}, {})
+  expect(ctx.fillRect).toHaveBeenCalledTimes(1)
+  ctx.fillRect.mockClear()
+
   await wrapper.setProps({ days: days.slice(0, 2), selectedDay: days[5] })
+  expect(wrapper.get('[data-bill-chart-detail] time').text()).toBe(days[5])
+  expect(wrapper.get(field('sale')).text()).toBe('USD 123.00')
+  expect(wrapper.get('[aria-live]').text()).toBe('Selected: ' + days[5])
+  plugin.beforeDatasetsDraw?.(chart, {}, {})
+  expect(ctx.fillRect).not.toHaveBeenCalled()
+  const plot = wrapper.get('[data-bill-chart-plot]')
+  await plot.trigger('keydown', { key: 'ArrowLeft' })
+
+  await wrapper.setProps({ selectedDay: '2026-12-29' })
+  expect(wrapper.get('[data-bill-chart-detail] time').text()).toBe('2026-12-29')
+  expect(wrapper.get(field('sale')).text()).toBe('No data')
+  await plot.trigger('keydown', { key: 'ArrowRight' })
+  expect(wrapper.emitted('select')).toEqual([[days[1]], [days[0]]])
+})
+
+it('uses the preceding or following loaded day when the selected chart day has not loaded', async () => {
+  const wrapper = render([point(days[0], '12', '5', '2')], days[1])
+  await wrapper.setProps({ days: [days[0], days[2]] })
+  const plot = wrapper.get('[data-bill-chart-plot]')
+  await plot.trigger('keydown', { key: 'ArrowLeft' })
+  await plot.trigger('keydown', { key: 'ArrowRight' })
+  expect(wrapper.emitted('select')).toEqual([[days[0]], [days[2]]])
+
+  await wrapper.setProps({ days: days.slice(0, 3), billingSeries: [point(days[1], '19', '5', '2')] })
   expect(wrapper.get('[data-bill-chart-detail] time').text()).toBe(days[1])
-  expect(wrapper.get(field('sale')).text()).toBe('USD 8.00')
-  expect(wrapper.get('[aria-live]').text()).toBe('Selected: ' + days[1])
+  expect(wrapper.get(field('sale')).text()).toBe('USD 19.00')
 })
 
 it('shows an empty state for missing bills and renders a range with only cost observations', async () => {
   const wrapper = render([point(days[0], null, null, null)])
   expect(wrapper.find('canvas').exists()).toBe(false)
-  expect(wrapper.text()).toBe('No billing data for this date range.')
+  expect(wrapper.get('p').text()).toBe('No billing data for this date range.')
+  expect(wrapper.get('[data-bill-chart-detail] time').text()).toBe(days[0])
+  expect(wrapper.get(field('sale')).text()).toBe('No data')
 
   await wrapper.setProps({ billingSeries: [point(days[0], null, '2.50', null)] })
   const data = wrapper.getComponent({ name: 'Bar' }).props('data') as ChartData<'bar'>

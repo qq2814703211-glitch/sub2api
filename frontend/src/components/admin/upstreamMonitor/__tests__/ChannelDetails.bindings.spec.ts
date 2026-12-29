@@ -23,6 +23,7 @@ const channel: Summary = {
   today_spent: { value: null, currency: 'USD', timezone: 'Asia/Shanghai' }
 }
 const bindingPath = '/admin/upstream-monitor/channels/4/bindings'
+const accountHistoryButton = '[data-bindings] [aria-busy] button'
 const empty: Bindings = {
   active_account_count: 0,
   accounts_by_group: {},
@@ -140,6 +141,139 @@ describe('ChannelDetails account bindings', () => {
     expect(getBindings).toHaveBeenCalledTimes(1)
   })
 
+  it('loads account history on demand once for the channel and preserves the visible date and amounts', async () => {
+    const partial = { ...linked, account_history_omitted: true, rows: [linked.rows[0], { ...linked.rows[0], binding_id: 5 }] }
+    let finishHistory!: (response: { data: Bindings }) => void
+    getBindings.mockResolvedValueOnce({ data: partial })
+      .mockReturnValueOnce(new Promise(resolve => { finishHistory = resolve }))
+      .mockResolvedValueOnce({ data: { ...partial, selected_day: previousDay, rows: [
+        { ...partial.rows[0], upstream_selected_debit: '2.19' }, partial.rows[1]
+      ] } })
+      .mockResolvedValue({ data: partial })
+    const siteTimezone = 'Pacific/Auckland'
+    const { wrapper } = render({ initialSection: 'bindings', profitDay: currentDay, profit: currentProfit, siteTimezone })
+    await flushPromises()
+    const historyButton = () => wrapper.get(accountHistoryButton)
+    const accountTotal = (id: number) => wrapper.find(
+      '[data-binding-id="' + id + '"] [data-local-cost-period="account_total"]'
+    )
+    expect(getBindings).toHaveBeenCalledTimes(1)
+    expect(getBindings).toHaveBeenLastCalledWith(bindingPath, {
+      params: { day: currentDay, timezone: siteTimezone, account_history: 'false' }
+    })
+    expect(wrapper.get('[data-binding-id="4"] [data-local-cost-period="total"]').text()).toBe('4.75')
+    expect(wrapper.get('[data-binding-history-id="3"]').text()).toContain('Former account')
+    expect(accountTotal(4).exists()).toBe(false)
+
+    await historyButton().trigger('click')
+    expect(getBindings).toHaveBeenLastCalledWith(bindingPath, {
+      params: { day: currentDay, timezone: siteTimezone, account_history: 'true' }
+    })
+    expect(historyButton().attributes('disabled')).toBeDefined()
+    await wrapper.setProps({ profitDay: previousDay })
+    await flushPromises()
+    const selectedCost = () => wrapper.get('[data-binding-id="4"] [data-upstream-cost-period="selected"]').text()
+    expect(selectedCost()).toBe('USD 2.19')
+
+    finishHistory({ data: { ...linked, rows: [
+      { ...partial.rows[1], account_total_cost: '0' }, { ...partial.rows[0], account_total_cost: '27.5' }
+    ] } })
+    await flushPromises()
+    expect(accountTotal(4).text()).toContain('USD 27.50')
+    expect(accountTotal(5).text()).toContain('USD 0.00')
+    expect(selectedCost()).toBe('USD 2.19')
+    expect(wrapper.find(accountHistoryButton).exists()).toBe(false)
+
+    await wrapper.setProps({ profitDay: currentDay })
+    expect(accountTotal(4).text()).toContain('USD 27.50')
+    expect(getBindings).toHaveBeenCalledTimes(3)
+    await wrapper.setProps({ readVersion: 1 })
+    await flushPromises()
+    expect(accountTotal(4).exists()).toBe(false)
+    expect(historyButton().text()).toBe(zh.upstreamMonitor.loadAccountHistory)
+    await wrapper.setProps({ version: 1 })
+    await flushPromises()
+    expect(accountTotal(4).exists()).toBe(false)
+    expect(historyButton().text()).toBe(zh.upstreamMonitor.loadAccountHistory)
+    expect(getBindings.mock.calls.map(([, options]) => options.params.account_history)).toEqual([
+      'false', 'true', 'false', 'false', 'false'
+    ])
+  })
+
+  it('discards an in-flight account history response after the site day changes', async () => {
+    const partial = { ...linked, account_history_omitted: true }
+    let finishHistory!: (response: { data: Bindings }) => void
+    getBindings.mockResolvedValueOnce({ data: partial })
+      .mockReturnValueOnce(new Promise(resolve => { finishHistory = resolve }))
+      .mockResolvedValue({ data: { ...partial, selected_day: '2026-12-29' } })
+    const { wrapper } = render({ initialSection: 'bindings', today: currentDay })
+    await flushPromises()
+    await wrapper.get(accountHistoryButton).trigger('click')
+    await wrapper.setProps({ today: '2026-12-29' })
+    await flushPromises()
+    finishHistory({ data: { ...linked, rows: [{ ...linked.rows[0], account_total_cost: '99' }] } })
+    await flushPromises()
+    expect(wrapper.find('[data-local-cost-period=account_total]').exists()).toBe(false)
+    expect(wrapper.get(accountHistoryButton).text()).toBe(zh.upstreamMonitor.loadAccountHistory)
+    expect(getBindings.mock.calls.map(([, options]) => options.params.account_history)).toEqual(['false', 'true', 'false'])
+  })
+
+  it('retries account totals with query_failed and keeps successful totals', async () => {
+    const otherBinding = { ...linked.rows[0], binding_id: 5 }
+    const partial = { ...linked, account_history_omitted: true, rows: [linked.rows[0], otherBinding] }
+    const failed = { account_total_cost: null, account_total_null_reason: 'query_failed' }
+    getBindings.mockResolvedValueOnce({ data: partial })
+      .mockResolvedValueOnce({ data: { ...linked, rows: [
+        { ...linked.rows[0], ...failed }, { ...otherBinding, account_total_cost: '0' }
+      ] } })
+      .mockResolvedValueOnce({ data: { ...linked, rows: [
+        { ...linked.rows[0], account_total_cost: '17' }, { ...otherBinding, ...failed }
+      ] } })
+    const { wrapper } = render({ initialSection: 'bindings', profitDay: currentDay })
+    await flushPromises()
+    await wrapper.get(accountHistoryButton).trigger('click')
+    await flushPromises()
+    const total = (id: number) => wrapper.get(
+      '[data-binding-id="' + id + '"] [data-local-cost-period="account_total"]'
+    ).text()
+    expect(wrapper.get(accountHistoryButton).text()).toBe(zh.upstreamMonitor.retry)
+    expect(wrapper.get('[data-bindings] [role=alert]').text()).toContain(zh.upstreamMonitor.localCostReasons.query_failed)
+    expect(total(5)).toContain('USD 0.00')
+
+    await wrapper.get(accountHistoryButton).trigger('click')
+    await flushPromises()
+    expect(total(4)).toContain('USD 17.00')
+    expect(total(5)).toContain('USD 0.00')
+    expect(wrapper.find(accountHistoryButton).exists()).toBe(false)
+    expect(wrapper.find('[data-bindings] [role=alert]').exists()).toBe(false)
+  })
+
+  it('retries optional account history without disturbing the binding list and ignores the result after a channel change', async () => {
+    const partial = { ...linked, account_history_omitted: true }
+    let finishHistory!: (response: { data: Bindings }) => void
+    getBindings.mockResolvedValueOnce({ data: partial })
+      .mockRejectedValueOnce({ status: 503, message: '服务暂不可用' })
+      .mockReturnValueOnce(new Promise(resolve => { finishHistory = resolve }))
+      .mockResolvedValue({ data: partial })
+    const { wrapper } = render({ initialSection: 'bindings', profitDay: currentDay })
+    await flushPromises()
+    await wrapper.get(accountHistoryButton).trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-bindings] [role=alert]').text()).toContain('服务暂不可用')
+    expect(wrapper.get('[data-binding-id="4"] h4').text()).toBe('Current account')
+    await wrapper.get(accountHistoryButton).trigger('click')
+    expect(getBindings.mock.calls.map(([, options]) => options.params.account_history)).toEqual(['false', 'true', 'true'])
+
+    await wrapper.setProps({ item: { ...channel, id: 7 }, siteTimezone: 'Asia/Tokyo' })
+    await flushPromises()
+    expect(getBindings).toHaveBeenCalledTimes(4)
+    finishHistory({ data: { ...linked, rows: [{ ...linked.rows[0], account_total_cost: '99' }] } })
+    await flushPromises()
+    expect(wrapper.find('[data-local-cost-period=account_total]').exists()).toBe(false)
+    expect(wrapper.find('[data-bindings] [role=alert]').exists()).toBe(false)
+    expect(wrapper.get(accountHistoryButton).text()).toBe(zh.upstreamMonitor.loadAccountHistory)
+  })
+
   it.each([false, true])('keeps cached bindings when returning before a different date finishes (tab changed: %s)', async (changeTab) => {
     let finish!: (response: { data: Bindings }) => void
     getBindings.mockResolvedValueOnce({ data: linked })
@@ -219,7 +353,7 @@ describe('ChannelDetails account bindings', () => {
 
     await section().get('[role=alert] button').trigger('click')
     await flushPromises()
-    expect(getBindings).toHaveBeenLastCalledWith(bindingPath, { params: { day: previousDay, timezone: expect.any(String) } })
+    expect(getBindings).toHaveBeenLastCalledWith(bindingPath, { params: { day: previousDay, timezone: expect.any(String), account_history: 'false' } })
     expect(section().find('[role=alert]').exists()).toBe(false)
     expect([local(), debit(), summary()]).toEqual(['1.18', 'USD 2.19', 'USD 3.16'])
   })
@@ -327,6 +461,7 @@ describe('ChannelDetails account bindings', () => {
     expect(local(5, 'selected')).toBe('—')
     expect(wrapper.get('[data-binding-id="5"] [data-upstream-cost-period="selected"]').text()).toContain('USD 0.00*')
     expect(local(5, 'account_total')).toContain('USD 0.00')
+    expect(wrapper.get('[data-bindings]').text()).not.toContain(copy.loadAccountHistory)
   })
 
   it('uses Key charges first, including real zero, and labels per-period request estimates once', async () => {
@@ -435,7 +570,7 @@ describe('ChannelDetails account bindings', () => {
     await wrapper.get('[data-section=bindings]').trigger('click')
     await flushPromises()
     expect(getBindings).toHaveBeenCalledTimes(1)
-    expect(getBindings).toHaveBeenLastCalledWith(bindingPath, { params: { day: previousDay, timezone: expect.any(String) } })
+    expect(getBindings).toHaveBeenLastCalledWith(bindingPath, { params: { day: previousDay, timezone: currentProfit.timezone, account_history: 'false' } })
     expect(date().element.value).toBe(previousDay)
     const row = wrapper.get('[data-binding-id="4"]')
     expect(row.get('[data-profit-field="site_spend"]').text()).toBe('USD 4.60')
@@ -448,7 +583,7 @@ describe('ChannelDetails account bindings', () => {
     expect(wrapper.emitted('profitDayChange')).toEqual([[previousDay], ['']])
     await wrapper.setProps({ profitDay: currentDay, profitLoading: true })
     await flushPromises()
-    expect(getBindings).toHaveBeenLastCalledWith(bindingPath, { params: { day: currentDay, timezone: expect.any(String) } })
+    expect(getBindings).toHaveBeenLastCalledWith(bindingPath, { params: { day: currentDay, timezone: currentProfit.timezone, account_history: 'false' } })
     expect(date().element.value).toBe(currentDay)
   })
 

@@ -89,6 +89,9 @@ describe('API Client', () => {
 
       const config = adapter.mock.calls[0][0]
       expect(config.params).toHaveProperty('timezone')
+
+      await apiClient.get('/test', { params: { timezone: 'Pacific/Honolulu' } })
+      expect(adapter.mock.calls[1][0].params.timezone).toBe('Pacific/Honolulu')
     })
 
     it('POST 请求不附加 timezone 参数', async () => {

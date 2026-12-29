@@ -8,9 +8,10 @@
         {{ label('billChartTitle') }}
       </figcaption>
       <ul class="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-700 dark:text-gray-300">
-        <li v-for="item in legend" :key="item" class="flex items-center gap-1.5">
+        <li v-for="{ item, text, hint } in legend" :key="item" class="flex items-center gap-1.5">
           <span class="h-2.5 w-2.5 shrink-0 rounded-sm" :style="{ backgroundColor: colors[item] }" aria-hidden="true" />
-          {{ label(segmentLabels[item]) }}
+          {{ text }}
+          <HelpTooltip v-if="hint" trigger="auto" :label="label('profit.columnHelp', { column: text })" :content="label(hint)" />
         </li>
         <li v-if="hasCostOnly" class="flex items-center gap-1.5">
           <span class="mx-0.5 h-2 w-2 shrink-0 rotate-45" :style="{ backgroundColor: colors.cost }" aria-hidden="true" />
@@ -25,15 +26,16 @@
         :aria-label="label('billChartTitle')"
         :aria-describedby="hintId"
         @keydown="moveSelection"
-        @mouseleave="hoveredDay = ''"
       >
         <Bar ref="bar" class="cursor-pointer" :data="data" :options="options" :plugins="[dayMarks]" aria-hidden="true" />
       </div>
       <p :id="hintId" class="mt-1 text-xs text-gray-600 dark:text-gray-300">{{ label('billChartHint') }}</p>
-      <span class="sr-only" aria-live="polite">{{ label('billChartSelected', { day: selectedChartDay }) }}</span>
+    </figure>
+    <template v-if="selectedDay">
+      <span class="sr-only" aria-live="polite">{{ label('billChartSelected', { day: selectedDay }) }}</span>
       <div class="mt-3 border-t border-gray-200 pt-3 dark:border-dark-700" data-bill-chart-detail>
-        <time :datetime="activeDay" class="text-sm font-semibold tabular-nums text-gray-900 dark:text-gray-100">
-          {{ activeDay }}
+        <time :datetime="selectedDay" class="text-sm font-semibold tabular-nums text-gray-900 dark:text-gray-100">
+          {{ selectedDay }}
         </time>
         <dl class="mt-2 grid grid-cols-2 gap-x-3 gap-y-2 sm:grid-cols-3" :class="fields.length === 6 ? 'xl:grid-cols-6' : 'xl:grid-cols-5'">
           <div v-for="field in fields" :key="field.key" class="min-w-0">
@@ -56,7 +58,7 @@
           <span v-for="note in coverage" :key="note">{{ note }}</span>
         </p>
       </div>
-    </figure>
+    </template>
   </div>
 </template>
 
@@ -66,6 +68,7 @@ import { useMutationObserver } from '@vueuse/core'
 import { BarElement, CategoryScale, Chart as ChartJS, LinearScale, type ChartData, type ChartOptions, type Plugin } from 'chart.js'
 import { Bar } from 'vue-chartjs'
 import type { BillingSeriesPoint } from '@/api/admin/upstreamMonitor'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import { isDarkSurface } from '@/features/universe/theme'
 import { useMonitorText } from './presentation'
 import MonitorAmount from './MonitorAmount.vue'
@@ -76,7 +79,6 @@ const props = defineProps<{ days: string[]; billingSeries: BillingSeriesPoint[];
 const emit = defineEmits<{ select: [day: string] }>()
 const { label, locale, costDescription } = useMonitorText()
 const hintId = useId()
-const hoveredDay = ref('')
 const bar = ref<{ chart?: ChartJS } | null>(null)
 const dark = ref(isDarkSurface())
 useMutationObserver(
@@ -101,6 +103,10 @@ const segmentLabels = {
   unresolved: 'billChartUnresolvedSegment'
 } as const
 const segments = ['cost', 'profit', 'unresolved', 'unattributed', 'deficit'] as const
+const segmentHints: Partial<Record<typeof segments[number], string>> = {
+  unattributed: 'billChartUnattributedHint',
+  unresolved: 'billChartUnresolvedHint'
+}
 
 function hasPartialCosts(point: BillingSeriesPoint) {
   return point.partial_costs ?? (point.observed_channels < point.total_channels || point.key_only_channels > 0 ||
@@ -153,21 +159,16 @@ function billingAmounts(point: BillingSeriesPoint) {
   }
 }
 
-const points = computed(() => new Map(props.billingSeries.map((point) => [point.day, point])))
-const chartDays = computed(() => props.days.map((day) => {
-  const point = points.value.get(day)
-  return point && { point, amounts: billingAmounts(point) }
-}))
+const entries = computed(() => new Map(props.billingSeries.map((point) => [point.day, { point, amounts: billingAmounts(point) }])))
+const chartDays = computed(() => props.days.map(day => entries.value.get(day)))
 const hasData = computed(() => chartDays.value.some((entry) => entry &&
   (entry.point.total.site_spend !== null || entry.point.total.upstream_cost !== null)))
 const hasCostOnly = computed(() => chartDays.value.some((entry) => entry?.amounts.costOnly))
-const legend = computed(() => segments.filter((segment) => segment !== 'unresolved' ||
-  chartDays.value.some((entry) => (entry?.amounts.chart.unresolved ?? 0) > 0)))
-const dayIndices = computed(() => new Map(props.days.map((day, index) => [day, index])))
-const selectedIndex = computed(() => dayIndices.value.get(props.selectedDay) ?? props.days.length - 1)
-const selectedChartDay = computed(() => props.days[selectedIndex.value])
-const activeDay = computed(() => dayIndices.value.has(hoveredDay.value) ? hoveredDay.value : selectedChartDay.value)
-const activeEntry = computed(() => chartDays.value[dayIndices.value.get(activeDay.value) ?? -1])
+const legend = computed(() => segments.filter(item => item !== 'unresolved' ||
+  chartDays.value.some(entry => (entry?.amounts.chart.unresolved ?? 0) > 0))
+  .map(item => ({ item, text: label(segmentLabels[item]), hint: segmentHints[item] })))
+const selectedIndex = computed(() => props.days.indexOf(props.selectedDay))
+const selectedEntry = computed(() => entries.value.get(props.selectedDay))
 const multipleYears = computed(() => props.days[0]?.slice(0, 4) !== props.days[props.days.length - 1]?.slice(0, 4))
 const axisNumber = computed(() => new Intl.NumberFormat(locale.value, { maximumSignificantDigits: 3 }))
 const compactAxisNumber = computed(() => new Intl.NumberFormat(locale.value, {
@@ -176,8 +177,8 @@ const compactAxisNumber = computed(() => new Intl.NumberFormat(locale.value, {
 watch(selectedIndex, () => bar.value?.chart?.draw(), { flush: 'post' })
 
 const fields = computed(() => {
-  const metric = activeEntry.value?.point.total
-  const amounts = activeEntry.value?.amounts
+  const metric = selectedEntry.value?.point.total
+  const amounts = selectedEntry.value?.amounts
   const description = costDescription(metric)
   const inferred = metric?.inferred ? label('profit.inferred') : ''
 
@@ -191,7 +192,7 @@ const fields = computed(() => {
       key: 'profit', label: 'billChartProfit',
       value: amounts?.profit, estimated: metric?.cost_estimated, description
     },
-    { key: 'unattributed', label: 'billChartUnattributed', value: activeEntry.value?.point.unattributed_spend },
+    { key: 'unattributed', label: 'billChartUnattributed', value: selectedEntry.value?.point.unattributed_spend },
     ...(amounts?.unresolved ? [{
       key: 'unresolved', label: 'billChartUnresolvedSegment', value: amounts.unresolved,
       estimated: metric?.inferred, description: inferred
@@ -204,7 +205,7 @@ const fields = computed(() => {
   ]
 })
 const coverage = computed(() => {
-  const entry = activeEntry.value
+  const entry = selectedEntry.value
   if (!entry) return []
   const { point, amounts } = entry
   const notes = [label('profit.coverage', { observed: point.observed_channels, total: point.total_channels })]
@@ -232,31 +233,36 @@ const data = computed<ChartData<'bar', (number | null)[], string>>(() => ({
 function moveSelection(event: KeyboardEvent) {
   if (event.target !== event.currentTarget) return
   const last = props.days.length - 1
-  const current = selectedIndex.value
   let index: number
   switch (event.key) {
-    case 'ArrowLeft': index = current < 0 ? last : Math.max(0, current - 1); break
-    case 'ArrowRight': index = Math.min(current + 1, last); break
+    case 'ArrowLeft': {
+      const next = props.days.findIndex(day => day >= props.selectedDay)
+      index = next === -1 ? last : Math.max(0, next - 1)
+      break
+    }
+    case 'ArrowRight': {
+      const next = props.days.findIndex(day => day > props.selectedDay)
+      index = next === -1 ? last : next
+      break
+    }
     case 'Home': index = 0; break
     case 'End': index = last; break
     default: return
   }
   event.preventDefault()
-  hoveredDay.value = ''
-  if (props.days[index] && index !== current) emit('select', props.days[index])
+  const day = props.days[index]
+  if (day && day !== props.selectedDay) emit('select', day)
 }
 
 const options = computed<ChartOptions<'bar'>>(() => ({
   maintainAspectRatio: false,
   animation: false,
+  events: ['click'],
   onClick(event, _elements, chart) {
     if (event.x === null) return
     const index = chart.scales.x.getValueForPixel(event.x)
     const day = index === undefined ? undefined : props.days[index]
-    if (day) {
-      hoveredDay.value = ''
-      emit('select', day)
-    }
+    if (day) emit('select', day)
   },
   plugins: { legend: { display: false }, tooltip: { enabled: false } },
   scales: {
@@ -292,11 +298,6 @@ const options = computed<ChartOptions<'bar'>>(() => ({
 
 const dayMarks: Plugin<'bar'> = {
   id: 'upstream-billing-days',
-  afterEvent(chart, { event, replay, inChartArea }) {
-    if (replay || (event.type !== 'mousemove' && event.type !== 'mouseout')) return
-    const index = inChartArea && event.x !== null ? chart.scales.x.getValueForPixel(event.x) : undefined
-    hoveredDay.value = index === undefined ? '' : props.days[index] ?? ''
-  },
   beforeDatasetsDraw(chart) {
     const { ctx, chartArea, scales: { x, y } } = chart
     ctx.save()

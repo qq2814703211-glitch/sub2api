@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -30,6 +31,9 @@ const (
 	upmonBindingCostCacheSpans   = 2048
 	// The site interval can be configured for much longer than a backfill should take to appear.
 	upmonBindingCostCacheMaxAge = 5 * time.Minute
+	// A regressed watermark can leave months of raw data. Keep that out of the
+	// materialized live query, while allowing a few days of normal rollover.
+	upmonBindingCostRecentMaxAge = 72 * time.Hour
 )
 
 func upmonBindingReadExecutor(ctx context.Context, db sqlExecutor) sqlExecutor {
@@ -42,7 +46,6 @@ func upmonBindingReadExecutor(ctx context.Context, db sqlExecutor) sqlExecutor {
 type upmonBindingCostSpan struct {
 	id, accountID       int64
 	startedAt, from, to time.Time
-	createdFrom         time.Time
 }
 
 type upmonBindingCostAmounts struct {
@@ -76,8 +79,9 @@ type upmonBindingCostCachePolicy struct {
 }
 
 type upmonBindingCostCacheKey struct {
-	channelID int64
-	closed    bool
+	channelID          int64
+	closed             bool
+	bindingHistoryOnly bool
 }
 
 type upmonBindingCostCacheEntry struct {
@@ -95,39 +99,47 @@ type upmonBindingCostCache struct {
 	loads   singleflight.Group
 }
 
-func (c *upmonBindingCostCache) get(key upmonBindingCostCacheKey, spans []upmonBindingCostSpan, policy upmonBindingCostCachePolicy) []upmonBindingCostAmounts {
+func (c *upmonBindingCostCache) fresh(key upmonBindingCostCacheKey, policy upmonBindingCostCachePolicy) upmonBindingCostCacheEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry := c.entries[key]
 	now := time.Now()
 	if now.Before(entry.expiresAt) && now.Before(entry.loadedAt.Add(policy.ttl)) &&
 		entry.usageEpoch == policy.usageEpoch && entry.retainedFrom.Equal(policy.retainedFrom) &&
-		entry.closedBefore.Equal(policy.closedBefore) && slices.Equal(entry.spans, spans) {
-		return entry.amounts
+		entry.closedBefore.Equal(policy.closedBefore) {
+		return entry
 	}
-	return nil
+	return upmonBindingCostCacheEntry{}
 }
 
 func (c *upmonBindingCostCache) load(ctx context.Context, q sqlQueryer, key upmonBindingCostCacheKey, spans []upmonBindingCostSpan, policy upmonBindingCostCachePolicy) ([]upmonBindingCostAmounts, error) {
-	if amounts := c.get(key, spans, policy); amounts != nil {
-		return amounts, nil
+	if len(spans) == 0 {
+		return nil, nil
+	}
+	if entry := c.fresh(key, policy); slices.Equal(entry.spans, spans) {
+		return entry.amounts, nil
 	}
 	var flightKey strings.Builder
-	fmt.Fprintf(&flightKey, "%d/%t/%d/%s/%s", key.channelID, key.closed, policy.usageEpoch,
+	fmt.Fprintf(&flightKey, "%d/%t/%t/%d/%s/%s", key.channelID, key.closed, key.bindingHistoryOnly, policy.usageEpoch,
 		policy.retainedFrom.Format(time.RFC3339Nano), policy.closedBefore.Format(time.RFC3339Nano))
 	for _, span := range spans {
 		fmt.Fprintf(&flightKey, "/%d/%d/%s/%s/%s", span.id, span.accountID, span.startedAt.Format(time.RFC3339Nano), span.from.Format(time.RFC3339Nano), span.to.Format(time.RFC3339Nano))
 	}
 	result := c.loads.DoChan(flightKey.String(), func() (any, error) {
-		if amounts := c.get(key, spans, policy); amounts != nil {
-			return amounts, nil
+		entry := c.fresh(key, policy)
+		if slices.Equal(entry.spans, spans) {
+			return entry.amounts, nil
 		}
 		queryCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		loadedAt := time.Now()
-		amounts, err := readUpmonBindingCostAmounts(queryCtx, q, spans, &policy.closedBefore)
+		amounts, reused, err := readUpmonBindingCostMisses(queryCtx, q, spans, policy.closedBefore, entry)
 		if err != nil {
 			return nil, err
+		}
+		expiresAt := loadedAt.Add(policy.ttl)
+		if reused {
+			loadedAt, expiresAt = entry.loadedAt, entry.expiresAt
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -148,7 +160,7 @@ func (c *upmonBindingCostCache) load(ctx context.Context, q sqlQueryer, key upmo
 			delete(c.entries, oldestKey)
 		}
 		c.entries[key] = upmonBindingCostCacheEntry{
-			spans: spans, amounts: amounts, loadedAt: loadedAt, expiresAt: loadedAt.Add(policy.ttl),
+			spans: spans, amounts: amounts, loadedAt: loadedAt, expiresAt: expiresAt,
 			usageEpoch: policy.usageEpoch, retainedFrom: policy.retainedFrom, closedBefore: policy.closedBefore,
 		}
 		return amounts, nil
@@ -160,7 +172,7 @@ func (c *upmonBindingCostCache) load(ctx context.Context, q sqlQueryer, key upmo
 		if out.Err != nil {
 			if out.Shared && ctx.Err() == nil {
 				// A canceled request can roll back its own snapshot during a shared load.
-				return readUpmonBindingCostAmounts(ctx, q, spans, &policy.closedBefore)
+				return readUpmonBindingCostAmounts(ctx, q, spans, time.Time{}, &policy.closedBefore, upmonBindingPricingAmountsSQL)
 			}
 			return nil, out.Err
 		}
@@ -172,16 +184,43 @@ func (c *upmonBindingCostCache) load(ctx context.Context, q sqlQueryer, key upmo
 	}
 }
 
-func (c *upmonBindingCostCache) read(ctx context.Context, q sqlQueryer, key upmonBindingCostCacheKey, spans []upmonBindingCostSpan, policy upmonBindingCostCachePolicy) ([]upmonBindingCostAmounts, error) {
+// Keep still-valid spans when a binding changes without extending their expiry.
+func readUpmonBindingCostMisses(ctx context.Context, q sqlQueryer, spans []upmonBindingCostSpan, boundary time.Time, entry upmonBindingCostCacheEntry) ([]upmonBindingCostAmounts, bool, error) {
+	if len(entry.spans) == 0 {
+		amounts, err := readUpmonBindingCostAmounts(ctx, q, spans, time.Time{}, &boundary, upmonBindingPricingAmountsSQL)
+		return amounts, false, err
+	}
+	bySpan := make(map[upmonBindingCostSpan]upmonBindingCostAmounts, len(entry.spans))
+	for i, span := range entry.spans {
+		bySpan[span] = entry.amounts[i]
+	}
+	amounts := make([]upmonBindingCostAmounts, len(spans))
+	var missing []upmonBindingCostSpan
+	var indexes []int
+	for i, span := range spans {
+		if amount, ok := bySpan[span]; ok {
+			amounts[i] = amount
+			continue
+		}
+		missing = append(missing, span)
+		indexes = append(indexes, i)
+	}
+	loaded, err := readUpmonBindingCostAmounts(ctx, q, missing, time.Time{}, &boundary, upmonBindingPricingAmountsSQL)
+	if err != nil {
+		return nil, false, err
+	}
+	for i, index := range indexes {
+		amounts[index] = loaded[i]
+	}
+	return amounts, len(missing) < len(spans), nil
+}
+
+func (c *upmonBindingCostCache) read(ctx context.Context, q sqlQueryer, key upmonBindingCostCacheKey, spans []upmonBindingCostSpan, policy upmonBindingCostCachePolicy, now time.Time) ([]upmonBindingCostAmounts, error) {
 	closed, boundary, err := c.readClosed(ctx, q, key, spans, policy)
 	if err != nil {
 		return nil, err
 	}
-	// The invalidation watermark is based on creation time. A request priced
-	// within a cached binding can finish after the watermark and land here.
-	liveSpans := slices.Clone(spans)
-	setUpmonCreatedFrom(liveSpans, boundary)
-	live, err := readUpmonBindingCostAmounts(ctx, q, liveSpans, nil)
+	live, err := readUpmonBindingCostRemainder(ctx, q, spans, boundary, now)
 	if err != nil {
 		return nil, err
 	}
@@ -199,24 +238,68 @@ func (c *upmonBindingCostCache) readClosed(ctx context.Context, q sqlQueryer, ke
 	return amounts, policy.closedBefore, err
 }
 
-// The live remainder is scanned by created_at even when pricing_at is older.
-func setUpmonCreatedFrom(spans []upmonBindingCostSpan, boundary time.Time) {
-	for i := range spans {
-		spans[i].createdFrom = boundary
+// A request priced within a cached binding can finish after the watermark.
+// For a recent watermark, use account and creation time to select candidates
+// before applying the pricing-time boundaries of each span.
+func readUpmonBindingCostRemainder(ctx context.Context, q sqlQueryer, spans []upmonBindingCostSpan, boundary, now time.Time) ([]upmonBindingCostAmounts, error) {
+	query := upmonBindingPricingAmountsSQL
+	if !boundary.IsZero() && now.Sub(boundary) <= upmonBindingCostRecentMaxAge {
+		query = upmonBindingRecentAmountsSQL
 	}
+	return readUpmonBindingCostAmounts(ctx, q, spans, boundary, nil, query)
 }
 
-// The covering index can restrict each scan by account and pricing time. The
-// sum and counts use the same snapshot columns for every type of cost window.
-func readUpmonBindingCostAmounts(ctx context.Context, q sqlQueryer, spans []upmonBindingCostSpan, createdBefore *time.Time) ([]upmonBindingCostAmounts, error) {
-	amounts := make([]upmonBindingCostAmounts, 0, len(spans))
+const upmonBindingCostWindowsSQL = `unnest($1::bigint[], $2::timestamptz[], $3::timestamptz[], $4::timestamptz[])
+	 WITH ORDINALITY AS w(account_id, started_at, from_at, to_at, ord)`
+
+// Keep the covering-index path for pricing windows and closed history.
+const upmonBindingPricingAmountsSQL = `
+	SELECT cost.*
+	FROM ` + upmonBindingCostWindowsSQL + `
+	CROSS JOIN LATERAL (
+		SELECT SUM(priced.amount) FILTER (WHERE priced.bound), SUM(priced.amount),
+		       COUNT(*) FILTER (WHERE priced.bound), COUNT(*)
+		FROM usage_logs u
+		CROSS JOIN LATERAL (SELECT ` + upmonUsageLocalCost + ` AS amount,
+		                      COALESCE(u.pricing_at, u.created_at) >= w.started_at AS bound) priced
+		WHERE u.account_id = w.account_id AND COALESCE(u.pricing_at, u.created_at) >= w.from_at
+		  AND COALESCE(u.pricing_at, u.created_at) < w.to_at
+		  AND u.created_at >= $5::timestamptz
+		  AND u.created_at < COALESCE($6::timestamptz, 'infinity'::timestamptz)
+	) cost
+	ORDER BY w.ord
+`
+
+const upmonBindingRecentAmountsSQL = `
+	WITH recent AS MATERIALIZED (
+		SELECT u.account_id, COALESCE(u.pricing_at, u.created_at) AS priced_at,
+		       ` + upmonUsageLocalCost + ` AS amount
+		FROM usage_logs u
+		WHERE u.account_id = ANY($1::bigint[])
+		  AND u.created_at >= $5::timestamptz
+		  AND u.created_at < COALESCE($6::timestamptz, 'infinity'::timestamptz)
+	)
+	SELECT SUM(r.amount) FILTER (WHERE r.priced_at >= w.started_at), SUM(r.amount),
+	       COUNT(r.account_id) FILTER (WHERE r.priced_at >= w.started_at), COUNT(r.account_id)
+	FROM ` + upmonBindingCostWindowsSQL + `
+	LEFT JOIN recent r ON r.account_id = w.account_id AND r.priced_at >= w.from_at AND r.priced_at < w.to_at
+	GROUP BY w.ord
+	ORDER BY w.ord
+`
+
+func readUpmonBindingCostAmounts(ctx context.Context, q sqlQueryer, spans []upmonBindingCostSpan, createdFrom time.Time, createdBefore *time.Time, query string) ([]upmonBindingCostAmounts, error) {
+	amounts := make([]upmonBindingCostAmounts, len(spans))
 	if len(spans) == 0 {
 		return amounts, nil
 	}
 	accounts := make([]int64, 0, len(spans))
 	starts, froms, tos := make([]string, 0, len(spans)), make([]string, 0, len(spans)), make([]string, 0, len(spans))
-	createdFroms := make([]string, 0, len(spans))
-	for _, span := range spans {
+	indexes := make([]int, 0, len(spans))
+	for i, span := range spans {
+		if !span.from.IsZero() && !span.from.Before(span.to) {
+			continue
+		}
+		indexes = append(indexes, i)
 		accounts = append(accounts, span.accountID)
 		starts = append(starts, span.startedAt.Format(time.RFC3339Nano))
 		from := "-infinity"
@@ -225,45 +308,35 @@ func readUpmonBindingCostAmounts(ctx context.Context, q sqlQueryer, spans []upmo
 		}
 		froms = append(froms, from)
 		tos = append(tos, span.to.Format(time.RFC3339Nano))
-		createdFrom := "-infinity"
-		if !span.createdFrom.IsZero() {
-			createdFrom = span.createdFrom.Format(time.RFC3339Nano)
-		}
-		createdFroms = append(createdFroms, createdFrom)
 	}
-	rows, err := q.QueryContext(ctx, `
-		SELECT cost.*
-		FROM unnest($1::bigint[], $2::timestamptz[], $3::timestamptz[], $4::timestamptz[], $5::timestamptz[])
-		     WITH ORDINALITY AS w(account_id, started_at, from_at, to_at, created_from, ord)
-		CROSS JOIN LATERAL (
-			SELECT SUM(priced.amount) FILTER (WHERE priced.bound), SUM(priced.amount),
-			       COUNT(*) FILTER (WHERE priced.bound), COUNT(*)
-			FROM usage_logs u
-			CROSS JOIN LATERAL (SELECT `+upmonUsageLocalCost+` AS amount,
-			                      COALESCE(u.pricing_at, u.created_at) >= w.started_at AS bound) priced
-			WHERE u.account_id = w.account_id AND COALESCE(u.pricing_at, u.created_at) >= w.from_at
-			  AND COALESCE(u.pricing_at, u.created_at) < w.to_at
-			  AND u.created_at >= w.created_from
-			  AND u.created_at < COALESCE($6::timestamptz, 'infinity'::timestamptz)
-		) cost
-		ORDER BY w.ord
-	`, pq.Array(accounts), pq.Array(starts), pq.Array(froms), pq.Array(tos), pq.Array(createdFroms), createdBefore)
+	if len(indexes) == 0 {
+		return amounts, nil
+	}
+	creationFloor := "-infinity"
+	if !createdFrom.IsZero() {
+		creationFloor = createdFrom.Format(time.RFC3339Nano)
+	}
+	rows, err := q.QueryContext(ctx, query, pq.Array(accounts), pq.Array(starts), pq.Array(froms), pq.Array(tos), creationFloor, createdBefore)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
+	count := 0
 	for rows.Next() {
-		var amount upmonBindingCostAmounts
+		if count == len(indexes) {
+			return nil, fmt.Errorf("upmon: expected %d cost windows, got extra rows", len(indexes))
+		}
+		amount := &amounts[indexes[count]]
 		if err := rows.Scan(&amount.bound, &amount.account, &amount.boundRequests, &amount.accountRequests); err != nil {
 			return nil, err
 		}
-		amounts = append(amounts, amount)
+		count++
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if len(amounts) != len(spans) {
-		return nil, fmt.Errorf("upmon: expected %d cost windows, got %d", len(spans), len(amounts))
+	if count != len(indexes) {
+		return nil, fmt.Errorf("upmon: expected %d cost windows, got %d", len(indexes), count)
 	}
 	return amounts, nil
 }
@@ -319,8 +392,16 @@ func (a *UpMonAdminRepositoryAdapter) bindingCosts(ctx context.Context, snapshot
 	if a.Account == nil || len(active)+len(history) == 0 {
 		return nil, nil
 	}
-	// Injected cost sources and caller-owned transactions keep their own semantics.
-	if snapshot == nil || now.Before(todayStart) || !now.Before(todayEnd) {
+	includeAccountHistory := service.UpMonIncludeAccountHistory(ctx)
+	var q sqlQueryer
+	var policy upmonBindingCostCachePolicy
+	if snapshot != nil {
+		q = snapshot
+	} else if account, ok := a.Account.(*accountRepository); ok && !includeAccountHistory {
+		q = account.upmonCostExecutor(ctx)
+	}
+	// Injected sources and existing full-history transactional reads retain their cost contract.
+	if q == nil || now.Before(todayStart) || !now.Before(todayEnd) {
 		source := a.Account
 		if snapshot != nil {
 			source = &accountRepository{sql: snapshot}
@@ -329,6 +410,14 @@ func (a *UpMonAdminRepositoryAdapter) bindingCosts(ctx context.Context, snapshot
 		var err error
 		if len(active) > 0 {
 			costs, err = source.BindingWindowCosts(ctx, channelID, todayStart, todayEnd, dayStart, dayEnd, now)
+			if !includeAccountHistory {
+				costs = maps.Clone(costs)
+				for id, cost := range costs {
+					cost.AccountTotal, cost.AccountTotalNullReason = nil, ""
+					cost.Unsettled = cost.TotalNullReason == upmonLocalCostUnsettled
+					costs[id] = cost
+				}
+			}
 		}
 		if len(history) > 0 {
 			closedCosts, closedErr := source.ClosedBindingCosts(ctx, channelID)
@@ -337,8 +426,10 @@ func (a *UpMonAdminRepositoryAdapter) bindingCosts(ctx context.Context, snapshot
 		return costs, err
 	}
 
-	policy := readUpmonBindingCostCachePolicy(ctx, snapshot)
-	activeAmounts, activeErr := a.readActiveBindingCostAmounts(ctx, snapshot, channelID, policy, active, todayStart, todayEnd, dayStart, dayEnd, now)
+	if snapshot != nil {
+		policy = readUpmonBindingCostCachePolicy(ctx, snapshot)
+	}
+	activeAmounts, activeErr := a.readActiveBindingCostAmounts(ctx, q, channelID, policy, active, todayStart, todayEnd, dayStart, dayEnd, now, includeAccountHistory)
 	spans := make([]upmonBindingCostSpan, 0, len(history))
 	var amounts []upmonBindingCostAmounts
 	var closedErr error
@@ -349,9 +440,9 @@ func (a *UpMonAdminRepositoryAdapter) bindingCosts(ctx context.Context, snapshot
 				from: row.StartedAt.UTC(), to: row.EndedAt.UTC(),
 			})
 		}
-		amounts, closedErr = a.bindingCostCache.read(ctx, snapshot, upmonBindingCostCacheKey{channelID: channelID, closed: true}, spans, policy)
+		amounts, closedErr = a.bindingCostCache.read(ctx, q, upmonBindingCostCacheKey{channelID: channelID, closed: true}, spans, policy, now)
 	}
-	incidents, err := readUpmonBindingCostIncidents(ctx, snapshot, active, history)
+	incidents, err := readUpmonBindingCostIncidents(ctx, q, active, history)
 	if err != nil {
 		applyUpmonClosedBindingCosts(history, nil, err)
 		return nil, err
@@ -371,7 +462,7 @@ func (a *UpMonAdminRepositoryAdapter) bindingCosts(ctx context.Context, snapshot
 	if activeErr != nil {
 		return nil, activeErr
 	}
-	return activeAmounts.costs(incidents, todayEnd, dayEnd), nil
+	return activeAmounts.costs(incidents, todayEnd, dayEnd, includeAccountHistory), nil
 }
 
 func readUpmonBindingCostCachePolicy(ctx context.Context, q sqlQueryer) upmonBindingCostCachePolicy {
@@ -408,14 +499,17 @@ type upmonActiveBindingCostAmounts struct {
 
 type upmonActiveBindingCostWindows []upmonActiveBindingCostAmounts
 
-func (a *UpMonAdminRepositoryAdapter) readActiveBindingCostAmounts(ctx context.Context, q sqlQueryer, channelID int64, policy upmonBindingCostCachePolicy, active []UpmonBindingStatsRow, todayStart, todayEnd, dayStart, dayEnd, now time.Time) (upmonActiveBindingCostWindows, error) {
+func (a *UpMonAdminRepositoryAdapter) readActiveBindingCostAmounts(ctx context.Context, q sqlQueryer, channelID int64, policy upmonBindingCostCachePolicy, active []UpmonBindingStatsRow, todayStart, todayEnd, dayStart, dayEnd, now time.Time, includeAccountHistory bool) (upmonActiveBindingCostWindows, error) {
 	if len(active) == 0 {
 		return nil, nil
 	}
 	history := make([]upmonBindingCostSpan, 0, len(active))
-	live := make([]upmonBindingCostSpan, 0, 3*len(active))
+	live := make([]upmonBindingCostSpan, 0, 2*len(active))
 	for _, row := range active {
 		span := upmonBindingCostSpan{id: row.BindingID, accountID: row.AccountID, startedAt: row.StartedAt.UTC(), to: todayStart.UTC()}
+		if !includeAccountHistory {
+			span.from = span.startedAt
+		}
 		history = append(history, span)
 		span.from, span.to = todayStart.UTC(), now.UTC()
 		live = append(live, span)
@@ -431,14 +525,11 @@ func (a *UpMonAdminRepositoryAdapter) readActiveBindingCostAmounts(ctx context.C
 			live = append(live, span)
 		}
 	}
-	historyAmounts, boundary, err := a.bindingCostCache.readClosed(ctx, q, upmonBindingCostCacheKey{channelID: channelID}, history, policy)
+	historyAmounts, err := a.bindingCostCache.read(ctx, q, upmonBindingCostCacheKey{channelID: channelID, bindingHistoryOnly: !includeAccountHistory}, history, policy, now)
 	if err != nil {
 		return nil, err
 	}
-	historyOffset := len(live)
-	live = append(live, history...)
-	setUpmonCreatedFrom(live[historyOffset:], boundary)
-	liveAmounts, err := readUpmonBindingCostAmounts(ctx, q, live, nil)
+	liveAmounts, err := readUpmonBindingCostAmounts(ctx, q, live, time.Time{}, nil, upmonBindingPricingAmountsSQL)
 	if err != nil {
 		return nil, err
 	}
@@ -452,10 +543,7 @@ func (a *UpMonAdminRepositoryAdapter) readActiveBindingCostAmounts(ctx context.C
 		}
 		accountSpan := history[i]
 		accountSpan.to = now
-		combined := liveAmounts[historyOffset+i].add(today)
-		if len(historyAmounts) > 0 {
-			combined = combined.add(historyAmounts[i])
-		}
+		combined := historyAmounts[i].add(today)
 		out[i] = upmonActiveBindingCostAmounts{
 			account: accountSpan, today: live[i], selected: selectedSpan,
 			combined: combined, todayAmount: today, selectedAmount: selected,
@@ -464,12 +552,11 @@ func (a *UpMonAdminRepositoryAdapter) readActiveBindingCostAmounts(ctx context.C
 	return out, nil
 }
 
-func (windows upmonActiveBindingCostWindows) costs(incidents map[int64][]time.Time, todayEnd, dayEnd time.Time) map[int64]UpmonBindingWindowCost {
+func (windows upmonActiveBindingCostWindows) costs(incidents map[int64][]time.Time, todayEnd, dayEnd time.Time, includeAccountHistory bool) map[int64]UpmonBindingWindowCost {
 	out := make(map[int64]UpmonBindingWindowCost, len(windows))
 	for _, row := range windows {
 		pending := incidents[row.account.accountID]
 		bindingUnsettled := unsettledUpmonActiveCost(row.account, pending)
-		accountUnsettled := row.account.unsettled(pending)
 		today, selected, combined := row.todayAmount, row.selectedAmount, row.combined
 		var cost UpmonBindingWindowCost
 		cost.Today, cost.TodayNullReason = bindingWindowAmount(today.bound, today.boundRequests,
@@ -477,8 +564,11 @@ func (windows upmonActiveBindingCostWindows) costs(incidents map[int64][]time.Ti
 		cost.Selected, cost.SelectedNullReason = bindingWindowAmount(selected.bound, selected.boundRequests,
 			selected.accountRequests > selected.boundRequests || !row.account.startedAt.Before(dayEnd), unsettledUpmonActiveCost(row.selected, pending))
 		cost.Total, cost.TotalNullReason = bindingWindowAmount(combined.bound, combined.boundRequests, false, bindingUnsettled)
-		cost.AccountTotal, cost.AccountTotalNullReason = bindingWindowAmount(combined.account, combined.accountRequests, false, accountUnsettled)
-		cost.Unsettled = accountUnsettled
+		cost.Unsettled = bindingUnsettled
+		if includeAccountHistory {
+			cost.Unsettled = row.account.unsettled(pending)
+			cost.AccountTotal, cost.AccountTotalNullReason = bindingWindowAmount(combined.account, combined.accountRequests, false, cost.Unsettled)
+		}
 		out[row.account.id] = cost
 	}
 	return out

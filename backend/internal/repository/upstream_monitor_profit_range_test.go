@@ -2,12 +2,27 @@ package repository
 
 import (
 	"database/sql"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
+
+func TestUpmonProfitOverviewSizeLimit(t *testing.T) {
+	entry := []byte(`{"channels": {"1": {"reason": "` + strings.Repeat("x", upmonProfitOverviewMaxBytes/2) + `"}}, "groups": {}}`)
+	rows := []upmonProfitSnapshot{
+		{day: upmonProfitDay{label: "2026-12-25"}, overview: entry},
+		{day: upmonProfitDay{label: "2026-12-26"}, overview: entry},
+	}
+	overviews, err := upmonDailyProfitOverviews(rows[:1])
+	require.NoError(t, err)
+	require.Len(t, overviews["2026-12-25"].Channels[1].Reason, upmonProfitOverviewMaxBytes/2)
+	overviews, err = upmonDailyProfitOverviews(rows)
+	require.NoError(t, err)
+	require.Nil(t, overviews)
+}
 
 func TestUpmonProfitSnapshotExpiry(t *testing.T) {
 	start := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)

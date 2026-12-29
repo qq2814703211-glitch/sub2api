@@ -294,16 +294,17 @@ func (a *UpMonAdminRepositoryAdapter) channelBindingStats(ctx context.Context, r
 	todayEnd := todayStart.AddDate(0, 0, 1)
 
 	out := &service.UpMonAdminBindingStats{
-		ChannelID:          stats.ChannelID,
-		ActiveAccountCount: stats.ActiveAccountCount,
-		AccountsByGroup:    stats.AccountsByGroup,
-		Rows:               make([]service.UpMonAdminBindingRow, 0, len(stats.Rows)),
-		Currency:           stats.Currency,
-		Timezone:           stats.Timezone,
-		BusinessTimezone:   businessTZ,
-		SelectedDay:        stats.SelectedDay,
-		CoverageStart:      stats.CoverageStart,
-		CoverageEnd:        stats.CoverageEnd,
+		AccountHistoryOmitted: !service.UpMonIncludeAccountHistory(ctx),
+		ChannelID:             stats.ChannelID,
+		ActiveAccountCount:    stats.ActiveAccountCount,
+		AccountsByGroup:       stats.AccountsByGroup,
+		Rows:                  make([]service.UpMonAdminBindingRow, 0, len(stats.Rows)),
+		Currency:              stats.Currency,
+		Timezone:              stats.Timezone,
+		BusinessTimezone:      businessTZ,
+		SelectedDay:           stats.SelectedDay,
+		CoverageStart:         stats.CoverageStart,
+		CoverageEnd:           stats.CoverageEnd,
 	}
 	out.History = make([]service.UpMonAdminBindingHistoryRow, 0, len(stats.History))
 	for _, row := range stats.History {
@@ -359,7 +360,9 @@ func (a *UpMonAdminRepositoryAdapter) channelBindingStats(ctx context.Context, r
 		mapped.TodayLocalCost, mapped.TodayLocalNullReason = costs.Today, localCostNullReason(costs.Today, costs.TodayNullReason, unavailable)
 		mapped.SelectedLocalCost, mapped.SelectedLocalNullReason = costs.Selected, localCostNullReason(costs.Selected, costs.SelectedNullReason, unavailable)
 		mapped.TotalLocalCost, mapped.TotalLocalNullReason = costs.Total, localCostNullReason(costs.Total, costs.TotalNullReason, unavailable)
-		mapped.AccountTotalCost, mapped.AccountTotalNullReason = costs.AccountTotal, localCostNullReason(costs.AccountTotal, costs.AccountTotalNullReason, unavailable)
+		if !out.AccountHistoryOmitted {
+			mapped.AccountTotalCost, mapped.AccountTotalNullReason = costs.AccountTotal, localCostNullReason(costs.AccountTotal, costs.AccountTotalNullReason, unavailable)
+		}
 		if costs.Unsettled {
 			mapped.LocalNullReason = upmonLocalCostUnsettled
 		} else if mapped.TodayLocalCost == nil || mapped.SelectedLocalCost == nil || mapped.TotalLocalCost == nil {
