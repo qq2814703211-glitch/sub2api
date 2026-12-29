@@ -12,7 +12,7 @@ import (
 
 // Upstream monitor binding contract (GloryCode 0.3.20, lane up-bind).
 //
-// A binding ties one local account to one pinned remote group (optionally one
+// A binding ties one local account to one active remote group (optionally one
 // remote key of the same channel) of an upstream-monitor channel. While a
 // binding is active it is the single writer of accounts.rate_multiplier: the
 // admin edit path applies the verified base rate inside the same transaction,
@@ -20,26 +20,25 @@ import (
 // asynchronous settlement) has to fall back to the last trusted value instead
 // of overwriting it.
 //
-// Failure, un-pin, remote deletion and an unusable rate never zero the value,
-// never re-bind by name and never normalize: the last trusted value stays and
-// the relation is flagged as anomalous.
+// Failure, remote deletion and an unusable rate leave the last trusted
+// value in place and flag the relation as anomalous.
 
 var (
 	// ErrUpstreamMonitorGroupNotBindable rejects a binding target that is
-	// missing, not pinned, or not active.
+	// missing or inactive.
 	ErrUpstreamMonitorGroupNotBindable = infraerrors.BadRequest(
 		"UPSTREAM_MONITOR_GROUP_NOT_BINDABLE",
-		"upstream monitor group is not available for binding; pin an active group first",
+		"upstream monitor group is not available for binding",
 	)
 	// ErrUpstreamMonitorRemoteKeyForeign rejects a remote key of another channel.
 	ErrUpstreamMonitorRemoteKeyForeign = infraerrors.BadRequest(
 		"UPSTREAM_MONITOR_REMOTE_KEY_FOREIGN",
 		"remote key belongs to another upstream monitor channel",
 	)
-	// ErrUpstreamMonitorRevisionConflict rejects a stale group revision.
+	// ErrUpstreamMonitorRevisionConflict rejects stale channel, key or group data.
 	ErrUpstreamMonitorRevisionConflict = infraerrors.Conflict(
 		"UPSTREAM_MONITOR_REVISION_CONFLICT",
-		"upstream monitor group changed since it was read; reload and retry",
+		"upstream monitor channel, key or group changed, reload and retry",
 	)
 	// ErrUpstreamMonitorAccountAlreadyBound rejects an only-if-unbound request.
 	ErrUpstreamMonitorAccountAlreadyBound = infraerrors.Conflict(
@@ -69,7 +68,7 @@ var (
 const (
 	UpMonBindingAnomalyGroupMissing      = "group_missing"
 	UpMonBindingAnomalyGroupNeedsReview  = "group_needs_review"
-	UpMonBindingAnomalyGroupNotPinned    = "group_not_pinned"
+	UpMonBindingAnomalyKeyGroupMismatch  = "key_group_mismatch"
 	UpMonBindingAnomalyRateMissing       = "rate_missing"
 	UpMonBindingAnomalyRateOutOfRange    = "rate_out_of_range"
 	UpMonBindingAnomalyRemoteKeyMissing  = "remote_key_missing"
@@ -87,6 +86,30 @@ const (
 // reason, empty on success.
 func UpstreamMonitorBindingBaseRate(raw *decimal.Decimal) (float64, string) {
 	return upstreamMonitorBindingRate(raw)
+}
+
+// UpMonBindingAccountRate converts an upstream declaration to the local cost
+// basis using the channel's configured recharge multiplier.
+func UpMonBindingAccountRate(base *decimal.Decimal, source string, multiplier *decimal.Decimal, mode string) (float64, string) {
+	switch source {
+	case UpMonRateSourceRatioInvalid:
+		return 0, UpMonBindingAnomalyRateOutOfRange
+	case UpMonRateSourceBaseOverrideUnknown:
+		return 0, UpMonBindingAnomalyRateMissing
+	}
+	if base == nil {
+		return 0, UpMonBindingAnomalyRateMissing
+	}
+	if multiplier == nil || !multiplier.IsPositive() {
+		return UpstreamMonitorBindingBaseRate(base)
+	}
+	var applied decimal.Decimal
+	if upMonNormalizeRechargeMultiplierMode(mode) == upMonRechargeMultiplierModeMultiply {
+		applied = base.Mul(*multiplier).Round(4)
+	} else {
+		applied = base.DivRound(*multiplier, 4)
+	}
+	return UpstreamMonitorBindingBaseRate(&applied)
 }
 
 // UpstreamMonitorBindingRate mirrors the automatic write-back range: the
@@ -127,23 +150,25 @@ func UpstreamMonitorBindingField(raw json.RawMessage) (*UpstreamMonitorBindingUp
 		return &UpstreamMonitorBindingUpdate{Unbind: true}, nil
 	}
 	var payload struct {
-		GroupID       int64  `json:"group_id"`
-		RemoteKeyRef  string `json:"remote_key_ref"`
-		Revision      int64  `json:"revision"`
-		OnlyIfUnbound bool   `json:"only_if_unbound"`
+		GroupID         int64  `json:"group_id"`
+		RemoteKeyRef    string `json:"remote_key_ref"`
+		Revision        int64  `json:"revision"`
+		ChannelRevision int64  `json:"channel_revision"`
+		OnlyIfUnbound   bool   `json:"only_if_unbound"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, ErrUpstreamMonitorBindingInvalid.WithCause(err)
 	}
-	if payload.GroupID <= 0 {
+	if payload.GroupID <= 0 || payload.Revision < 0 || payload.ChannelRevision < 0 {
 		return nil, ErrUpstreamMonitorBindingInvalid
 	}
 	return &UpstreamMonitorBindingUpdate{
 		Target: &UpstreamMonitorBindingTarget{
-			GroupID:       payload.GroupID,
-			RemoteKeyRef:  strings.TrimSpace(payload.RemoteKeyRef),
-			Revision:      payload.Revision,
-			OnlyIfUnbound: payload.OnlyIfUnbound,
+			GroupID:         payload.GroupID,
+			RemoteKeyRef:    strings.TrimSpace(payload.RemoteKeyRef),
+			Revision:        payload.Revision,
+			ChannelRevision: payload.ChannelRevision,
+			OnlyIfUnbound:   payload.OnlyIfUnbound,
 		},
 	}, nil
 }

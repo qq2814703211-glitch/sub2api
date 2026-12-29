@@ -177,6 +177,21 @@ describe('AccountUsageCell', () => {
     wrapper.unmount()
   })
 
+  it('marks an estimated account amount in the compact today row', async () => {
+    getUsage.mockResolvedValue({})
+    const wrapper = mount(AccountUsageCell, {
+      props: {
+        account: makeAccount({ id: 6404 }),
+        todayStats: { requests: 20, tokens: 1000, cost: 2.5, cost_source: 'upstream_key_estimated', user_cost: 1.5 }
+      },
+      global: { stubs: { AccountQuotaInfo: true } }
+    })
+    await flushPromises()
+    expect(wrapper.get('[title="usage.accountBilled · admin.accounts.stats.costSources.upstreamKeyEstimated"]').text()).toBe('A $2.50*')
+    expect(wrapper.get('[title="usage.userBilled"]').text()).toBe('· U $1.50')
+    wrapper.unmount()
+  })
+
   it.each([
     ['anthropic', 'oauth'], ['anthropic', 'setup-token'], ['gemini', 'oauth'], ['gemini', 'apikey']
   ] as const)('refreshes %s %s snapshots without forcing upstream reads and reuses the new cache', async (platform, type) => {

@@ -357,6 +357,7 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		APIKeyID:              apiKeyID,
 		AccountID:             accountID,
 		GroupID:               groupID,
+		RequestID:             strings.TrimSpace(c.Query("request_id")),
 		Model:                 model,
 		ModelFilterSource:     usagestats.ModelSourceRequested,
 		RequestType:           requestType,
@@ -367,12 +368,13 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		UpstreamModelMismatch: upstreamModelMismatch,
 		StartTime:             &startTime,
 		EndTime:               &endTime,
+		SuccessfulOnly:        strings.TrimSpace(c.Query("request_scope")) == "success",
 	}
 
-	var stats *usagestats.UsageStats
+	var stats *service.AdminUsageStats
 	// nocache: 绕过缓存直接回源,刷新者本人拿最新;不回写缓存(管理台"我刷新我自己拿最新"语义,非全局失效)。
 	if parseBoolQueryWithDefault(c.Query("nocache"), false) {
-		s, err := h.usageService.GetStatsWithFilters(c.Request.Context(), filters)
+		s, err := h.usageService.GetAdminStatsWithFilters(c.Request.Context(), filters)
 		if err != nil {
 			response.ErrorFrom(c, err)
 			return

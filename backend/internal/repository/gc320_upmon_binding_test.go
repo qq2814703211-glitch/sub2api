@@ -148,7 +148,7 @@ func upmonLoadAccountForEdit(t *testing.T, repo *accountRepository, accountID in
 
 // ---------------------------------------------------------------------------
 // L01 · 表+户 — tri-state field, pre-commit re-validation, unrelated accounts
-// untouched, un-pinned group refuses a new binding.
+// untouched, stale revisions are rejected even on unpinned groups.
 // ---------------------------------------------------------------------------
 
 func TestGC320L01(t *testing.T) {
@@ -178,7 +178,7 @@ func TestGC320L01(t *testing.T) {
 	require.Equal(t, group.ID, boundGroup)
 	require.InDelta(t, 0.4, upmonReadAccountRate(t, account.ID), 1e-9, "bound account takes the verified base rate")
 
-	// Un-pinning bumps the group revision and removes it from the add list.
+	// Unpinning changes the sort order and bumps the group revision.
 	_, err = upmon.SetGroupPinned(ctx, group.ID, false, nil)
 	require.NoError(t, err)
 
@@ -192,7 +192,7 @@ func TestGC320L01(t *testing.T) {
 		}},
 	})
 	require.Error(t, err, "a stale revision against an un-pinned group must be refused")
-	require.ErrorIs(t, err, service.ErrUpstreamMonitorGroupNotBindable)
+	require.ErrorIs(t, err, service.ErrUpstreamMonitorRevisionConflict)
 
 	afterID, afterGroup, stillBound := upmonReadActiveBinding(t, account.ID)
 	require.True(t, stillBound, "the existing binding must survive a rejected edit")

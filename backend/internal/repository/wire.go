@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 
 	entsql "entgo.io/ent/dialect/sql"
 	"github.com/Wei-Shaw/sub2api/ent"
@@ -27,8 +28,10 @@ func ProvideConcurrencyCache(rdb *redis.Client, cfg *config.Config) service.Conc
 }
 
 // ProvideUpstreamMonitorRepository 创建上游监控仓储（upmon_* 表由 935 迁移建好）。
-func ProvideUpstreamMonitorRepository(db *sql.DB) *UpstreamMonitorRepository {
-	return NewUpstreamMonitorRepository(db)
+func ProvideUpstreamMonitorRepository(db *sql.DB, accounts service.AccountRepository) *UpstreamMonitorRepository {
+	repo := NewUpstreamMonitorRepository(db)
+	repo.syncer, _ = accounts.(accountSchedulerSnapshotSyncer)
+	return repo
 }
 
 // ProvideUpstreamMonitorNotifyStore 把 upmon_email_rules / upmon_events /
@@ -222,8 +225,17 @@ var ProviderSet = wire.NewSet(
 // 依赖：config.Config
 // 提供：*ent.Client
 func ProvideEnt(cfg *config.Config) (*ent.Client, error) {
-	client, _, err := InitEnt(cfg)
-	return client, err
+	client, db, err := InitEnt(cfg)
+	if err != nil || !startupWritesEnabled() {
+		return client, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := NewUpstreamMonitorRepository(db).reconcileRechargeRates(ctx); err != nil {
+		_ = client.Close()
+		return nil, err
+	}
+	return client, nil
 }
 
 // ProvideImageStorageFactory 提供按需构造对象存储客户端的工厂。

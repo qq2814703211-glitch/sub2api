@@ -1,7 +1,9 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { Line } from 'vue-chartjs'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import AccountStatsModal from '../AccountStatsModal.vue'
 import type { Account, AccountUsageStatsResponse } from '@/types'
+import type { TooltipItem } from 'chart.js'
 
 const { getStats } = vi.hoisted(() => ({
   getStats: vi.fn()
@@ -27,7 +29,7 @@ vi.mock('vue-i18n', async () => {
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string) => key
+      t: (key: string, params?: { days: number }) => params ? key + ' ' + params.days : key
     })
   }
 })
@@ -113,5 +115,70 @@ describe('AccountStatsModal upstream errors', () => {
     expect(chartData.datasets.map((d) => d.label)).not.toContain('admin.accounts.stats.upstreamErrors')
     expect(wrapper.find('[data-testid="today-upstream-errors"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="total-upstream-errors"]').exists()).toBe(false)
+  })
+})
+
+describe('AccountStatsModal account cost', () => {
+  it('shows the previous cost labels and amounts when sources are absent', async () => {
+    getStats.mockResolvedValue(makeStats(false))
+    const wrapper = await mountModal()
+
+    expect(wrapper.text()).toContain('admin.accounts.stats.accumulatedCost')
+    expect(wrapper.text()).toContain('admin.accounts.stats.basedOnActualDays 2')
+    expect(wrapper.text()).not.toContain('admin.accounts.stats.costSources')
+    expect(wrapper.text()).not.toContain('admin.accounts.stats.requestDetailCost')
+    expect(wrapper.findAll('p.text-2xl').map((node) => node.text())).toEqual([
+      '$2.00', '8', '$1.00', '4'
+    ])
+  })
+
+  it.each([false, true])('explains a mixed total and marks estimates only (%s)', async (estimated) => {
+    const stats = makeStats(false)
+    stats.history[0] = { ...stats.history[0], actual_cost: 6, cost_source: 'upstream_key' }
+    stats.history[1] = { ...stats.history[1], actual_cost: 2, cost_source: 'request_snapshot' }
+    const todaySource = estimated ? 'upstream_key_estimated' : 'upstream_key'
+    stats.history[2] = { ...stats.history[2], actual_cost: 3, cost_source: todaySource }
+    stats.summary = {
+      ...stats.summary,
+      total_cost: 11,
+      avg_daily_cost: 3.6667,
+      cost_days_used: 3,
+      cost_source: 'mixed',
+      cost_estimated: estimated,
+      today: { date: '2026-11-12', cost: 3, cost_source: todaySource, user_cost: 1, requests: 3, tokens: 50 },
+      highest_cost_day: { date: '2026-11-10', label: '11/10', cost: 6, cost_source: 'upstream_key', user_cost: 1, requests: 5 },
+      highest_request_day: { date: '2026-11-10', label: '11/10', cost: 6, cost_source: 'upstream_key', user_cost: 1, requests: 5 }
+    }
+    getStats.mockResolvedValue(stats)
+    const wrapper = await mountModal()
+
+    const suffix = estimated ? '*' : ''
+    const sourceKey = 'admin.accounts.stats.costSources.'
+    expect(wrapper.findAll('p.text-2xl').map((node) => node.text())).toEqual([
+      '$11.00' + suffix, '8', '$3.67' + suffix, '4'
+    ])
+    expect(wrapper.text()).toContain(sourceKey + (estimated ? 'mixedEstimated' : 'mixed'))
+    expect(wrapper.text()).toContain('admin.accounts.stats.basedOnActualDays 3')
+    expect(wrapper.text()).toContain('2 / 30')
+    expect(wrapper.text()).toContain('usage.userBilled: $2.00')
+    expect(wrapper.text()).toContain('admin.accounts.stats.standardCost: $2.00')
+    expect(wrapper.text()).toContain('admin.accounts.stats.requestDetailCost')
+    const todayKey = sourceKey + (estimated ? 'upstreamKeyEstimated' : 'upstreamKey')
+    expect(wrapper.get('[title="' + todayKey + '"]').text()).toBe('$3.00' + suffix)
+
+    const chart = wrapper.getComponent(Line)
+    const { datasets } = chart.props('data')
+    expect(datasets[0].data).toEqual([6, 2, 3])
+    expect(datasets[1].data).toEqual([1, 0, 1])
+    const tooltip = chart.props('options').plugins.tooltip.callbacks.label
+    const context = (datasetIndex: number, dataIndex: number) => ({
+      datasetIndex,
+      dataIndex,
+      dataset: datasets[datasetIndex],
+      parsed: { y: datasets[datasetIndex].data[dataIndex] }
+    } as TooltipItem<'line'>)
+    expect(tooltip(context(0, 1))).toBe('usage.accountBilled (USD): $2.00 · ' + sourceKey + 'requestSnapshot')
+    expect(tooltip(context(0, 2))).toBe('usage.accountBilled (USD): $3.00' + suffix + ' · ' + todayKey)
+    expect(tooltip(context(1, 2))).toBe('usage.userBilled (USD): $1.00')
   })
 })

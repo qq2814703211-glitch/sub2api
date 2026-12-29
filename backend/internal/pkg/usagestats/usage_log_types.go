@@ -356,8 +356,9 @@ type AccountUsageHistory struct {
 	Requests   int64   `json:"requests"`
 	Tokens     int64   `json:"tokens"`
 	Cost       float64 `json:"cost"`        // 标准计费（total_cost）
-	ActualCost float64 `json:"actual_cost"` // 账号口径费用（total_cost * account_rate_multiplier）
+	ActualCost float64 `json:"actual_cost"` // 账号口径费用
 	UserCost   float64 `json:"user_cost"`   // 用户口径费用（actual_cost，受分组倍率影响）
+	CostSource string  `json:"cost_source,omitempty"`
 	// UpstreamErrors 当日上游错误次数；运维监控关闭时为 nil。
 	UpstreamErrors *int64 `json:"upstream_errors,omitempty"`
 }
@@ -376,29 +377,35 @@ type AccountUsageSummary struct {
 	AvgDailyRequests  float64 `json:"avg_daily_requests"`
 	AvgDailyTokens    float64 `json:"avg_daily_tokens"`
 	AvgDurationMs     float64 `json:"avg_duration_ms"`
+	CostSource        string  `json:"cost_source,omitempty"`
+	CostEstimated     bool    `json:"cost_estimated,omitempty"`
+	CostDaysUsed      int     `json:"cost_days_used,omitempty"`
 	// 上游错误次数；运维监控关闭时为 nil。
 	TotalUpstreamErrors *int64 `json:"total_upstream_errors,omitempty"`
 	TodayUpstreamErrors *int64 `json:"today_upstream_errors,omitempty"`
 	Today               *struct {
-		Date     string  `json:"date"`
-		Cost     float64 `json:"cost"`
-		UserCost float64 `json:"user_cost"`
-		Requests int64   `json:"requests"`
-		Tokens   int64   `json:"tokens"`
+		Date       string  `json:"date"`
+		Cost       float64 `json:"cost"`
+		CostSource string  `json:"cost_source,omitempty"`
+		UserCost   float64 `json:"user_cost"`
+		Requests   int64   `json:"requests"`
+		Tokens     int64   `json:"tokens"`
 	} `json:"today"`
 	HighestCostDay *struct {
-		Date     string  `json:"date"`
-		Label    string  `json:"label"`
-		Cost     float64 `json:"cost"`
-		UserCost float64 `json:"user_cost"`
-		Requests int64   `json:"requests"`
+		Date       string  `json:"date"`
+		Label      string  `json:"label"`
+		Cost       float64 `json:"cost"`
+		CostSource string  `json:"cost_source,omitempty"`
+		UserCost   float64 `json:"user_cost"`
+		Requests   int64   `json:"requests"`
 	} `json:"highest_cost_day"`
 	HighestRequestDay *struct {
-		Date     string  `json:"date"`
-		Label    string  `json:"label"`
-		Requests int64   `json:"requests"`
-		Cost     float64 `json:"cost"`
-		UserCost float64 `json:"user_cost"`
+		Date       string  `json:"date"`
+		Label      string  `json:"label"`
+		Requests   int64   `json:"requests"`
+		Cost       float64 `json:"cost"`
+		CostSource string  `json:"cost_source,omitempty"`
+		UserCost   float64 `json:"user_cost"`
 	} `json:"highest_request_day"`
 }
 

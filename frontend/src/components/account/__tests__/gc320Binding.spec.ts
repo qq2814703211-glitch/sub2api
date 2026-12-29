@@ -2,12 +2,15 @@ import { beforeEach, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { ref } from 'vue'
 import type { Account } from '@/types'
+import type { BindingOptions } from '@/api/admin/upstreamMonitor'
 import EditAccountModal from '../EditAccountModal.vue'
 import UpstreamBillingRateCell from '../UpstreamBillingRateCell.vue'
-const { update, get, put } = vi.hoisted(() => ({ update: vi.fn(), get: vi.fn(), put: vi.fn() }))
-vi.mock('@/api/client', () => ({ apiClient: { get, put } }))
+const { update, get, post, put, showError } = vi.hoisted(() => ({
+  update: vi.fn(), get: vi.fn(), post: vi.fn(), put: vi.fn(), showError: vi.fn()
+}))
+vi.mock('@/api/client', () => ({ apiClient: { get, post, put } }))
 vi.mock('@/stores/app', () => ({
-  useAppStore: () => ({ showError: vi.fn(), showSuccess: vi.fn() })
+  useAppStore: () => ({ showError, showSuccess: vi.fn() })
 }))
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ isSimpleMode: true }) }))
 vi.mock('@/api/admin', () => ({
@@ -52,9 +55,9 @@ const account = {
   rate_multiplier: 0.25,
   upstream_monitor_binding: binding
 } as unknown as Account
-function edit() {
+function edit(editedAccount = account) {
   return mount(EditAccountModal, {
-    props: { show: true, account, groups: [], proxies: [] },
+    props: { show: true, account: editedAccount, groups: [], proxies: [] },
     global: {
       stubs: {
         BaseDialog: { template: '<div><slot/></div>' },
@@ -86,48 +89,64 @@ const mail = {
   rules: [rule, { ...rule, id: 2 }],
   delivery_status: { undelivered: 0, pending: 0, dead: 2, sent: 1, last_error: '' }
 }
+const channels = [2, 3].map((id) => ({ id, name: 'Site ' + id }))
+const options: BindingOptions = {
+  channel_id: 3,
+  channel_revision: 8,
+  keys: [
+    { id: 62, channel_id: 3, name: 'Production', masked_ref: '***11', status: 'active', group_id: 13 },
+    { id: 61, channel_id: 3, name: 'Retired', masked_ref: '***12', status: 'removed' },
+    { id: 63, channel_id: 3, name: 'Automatic', masked_ref: '***13', status: 'active', group_key: 'name:auto' },
+    { id: 64, channel_id: 3, name: 'Unknown', masked_ref: '***14', status: 'active' },
+    { id: 65, channel_id: 3, name: 'Missing group', masked_ref: '***15', status: 'active', group_key: 'rid:91' },
+    { id: 72, channel_id: 2, name: 'Other site', masked_ref: '***99', status: 'active', group_id: 13 }
+  ],
+  groups: [
+    { group_id: 13, name: 'Green', status: 'active', effective_base_ratio: '0.6', account_rate_multiplier: 0.06, revision: 5, pinned: false },
+    { group_id: 14, name: 'Gold', status: 'active', effective_base_ratio: '0.8', account_rate_multiplier: 0.08, revision: 6, pinned: true }
+  ],
+  cached: false
+}
+const root = '/admin/upstream-monitor'
+
 beforeEach(() => {
   vi.resetAllMocks()
   update.mockResolvedValue(account)
   put.mockResolvedValue({ data: mail })
-  get.mockImplementation(async (p: string) => ({
-    data: p.endsWith('email')
-      ? mail
-      : {
-          items: p.endsWith('pinned-groups')
-            ? [2, 3].map((i) => ({
-                group_id: i + 10,
-                name: 'Green',
-                channel_id: i,
-                channel_name: 'Site ' + i,
-                status: 'active',
-                effective_base_ratio: '0.6',
-                revision: 5
-              }))
-            : p.endsWith('/remote-keys')
-              ? [
-                  { id: 62, channel_id: 3, name: 'Shared', masked_ref: '***11', status: 'active' },
-                  { id: 61, channel_id: 3, name: 'Retired', masked_ref: '***12', status: 'removed' }
-                ]
-              : []
-        }
+  get.mockImplementation(async (path: string) => ({
+    data: path.endsWith('email') ? mail : { items: channels }
+  }))
+  post.mockImplementation(async (path: string) => ({
+    data: path === root + '/channels/3/binding-options'
+      ? options
+      : { ...options, channel_id: 2, keys: options.keys.filter((key) => key.channel_id === 2) }
   }))
 })
-it('P01 按渠道区分同名组，确认远端引用和版本', async () => {
+
+it('P01 选账号立即读取 Key，固定归属直接使用未置顶分组和折算倍率', async () => {
   const w = edit()
   await w.get('[data-binding-mode]').setValue('link')
   await flushPromises()
+  expect(get.mock.calls).toContainEqual([root + '/binding-channels'])
+  expect(post).not.toHaveBeenCalled()
   await w.get('[data-channel]').setValue('3')
-  await w.get('[data-group]').setValue('13')
+  expect(post.mock.calls).toEqual([[root + '/channels/3/binding-options']])
   await flushPromises()
-  expect(w.get('[data-key-ref]').text()).toContain('***11')
-  expect(w.get('[data-key-ref]').text()).not.toContain('Retired')
-  await w.get('[data-key-ref]').setValue('local:62')
+  const keyPicker = w.get('[data-key-ref]')
+  expect(keyPicker.text()).toContain('Production · ***11 · #62 / Green · #13')
+  expect(keyPicker.text()).not.toContain('Retired')
+  expect(keyPicker.text()).not.toContain('Other site')
+  await keyPicker.setValue('local:62')
+  expect(w.get('[data-binding-fixed-group]').text()).toContain('Green')
+  expect(w.find('[data-group]').exists()).toBe(false)
+  expect(w.get('[data-binding-preview-rate]').text()).toContain('0.06×')
+  expect(w.text()).toContain('admin.upstreamMonitor.upstreamGroupRate · 0.6×')
   await w.get('form').trigger('submit')
   await flushPromises()
   expect(update.mock.calls[0][1].upstream_monitor_binding).toEqual({
     group_id: 13,
     revision: 5,
+    channel_revision: 8,
     remote_key_ref: 'local:62'
   })
   expect(update.mock.calls[0][1]).not.toHaveProperty('rate_multiplier')
@@ -138,31 +157,126 @@ it('P02 保持时省略绑定和手动倍率', async () => {
   await w.get('form').trigger('submit')
   await flushPromises()
   const payload = update.mock.calls[0][1]
+  expect(get).not.toHaveBeenCalled()
+  expect(post).not.toHaveBeenCalled()
   expect(payload).not.toHaveProperty('upstream_monitor_binding')
   expect(payload).not.toHaveProperty('rate_multiplier')
   w.unmount()
 })
-it('loads keys only for an eligible group and keeps the selected key across a reload', async () => {
+it('P01 动态和未知归属需要确认，切换 Key 后不能沿用已选择的分组', async () => {
   const w = edit()
-  const keyReads = () => get.mock.calls.filter(([path]) => path.endsWith('/remote-keys'))
   await w.get('[data-binding-mode]').setValue('link')
   await flushPromises()
   await w.get('[data-channel]').setValue('3')
   await flushPromises()
-  expect(keyReads()).toHaveLength(0)
-
+  await w.get('form').trigger('submit')
+  expect(update).not.toHaveBeenCalled()
+  await w.get('[data-key-ref]').setValue('local:63')
+  expect(w.get('[data-group]').findAll('option').map((option) => option.text())).toEqual([
+    'admin.upstreamMonitor.choose', 'Gold · #14', 'Green · #13'
+  ])
+  await w.get('[data-group]').setValue('14')
+  await w.get('[data-key-ref]').setValue('local:64')
+  expect(w.find('[data-binding-preview-rate]').exists()).toBe(false)
+  await w.get('form').trigger('submit')
+  expect(update).not.toHaveBeenCalled()
+  expect(showError).toHaveBeenLastCalledWith('admin.upstreamMonitor.bindingIncomplete')
   await w.get('[data-group]').setValue('13')
+  await w.get('form').trigger('submit')
   await flushPromises()
-  expect(keyReads()).toHaveLength(1)
+  expect(update.mock.calls[0][1].upstream_monitor_binding).toEqual({
+    group_id: 13, revision: 5, channel_revision: 8, remote_key_ref: 'local:64'
+  })
+  w.unmount()
+})
+
+it('P01 固定归属缺失时提示同步，无法提交或手选别组', async () => {
+  const w = edit()
+  await w.get('[data-binding-mode]').setValue('link')
+  await flushPromises()
+  await w.get('[data-channel]').setValue('3')
+  await flushPromises()
+  await w.get('[data-key-ref]').setValue('local:65')
+  expect(w.text()).toContain('admin.upstreamMonitor.bindingGroupMissing')
+  expect(w.text()).toContain('rid:91')
+  expect(w.find('[data-group]').exists()).toBe(false)
+  await w.get('form').trigger('submit')
+  expect(update).not.toHaveBeenCalled()
+  w.unmount()
+})
+
+it('P01 忽略其他账号迟到的响应，回到旧模式时丢弃绑定草稿', async () => {
+  let finishOld!: (value: { data: BindingOptions }) => void
+  post.mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve }))
+  const w = edit()
+  await w.get('[data-binding-mode]').setValue('link')
+  await flushPromises()
+  await w.get('[data-channel]').setValue('2')
+  await w.get('[data-channel]').setValue('3')
+  await flushPromises()
   await w.get('[data-key-ref]').setValue('local:62')
-  const reload = w.findAll('button').find((button) => button.text().endsWith('.reload'))!
-  await reload.trigger('click')
+  finishOld({ data: { ...options, channel_id: 2, keys: [options.keys[5]] } })
   await flushPromises()
-  expect(keyReads()).toHaveLength(2)
+  expect((w.get('[data-key-ref]').element as HTMLSelectElement).value).toBe('local:62')
+  expect(w.get('[data-key-ref]').text()).not.toContain('Other site')
+  await w.get('[data-binding-mode]').setValue('keep')
+  await w.get('[data-binding-mode]').setValue('link')
+  await flushPromises()
+  expect((w.get('[data-key-ref]').element as HTMLSelectElement).value).toBe('')
+  expect(post).toHaveBeenCalledTimes(2)
+  w.unmount()
+})
+
+it('P01 展示缓存和重试状态，提交冲突后必须重新加载版本', async () => {
+  post
+    .mockRejectedValueOnce({ message: 'private-connector-details' })
+    .mockResolvedValueOnce({ data: { ...options, cached: true, observed_at: '2026-12-10T12:00:00Z' } })
+    .mockResolvedValueOnce({ data: { ...options, channel_revision: 9 } })
+  update.mockRejectedValueOnce({ status: 409, reason: 'UPSTREAM_MONITOR_REVISION_CONFLICT' })
+  const w = edit()
+  await w.get('[data-binding-mode]').setValue('link')
+  await flushPromises()
+  await w.get('[data-channel]').setValue('3')
+  await flushPromises()
+  expect(w.text()).toContain('admin.upstreamMonitor.bindingOptionsFailed')
+  expect(w.text()).not.toContain('private-connector-details')
+  await w.get('[data-binding-reload]').trigger('click')
+  await flushPromises()
+  expect(w.get('[data-binding-cache]').text()).toContain('admin.upstreamMonitor.bindingCacheAt')
+  await w.get('[data-key-ref]').setValue('local:62')
+  await w.get('form').trigger('submit')
+  await flushPromises()
+  expect(showError).toHaveBeenLastCalledWith('admin.upstreamMonitor.staleGroup')
+  expect(w.text()).toContain('admin.upstreamMonitor.staleGroup')
+  await w.get('form').trigger('submit')
+  expect(update).toHaveBeenCalledTimes(1)
+  await w.get('[data-binding-reload]').trigger('click')
+  await flushPromises()
+  expect(w.find('[data-binding-cache]').exists()).toBe(false)
   expect((w.get('[data-key-ref]').element as HTMLSelectElement).value).toBe('local:62')
   await w.get('form').trigger('submit')
   await flushPromises()
-  expect(update.mock.calls[0][1].upstream_monitor_binding.remote_key_ref).toBe('local:62')
+  expect(update.mock.calls[1][1].upstream_monitor_binding.channel_revision).toBe(9)
+  w.unmount()
+})
+
+it('P01 上游账号读取失败可重试，空账号和空 Key 分别提示', async () => {
+  get.mockRejectedValueOnce({ message: 'private-connector-details' }).mockResolvedValueOnce({ data: { items: [] } })
+  post.mockResolvedValueOnce({ data: { ...options, keys: options.keys.filter((key) => key.status === 'removed') } })
+  const w = edit({ ...account, upstream_monitor_binding: undefined })
+  await w.get('[data-binding-mode]').setValue('link')
+  await flushPromises()
+  expect(w.text()).toContain('admin.upstreamMonitor.bindingAccountsFailed')
+  await w.get('[data-binding-reload]').trigger('click')
+  await flushPromises()
+  expect(w.text()).toContain('admin.upstreamMonitor.bindingNoChannels')
+  await w.get('[data-binding-reload]').trigger('click')
+  await flushPromises()
+  await w.get('[data-channel]').setValue('3')
+  await flushPromises()
+  expect(w.text()).toContain('admin.upstreamMonitor.bindingNoKeys')
+  expect(w.get('[data-key-ref]').attributes('disabled')).toBeDefined()
+  expect(w.get('[data-binding-mode]').text()).not.toContain('admin.upstreamMonitor.unlink')
   w.unmount()
 })
 it('P02 显式解绑传 null', async () => {
@@ -214,13 +328,17 @@ it('P04 单改规则保留其它规则和收件人，不回写掩码', async () 
   expect(payload.rules[0]).not.toHaveProperty('recipients')
   w.unmount()
 })
-it('P01 预览写回精度，拒绝四舍五入后为零的组', async () => {
-  const g = { channel_id: 3, channel_name: 'West', revision: 1, status: 'active' }
-  get.mockResolvedValueOnce({
+it('P01 使用返回的账号成本倍率，仅在旧服务省略字段时回退', async () => {
+  const g = { revision: 1, status: 'active', pinned: false }
+  post.mockResolvedValueOnce({
     data: {
-      items: [
-        { ...g, group_id: 10, name: 'Tiny', effective_base_ratio: '0.00001' },
-        { ...g, group_id: 11, name: 'Valid', effective_base_ratio: '0.55678' }
+      ...options,
+      keys: options.keys.map((key) => key.id === 62 ? { ...key, group_id: 10 } : key),
+      groups: [
+        { ...g, group_id: 10, name: 'Unavailable', effective_base_ratio: '0.55', account_rate_multiplier: null },
+        { ...g, group_id: 11, name: 'Legacy', effective_base_ratio: '0.55678' },
+        { ...g, group_id: 12, name: 'Converted', effective_base_ratio: '150', account_rate_multiplier: 15 },
+        { ...g, group_id: 13, name: 'Tiny', effective_base_ratio: '0.00001' }
       ]
     }
   })
@@ -228,9 +346,18 @@ it('P01 预览写回精度，拒绝四舍五入后为零的组', async () => {
   await w.get('[data-binding-mode]').setValue('link')
   await flushPromises()
   await w.get('[data-channel]').setValue('3')
+  await flushPromises()
+  await w.get('[data-key-ref]').setValue('local:62')
+  expect(w.get('[data-binding-fixed-group]').text()).toContain('Unavailable')
+  expect(w.text()).toContain('admin.upstreamMonitor.bindingGroupUnavailable')
+  expect(w.find('[data-binding-preview-rate]').exists()).toBe(false)
+  await w.get('[data-key-ref]').setValue('local:64')
+  expect(w.get('[data-group]').text()).not.toContain('Unavailable')
   expect(w.get('[data-group]').text()).not.toContain('Tiny')
   await w.get('[data-group]').setValue('11')
-  expect(w.text()).toContain('0.5568×')
+  expect(w.get('[data-binding-preview-rate]').text()).toContain('0.5568×')
+  await w.get('[data-group]').setValue('12')
+  expect(w.get('[data-binding-preview-rate]').text()).toContain('15×')
   w.unmount()
 })
 it('P04 保存整份规则前发现新增规则，保留草稿并停止覆盖', async () => {

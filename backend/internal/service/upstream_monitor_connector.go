@@ -1088,8 +1088,17 @@ func (item upMonRemoteKey) reference(channelType UpMonChannelType) UpMonKeyRefer
 		mask = "***" + string(key[len(key)-4:])
 	}
 	groupKey := ""
-	if channelType == UpMonTypeSub2API && item.GroupID > 0 {
-		groupKey = fmt.Sprintf("rid:%d", item.GroupID)
+	if channelType == UpMonTypeSub2API {
+		groupID := item.GroupID
+		if groupID <= 0 {
+			var group struct{ ID int64 }
+			if json.Unmarshal(item.Group, &group) == nil {
+				groupID = group.ID
+			}
+		}
+		if groupID > 0 {
+			groupKey = fmt.Sprintf("rid:%d", groupID)
+		}
 	}
 	var group string
 	if channelType == UpMonTypeNewAPI && json.Unmarshal(item.Group, &group) == nil && strings.TrimSpace(group) != "" {
@@ -1102,27 +1111,28 @@ func inheritUpMonKeyGroups(ctx context.Context, cfg *UpMonChannelConfig, session
 	if cfg.Type != UpMonTypeNewAPI || len(refs) == 0 {
 		return
 	}
-	group := upMonObservedNewAPIAccountGroup(ctx, cfg, session)
+	key := newUpMonReadKey(upMonHTTPClient(cfg), cfg.siteURL()+"/api/user/self", session)
+	applyUpMonNewAPIAccountGroup(refs, upMonObservedRead(ctx, key))
+}
+
+func applyUpMonNewAPIAccountGroup(refs []UpMonKeyReference, data []byte) bool {
+	var account struct {
+		ID    json.RawMessage `json:"id"`
+		Group string          `json:"group"`
+	}
+	if json.Unmarshal(data, &account) != nil || upMonUserID(account.ID) == "" {
+		return false
+	}
+	group := strings.TrimSpace(account.Group)
 	if group == "" {
-		return
+		return true
 	}
 	for i := range refs {
 		if refs[i].GroupKey == "" {
 			refs[i].GroupKey = "name:" + group
 		}
 	}
-}
-
-func upMonObservedNewAPIAccountGroup(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) string {
-	key := newUpMonReadKey(upMonHTTPClient(cfg), cfg.siteURL()+"/api/user/self", session)
-	var account struct {
-		ID    json.RawMessage `json:"id"`
-		Group string          `json:"group"`
-	}
-	if json.Unmarshal(upMonObservedRead(ctx, key), &account) != nil || upMonUserID(account.ID) == "" {
-		return ""
-	}
-	return strings.TrimSpace(account.Group)
+	return true
 }
 
 // UpMonKeyDebit 某个远端 Key 在明确口径下的实扣金额（actual_cost）。

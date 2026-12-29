@@ -1124,15 +1124,16 @@ func (s *UpMonAdminService) Overview(ctx context.Context, timezoneName, fromDay,
 
 // UpMonPinnedGroupView is one pinned group offered for binding.
 type UpMonPinnedGroupView struct {
-	GroupID            int64            `json:"group_id"`
-	ChannelID          int64            `json:"channel_id"`
-	ChannelName        string           `json:"channel_name"`
-	StableKey          string           `json:"stable_key"`
-	Name               string           `json:"name"`
-	Status             string           `json:"status"`
-	Revision           int64            `json:"revision"`
-	PinnedAt           *time.Time       `json:"pinned_at,omitempty"`
-	EffectiveBaseRatio *decimal.Decimal `json:"effective_base_ratio,omitempty"`
+	GroupID               int64            `json:"group_id"`
+	ChannelID             int64            `json:"channel_id"`
+	ChannelName           string           `json:"channel_name"`
+	StableKey             string           `json:"stable_key"`
+	Name                  string           `json:"name"`
+	Status                string           `json:"status"`
+	Revision              int64            `json:"revision"`
+	PinnedAt              *time.Time       `json:"pinned_at,omitempty"`
+	EffectiveBaseRatio    *decimal.Decimal `json:"effective_base_ratio,omitempty"`
+	AccountRateMultiplier *float64         `json:"account_rate_multiplier"`
 }
 
 // ListPinnedGroups returns the pinned groups of every channel. Unpinned groups
@@ -1171,6 +1172,10 @@ func (s *UpMonAdminService) ListPinnedGroups(ctx context.Context) ([]UpMonPinned
 			if group.EffectiveBaseRatio != nil {
 				copied := *group.EffectiveBaseRatio
 				view.EffectiveBaseRatio = &copied
+			}
+			rate, anomaly := UpMonBindingAccountRate(group.EffectiveBaseRatio, group.RateSource, ch.RechargeMultiplier, ch.RechargeMultiplierMode)
+			if group.Status == "active" && anomaly == "" {
+				view.AccountRateMultiplier = &rate
 			}
 			out = append(out, view)
 		}

@@ -6114,6 +6114,9 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
       return
     }
     if (error.status === 409 && error.reason === 'UPSTREAM_MONITOR_REVISION_CONFLICT') {
+      if (props.account?.id === accountID && updatePayload.upstream_monitor_binding) {
+        bindingEditor.value?.requireReload(updatePayload.upstream_monitor_binding)
+      }
       appStore.showError(t('admin.upstreamMonitor.staleGroup'))
       return
     }
@@ -6187,7 +6190,7 @@ const handleSubmit = async () => {
 
     const binding = bindingEditor.value?.change
     if (bindingEditor.value?.linking && !binding) {
-      appStore.showError(t('admin.upstreamMonitor.choose') + ' · ' + t('admin.upstreamMonitor.pinned'))
+      appStore.showError(t('admin.upstreamMonitor.bindingIncomplete'))
       return
     }
     if (binding !== undefined) updatePayload.upstream_monitor_binding = binding

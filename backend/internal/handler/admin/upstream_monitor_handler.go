@@ -358,6 +358,28 @@ func (h *UpstreamMonitorHandler) DeleteChannel(c *gin.Context) {
 	response.Success(c, gin.H{"deleted": channelID})
 }
 
+func (h *UpstreamMonitorHandler) BindingChannels(c *gin.Context) {
+	channels, err := h.service.BindingChannels(c.Request.Context())
+	if err != nil {
+		writeUpMonError(c, err)
+		return
+	}
+	response.Success(c, gin.H{"items": channels})
+}
+
+func (h *UpstreamMonitorHandler) BindingOptions(c *gin.Context) {
+	channelID, ok := upMonPathID(c)
+	if !ok {
+		return
+	}
+	options, err := h.service.BindingOptions(c.Request.Context(), channelID)
+	if err != nil {
+		writeUpMonError(c, err)
+		return
+	}
+	response.Success(c, options)
+}
+
 // PinnedGroups GET /api/v1/admin/upstream-monitor/pinned-groups
 func (h *UpstreamMonitorHandler) PinnedGroups(c *gin.Context) {
 	groups, err := h.service.ListPinnedGroups(c.Request.Context())
@@ -493,6 +515,8 @@ func RegisterUpstreamMonitorRoutes(admin *gin.RouterGroup, h *UpstreamMonitorHan
 		monitor.DELETE("/channels/:id", h.DeleteChannel)
 		monitor.POST("/channels/:id/refresh", h.RefreshChannel)
 		monitor.POST("/refresh", h.RefreshAll)
+		monitor.GET("/binding-channels", h.BindingChannels)
+		monitor.POST("/channels/:id/binding-options", h.BindingOptions)
 		monitor.GET("/pinned-groups", h.PinnedGroups)
 		monitor.PATCH("/groups/:id", h.UpdateGroupPin)
 		monitor.GET("/channels/:id/groups", h.ChannelGroups)

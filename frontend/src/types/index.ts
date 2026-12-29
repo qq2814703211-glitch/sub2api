@@ -1376,13 +1376,15 @@ export interface MonitorBinding {
   group_name: string
   group_status: string
   rate_applied?: number | null
+  rate_declared?: number | null
   anomaly?: string
 }
 
 export interface MonitorBindingChange {
   group_id: number
   revision: number
-  remote_key_ref?: string
+  remote_key_ref: string
+  channel_revision: number
 }
 
 export interface Account {
@@ -1551,10 +1553,13 @@ export interface AccountSchedulerGroupScore {
 }
 
 // Account Usage types
+export type AccountCostSource = 'upstream_key' | 'upstream_key_estimated' | 'request_snapshot'
+
 export interface WindowStats {
   requests: number
   tokens: number
-  cost: number // Account cost (account multiplier)
+  cost: number // Account cost
+  cost_source?: AccountCostSource
   standard_cost?: number
   user_cost?: number
   upstream_errors?: number | null // Today stats only; absent when ops monitoring is disabled
@@ -2445,7 +2450,8 @@ export interface AccountUsageHistory {
   requests: number
   tokens: number
   cost: number
-  actual_cost: number // Account cost (account multiplier)
+  actual_cost: number // Account cost
+  cost_source?: AccountCostSource
   user_cost: number // User/API key billed cost (group multiplier)
   upstream_errors?: number | null // Absent when ops monitoring is disabled
 }
@@ -2453,7 +2459,10 @@ export interface AccountUsageHistory {
 export interface AccountUsageSummary {
   days: number
   actual_days_used: number
-  total_cost: number // Account cost (account multiplier)
+  cost_days_used?: number
+  total_cost: number // Account cost
+  cost_source?: AccountCostSource | 'mixed'
+  cost_estimated?: boolean
   total_user_cost: number
   total_standard_cost: number
   total_requests: number
@@ -2468,6 +2477,7 @@ export interface AccountUsageSummary {
   today: {
     date: string
     cost: number
+    cost_source?: AccountCostSource
     user_cost: number
     requests: number
     tokens: number
@@ -2476,6 +2486,7 @@ export interface AccountUsageSummary {
     date: string
     label: string
     cost: number
+    cost_source?: AccountCostSource
     user_cost: number
     requests: number
   } | null
@@ -2484,6 +2495,7 @@ export interface AccountUsageSummary {
     label: string
     requests: number
     cost: number
+    cost_source?: AccountCostSource
     user_cost: number
   } | null
 }

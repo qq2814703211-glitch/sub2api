@@ -1121,14 +1121,8 @@ func (s *BatchImagePublicService) resolvePricingSnapshot(ctx context.Context, ow
 		)
 		holdMultiplier = discountMultiplier
 	}
-	accountMultiplier := 1.0
-	if account != nil {
-		accountMultiplier = account.BillingRateMultiplier()
-	}
-	if accountMultiplier < 0 {
-		accountMultiplier = 0
-	}
-	standardUnitPrice := unit * groupMultiplier * accountMultiplier
+	accountMultiplier := account.BillingRateMultiplier()
+	standardUnitPrice := unit * groupMultiplier * batchImageAccountPriceMultiplier(account, accountMultiplier)
 	billableUnitPrice := standardUnitPrice * discountMultiplier
 	holdUnitPrice := standardUnitPrice * holdMultiplier
 	return &BatchImagePricingSnapshot{
@@ -1143,6 +1137,27 @@ func (s *BatchImagePublicService) resolvePricingSnapshot(ctx context.Context, ow
 		EstimatedCost:           billableUnitPrice * float64(len(req.Items)),
 		HoldAmount:              holdUnitPrice * float64(len(req.Items)),
 	}, nil
+}
+
+func batchImageAccountPriceMultiplier(account *Account, accountMultiplier float64) float64 {
+	if account == nil || account.UpstreamMonitorBinding == nil {
+		return accountMultiplier
+	}
+	// The account row stores the price and cost rates from the same
+	// successful write. The current group observation can be newer or anomalous.
+	snapshot, _ := account.Extra[UpstreamBillingProbeExtraKey].(map[string]any)
+	syncedRate, ok := resolveAccountExtraNumber(snapshot, "synced_rate_multiplier")
+	if snapshot["source"] != UpMonBindingRateSourceBinding || snapshot["status"] != UpstreamBillingProbeStatusOK || !ok || syncedRate != accountMultiplier {
+		return accountMultiplier
+	}
+	data, _ := snapshot["data"].(map[string]any)
+	if priceRate, ok := resolveAccountExtraNumber(data, "batch_image_price_multiplier"); ok && priceRate >= 0 && mediaFinite(priceRate) {
+		return priceRate
+	}
+	if declaredRate, ok := upstreamBillingProbeSyncRate(data); ok {
+		return declaredRate
+	}
+	return accountMultiplier
 }
 
 func (s *BatchImagePublicService) enabled() bool {

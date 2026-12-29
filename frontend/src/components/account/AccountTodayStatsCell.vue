@@ -35,9 +35,13 @@
       <!-- Cost (Account) -->
       <div class="flex items-center gap-1">
         <span class="text-gray-500 dark:text-gray-400">{{ t('usage.accountBilled') }}:</span>
-        <span class="font-medium text-emerald-600 dark:text-emerald-400">{{
-          formatCurrency(props.stats.cost)
-        }}</span>
+        <span
+          class="font-medium text-emerald-600 dark:text-emerald-400"
+          data-testid="today-account-cost"
+        >{{ formatCurrency(props.stats.cost) }}{{ props.stats.cost_source === 'upstream_key_estimated' ? '*' : '' }}</span>
+      </div>
+      <div v-if="costSourceKey" class="text-xs text-gray-500 dark:text-gray-400">
+        {{ t(costSourceKey) }}
       </div>
       <!-- Cost (User/API Key) -->
       <div v-if="props.stats.user_cost != null" class="flex items-center gap-1">
@@ -73,8 +77,10 @@
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { WindowStats } from '@/types'
+import { getAccountCostSourceKey } from '@/utils/accountCostSource'
 import { formatNumber, formatCurrency } from '@/utils/format'
 
 const props = withDefaults(
@@ -91,6 +97,7 @@ const props = withDefaults(
 )
 
 const { t } = useI18n()
+const costSourceKey = computed(() => getAccountCostSourceKey(props.stats?.cost_source))
 
 // Format large token numbers (e.g., 1234567 -> 1.23M)
 const formatTokens = (tokens: number): string => {

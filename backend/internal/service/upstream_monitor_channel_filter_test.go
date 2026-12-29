@@ -135,12 +135,18 @@ func TestUpMonChannelPageReadsCompanionAmountAndGroupsAfterSort(t *testing.T) {
 }
 
 func TestUpMonListPinnedGroupsBatchesVisibleGroups(t *testing.T) {
-	ratio := decimal.NewFromInt(2)
+	ratio := decimal.RequireFromString("6.5")
+	multiplier := decimal.NewFromInt(10)
+	applied := 0.65
 	repo := &upMonChannelFilterRepo{
-		channels: []UpMonAdminChannel{{ID: 4, Name: "Four"}, {ID: 2, Name: "Two"}, {ID: 1, Name: "One"}},
+		channels: []UpMonAdminChannel{
+			{ID: 4, Name: "Four"},
+			{ID: 2, Name: "Two", RechargeMultiplier: &multiplier, RechargeMultiplierMode: "divide"},
+			{ID: 1, Name: "One"},
+		},
 		groups: map[int64][]UpMonAdminGroup{
 			4: {{ID: 42, Name: "B", Pinned: true, Status: "removed"}, {ID: 41, Name: "A", Pinned: true}},
-			2: {{ID: 23, Pinned: false}, {ID: 21, Pinned: true, EffectiveBaseRatio: &ratio}},
+			2: {{ID: 23, Pinned: false}, {ID: 21, Pinned: true, Status: "active", EffectiveBaseRatio: &ratio}},
 		},
 	}
 	s := &UpMonAdminService{Repo: repo}
@@ -148,7 +154,7 @@ func TestUpMonListPinnedGroupsBatchesVisibleGroups(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, [][]int64{{4, 2, 1}}, repo.groupReads)
 	require.Equal(t, []UpMonPinnedGroupView{
-		{GroupID: 21, ChannelID: 2, ChannelName: "Two", EffectiveBaseRatio: &ratio},
+		{GroupID: 21, ChannelID: 2, ChannelName: "Two", Status: "active", EffectiveBaseRatio: &ratio, AccountRateMultiplier: &applied},
 		{GroupID: 41, ChannelID: 4, ChannelName: "Four", Name: "A"},
 		{GroupID: 42, ChannelID: 4, ChannelName: "Four", Name: "B", Status: "removed"},
 	}, result)

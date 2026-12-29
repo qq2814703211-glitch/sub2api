@@ -435,13 +435,13 @@ func (r *usageLogRepository) GetAccountUpstreamErrorCountsBatch(ctx context.Cont
 // 日期分组口径与 GetAccountUsageStats 保持一致。
 func (r *usageLogRepository) GetAccountDailyUpstreamErrorCounts(ctx context.Context, accountID int64, startTime, endTime time.Time) (map[string]int64, error) {
 	query := `
-		SELECT TO_CHAR(created_at, 'YYYY-MM-DD') as date, COUNT(*)
+		SELECT TO_CHAR(created_at AT TIME ZONE $4, 'YYYY-MM-DD') as date, COUNT(*)
 		FROM ops_error_logs
 		WHERE account_id = $1 AND created_at >= $2 AND created_at < $3
 			AND ` + accountUpstreamErrorPredicate + `
 		GROUP BY date
 	`
-	rows, err := r.sql.QueryContext(ctx, query, accountID, startTime, endTime)
+	rows, err := r.sql.QueryContext(ctx, query, accountID, startTime, endTime, resolveUsageStatsTimezone())
 	if err != nil {
 		return nil, err
 	}
@@ -990,7 +990,7 @@ func (r *usageLogRepository) GetAccountUsageStats(ctx context.Context, accountID
 
 	query := `
 		SELECT
-			TO_CHAR(created_at, 'YYYY-MM-DD') as date,
+			TO_CHAR(created_at AT TIME ZONE $4, 'YYYY-MM-DD') as date,
 			COUNT(*) as requests,
 			COALESCE(SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens), 0) as tokens,
 			COALESCE(SUM(total_cost), 0) as cost,
@@ -1002,7 +1002,7 @@ func (r *usageLogRepository) GetAccountUsageStats(ctx context.Context, accountID
 		ORDER BY date ASC
 	`
 
-	rows, err := r.sql.QueryContext(ctx, query, accountID, startTime, endTime)
+	rows, err := r.sql.QueryContext(ctx, query, accountID, startTime, endTime, resolveUsageStatsTimezone())
 	if err != nil {
 		return nil, err
 	}
@@ -1035,14 +1035,23 @@ func (r *usageLogRepository) GetAccountUsageStats(ctx context.Context, accountID
 			Cost:       cost,
 			ActualCost: actualCost,
 			UserCost:   userCost,
+			CostSource: usagestats.AccountCostSourceRequestSnapshot,
 		})
 	}
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
+	keyCosts, costErr := r.GetAccountDailyKeyCostsBatch(ctx, []int64{accountID}, startTime, endTime)
+	if costErr != nil {
+		logger.LegacyPrintf("repository.usage_log", "GetAccountDailyKeyCostsBatch failed in GetAccountUsageStats: %v", costErr)
+	} else if costs := keyCosts[accountID]; len(costs) != 0 {
+		history = mergeAccountDailyKeyCosts(history, costs)
+	}
 
 	var totalAccountCost, totalUserCost, totalStandardCost float64
 	var totalRequests, totalTokens int64
+	var actualDaysUsed, costDaysUsed int
+	var hasSnapshot, hasKey, costEstimated bool
 	var highestCostDay, highestRequestDay *AccountUsageHistory
 
 	for i := range history {
@@ -1052,18 +1061,34 @@ func (r *usageLogRepository) GetAccountUsageStats(ctx context.Context, accountID
 		totalStandardCost += h.Cost
 		totalRequests += h.Requests
 		totalTokens += h.Tokens
+		if h.Requests > 0 {
+			actualDaysUsed++
+		}
+		if h.Requests > 0 || h.ActualCost > 0 {
+			costDaysUsed++
+		}
+		hasSnapshot = hasSnapshot || h.CostSource == usagestats.AccountCostSourceRequestSnapshot
+		hasKey = hasKey || h.CostSource != usagestats.AccountCostSourceRequestSnapshot
+		costEstimated = costEstimated || h.CostSource == usagestats.AccountCostSourceUpstreamKeyEstimated
 
 		if highestCostDay == nil || h.ActualCost > highestCostDay.ActualCost {
 			highestCostDay = h
 		}
-		if highestRequestDay == nil || h.Requests > highestRequestDay.Requests {
+		if h.Requests > 0 && (highestRequestDay == nil || h.Requests > highestRequestDay.Requests) {
 			highestRequestDay = h
 		}
 	}
 
-	actualDaysUsed := len(history)
-	if actualDaysUsed == 0 {
-		actualDaysUsed = 1
+	actualDaysUsed = max(actualDaysUsed, 1)
+	costDaysUsed = max(costDaysUsed, 1)
+	costSource := usagestats.AccountCostSourceRequestSnapshot
+	switch {
+	case hasSnapshot && hasKey:
+		costSource = usagestats.AccountCostSourceMixed
+	case costEstimated:
+		costSource = usagestats.AccountCostSourceUpstreamKeyEstimated
+	case hasKey:
+		costSource = usagestats.AccountCostSourceUpstreamKey
 	}
 
 	avgQuery := "SELECT COALESCE(AVG(duration_ms), 0) as avg_duration_ms FROM usage_logs WHERE account_id = $1 AND created_at >= $2 AND created_at < $3"
@@ -1080,28 +1105,35 @@ func (r *usageLogRepository) GetAccountUsageStats(ctx context.Context, accountID
 		TotalStandardCost: totalStandardCost,
 		TotalRequests:     totalRequests,
 		TotalTokens:       totalTokens,
-		AvgDailyCost:      totalAccountCost / float64(actualDaysUsed),
+		AvgDailyCost:      totalAccountCost / float64(costDaysUsed),
 		AvgDailyUserCost:  totalUserCost / float64(actualDaysUsed),
 		AvgDailyRequests:  float64(totalRequests) / float64(actualDaysUsed),
 		AvgDailyTokens:    float64(totalTokens) / float64(actualDaysUsed),
 		AvgDurationMs:     avgDuration,
+		CostSource:        costSource,
+		CostEstimated:     costEstimated,
+	}
+	if costDaysUsed != actualDaysUsed {
+		summary.CostDaysUsed = costDaysUsed
 	}
 
 	todayStr := timezone.Now().Format("2006-01-02")
 	for i := range history {
 		if history[i].Date == todayStr {
 			summary.Today = &struct {
-				Date     string  `json:"date"`
-				Cost     float64 `json:"cost"`
-				UserCost float64 `json:"user_cost"`
-				Requests int64   `json:"requests"`
-				Tokens   int64   `json:"tokens"`
+				Date       string  `json:"date"`
+				Cost       float64 `json:"cost"`
+				CostSource string  `json:"cost_source,omitempty"`
+				UserCost   float64 `json:"user_cost"`
+				Requests   int64   `json:"requests"`
+				Tokens     int64   `json:"tokens"`
 			}{
-				Date:     history[i].Date,
-				Cost:     history[i].ActualCost,
-				UserCost: history[i].UserCost,
-				Requests: history[i].Requests,
-				Tokens:   history[i].Tokens,
+				Date:       history[i].Date,
+				Cost:       history[i].ActualCost,
+				CostSource: history[i].CostSource,
+				UserCost:   history[i].UserCost,
+				Requests:   history[i].Requests,
+				Tokens:     history[i].Tokens,
 			}
 			break
 		}
@@ -1109,33 +1141,37 @@ func (r *usageLogRepository) GetAccountUsageStats(ctx context.Context, accountID
 
 	if highestCostDay != nil {
 		summary.HighestCostDay = &struct {
-			Date     string  `json:"date"`
-			Label    string  `json:"label"`
-			Cost     float64 `json:"cost"`
-			UserCost float64 `json:"user_cost"`
-			Requests int64   `json:"requests"`
+			Date       string  `json:"date"`
+			Label      string  `json:"label"`
+			Cost       float64 `json:"cost"`
+			CostSource string  `json:"cost_source,omitempty"`
+			UserCost   float64 `json:"user_cost"`
+			Requests   int64   `json:"requests"`
 		}{
-			Date:     highestCostDay.Date,
-			Label:    highestCostDay.Label,
-			Cost:     highestCostDay.ActualCost,
-			UserCost: highestCostDay.UserCost,
-			Requests: highestCostDay.Requests,
+			Date:       highestCostDay.Date,
+			Label:      highestCostDay.Label,
+			Cost:       highestCostDay.ActualCost,
+			CostSource: highestCostDay.CostSource,
+			UserCost:   highestCostDay.UserCost,
+			Requests:   highestCostDay.Requests,
 		}
 	}
 
 	if highestRequestDay != nil {
 		summary.HighestRequestDay = &struct {
-			Date     string  `json:"date"`
-			Label    string  `json:"label"`
-			Requests int64   `json:"requests"`
-			Cost     float64 `json:"cost"`
-			UserCost float64 `json:"user_cost"`
+			Date       string  `json:"date"`
+			Label      string  `json:"label"`
+			Requests   int64   `json:"requests"`
+			Cost       float64 `json:"cost"`
+			CostSource string  `json:"cost_source,omitempty"`
+			UserCost   float64 `json:"user_cost"`
 		}{
-			Date:     highestRequestDay.Date,
-			Label:    highestRequestDay.Label,
-			Requests: highestRequestDay.Requests,
-			Cost:     highestRequestDay.ActualCost,
-			UserCost: highestRequestDay.UserCost,
+			Date:       highestRequestDay.Date,
+			Label:      highestRequestDay.Label,
+			Requests:   highestRequestDay.Requests,
+			Cost:       highestRequestDay.ActualCost,
+			CostSource: highestRequestDay.CostSource,
+			UserCost:   highestRequestDay.UserCost,
 		}
 	}
 
@@ -1162,4 +1198,26 @@ func (r *usageLogRepository) GetAccountUsageStats(ctx context.Context, accountID
 		UpstreamEndpoints: upstreamEndpoints,
 	}
 	return resp, nil
+}
+
+func mergeAccountDailyKeyCosts(history []AccountUsageHistory, costs map[string]usagestats.AccountDayKeyCost) []AccountUsageHistory {
+	for i := range history {
+		row := &history[i]
+		if cost, found := costs[row.Date]; found {
+			row.ActualCost = cost.Amount
+			row.CostSource = cost.Source()
+			delete(costs, row.Date)
+		}
+	}
+	for day, cost := range costs {
+		date, _ := time.Parse(time.DateOnly, day)
+		history = append(history, AccountUsageHistory{
+			Date:       day,
+			Label:      date.Format("01/02"),
+			ActualCost: cost.Amount,
+			CostSource: cost.Source(),
+		})
+	}
+	sort.Slice(history, func(i, j int) bool { return history[i].Date < history[j].Date })
+	return history
 }

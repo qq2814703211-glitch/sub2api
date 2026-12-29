@@ -66,8 +66,10 @@
           ${{ (stats?.total_actual_cost || 0).toFixed(4) }}
         </p>
         <p class="text-xs text-gray-500 dark:text-dark-400">
-          <template v-if="showAccountCost && totalAccountCost != null">
-            <span class="text-orange-500">{{ t('usage.accountCost') }} ${{ totalAccountCost.toFixed(4) }}</span>
+          <template v-if="accountCostStats?.total_account_cost != null">
+            <span class="text-orange-500">
+              {{ t('usage.accountCost') }} ${{ accountCostStats.total_account_cost.toFixed(4) }}{{ accountCostStats.cost_source === 'upstream_key_estimated' ? '*' : '' }}
+            </span>
             <span> · </span>
           </template>
           <span>
@@ -75,6 +77,7 @@
             <span :class="{ 'line-through': strikeStandardCost }">${{ (stats?.total_cost || 0).toFixed(4) }}</span>
           </span>
         </p>
+        <p v-if="costSourceKey" class="text-xs text-gray-500 dark:text-dark-400">{{ t(costSourceKey) }}</p>
       </div>
     </div>
     <div class="card p-4 flex items-center gap-3">
@@ -93,23 +96,27 @@ import type { AdminUsageStatsResponse } from '@/api/admin/usage'
 import type { UsageStatsResponse } from '@/types'
 import Icon from '@/components/icons/Icon.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import { getAccountCostSourceKey } from '@/utils/accountCostSource'
 
 const props = withDefaults(defineProps<{
   stats: (AdminUsageStatsResponse | UsageStatsResponse) | null
   showAccountCost?: boolean
   strikeStandardCost?: boolean
 }>(), {
-  showAccountCost: true,
+  showAccountCost: false,
   strikeStandardCost: false,
 })
 
 const { t } = useI18n()
 
-const totalAccountCost = computed(() => {
-  const stats = props.stats as (AdminUsageStatsResponse & { total_account_cost?: number }) | null
-  return stats?.total_account_cost ?? null
+const accountCostStats = computed(() => {
+  if (!props.showAccountCost || !props.stats || !('total_account_cost' in props.stats)) return null
+  return props.stats
 })
-const showAccountCost = computed(() => props.showAccountCost)
+const costSourceKey = computed(() => {
+  const stats = accountCostStats.value
+  return stats?.total_account_cost == null ? undefined : getAccountCostSourceKey(stats.cost_source)
+})
 const strikeStandardCost = computed(() => props.strikeStandardCost)
 
 const formatDuration = (ms: number) =>

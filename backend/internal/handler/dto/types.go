@@ -887,6 +887,7 @@ type UpstreamMonitorBindingDTO struct {
 	RemoteKeyMasked string   `json:"remote_key_masked"`
 	GroupName       string   `json:"group_name"`
 	GroupStatus     string   `json:"group_status"`
+	RateDeclared    *float64 `json:"rate_declared"`
 	RateApplied     *float64 `json:"rate_applied"`
 	Anomaly         string   `json:"anomaly"`
 	// RestoreRateMultiplier is the rate an explicit unbind would restore
@@ -915,6 +916,10 @@ func UpstreamMonitorBindingFromService(state *service.UpstreamMonitorBindingStat
 		GroupName:       state.GroupName,
 		GroupStatus:     state.GroupStatus,
 		Anomaly:         state.Anomaly,
+	}
+	if state.RateDeclared != nil {
+		v := *state.RateDeclared
+		out.RateDeclared = &v
 	}
 	if state.RateApplied != nil {
 		v := *state.RateApplied

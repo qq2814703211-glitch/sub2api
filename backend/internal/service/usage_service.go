@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
@@ -888,4 +890,68 @@ func (s *UsageService) GetStatsWithFilters(ctx context.Context, filters usagesta
 		return nil, fmt.Errorf("get usage stats with filters: %w", err)
 	}
 	return stats, nil
+}
+
+// AdminUsageStats describes the source of the account cost displayed in the usage summary.
+type AdminUsageStats struct {
+	usagestats.UsageStats
+	CostSource string `json:"cost_source"`
+}
+
+func (s *UsageService) GetAdminStatsWithFilters(ctx context.Context, filters usagestats.UsageLogFilters) (*AdminUsageStats, error) {
+	// These list-only filters prevent a Key debit from representing a request
+	// subset but do not change how the stats endpoint aggregates the ledger.
+	ledgerFilters := filters
+	ledgerFilters.RequestID = ""
+	ledgerFilters.SuccessfulOnly = false
+	stats, err := s.GetStatsWithFilters(ctx, ledgerFilters)
+	if err != nil || stats == nil {
+		return nil, err
+	}
+	result := &AdminUsageStats{UsageStats: *stats, CostSource: usagestats.AccountCostSourceRequestSnapshot}
+	if cost, ok := s.adminUsageAccountKeyCost(ctx, filters); ok {
+		result.TotalAccountCost = &cost.Amount
+		result.CostSource = cost.Source()
+	}
+	return result, nil
+}
+
+func (s *UsageService) adminUsageAccountKeyCost(ctx context.Context, filters usagestats.UsageLogFilters) (usagestats.AccountDayKeyCost, bool) {
+	var cost usagestats.AccountDayKeyCost
+	if filters.AccountID <= 0 || filters.UserID > 0 || filters.APIKeyID > 0 || filters.GroupID > 0 ||
+		filters.RequestID != "" || filters.SuccessfulOnly || filters.Model != "" || filters.RequestType != nil ||
+		filters.Stream != nil || filters.NativeCompactionV2 != nil || filters.BillingType != nil ||
+		filters.BillingMode != "" || filters.UpstreamModelMismatch != nil || filters.StartTime == nil || filters.EndTime == nil {
+		return cost, false
+	}
+	reader, ok := s.usageRepo.(accountDailyKeyCostReader)
+	if !ok {
+		return cost, false
+	}
+	start, end := *filters.StartTime, *filters.EndTime
+	if !start.Before(end) || !start.Equal(GroupUsageTodayStart(start)) || !end.Equal(GroupUsageTodayStart(end)) {
+		return cost, false
+	}
+	byAccount, err := reader.GetAccountDailyKeyCostsBatch(ctx, []int64{filters.AccountID}, start, end)
+	if err != nil {
+		slog.Warn("admin_usage_key_cost_query_failed", "account_id", filters.AccountID, "error", err)
+		return cost, false
+	}
+
+	// An absent day leaves the whole summary on the per-request amount. A Key
+	// debit can replace that amount only when it covers the entire selection.
+	daily := byAccount[filters.AccountID]
+	loc := timezone.Location()
+	for dayStart := start; dayStart.Before(end); {
+		debit, found := daily[GroupUsageDate(dayStart)]
+		if !found {
+			return cost, false
+		}
+		cost.Amount += debit.Amount
+		cost.Estimated = cost.Estimated || debit.Estimated
+		year, month, day := dayStart.In(loc).Date()
+		nextDate := time.Date(year, month, day+1, 0, 0, 0, 0, time.UTC)
+		dayStart = UpMonBusinessDayStart(nextDate, loc)
+	}
+	return cost, !math.IsInf(cost.Amount, 0) && !math.IsNaN(cost.Amount)
 }

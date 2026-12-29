@@ -1,6 +1,6 @@
 package repository
 
-// Pinned-group binding persistence (GloryCode 0.3.20, lane up-bind).
+// Upstream binding persistence (GloryCode 0.3.20, lane up-bind).
 //
 // Everything here runs inside the account-edit transaction opened by
 // updateAccount, through the ent client that is already bound to that
@@ -35,18 +35,27 @@ type upmonBindingTarget struct {
 	ChannelID          int64
 	Name               string
 	StableKey          string
-	Pinned             bool
+	ChannelRevision    int64
 	Status             string
 	Revision           int64
 	BaseRatio          sql.NullString
 	RateSource         string
 	RawRateMatchesBase bool
+	RechargeMultiplier sql.NullString
+	RechargeMode       string
 }
 
 type upmonBindingKey struct {
 	ID        int64
 	MaskedRef string
 	Source    string
+	GroupKey  string
+}
+
+// Empty group metadata from older or limited upstreams and a dynamic NewAPI
+// group require an explicit choice. A known static group must match the key.
+func upmonKeyMatchesGroup(keyGroup, stableKey string) bool {
+	return keyGroup == "" || keyGroup == "name:auto" || keyGroup == stableKey
 }
 
 var errUpmonProbeBindingInvalid = infraerrors.BadRequest(
@@ -115,12 +124,12 @@ func lockUpmonBindingGroup(ctx context.Context, client *dbent.Client, groupID in
 	// Account edits already hold the account row. A refresh holds the channel
 	// and group first, so waiting on either here can deadlock with that refresh.
 	err := upmonQuerySingleRow(ctx, client, `
-		SELECT g.id, g.channel_id, g.name, g.stable_key, g.pinned, g.status, g.revision, g.effective_base_ratio::text, g.rate_source,
-		       COALESCE(g.raw_ratio = g.effective_base_ratio, false)
+		SELECT g.id, g.channel_id, g.name, g.stable_key, c.revision, g.status, g.revision, g.effective_base_ratio::text, g.rate_source,
+		       COALESCE(g.raw_ratio = g.effective_base_ratio, false), c.recharge_multiplier::text, c.recharge_multiplier_mode
 		FROM upmon_groups g JOIN upmon_channels c ON c.id = g.channel_id WHERE g.id = $1
-		FOR UPDATE OF g NOWAIT FOR KEY SHARE OF c NOWAIT
-	`, groupID).Scan(&out.GroupID, &out.ChannelID, &out.Name, &out.StableKey, &out.Pinned, &out.Status,
-		&out.Revision, &out.BaseRatio, &out.RateSource, &out.RawRateMatchesBase)
+		FOR UPDATE OF g NOWAIT FOR SHARE OF c NOWAIT
+	`, groupID).Scan(&out.GroupID, &out.ChannelID, &out.Name, &out.StableKey, &out.ChannelRevision, &out.Status,
+		&out.Revision, &out.BaseRatio, &out.RateSource, &out.RawRateMatchesBase, &out.RechargeMultiplier, &out.RechargeMode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: group %d does not exist", service.ErrUpstreamMonitorGroupNotBindable, groupID)
 	}
@@ -128,24 +137,6 @@ func lockUpmonBindingGroup(ctx context.Context, client *dbent.Client, groupID in
 		return nil, upmonBindingLockError(err)
 	}
 	return &out, nil
-}
-
-func upmonBindingGroupRate(base sql.NullString, source string) (float64, string) {
-	// A refresh may flag a failed observation while retaining the last good rate.
-	switch source {
-	case service.UpMonRateSourceRatioInvalid:
-		return 0, service.UpMonBindingAnomalyRateOutOfRange
-	case service.UpMonRateSourceBaseOverrideUnknown:
-		return 0, service.UpMonBindingAnomalyRateMissing
-	}
-	if !base.Valid {
-		return service.UpstreamMonitorBindingBaseRate(nil)
-	}
-	ratio, err := decimal.NewFromString(base.String)
-	if err != nil {
-		return 0, service.UpMonBindingAnomalyRateOutOfRange
-	}
-	return service.UpstreamMonitorBindingBaseRate(&ratio)
 }
 
 const upmonBindingRestoreRateMax = 999999.9999
@@ -172,13 +163,13 @@ func resolveUpmonBindingRemoteKey(ctx context.Context, client *dbent.Client, cha
 	// A reference may be the local id, the remote key id or its masked display
 	// value; all three are resolved inside the group's channel only.
 	err := upmonQuerySingleRow(ctx, client, `
-		SELECT MIN(id), MIN(masked_ref), MIN(source_key)
+		SELECT MIN(id), MIN(masked_ref), MIN(source_key), MIN(group_stable_key)
         FROM upmon_remote_keys
         WHERE channel_id = $1 AND status='active'
           AND CASE WHEN $2 LIKE 'local:%' THEN 'local:' || id::text = $2
               ELSE id::text = $2 OR remote_key_id = $2 OR (masked_ref <> '' AND masked_ref = $2) END
         HAVING COUNT(*)=1
-	`, channelID, ref).Scan(&key.ID, &key.MaskedRef, &key.Source)
+	`, channelID, ref).Scan(&key.ID, &key.MaskedRef, &key.Source, &key.GroupKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: remote key %q", service.ErrUpstreamMonitorRemoteKeyForeign, ref)
 	}
@@ -356,7 +347,7 @@ func checkBulkUpmonProbeBindingIdentity(ctx context.Context, exec sqlExecutor, i
 }
 
 func lockUpmonActiveBindingDetail(ctx context.Context, client *dbent.Client, accountID int64) (*upmonActiveBinding, error) {
-	// A refresh may hold this binding while waiting for our account row.
+	// A concurrent binding writer may already hold the interval.
 	var active upmonActiveBinding
 	err := upmonQuerySingleRow(ctx, client, `
 		SELECT id, group_id, remote_key_id, prior_rate_multiplier::text, prior_rate_source, base_rate_source
@@ -457,11 +448,8 @@ func (r *accountRepository) bindUpstreamMonitorGroup(
 	if err != nil {
 		return nil, nil, err
 	}
-	// Pre-commit re-validation: the caller read a pinned, active group; if that
-	// stopped being true between the read and this write, the binding is
-	// refused instead of silently binding an un-pinned or vanished group.
-	if !group.Pinned {
-		return nil, nil, fmt.Errorf("%w: group %q is not pinned", service.ErrUpstreamMonitorGroupNotBindable, group.Name)
+	if target.ChannelRevision > 0 && group.ChannelRevision != target.ChannelRevision {
+		return nil, nil, service.ErrUpstreamMonitorRevisionConflict
 	}
 	if group.Status != UpmonGroupStatusActive {
 		return nil, nil, fmt.Errorf("%w: group %q status is %s", service.ErrUpstreamMonitorGroupNotBindable, group.Name, group.Status)
@@ -475,7 +463,11 @@ func (r *accountRepository) bindUpstreamMonitorGroup(
 	if err != nil {
 		return nil, nil, err
 	}
-	rate, anomaly := upmonBindingGroupRate(group.BaseRatio, group.RateSource)
+	if remoteKey != nil && !upmonKeyMatchesGroup(remoteKey.GroupKey, group.StableKey) {
+		return nil, nil, service.ErrUpstreamMonitorRevisionConflict
+	}
+	groupRate := upmonBindingGroupRate(group.BaseRatio, group.RateSource, group.RechargeMultiplier, group.RechargeMode)
+	rate, anomaly := groupRate.applied, groupRate.anomaly
 	if err := validateUpmonProbeBinding(ctx, client, account, group, remoteKey, anomaly); err != nil {
 		return nil, nil, err
 	}
@@ -514,6 +506,18 @@ func (r *accountRepository) bindUpstreamMonitorGroup(
 		Anomaly:         anomaly,
 		BaseRateSource:  baseSource,
 	}
+	previous, _ := account.Extra[service.UpstreamBillingProbeExtraKey].(map[string]any)
+	price := groupRate.batchPrice()
+	canUpdate := anomaly == "" || price != nil
+	if canUpdate {
+		if anomaly != "" {
+			rate = currentRate
+		}
+		if price == nil {
+			price = new(previousUpmonBatchPrice(previous, currentRate))
+		}
+		state.RateDeclared = &groupRate.declared
+	}
 
 	key := sql.NullInt64{}
 	if remoteKeyID != nil {
@@ -522,7 +526,9 @@ func (r *accountRepository) bindUpstreamMonitorGroup(
 	if active != nil && active.GroupID == group.GroupID && active.RemoteKeyID == key {
 		state.BindingID = active.ID
 		state.PriorRate = upmonBindingRestoreRate(active.PriorRate)
-		if anomaly != "" || (rate == currentRate && baseSource == active.BaseRateSource) {
+		data, _ := previous["data"].(map[string]any)
+		if !canUpdate || (rate == currentRate && baseSource == active.BaseRateSource &&
+			data["resolved_rate_multiplier"] == groupRate.declared && data["batch_image_price_multiplier"] == *price) {
 			state.BaseRateSource = active.BaseRateSource
 			return nil, state, nil
 		}
@@ -534,6 +540,7 @@ func (r *accountRepository) bindUpstreamMonitorGroup(
 			return nil, nil, err
 		}
 		state.RateApplied = &rate
+		account.Extra[service.UpstreamBillingProbeExtraKey] = bindingDeclarationSnapshot(groupRate.declared, rate, *price, group.Name, time.Now().UTC())
 		return &rate, state, nil
 	}
 
@@ -573,10 +580,11 @@ func (r *accountRepository) bindUpstreamMonitorGroup(
 		return nil, nil, err
 	}
 	state.PriorRate = upmonBindingRestoreRate(priorRate)
-	if anomaly != "" {
+	if !canUpdate {
 		return nil, state, nil
 	}
 	state.RateApplied = &rate
+	account.Extra[service.UpstreamBillingProbeExtraKey] = bindingDeclarationSnapshot(groupRate.declared, rate, *price, group.Name, time.Now().UTC())
 	return &rate, state, nil
 }
 
@@ -638,6 +646,7 @@ func (r *UpstreamMonitorRepository) restoreDeletedChannelBindingRates(ctx contex
 	if err != nil {
 		return err
 	}
+	r.changedAccountIDs = append(r.changedAccountIDs, idUpdates...)
 	for _, id := range idUpdates {
 		if err := enqueueSchedulerOutbox(ctx, r.db, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
 			return err
@@ -661,9 +670,10 @@ func listActiveUpmonBindingStates(ctx context.Context, queryer sqlQueryer, accou
 	rows, err := queryer.QueryContext(ctx, `
 		SELECT b.account_id, b.id, b.group_id, b.channel_id, b.remote_key_id, COALESCE(k.masked_ref, ''),
 		       c.display_name, c.name,
-		       g.name, g.status, g.pinned, b.base_rate_source, b.prior_rate_multiplier::text,
+		       g.name, g.status, COALESCE(k.group_stable_key NOT IN ('', 'name:auto', g.stable_key), false), b.base_rate_source, b.prior_rate_multiplier::text,
 		       COALESCE(g.rate_observed_at, b.started_at), COALESCE(a.rate_multiplier::text, ''),
-		       g.effective_base_ratio::text, g.rate_source, COALESCE(k.status = 'active', false)
+		       g.effective_base_ratio::text, g.rate_source, COALESCE(k.status = 'active', false),
+		       c.recharge_multiplier::text, c.recharge_multiplier_mode
 		FROM upmon_bindings b
 		JOIN upmon_channels c ON c.id = b.channel_id
 		JOIN upmon_groups g ON g.id = b.group_id AND g.channel_id = b.channel_id
@@ -698,7 +708,7 @@ func scanActiveBindingState(sc interface{ Scan(dest ...any) error }) (int64, ser
 		state       service.UpstreamMonitorBindingState
 		displayName string
 		channelName string
-		pinned      bool
+		keyMoved    bool
 		baseSource  string
 		priorText   sql.NullString
 		observedAt  sql.NullTime
@@ -706,10 +716,12 @@ func scanActiveBindingState(sc interface{ Scan(dest ...any) error }) (int64, ser
 		baseRatio   sql.NullString
 		rateSource  string
 		keyActive   bool
+		multiplier  sql.NullString
+		mode        string
 	)
 	if err := sc.Scan(&accountID, &state.BindingID, &state.GroupID, &state.ChannelID, &state.RemoteKeyID,
-		&state.RemoteKeyMasked, &displayName, &channelName, &state.GroupName, &state.GroupStatus, &pinned, &baseSource, &priorText,
-		&observedAt, &appliedTxt, &baseRatio, &rateSource, &keyActive); err != nil {
+		&state.RemoteKeyMasked, &displayName, &channelName, &state.GroupName, &state.GroupStatus, &keyMoved, &baseSource, &priorText,
+		&observedAt, &appliedTxt, &baseRatio, &rateSource, &keyActive, &multiplier, &mode); err != nil {
 		return 0, state, err
 	}
 	state.ChannelName = strings.TrimSpace(displayName)
@@ -733,12 +745,16 @@ func scanActiveBindingState(sc interface{ Scan(dest ...any) error }) (int64, ser
 		state.Anomaly = service.UpMonBindingAnomalyGroupNeedsReview
 	case state.GroupStatus != UpmonGroupStatusActive:
 		state.Anomaly = service.UpMonBindingAnomalyGroupMissing
-	case !pinned:
-		state.Anomaly = service.UpMonBindingAnomalyGroupNotPinned
+	case keyMoved:
+		state.Anomaly = service.UpMonBindingAnomalyKeyGroupMismatch
 	default:
-		_, state.Anomaly = upmonBindingGroupRate(baseRatio, rateSource)
+		groupRate := upmonBindingGroupRate(baseRatio, rateSource, multiplier, mode)
+		state.Anomaly = groupRate.anomaly
 		if state.Anomaly == "" && state.RemoteKeyID != nil && !keyActive {
 			state.Anomaly = service.UpMonBindingAnomalyRemoteKeyMissing
+		}
+		if state.Anomaly == "" {
+			state.RateDeclared = &groupRate.declared
 		}
 	}
 	return accountID, state, nil
@@ -752,7 +768,66 @@ func (r *accountRepository) loadUpstreamMonitorBindingStates(ctx context.Context
 	return listActiveUpmonBindingStates(ctx, clientFromContext(ctx, r.client), uniquePositiveInt64s(accountIDs))
 }
 
-// SyncBoundGroupRates pushes a verified price change of one pinned group to
+// Channel edits and refreshes lock the channel before the group. A share
+// lock keeps the recharge settings stable through a binding write-back.
+func (r *UpstreamMonitorRepository) lockGroupChannel(ctx context.Context, groupID int64) error {
+	var channelID int64
+	err := r.db.QueryRowContext(ctx, `
+		SELECT c.id FROM upmon_channels c JOIN upmon_groups g ON g.channel_id = c.id
+		WHERE g.id = $1 FOR SHARE OF c
+	`, groupID).Scan(&channelID)
+	return upmonErrNoRows(err)
+}
+
+// The caller holds the updated channel row in this transaction. Include
+// local key-probe groups even when automatic channel refresh is paused.
+func (r *UpstreamMonitorRepository) syncChannelBindingRates(ctx context.Context, channelID int64) error {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT g.id FROM upmon_groups g
+		WHERE g.channel_id = $1 AND g.status = 'active'
+		  AND EXISTS (SELECT 1 FROM upmon_bindings b WHERE b.group_id = g.id AND b.ended_at IS NULL)
+		ORDER BY g.id
+	`, channelID)
+	if err != nil {
+		return err
+	}
+	groups, err := scanIDs(rows)
+	if err != nil {
+		return err
+	}
+	for _, groupID := range groups {
+		if _, err := r.syncBoundGroupRates(ctx, groupID, false); err != nil {
+			return fmt.Errorf("upmon: sync bound group %d: %w", groupID, err)
+		}
+	}
+	return nil
+}
+
+// Repair pre-upgrade bindings before the server loads account snapshots.
+// Each group commits separately. A retry skips accounts already in sync.
+func (r *UpstreamMonitorRepository) reconcileRechargeRates(ctx context.Context) error {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT g.id FROM upmon_groups g JOIN upmon_channels c ON c.id = g.channel_id
+		WHERE c.recharge_multiplier > 0 AND g.status = 'active'
+		  AND EXISTS (SELECT 1 FROM upmon_bindings b WHERE b.group_id = g.id AND b.ended_at IS NULL)
+		ORDER BY g.channel_id, g.id
+	`)
+	if err != nil {
+		return err
+	}
+	groups, err := scanIDs(rows)
+	if err != nil {
+		return err
+	}
+	for _, groupID := range groups {
+		if _, err := r.propagateBoundGroupRates(ctx, groupID, false); err != nil && !errors.Is(err, ErrUpmonNotFound) {
+			return fmt.Errorf("upmon: reconcile bound group %d: %w", groupID, err)
+		}
+	}
+	return nil
+}
+
+// SyncBoundGroupRates pushes a verified price change of one active group to
 // every account currently bound to it. Each account's rate_multiplier and the
 // binding revision move in a single transaction (snapshot and multiplier share
 // one revision), so a reader can never see the new rate under the old
@@ -760,10 +835,17 @@ func (r *accountRepository) loadUpstreamMonitorBindingStates(ctx context.Context
 // an unchanged price writes nothing, so updated_at is not refreshed without a
 // real change.
 func (r *UpstreamMonitorRepository) SyncBoundGroupRates(ctx context.Context, groupID int64) ([]int64, error) {
+	return r.propagateBoundGroupRates(ctx, groupID, true)
+}
+
+func (r *UpstreamMonitorRepository) propagateBoundGroupRates(ctx context.Context, groupID int64, updatePrice bool) ([]int64, error) {
 	var synced []int64
 	err := r.channelTransaction(ctx, func(repo *UpstreamMonitorRepository) error {
+		if err := repo.lockGroupChannel(ctx, groupID); err != nil {
+			return err
+		}
 		var err error
-		synced, err = repo.syncBoundGroupRates(ctx, groupID)
+		synced, err = repo.syncBoundGroupRates(ctx, groupID, updatePrice)
 		return err
 	})
 	if err != nil {
@@ -772,7 +854,7 @@ func (r *UpstreamMonitorRepository) SyncBoundGroupRates(ctx context.Context, gro
 	return synced, nil
 }
 
-func (r *UpstreamMonitorRepository) syncBoundGroupRates(ctx context.Context, groupID int64) ([]int64, error) {
+func (r *UpstreamMonitorRepository) syncBoundGroupRates(ctx context.Context, groupID int64, updatePrice bool) ([]int64, error) {
 	tx := r.db
 	var (
 		groupChannel int64
@@ -780,107 +862,161 @@ func (r *UpstreamMonitorRepository) syncBoundGroupRates(ctx context.Context, gro
 		rateSource   string
 		groupName    string
 		groupState   string
-		pinned       bool
+		stableKey    string
+		multiplier   sql.NullString
+		mode         string
 	)
 	if err := tx.QueryRowContext(ctx, `
-		SELECT channel_id, effective_base_ratio::text, COALESCE(rate_source, ''), name, status, pinned
-		FROM upmon_groups WHERE id = $1
-		FOR UPDATE
-	`, groupID).Scan(&groupChannel, &baseText, &rateSource, &groupName, &groupState, &pinned); err != nil {
+		SELECT g.channel_id, g.effective_base_ratio::text, g.rate_source, g.name, g.status, g.stable_key,
+		       c.recharge_multiplier::text, c.recharge_multiplier_mode
+		FROM upmon_groups g JOIN upmon_channels c ON c.id = g.channel_id WHERE g.id = $1
+		FOR UPDATE OF g
+	`, groupID).Scan(&groupChannel, &baseText, &rateSource, &groupName, &groupState, &stableKey, &multiplier, &mode); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrUpmonNotFound
 		}
 		return nil, err
 	}
-	if !pinned || groupState != UpmonGroupStatusActive {
-		// A group that lost its pin or went missing keeps its accounts on the
+	if groupState != UpmonGroupStatusActive {
+		// A missing group keeps its accounts on the
 		// last trusted value; the relation is flagged by the read path.
 		return []int64{}, nil
 	}
-	rate, anomaly := upmonBindingGroupRate(baseText, rateSource)
-	if anomaly != "" {
+	groupRate := upmonBindingGroupRate(baseText, rateSource, multiplier, mode)
+	var price *float64
+	if updatePrice {
+		price = groupRate.batchPrice()
+	}
+	if groupRate.anomaly != "" && price == nil {
 		return []int64{}, nil
 	}
+	// Only a live rate observation changes the customer quote. On a recharge
+	// edit or upgrade, keep the prior quote from each locked account row.
+	var applied *float64
+	if groupRate.anomaly == "" {
+		applied = &groupRate.applied
+	}
+	observedAt := time.Now().UTC()
+	template := bindingDeclarationSnapshot(groupRate.declared, 0, 0, groupName, observedAt)
+	delete(template, "synced_rate_multiplier")
+	if data, ok := template["data"].(map[string]any); ok {
+		delete(data, "batch_image_price_multiplier")
+	}
+	snapshot, err := json.Marshal(template)
+	if err != nil {
+		return nil, err
+	}
+	if rateSource == "" {
+		rateSource = service.UpMonBindingRateSourceBinding
+	}
 
+	// Account deletion and unbind lock the account before closing its binding.
+	// Lock only accounts needing a change, then recheck the binding after any
+	// concurrent close completes.
 	rows, err := tx.QueryContext(ctx, `
-		SELECT b.account_id FROM upmon_bindings b
+		SELECT a.id, a.rate_multiplier::float8, a.extra->$4::text
+		FROM upmon_bindings b JOIN accounts a ON a.id = b.account_id
 		WHERE b.group_id = $1 AND b.channel_id = $2 AND b.ended_at IS NULL
+		  AND a.deleted_at IS NULL
 		  AND (b.remote_key_id IS NULL OR EXISTS (
 			  SELECT 1 FROM upmon_remote_keys k
 			  WHERE k.id = b.remote_key_id AND k.channel_id = b.channel_id AND k.status = 'active'
+			    AND k.group_stable_key IN ('', 'name:auto', $7)
 		  ))
-		ORDER BY b.account_id ASC
-		FOR UPDATE OF b
-	`, groupID, groupChannel)
+		  AND (a.rate_multiplier IS DISTINCT FROM COALESCE($3::numeric, a.rate_multiplier)
+			   OR a.extra->$4::text->'synced_rate_multiplier' IS DISTINCT FROM to_jsonb(a.rate_multiplier)
+			   OR jsonb_typeof(a.extra->$4::text #> '{data,batch_image_price_multiplier}') IS DISTINCT FROM 'number'
+			   OR ($8::numeric IS NOT NULL AND a.extra->$4::text #> '{data,batch_image_price_multiplier}' IS DISTINCT FROM to_jsonb($8::numeric))
+			   OR NOT COALESCE((a.extra->$4::text) @> ($5::jsonb - 'received_at' - 'last_attempt'), false)
+			   OR b.base_rate_source IS DISTINCT FROM $6)
+		ORDER BY a.id
+		FOR NO KEY UPDATE OF a
+	`, groupID, groupChannel, applied, service.UpstreamBillingProbeExtraKey, string(snapshot), rateSource, stableKey, price)
 	if err != nil {
 		return nil, err
 	}
-	var accountIDs []int64
+	defer func() { _ = rows.Close() }()
+	type accountPricing struct {
+		id          int64
+		rate, price float64
+	}
+	var updates []accountPricing
 	for rows.Next() {
-		var id int64
-		if scanErr := rows.Scan(&id); scanErr != nil {
-			_ = rows.Close()
-			return nil, scanErr
+		var update accountPricing
+		var raw []byte
+		if err := rows.Scan(&update.id, &update.rate, &raw); err != nil {
+			return nil, err
 		}
-		accountIDs = append(accountIDs, id)
+		if price != nil {
+			update.price = *price
+		} else {
+			var previous map[string]any
+			_ = json.Unmarshal(raw, &previous)
+			update.price = previousUpmonBatchPrice(previous, update.rate)
+		}
+		if applied != nil {
+			update.rate = *applied
+		}
+		updates = append(updates, update)
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
 		return nil, err
 	}
-	_ = rows.Close()
-	if len(accountIDs) == 0 {
-		return []int64{}, nil
-	}
-
-	snapshot, err := json.Marshal(bindingDeclarationSnapshot(rate, groupName, time.Now().UTC()))
-	if err != nil {
-		return nil, err
-	}
-	synced := make([]int64, 0, len(accountIDs))
-	for _, accountID := range accountIDs {
+	synced := make([]int64, 0, len(updates))
+	for _, update := range updates {
+		accountID := update.id
+		var bindingID int64
+		err := tx.QueryRowContext(ctx, `
+			SELECT b.id FROM upmon_bindings b
+			WHERE b.account_id = $1 AND b.group_id = $2 AND b.channel_id = $3 AND b.ended_at IS NULL
+			  AND (b.remote_key_id IS NULL OR EXISTS (
+				  SELECT 1 FROM upmon_remote_keys k
+				  WHERE k.id = b.remote_key_id AND k.channel_id = b.channel_id AND k.status = 'active'
+				    AND k.group_stable_key IN ('', 'name:auto', $4)
+			  ))
+			FOR UPDATE OF b
+		`, accountID, groupID, groupChannel, stableKey).Scan(&bindingID)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		snapshot, err := json.Marshal(bindingDeclarationSnapshot(groupRate.declared, update.rate, update.price, groupName, observedAt))
+		if err != nil {
+			return nil, err
+		}
 		// Repair stale declarations left by an earlier sync, even if the numeric
 		// multiplier has already converged. Preserve every unrelated extra key.
-		res, err := tx.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 			UPDATE accounts SET rate_multiplier=$2::numeric,
 				extra = jsonb_set(COALESCE(extra,'{}'::jsonb),ARRAY[$3::text],$4::jsonb), updated_at=NOW()
-			WHERE id=$1 AND deleted_at IS NULL AND (
-				rate_multiplier IS DISTINCT FROM $2::numeric OR
-				NOT COALESCE(
-					(extra->$3::text) @> ($4::jsonb - 'received_at' - 'last_attempt'),false)
-			)
-		`, accountID, decimal.NewFromFloat(rate).StringFixed(4), service.UpstreamBillingProbeExtraKey, string(snapshot))
-		if err != nil {
+			WHERE id=$1
+		`, accountID, update.rate, service.UpstreamBillingProbeExtraKey, string(snapshot)); err != nil {
 			return nil, err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return nil, err
-		}
-		if n == 0 {
-			continue
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE upmon_bindings SET revision = revision + 1, base_rate_source = $2, updated_at = NOW()
-			WHERE group_id = $1 AND account_id = $3 AND ended_at IS NULL
-		`, groupID, rateSource, accountID); err != nil {
+			WHERE id = $1
+		`, bindingID, rateSource); err != nil {
+			return nil, err
+		}
+		if err := enqueueSchedulerOutbox(ctx, tx, service.SchedulerOutboxEventAccountChanged, &accountID, nil, nil); err != nil {
 			return nil, err
 		}
 		synced = append(synced, accountID)
 	}
+	r.changedAccountIDs = append(r.changedAccountIDs, synced...)
 	return synced, nil
 }
 
 // bindingDeclarationSnapshot builds the sanitized declaration snapshot the
-// account extra carries for a bound group. The declared multiplier is the same
-// verified baseline the binding writes into rate_multiplier, so the declaration
-// column, the quick-refresh payload (BuildUpstreamBillingRateSnapshotItems),
-// sort order and ETag all read one source of truth.
+// account extra carries for a bound group, with the upstream declaration and
+// the effective multiplier written to the account.
 //
 // The shape matches UpstreamBillingProbeSnapshot so the existing decode path
-// accepts it unchanged; billing_scope is "token" so the declared rate is the
-// token rate a bound account is priced with.
-func bindingDeclarationSnapshot(rate float64, groupName string, observedAt time.Time) map[string]any {
+// accepts it unchanged.
+func bindingDeclarationSnapshot(declared, applied, price float64, groupName string, observedAt time.Time) map[string]any {
 	return map[string]any{
 		"status":        service.UpstreamBillingProbeStatusOK,
 		"received_at":   observedAt.UTC().Format(time.RFC3339),
@@ -892,11 +1028,12 @@ func bindingDeclarationSnapshot(rate float64, groupName string, observedAt time.
 		// accounts.rate_multiplier. The rate quick-refresh and the account
 		// table read it to move the visible multiplier in step with the
 		// declaration without a full reload.
-		"synced_rate_multiplier": rate,
+		"synced_rate_multiplier": applied,
 		"data": map[string]any{
-			"billing_scope":            "token",
-			"resolved_rate_multiplier": rate,
-			"peak_rate_enabled":        false,
+			"billing_scope":                "token",
+			"resolved_rate_multiplier":     declared,
+			"batch_image_price_multiplier": price,
+			"peak_rate_enabled":            false,
 		},
 	}
 }

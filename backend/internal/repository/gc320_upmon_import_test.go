@@ -469,9 +469,9 @@ func TestGC320J02(t *testing.T) {
 	beta := byKey["name:g-beta"]
 	rid := byKey["rid:42"]
 
-	// A group must be pinned before it can be bound.
+	// The channel sort preference does not constrain account bindings.
 	_, err = repo.BindAccount(ctx, UpmonBindInput{AccountID: upmonCreateAccount(t, "gc320-upmon-j02-early"), GroupID: alpha.ID, BoundBy: "test"})
-	require.ErrorIs(t, err, ErrUpmonGroupNotBindable, "unpinned group must not be bindable")
+	require.NoError(t, err, "active groups can be bound before pinning")
 	for _, g := range []UpmonGroup{alpha, beta, rid} {
 		_, err := repo.SetGroupPinned(ctx, g.ID, true, nil)
 		require.NoError(t, err)

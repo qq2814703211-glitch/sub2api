@@ -160,6 +160,7 @@
             <option value="multiply">{{ label('multiply') }}</option>
           </select>
         </label>
+        <p class="self-center text-xs leading-5 text-gray-500 dark:text-dark-400">{{ label('rechargeMultiplierHint') }}</p>
       </fieldset>
       <div class="flex flex-wrap justify-end gap-2">
         <button class="btn btn-secondary" type="button" :disabled="busy" @click="close">

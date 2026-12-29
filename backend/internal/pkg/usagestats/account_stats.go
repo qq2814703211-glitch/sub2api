@@ -12,3 +12,24 @@ type AccountStats struct {
 	StandardCost float64 `json:"standard_cost"`
 	UserCost     float64 `json:"user_cost"`
 }
+
+const (
+	AccountCostSourceRequestSnapshot      = "request_snapshot"
+	AccountCostSourceUpstreamKey          = "upstream_key"
+	AccountCostSourceUpstreamKeyEstimated = "upstream_key_estimated"
+	AccountCostSourceMixed                = "mixed"
+)
+
+// AccountDayKeyCost is a daily debit in USD. Presence distinguishes a known
+// zero from a day whose Key cost is unavailable.
+type AccountDayKeyCost struct {
+	Amount    float64
+	Estimated bool
+}
+
+func (c AccountDayKeyCost) Source() string {
+	if c.Estimated {
+		return AccountCostSourceUpstreamKeyEstimated
+	}
+	return AccountCostSourceUpstreamKey
+}

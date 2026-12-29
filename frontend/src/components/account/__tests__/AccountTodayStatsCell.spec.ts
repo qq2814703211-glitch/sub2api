@@ -23,6 +23,25 @@ const baseStats: WindowStats = {
 
 const mountCell = (stats: WindowStats) => mount(AccountTodayStatsCell, { props: { stats } })
 
+describe('AccountTodayStatsCell account cost', () => {
+  it.each([
+    ['upstream_key', 'upstreamKey', '$1.50'],
+    ['upstream_key_estimated', 'upstreamKeyEstimated', '$1.50*'],
+    ['request_snapshot', 'requestSnapshot', '$1.50']
+  ] as const)('shows the %s source beside the account amount', (cost_source, sourceKey, amount) => {
+    const wrapper = mountCell({ ...baseStats, cost: 1.5, cost_source })
+    expect(wrapper.get('[data-testid="today-account-cost"]').text()).toBe(amount)
+    expect(wrapper.text()).toContain('admin.accounts.stats.costSources.' + sourceKey)
+    expect(wrapper.text()).toContain('usage.userBilled:$1.00')
+  })
+
+  it('keeps the original amount when the backend omits the source', () => {
+    const wrapper = mountCell(baseStats)
+    expect(wrapper.get('[data-testid="today-account-cost"]').text()).toBe('$1.00')
+    expect(wrapper.text()).not.toContain('costSources')
+  })
+})
+
 describe('AccountTodayStatsCell upstream errors', () => {
   it('highlights a non-zero upstream error count', () => {
     const row = mountCell({ ...baseStats, upstream_errors: 12 }).get('[data-testid="today-upstream-errors"]')

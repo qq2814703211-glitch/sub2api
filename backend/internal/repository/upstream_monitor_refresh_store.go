@@ -130,6 +130,59 @@ func (s *UpMonRefreshStore) listForRefresh(ctx context.Context, dueOnly bool) ([
 	return out, rows.Err()
 }
 
+// LoadBindingKeysChannel avoids loading usage windows, prices or historical
+// debits when an administrator opens the upstream key selector.
+func (s *UpMonRefreshStore) LoadBindingKeysChannel(ctx context.Context, channelID uint) (*service.UpMonRefreshChannel, error) {
+	channel, err := s.repo.GetChannel(ctx, int64(channelID))
+	if err != nil {
+		return nil, err
+	}
+	target := &service.UpMonRefreshChannel{
+		ChannelRevision:   channel.Revision,
+		Enabled:           channel.MonitorEnabled,
+		AutoRefreshPaused: channel.AutoRefreshPaused,
+	}
+	if channel.AutoRefreshPaused {
+		return target, nil
+	}
+	cfg, state, err := s.channelConfig(ctx, channel)
+	if err != nil {
+		return nil, err
+	}
+	target.Config, target.CredentialState = *cfg, state
+	return target, nil
+}
+
+// PersistBindingKeys uses the same lease and revision fence as a scheduled
+// refresh. Updating just the directory must not move the billing or polling clock.
+func (s *UpMonRefreshStore) PersistBindingKeys(ctx context.Context, channelID uint, revision int64, owner string, refs []service.UpMonKeyReference, observedAt time.Time) error {
+	if owner == "" || refs == nil || observedAt.IsZero() {
+		return ErrUpmonStaleGeneration
+	}
+	return s.repo.channelTransaction(ctx, func(repo *UpstreamMonitorRepository) error {
+		var owns bool
+		err := repo.db.QueryRowContext(ctx, `SELECT lease_owner=$2 AND COALESCE(lease_until>clock_timestamp(),false)
+			FROM upmon_refresh_leases WHERE channel_id=$1 FOR UPDATE`, channelID, owner).Scan(&owns)
+		if err != nil {
+			return upmonErrNoRows(err)
+		}
+		if !owns {
+			return ErrUpmonStaleGeneration
+		}
+		var kind, timezone string
+		err = repo.db.QueryRowContext(ctx, `SELECT type, timezone FROM upmon_channels WHERE id=$1 AND revision=$2 FOR UPDATE`, channelID, revision).Scan(&kind, &timezone)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrUpmonRevisionConflict
+		}
+		if err != nil {
+			return err
+		}
+		tz, loc := service.UpMonChannelBusinessTimezone(timezone)
+		result := &service.UpMonRefreshResult{ChannelType: kind, KeyReferences: refs}
+		return repo.recordKeyObservations(ctx, int64(channelID), result, observedAt.UTC(), tz, observedAt.In(loc).Format(time.DateOnly))
+	})
+}
+
 func (s *UpMonRefreshStore) LoadRefreshChannel(ctx context.Context, channelID uint, dueOnly bool) (*service.UpMonRefreshChannel, error) {
 	return s.LoadRefreshChannelAt(ctx, channelID, dueOnly, s.nowTime())
 }
@@ -510,10 +563,11 @@ func (s *UpMonRefreshStore) PersistRefresh(ctx context.Context, result *service.
 			}
 		}
 		if trustedRates {
-			// Which pinned, active groups should push their rate to bound accounts?
+			// Only observed groups with bindings need to propagate their prices.
 			rows, qErr := tx.QueryContext(ctx, `
 			SELECT id FROM upmon_groups
-			WHERE channel_id = $1 AND stable_key = ANY($2) AND pinned = TRUE AND status = 'active' AND rate_source <> $3
+			WHERE channel_id = $1 AND stable_key = ANY($2) AND status = 'active' AND rate_source <> $3
+			  AND EXISTS (SELECT 1 FROM upmon_bindings b WHERE b.group_id=upmon_groups.id AND b.ended_at IS NULL)
 			ORDER BY id ASC
 		`, channelID, pqTextArray(seenKeys), service.UpMonProbeSource)
 			if qErr != nil {
@@ -539,18 +593,10 @@ func (s *UpMonRefreshStore) PersistRefresh(ctx context.Context, result *service.
 	}
 
 	// Commit group prices, declarations and the recovery outbox atomically.
-	var synced []int64
 	for _, groupID := range syncGroups {
-		affected, err := txRepo.syncBoundGroupRates(ctx, groupID)
-		if err != nil {
+		if _, err := txRepo.syncBoundGroupRates(ctx, groupID, true); err != nil {
 			return false, storedGen, fmt.Errorf("upmon: sync bound group %d: %w", groupID, err)
 		}
-		for _, id := range affected {
-			if err := enqueueSchedulerOutbox(ctx, tx, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
-				return false, storedGen, err
-			}
-		}
-		synced = append(synced, affected...)
 	}
 	lastResult := "ok"
 	lastError := refreshErrorMessage(result)
@@ -574,9 +620,8 @@ func (s *UpMonRefreshStore) PersistRefresh(ctx context.Context, result *service.
 	if err := tx.Commit(); err != nil {
 		return false, storedGen, err
 	}
-	if syncer, ok := s.accounts.(accountSchedulerSnapshotSyncer); ok && len(synced) > 0 {
-		syncer.syncSchedulerAccountSnapshots(ctx, synced)
-	}
+	syncer, _ := s.accounts.(accountSchedulerSnapshotSyncer)
+	txRepo.syncCommittedAccounts(ctx, syncer)
 	return true, committed, nil
 }
 
@@ -802,7 +847,7 @@ func (r *UpstreamMonitorRepository) recordKeyObservations(ctx context.Context, c
 				source = "remote:" + remote
 			}
 			key, err := r.UpsertRemoteKey(ctx, UpmonRemoteKeyInput{
-				ChannelID: channelID, RemoteKeyID: remote, SourceKey: source,
+				ChannelID: channelID, RemoteKeyID: remote, SourceKey: source, GroupStableKey: ref.GroupKey,
 				Name: ref.Name, MaskedRef: ref.MaskedRef, Status: ref.Status, ObservedAt: &at,
 			})
 			if err != nil {

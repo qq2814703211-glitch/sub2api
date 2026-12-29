@@ -262,7 +262,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	paymentService := service.ProvidePaymentService(client, registry, defaultLoadBalancer, redeemService, subscriptionService, paymentConfigService, userRepository, groupRepository, affiliateService, notificationEmailService)
 	settingHandler := handler.ProvideAdminSettingHandler(settingService, emailService, turnstileService, aliyunCaptchaService, opsService, paymentConfigService, paymentService, userAttributeService, notificationEmailService, totpService, userService, runtime)
 	opsHandler := admin.NewOpsHandler(opsService)
-	upstreamMonitorRepository := repository.ProvideUpstreamMonitorRepository(db)
+	upstreamMonitorRepository := repository.ProvideUpstreamMonitorRepository(db, accountRepository)
 	upMonLocalCostSource := repository.NewUpMonAccountCostSource(client, db, schedulerCache)
 	upMonAdminRepositoryAdapter := repository.NewUpMonAdminRepositoryAdapter(upstreamMonitorRepository, upMonLocalCostSource)
 	upMonAdminOpsAdapter := repository.NewUpMonAdminOpsAdapter(upstreamMonitorRepository, secretEncryptor)

@@ -229,7 +229,7 @@
     <template v-else-if="account.platform === 'antigravity' && account.type === 'oauth'">
       <div v-if="todayStats" class="mb-1 text-[10px] text-gray-500 dark:text-gray-400">
         {{ formatKeyRequests }} req · {{ formatKeyTokens }} ·
-        <span :title="t('usage.accountBilled')">A ${{ formatKeyCost }}</span>
+        <span :title="todayAccountCostTitle">A ${{ formatKeyCost }}</span>
         <span v-if="todayStats.user_cost != null" :title="t('usage.userBilled')"> · U ${{ formatKeyUserCost }}</span>
       </div>
       <!-- 账户类型徽章 -->
@@ -617,7 +617,7 @@
             <span class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800">
               {{ formatKeyTokens }}
             </span>
-            <span class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800" :title="t('usage.accountBilled')">
+            <span class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800" :title="todayAccountCostTitle">
               A ${{ formatKeyCost }}
             </span>
             <span
@@ -731,7 +731,7 @@
           <span class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800">
             {{ formatKeyTokens }}
           </span>
-          <span class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800" :title="t('usage.accountBilled')">
+          <span class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800" :title="todayAccountCostTitle">
             A ${{ formatKeyCost }}
           </span>
           <span
@@ -789,6 +789,7 @@ import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, watch } from 'v
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import type { Account, AccountUsageInfo, GeminiCredentials, WindowStats } from '@/types'
+import { getAccountCostSourceKey } from '@/utils/accountCostSource'
 import { buildAccountUsageRefreshKey } from '@/utils/accountUsageRefresh'
 import { getGrokSubscriptionSnapshot } from '@/utils/grokSubscription'
 import { normalizePlanType } from '@/utils/planType'
@@ -1812,7 +1813,14 @@ const formatKeyTokens = computed(() => {
 
 const formatKeyCost = computed(() => {
   if (!props.todayStats) return '0.00'
-  return props.todayStats.cost.toFixed(2)
+  const marker = props.todayStats.cost_source === 'upstream_key_estimated' ? '*' : ''
+  return props.todayStats.cost.toFixed(2) + marker
+})
+
+const todayAccountCostTitle = computed(() => {
+  const sourceKey = getAccountCostSourceKey(props.todayStats?.cost_source)
+  const label = t('usage.accountBilled')
+  return sourceKey ? label + ' · ' + t(sourceKey) : label
 })
 
 const formatKeyUserCost = computed(() => {

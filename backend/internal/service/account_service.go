@@ -157,7 +157,7 @@ type UpstreamMonitorBindingUpdate struct {
 	Target *UpstreamMonitorBindingTarget
 }
 
-// UpstreamMonitorBindingTarget selects one pinned remote group (and optionally
+// UpstreamMonitorBindingTarget selects one active remote group (and optionally
 // one remote key of the same channel) to bind the account to.
 type UpstreamMonitorBindingTarget struct {
 	GroupID      int64
@@ -165,6 +165,8 @@ type UpstreamMonitorBindingTarget struct {
 	// Revision is the group revision the caller saw. Zero skips the check;
 	// a stale non-zero revision must be refused rather than silently re-read.
 	Revision int64
+	// ChannelRevision protects the recharge rate shown in the binding preview.
+	ChannelRevision int64
 	// OnlyIfUnbound makes an existing active binding a conflict.
 	OnlyIfUnbound bool
 }
@@ -180,10 +182,10 @@ type UpstreamMonitorBindingState struct {
 	RemoteKeyMasked string
 	GroupName       string
 	GroupStatus     string
-	// RateApplied is the verified base rate currently in force for this
-	// binding, nil when the relation could not price the account (anomaly).
-	// A read path fills it from the binding's own base_rate_source so the
-	// effective origin is visible without re-reading the account (P01/P03).
+	// RateDeclared is the upstream ratio used for the account declaration.
+	RateDeclared *float64
+	// RateApplied is the account's effective cost rate, including any channel
+	// recharge multiplier. An anomalous binding can retain a last trusted rate.
 	RateApplied *float64
 	// PriorRate is the pre-binding rate an explicit unbind restores. It is
 	// reported on reads so the UI can show the restore value before unbinding.

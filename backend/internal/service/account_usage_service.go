@@ -89,6 +89,10 @@ type accountWindowStatsBatchReader interface {
 	GetAccountWindowStatsBatch(ctx context.Context, accountIDs []int64, startTime time.Time) (map[int64]*usagestats.AccountStats, error)
 }
 
+type accountDailyKeyCostReader interface {
+	GetAccountDailyKeyCostsBatch(ctx context.Context, accountIDs []int64, start, end time.Time) (map[int64]map[string]usagestats.AccountDayKeyCost, error)
+}
+
 // accountUpstreamErrorStatsReader 读取 ops_error_logs 中按账号归属的上游错误次数。
 type accountUpstreamErrorStatsReader interface {
 	GetAccountUpstreamErrorCountsBatch(ctx context.Context, accountIDs []int64, startTime time.Time) (map[int64]int64, error)
@@ -164,13 +168,14 @@ func NewUsageCache() *UsageCache {
 
 // WindowStats 窗口期统计
 //
-// cost: 账号口径费用（total_cost * account_rate_multiplier）
+// cost: 账号口径费用。今日统计优先使用上游 Key 日账，其余使用请求快照。
 // standard_cost: 标准费用（total_cost，不含倍率）
 // user_cost: 用户/API Key 口径费用（actual_cost，受分组倍率影响）
 type WindowStats struct {
 	Requests     int64   `json:"requests"`
 	Tokens       int64   `json:"tokens"`
 	Cost         float64 `json:"cost"`
+	CostSource   string  `json:"cost_source,omitempty"`
 	StandardCost float64 `json:"standard_cost"`
 	UserCost     float64 `json:"user_cost"`
 	// UpstreamErrors 仅今日统计填充；运维监控关闭时为 nil。
@@ -1683,20 +1688,42 @@ func (s *AccountUsageService) GetTodayStats(ctx context.Context, accountID int64
 	if err := scopedAccountIDAccess(ctx, s.accountRepo, accountID, "accounts.stats.read", false); err != nil {
 		return nil, err
 	}
+	now := timezone.Now()
 	stats, err := s.usageLogRepo.GetAccountTodayStats(ctx, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("get today stats failed: %w", err)
 	}
 
-	result := &WindowStats{
-		Requests:     stats.Requests,
-		Tokens:       stats.Tokens,
-		Cost:         stats.Cost,
-		StandardCost: stats.StandardCost,
-		UserCost:     stats.UserCost,
-	}
-	s.attachTodayUpstreamErrors(ctx, map[int64]*WindowStats{accountID: result}, []int64{accountID})
+	result := windowStatsFromAccountStats(stats)
+	accountIDs := []int64{accountID}
+	byAccount := map[int64]*WindowStats{accountID: result}
+	s.attachTodayKeyCosts(ctx, byAccount, accountIDs, now)
+	s.attachTodayUpstreamErrors(ctx, byAccount, accountIDs)
 	return result, nil
+}
+
+func (s *AccountUsageService) attachTodayKeyCosts(ctx context.Context, result map[int64]*WindowStats, accountIDs []int64, now time.Time) {
+	for _, stats := range result {
+		stats.CostSource = usagestats.AccountCostSourceRequestSnapshot
+	}
+	reader, ok := s.usageLogRepo.(accountDailyKeyCostReader)
+	if !ok {
+		return
+	}
+	today := GroupUsageDate(now)
+	start := GroupUsageTodayStart(now)
+	end := GroupUsageTodayStart(now.AddDate(0, 0, 1))
+	costs, err := reader.GetAccountDailyKeyCostsBatch(ctx, accountIDs, start, end)
+	if err != nil {
+		slog.Warn("account_today_key_cost_query_failed", "accounts", len(accountIDs), "error", err)
+		return
+	}
+	for id, stats := range result {
+		if cost, found := costs[id][today]; found {
+			stats.Cost = cost.Amount
+			stats.CostSource = cost.Source()
+		}
+	}
 }
 
 // upstreamErrorStatsReader 返回上游错误统计读取器；运维监控关闭（不再写入错误日志）时返回 nil，
@@ -1763,13 +1790,15 @@ func (s *AccountUsageService) GetTodayStatsBatch(ctx context.Context, accountIDs
 		return result, nil
 	}
 
-	startTime := timezone.Today()
+	now := timezone.Now()
+	startTime := timezone.StartOfDay(now)
 	if batchReader, ok := s.usageLogRepo.(accountWindowStatsBatchReader); ok {
 		statsByAccount, err := batchReader.GetAccountWindowStatsBatch(ctx, uniqueIDs, startTime)
 		if err == nil {
 			for _, accountID := range uniqueIDs {
 				result[accountID] = windowStatsFromAccountStats(statsByAccount[accountID])
 			}
+			s.attachTodayKeyCosts(ctx, result, uniqueIDs, now)
 			s.attachTodayUpstreamErrors(ctx, result, uniqueIDs)
 			return result, nil
 		}
@@ -1800,6 +1829,7 @@ func (s *AccountUsageService) GetTodayStatsBatch(ctx context.Context, accountIDs
 			result[accountID] = &WindowStats{}
 		}
 	}
+	s.attachTodayKeyCosts(ctx, result, uniqueIDs, now)
 	s.attachTodayUpstreamErrors(ctx, result, uniqueIDs)
 	return result, nil
 }

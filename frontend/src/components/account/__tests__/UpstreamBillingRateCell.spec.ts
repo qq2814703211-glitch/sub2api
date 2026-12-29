@@ -112,6 +112,74 @@ describe('UpstreamBillingRateCell', () => {
     expect(wrapper.find('[data-binding-rate]').exists()).toBe(false)
   })
 
+  it('shows the declared rate from the binding even without a probe snapshot', async () => {
+    const binding: MonitorBinding = {
+      binding_id: 1,
+      channel_id: 3,
+      group_id: 2,
+      group_name: 'Gold',
+      group_status: 'active',
+      rate_applied: 0.06,
+      rate_declared: 0.6
+    }
+    const wrapper = mount(UpstreamBillingRateCell, {
+      props: { account: makeAccount({ upstream_monitor_binding: binding }), now: Date.now() }
+    })
+    const cell = wrapper.get('[data-binding-rate]')
+    expect(cell.text()).toContain('admin.accounts.billingRateMultiplier · 0.06×')
+    expect(cell.text()).toContain('admin.accounts.columns.upstreamBillingRate · 0.60×')
+
+    await wrapper.setProps({ account: makeAccount({ upstream_monitor_binding: { ...binding, rate_declared: 0.06 } }) })
+    expect(cell.text()).not.toContain('admin.accounts.columns.upstreamBillingRate')
+    wrapper.unmount()
+  })
+
+  it('uses fresh probe data only when an older server omits the declared rate for an active binding', async () => {
+    const binding: MonitorBinding = {
+      binding_id: 1,
+      channel_id: 3,
+      group_id: 2,
+      group_name: 'Gold',
+      group_status: 'active',
+      rate_applied: 0.06
+    }
+    const account = makeAccount({
+      upstream_monitor_binding: binding,
+      extra: {
+        upstream_billing_probe: {
+          status: 'ok',
+          data: billingData,
+          received_at: '2026-07-13T00:00:00Z',
+          fresh_until: '2026-07-13T02:00:00Z',
+          last_attempt_at: '2026-07-13T00:00:00Z',
+          next_probe_at: '2026-07-13T00:30:00Z'
+        }
+      }
+    })
+    const wrapper = mount(UpstreamBillingRateCell, {
+      props: { account, now: Date.parse('2026-07-13T01:00:00Z') }
+    })
+    const cell = wrapper.get('[data-binding-rate]')
+    expect(cell.text()).toContain('admin.accounts.billingRateMultiplier · 0.06×')
+    expect(cell.text()).toContain('admin.accounts.columns.upstreamBillingRate · 0.60×')
+    expect(cell.text()).not.toContain('0.90×')
+
+    await wrapper.setProps({ account: { ...account, upstream_monitor_binding: { ...binding, rate_declared: 0.7 } } })
+    expect(cell.text()).toContain('admin.accounts.columns.upstreamBillingRate · 0.70×')
+    expect(cell.text()).not.toContain('0.60×')
+
+    await wrapper.setProps({ account: { ...account, upstream_monitor_binding: { ...binding, rate_declared: null } } })
+    expect(cell.text()).not.toContain('admin.accounts.columns.upstreamBillingRate')
+
+    await wrapper.setProps({ account: { ...account, upstream_monitor_binding: { ...binding, anomaly: 'rate_missing' } } })
+    expect(cell.text()).not.toContain('admin.accounts.columns.upstreamBillingRate')
+
+    await wrapper.setProps({ account, now: Date.parse('2026-07-13T02:01:00Z') })
+    expect(cell.text()).not.toContain('0.60×')
+    expect(cell.text()).toContain('0.06×')
+    wrapper.unmount()
+  })
+
   it('recomputes the current effective rate and keeps the icon-only probe action', async () => {
     const wrapper = mount(UpstreamBillingRateCell, {
       props: {

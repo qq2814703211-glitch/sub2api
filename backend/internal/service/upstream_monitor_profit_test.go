@@ -243,6 +243,7 @@ func TestUpMonDailyProfitStandaloneKeyDebitWithoutSiteSales(t *testing.T) {
 		Channels: []UpMonProfitChannel{{ID: 1, Kind: "sub2api"}},
 		Costs: []UpMonProfitCost{
 			{ChannelID: 1, KeyID: 101, Amount: d("0.125"), Currency: "USD", Source: UpMonProbeSource},
+			{ChannelID: 1, KeyID: 101, Amount: d("0.125"), Currency: "USD", Source: UpMonProbeSource},
 			{ChannelID: 1, KeyID: 102, Amount: d("50"), Currency: "USD", Source: "upstream_refresh_unverified"},
 			{ChannelID: 1, KeyID: 103, Amount: d("40"), Currency: "USD", Source: "upstream_refresh"},
 			{ChannelID: 1, KeyID: 104, Amount: d("30"), Currency: "CNY", Source: UpMonProbeSource},
@@ -257,7 +258,7 @@ func TestUpMonDailyProfitStandaloneKeyDebitWithoutSiteSales(t *testing.T) {
 	require.Equal(t, 1, report.ObservedChannels)
 	require.Equal(t, 1, report.KeyOnlyChannels)
 	require.Empty(t, report.Keys)
-	data.Costs = data.Costs[1:]
+	data.Costs = data.Costs[2:]
 	report = data.BuildReport()
 	require.Nil(t, report.Total.UpstreamCost)
 	require.Nil(t, report.Total.Profit)
@@ -314,21 +315,21 @@ func TestUpMonDailyProfitSharedKeysAndRebinding(t *testing.T) {
 		Spends: []UpMonProfitSpend{
 			{BindingID: 1, Amount: d("0.1"), Inferred: true},
 			{BindingID: 1, Amount: d("2")}, {BindingID: 2, Amount: d("3")},
-			{BindingID: 3, Amount: d("1.0000000001")}, {BindingID: 4, Amount: d("4")},
+			{BindingID: 3, Amount: d("0.1000000001")}, {BindingID: 4, Amount: d("0.00004")},
 			{BindingID: 5, Amount: d("2")}, {Amount: d("0.125")},
 		},
 		Costs: []UpMonProfitCost{
-			{ChannelID: 1, KeyID: 101, Amount: d("0.4200000005"), Currency: "USD", Source: UpMonProbeSource},
+			{ChannelID: 1, KeyID: 101, Amount: d("0.4200000005"), Currency: "USD", Source: UpMonProbeSource, Partial: true},
 			{ChannelID: 1, KeyID: 102, Amount: d("0.00004"), Currency: "USD", Source: UpMonProbeSource},
 			{ChannelID: 2, KeyID: 103, Amount: d("2.5"), Currency: "USD", Source: "upstream_refresh"},
 			{ChannelID: 2, Amount: d("3.2"), Currency: "USD", Source: "upstream_refresh"},
 		},
 	}
 	r := data.BuildReport()
-	require.Equal(t, "12.2250000001", r.Total.SiteSpend.String())
+	require.Equal(t, "7.3250400001", r.Total.SiteSpend.String())
 	require.Equal(t, "0.125", r.UnattributedSpend.String())
 	require.Equal(t, "3.6200400005", r.Total.UpstreamCost.String())
-	require.Equal(t, "8.6049599996", r.Total.Profit.String())
+	require.Equal(t, "3.7049999996", r.Total.Profit.String())
 	require.True(t, r.Total.Partial)
 	require.False(t, r.Total.Inferred)
 	require.False(t, r.Total.CostEstimated)
@@ -341,22 +342,43 @@ func TestUpMonDailyProfitSharedKeysAndRebinding(t *testing.T) {
 	require.False(t, r.Channels[1].CostEstimated)
 	require.True(t, r.Groups[10].KeyOnly)
 	require.True(t, r.Groups[10].Inferred)
-	require.Equal(t, "9.6799599996", r.Groups[10].Profit.String())
+	require.Equal(t, "4.7799999996", r.Groups[10].Profit.String())
 	require.Equal(t, "-0.5", r.Groups[20].Profit.String())
 	require.Equal(t, "-1.2", r.Channels[2].Profit.String())
-	require.Equal(t, "2", r.Bindings[1].AccountSpend.String())
-	require.Equal(t, "5.1", r.Bindings[2].AccountSpend.String())
-	require.Equal(t, "1.0000000001", r.Bindings[3].AccountSpend.String())
-	// Only account 71's active row includes the spend before the first binding.
-	require.False(t, r.Bindings[1].AccountInferred)
-	require.True(t, r.Bindings[2].AccountInferred)
-	require.False(t, r.Bindings[3].AccountInferred)
-	for _, id := range []int64{1, 2, 3} {
-		require.True(t, r.Bindings[id].Shared)
-		require.True(t, r.Bindings[id].Inferred)
-		require.False(t, r.Bindings[id].CostEstimated)
-		require.Equal(t, "6.1000000001", r.Bindings[id].SiteSpend.String())
-		require.Equal(t, "5.6799999996", r.Bindings[id].Profit.String())
+	require.Len(t, r.Keys, 3)
+	require.Equal(t, "5.2000000001", r.Keys[101].SiteSpend.String())
+	require.Equal(t, "0.4200000005", r.Keys[101].UpstreamCost.String())
+	require.Equal(t, "4.7799999996", r.Keys[101].Profit.String())
+	require.True(t, r.Keys[101].Inferred)
+	closed := r.Bindings[1]
+	require.Equal(t, "2", closed.SiteSpend.String())
+	require.Nil(t, closed.UpstreamCost)
+	require.Nil(t, closed.Profit)
+	require.Empty(t, closed.Reason)
+	require.False(t, closed.Inferred)
+	for _, tc := range []struct {
+		id                  int64
+		spend, cost, profit string
+		inferred, partial   bool
+	}{
+		{2, "5.1", "0.4200000005", "4.6799999995", true, true},
+		{3, "0.1000000001", "0.4200000005", "-0.3200000004", false, true},
+		{4, "0.00004", "0.00004", "0", false, false},
+	} {
+		m := r.Bindings[tc.id]
+		require.Equal(t, tc.spend, m.SiteSpend.String())
+		require.Equal(t, tc.cost, m.UpstreamCost.String())
+		require.Equal(t, tc.profit, m.Profit.String())
+		require.Equal(t, "api_key", m.CostSource)
+		require.Equal(t, tc.inferred, m.Inferred)
+		require.Equal(t, tc.partial, m.Partial)
+		require.False(t, m.CostEstimated)
+		require.False(t, m.KeyOnly)
+	}
+	for _, m := range r.Bindings {
+		require.Equal(t, m.SiteSpend, m.AccountSpend)
+		require.Equal(t, m.Inferred, m.AccountInferred)
+		require.False(t, m.Shared)
 	}
 	// A panel bill, including a real zero, always takes precedence.
 	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 1, Amount: decimal.Zero, Currency: "USD", Source: "upstream_refresh_normalized"})
@@ -367,6 +389,49 @@ func TestUpMonDailyProfitSharedKeysAndRebinding(t *testing.T) {
 	require.Equal(t, "account", r.Channels[1].CostSource)
 	require.Equal(t, "account", r.Total.CostSource)
 	require.Equal(t, "0", r.Channels[1].UpstreamCost.String())
+	require.Equal(t, "0.4200000005", r.Bindings[2].UpstreamCost.String())
+}
+
+func TestUpMonDailyProfitKeepsCostForHistoricalKeyWithoutActiveBinding(t *testing.T) {
+	d := decimal.RequireFromString
+	data := UpMonDailyProfitData{
+		Channels: []UpMonProfitChannel{{ID: 1, Kind: "newapi"}},
+		Groups:   []UpMonProfitGroup{{ID: 10, ChannelID: 1}},
+		Bindings: []UpMonProfitBinding{
+			{ID: 2, AccountID: 71, GroupID: 10, ChannelID: 1, KeyID: 101},
+			{ID: 1, AccountID: 71, GroupID: 10, ChannelID: 1, KeyID: 101},
+			{ID: 3, AccountID: 71, GroupID: 10, ChannelID: 1, KeyID: 102, Active: true},
+		},
+		Spends: []UpMonProfitSpend{
+			{BindingID: 1, Amount: d("0.75"), Inferred: true},
+			{BindingID: 1, Amount: d("1")},
+			{BindingID: 2, Amount: d("2")},
+			{BindingID: 3, Amount: d("3")},
+		},
+		Costs: []UpMonProfitCost{
+			{ChannelID: 1, KeyID: 101, Amount: d("7"), Currency: "USD", Source: "upstream_refresh"},
+			{ChannelID: 1, KeyID: 102, Amount: decimal.Zero, Currency: "USD", Source: "upstream_refresh"},
+		},
+	}
+	r := data.BuildReport()
+	require.Equal(t, "1", r.Bindings[1].SiteSpend.String())
+	require.False(t, r.Bindings[1].Inferred)
+	require.Nil(t, r.Bindings[1].UpstreamCost)
+	require.Nil(t, r.Bindings[1].Profit)
+	require.Equal(t, "2", r.Bindings[2].SiteSpend.String())
+	require.Equal(t, "7", r.Bindings[2].UpstreamCost.String())
+	require.Equal(t, "newapi_key", r.Bindings[2].CostSource)
+	require.Equal(t, "-5", r.Bindings[2].Profit.String())
+	require.Equal(t, "3", r.Bindings[3].SiteSpend.String())
+	require.Equal(t, "0", r.Bindings[3].UpstreamCost.String())
+	require.Equal(t, "3", r.Bindings[3].Profit.String())
+	require.Equal(t, "3.75", r.Keys[101].SiteSpend.String())
+	require.True(t, r.Keys[101].Inferred)
+	for _, m := range []UpMonProfitMetric{r.Channels[1], r.Groups[10], r.Total} {
+		require.Equal(t, "6.75", m.SiteSpend.String())
+		require.Equal(t, "7", m.UpstreamCost.String())
+		require.Equal(t, "-0.25", m.Profit.String())
+	}
 }
 
 func TestUpMonDailyProfitCostSources(t *testing.T) {
@@ -490,9 +555,15 @@ func TestUpMonDailyProfitIncompleteLedgers(t *testing.T) {
 	}
 	r := data.BuildReport()
 	for _, id := range []int64{10, 11} {
-		require.Equal(t, "shared_group", r.Groups[id].Reason)
+		require.Equal(t, "missing_cost", r.Groups[id].Reason)
+		require.True(t, r.Groups[id].Partial)
+		require.Nil(t, r.Groups[id].UpstreamCost)
 		require.Nil(t, r.Groups[id].Profit)
 	}
+	require.Len(t, r.Keys, 1)
+	require.Equal(t, "4", r.Keys[101].UpstreamCost.String())
+	require.Equal(t, "-4", r.Bindings[1].Profit.String())
+	require.Equal(t, "-4", r.Bindings[2].Profit.String())
 	require.Equal(t, "-4", r.Total.Profit.String())
 	require.Equal(t, "no_binding", r.Channels[2].Reason)
 	require.Nil(t, r.Groups[20].SiteSpend)
@@ -505,7 +576,17 @@ func TestUpMonDailyProfitIncompleteLedgers(t *testing.T) {
 	require.Equal(t, "history_unavailable", r.Total.Reason)
 	require.Equal(t, "4", r.Total.UpstreamCost.String())
 	data.HistoryUnavailable = false
+	data.Bindings = append(data.Bindings, UpMonProfitBinding{ID: 3, AccountID: 73, GroupID: 10, ChannelID: 1, KeyID: 102, Active: true})
+	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 1, KeyID: 102, Amount: decimal.NewFromInt(3), Currency: "USD", Source: "upstream_refresh_normalized"})
+	r = data.BuildReport()
+	require.Equal(t, "3", r.Groups[10].UpstreamCost.String())
+	require.Equal(t, "-3", r.Groups[10].Profit.String())
+	require.True(t, r.Groups[10].MissingCosts)
+	require.Nil(t, r.Groups[11].UpstreamCost)
+	require.Equal(t, "7", r.Channels[1].UpstreamCost.String())
+	require.Equal(t, "7", r.Total.UpstreamCost.String())
 	data.Bindings = data.Bindings[:1]
+	data.Costs = data.Costs[:1]
 	for _, tc := range []struct{ source, unit, want string }{
 		{"upstream_refresh", "USD", "unverified_cost"},
 		{"upstream_refresh_unverified", "quota", "unverified_rate"},

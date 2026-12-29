@@ -37,6 +37,10 @@ type upmonRefreshTestCache struct {
 	accounts map[int64]*service.Account
 }
 
+func (r *UpstreamMonitorRepository) getRemoteKeyByID(ctx context.Context, id int64) (*UpmonRemoteKey, error) {
+	return scanUpmonRemoteKey(r.db.QueryRowContext(ctx, `SELECT `+upmonRemoteKeyColumns+` FROM upmon_remote_keys WHERE id=$1`, id))
+}
+
 func TestGC320L09AutomaticPauseAndRecovery(t *testing.T) {
 	ctx := context.Background()
 	repo := NewUpstreamMonitorRepository(integrationDB)

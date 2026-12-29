@@ -1871,6 +1871,14 @@ export default {
       stats: {
         totalCost: '30天总费用',
         accumulatedCost: '累计成本',
+        costSources: {
+          upstreamKey: '绑定 Key 账单实扣',
+          upstreamKeyEstimated: '绑定 Key 账单估算',
+          requestSnapshot: '按请求历史折算',
+          mixed: '按日取自 Key 账单或请求历史',
+          mixedEstimated: '按日取自 Key 账单或请求历史，含估算'
+        },
+        requestDetailCost: '按模型和端点拆分的费用来自请求历史。',
         standardCost: '标准计费',
         totalRequests: '30天总请求',
         totalCalls: '累计调用次数',

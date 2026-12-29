@@ -172,13 +172,14 @@ func TestGC320R13BindingReadbackListDetailQuickRefresh(t *testing.T) {
 	require.NotNil(t, bindingItem, "quick refresh must carry the binding relation: %v", rateItem)
 	require.True(t, strings.HasPrefix(fmt.Sprint(bindingItem["group_name"]), "r13-gold-"), "quick refresh group name: %v", bindingItem["group_name"])
 	require.Equal(t, "0.25", l10Num(t, bindingItem["rate_applied"]))
+	require.Equal(t, "0.25", l10Num(t, bindingItem["rate_declared"]))
 	require.Equal(t, "1.23", l10Num(t, bindingItem["restore_rate_multiplier"]))
 	require.NotNil(t, bindingItem["last_success_at"], "binding last_success_at must be readable: %v", bindingItem)
 	require.Equal(t, "0.25", l10Num(t, rateItem["rate_multiplier"]))
 	// The quick-refresh item must agree with the list item field for field.
 	require.Equal(t, listed["rate_multiplier"], rateItem["rate_multiplier"])
 	listedBinding, _ := listed["upstream_monitor_binding"].(map[string]any)
-	for _, key := range []string{"group_id", "group_name", "channel_name", "rate_applied", "restore_rate_multiplier", "anomaly", "last_success_at", "base_rate_source"} {
+	for _, key := range []string{"group_id", "group_name", "channel_name", "rate_applied", "rate_declared", "restore_rate_multiplier", "anomaly", "last_success_at", "base_rate_source"} {
 		require.Equal(t, listedBinding[key], bindingItem[key], "quick refresh and list must agree on %s", key)
 	}
 

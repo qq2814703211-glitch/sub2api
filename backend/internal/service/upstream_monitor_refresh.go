@@ -24,6 +24,7 @@ type UpMonRefreshChannel struct {
 	SubscriptionEnabled bool
 	Config              UpMonChannelConfig
 	CredentialState     string
+	AutoRefreshPaused   bool
 	Session             *UpMonSession
 	Override            *UpMonOverrideSnapshot
 	Generation          int64
@@ -297,7 +298,9 @@ func (s *UpMonRefreshService) refreshWithLease(ctx context.Context, target *UpMo
 	result.Applied, result.StoredGeneration, _ = s.persist(ctx, result, target.Generation)
 	if result.Applied {
 		result.Generation = result.StoredGeneration
-		s.rememberSession(target, result)
+		if result.SessionRefreshed || result.LoginFailed {
+			s.rememberSession(target, result.AttemptedAt, result.Session, result.LoginFailed)
+		}
 	} else if result.PersistError == "" {
 		result.PersistError = "refresh result superseded"
 	}
@@ -413,25 +416,16 @@ loop:
 // Load the current channel after acquisition. The due list can predate a
 // refresh or a configuration update committed on another replica.
 func (s *UpMonRefreshService) refreshChannelState(ctx context.Context, channelID uint, dueOnly bool) (*UpMonRefreshResult, bool, error) {
-	// A slow request may outlive its lease. Its release must never clear a
-	// newer lease acquired by the same process.
-	owner := s.owner() + ":" + uuid.NewString()
 	leaseCtx, cancel := context.WithTimeout(ctx, s.leaseTTL())
 	defer cancel()
-	generation, acquired, err := s.lease().Acquire(leaseCtx, channelID, owner, s.leaseTTL())
+	owner, generation, release, err := s.acquireChannelLease(leaseCtx, channelID)
 	if err != nil {
 		return nil, false, err
 	}
-	if !acquired {
+	if release == nil {
 		return &UpMonRefreshResult{ChannelID: channelID, Merged: true}, false, nil
 	}
-	defer func() {
-		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer cancel()
-		if err := s.lease().Release(releaseCtx, channelID, owner); err != nil {
-			slog.Warn("upstream_monitor_refresh_release_failed", "channel_id", channelID)
-		}
-	}()
+	defer release()
 	attemptedAt := s.now()
 	var target *UpMonRefreshChannel
 	if store, ok := s.Store.(upMonRefreshStoreAt); ok {
@@ -447,6 +441,24 @@ func (s *UpMonRefreshService) refreshChannelState(ctx context.Context, channelID
 	}
 	target.AttemptedAt = attemptedAt
 	return s.refreshWithLease(leaseCtx, target, owner)
+}
+
+func (s *UpMonRefreshService) acquireChannelLease(ctx context.Context, channelID uint) (string, int64, func(), error) {
+	// A slow request may outlive its lease. Its release must never clear a
+	// newer lease acquired by the same process.
+	owner := s.owner() + ":" + uuid.NewString()
+	lease := s.lease()
+	generation, acquired, err := lease.Acquire(ctx, channelID, owner, s.leaseTTL())
+	if err != nil || !acquired {
+		return "", 0, nil, err
+	}
+	return owner, generation, func() {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if err := lease.Release(releaseCtx, channelID, owner); err != nil {
+			slog.Warn("upstream_monitor_refresh_release_failed", "channel_id", channelID)
+		}
+	}, nil
 }
 
 // collect 执行一次完整的分项采集：会话阶段 → 并发分项独立采集。
@@ -481,20 +493,12 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 		return result
 	}
 
-	prior := target.Session
-	if prior == nil && cfg.CredentialMode != "token" {
-		prior = s.cachedSession(target, result.AttemptedAt)
-	}
 	if cfg.CredentialMode == "token" {
 		if provided, err := cfg.providedTokenSession(); err == nil {
 			result.notifySecrets = append(result.notifySecrets, upMonNotifySessionSecrets(provided)...)
 		}
 	}
-	session, verified, sessionErr := s.ensureSession(ctx, conn, &cfg, prior)
-	if sessionErr != nil && cfg.Type == UpMonTypeSub2API && cfg.CredentialMode == "token" {
-		session, sessionErr = s.rotateCredential(ctx, conn, &cfg, target, owner, sessionErr)
-		verified = sessionErr == nil
-	}
+	session, refreshed, verified, sessionErr := s.refreshSession(ctx, conn, &cfg, target, owner)
 	if sessionErr != nil {
 		result.SessionStageFailed = true
 		result.LoginFailed = UpMonIsLoginFailure(sessionErr)
@@ -513,7 +517,7 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 	result.SessionVerified = verified
 	result.notifySecrets = append(result.notifySecrets, upMonNotifySessionSecrets(session)...)
 	if cfg.CredentialMode != "token" {
-		result.SessionRefreshed = prior != session
+		result.SessionRefreshed = refreshed
 		result.Session = session
 	}
 
@@ -805,17 +809,17 @@ func (s *UpMonRefreshService) cachedSession(target *UpMonRefreshChannel, now tim
 	return &cached.session
 }
 
-func (s *UpMonRefreshService) rememberSession(target *UpMonRefreshChannel, result *UpMonRefreshResult) {
+func (s *UpMonRefreshService) rememberSession(target *UpMonRefreshChannel, attemptedAt time.Time, session *UpMonSession, loginFailed bool) {
 	if target.Config.CredentialMode == "token" {
 		return
 	}
 	s.sessionMu.Lock()
 	defer s.sessionMu.Unlock()
-	if result.LoginFailed {
+	if loginFailed {
 		delete(s.sessions, target.Config.ID)
 		return
 	}
-	if result.Session == nil || !result.SessionRefreshed {
+	if session == nil {
 		return
 	}
 	if s.sessions == nil {
@@ -823,9 +827,22 @@ func (s *UpMonRefreshService) rememberSession(target *UpMonRefreshChannel, resul
 	}
 	s.sessions[target.Config.ID] = upMonCachedSession{
 		revision: target.ChannelRevision,
-		session:  *result.Session,
-		until:    result.AttemptedAt.Add(24 * time.Hour),
+		session:  *session,
+		until:    attemptedAt.Add(24 * time.Hour),
 	}
+}
+
+func (s *UpMonRefreshService) refreshSession(ctx context.Context, conn UpMonConnector, cfg *UpMonChannelConfig, target *UpMonRefreshChannel, owner string) (session *UpMonSession, refreshed, verified bool, err error) {
+	prior := target.Session
+	if prior == nil && cfg.CredentialMode != "token" {
+		prior = s.cachedSession(target, cfg.now())
+	}
+	session, verified, err = s.ensureSession(ctx, conn, cfg, prior)
+	if err != nil && cfg.Type == UpMonTypeSub2API && cfg.CredentialMode == "token" {
+		session, err = s.rotateCredential(ctx, conn, cfg, target, owner, err)
+		verified = err == nil
+	}
+	return session, prior != session, verified, err
 }
 
 func (s *UpMonRefreshService) rotateCredential(ctx context.Context, conn UpMonConnector, cfg *UpMonChannelConfig, target *UpMonRefreshChannel, owner string, authErr error) (*UpMonSession, error) {

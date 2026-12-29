@@ -38,6 +38,8 @@ func TestGC320R16ChannelHTTP(t *testing.T) {
 	server := httptest.NewServer(r15Router(t, svc))
 	defer server.Close()
 	const root = "/api/v1/admin/upstream-monitor/channels"
+	const username = "r16-private@example.invalid"
+	const displayName = "R16 binding site"
 	call := func(method, path string, body any, want int) map[string]any {
 		t.Helper()
 		raw, err := json.Marshal(body)
@@ -51,8 +53,9 @@ func TestGC320R16ChannelHTTP(t *testing.T) {
 		var result map[string]any
 		require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
 		summary := fmt.Sprint(result)
-		require.NotContains(t, summary, "r16-secret")
-		require.NotContains(t, summary, "cipher_text")
+		for _, private := range []string{"r16-secret", "cipher_text", username, "m10-monitor@example.invalid", "m10-access-token", "m10-refresh-token"} {
+			require.False(t, strings.Contains(summary, private), "response exposed private fixture data")
+		}
 		require.Equal(t, want, resp.StatusCode, summary)
 		t.Log(method, path, resp.StatusCode)
 		if want != http.StatusOK {
@@ -68,12 +71,24 @@ func TestGC320R16ChannelHTTP(t *testing.T) {
 	mux.HandleFunc("/api/v1/payment/checkout-info", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"balance_recharge_multiplier": 1}})
 	})
+	var keyListHits atomic.Int32
+	var reviseDuringKeyRead atomic.Int64
 	mux.HandleFunc("/api/v1/keys", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer m10-access-token" {
 			w.WriteHeader(403)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []map[string]any{{"id": 501, "group_id": 77, "group": map[string]any{"name": "r16-group"}, "key": "sk-r16-secret-1234", "name": "r16-public", "status": "active"}}, "total": 1}})
+		keyListHits.Add(1)
+		items := []map[string]any{{"id": 501, "group_id": 77, "group": map[string]any{"name": "r16-group"}, "key": "sk-r16-secret-1234", "name": "r16-public", "status": "active"}}
+		if channelID := reviseDuringKeyRead.Swap(0); channelID != 0 {
+			if _, err := h.db.ExecContext(r.Context(), "UPDATE upmon_channels SET revision=revision+1 WHERE id=$1", channelID); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			items = items[:0]
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": items, "total": len(items)}})
 	})
 	var keyHits atomic.Int32
 	mux.HandleFunc("/api/v1/usage/stats", func(w http.ResponseWriter, r *http.Request) {
@@ -95,7 +110,7 @@ func TestGC320R16ChannelHTTP(t *testing.T) {
 	remote := httptest.NewServer(mux)
 	defer remote.Close()
 	name := fmt.Sprintf("r16-%d", time.Now().UnixNano())
-	body := map[string]any{"name": name, "username": name, "type": "sub2api", "site_url": remote.URL, "currency": "", "timezone": "UTC", "monitor_enabled": true, "credential": "r16-secret-a"}
+	body := map[string]any{"name": name, "display_name": displayName, "username": username, "type": "sub2api", "site_url": remote.URL, "currency": "", "timezone": "UTC", "monitor_enabled": true, "credential": "r16-secret-a"}
 	body["tags"] = []string{"qa", "qa"}
 	body["balance_threshold"] = "3.125"
 	body["recharge_multiplier"] = "1.5"
@@ -172,6 +187,31 @@ func TestGC320R16ChannelHTTP(t *testing.T) {
 	call("POST", path+"/clear-login-info", nil, 200)
 	require.Equal(t, false, call("POST", path+"/test-login", nil, 200)["ok"])
 	call("PUT", path+"/credential", map[string]any{"credential": "r16-secret-c", "credential_mode": "password"}, 200)
+
+	sites := call("GET", "/api/v1/admin/upstream-monitor/binding-channels", nil, 200)["items"]
+	require.Contains(t, sites, map[string]any{"id": created["ID"], "name": displayName})
+	require.Empty(t, call("GET", path+"/remote-keys", nil, 200)["items"])
+	require.Zero(t, keyListHits.Load())
+	beforeOptions := call("GET", path, nil, 200)
+	firstOptions := call("POST", path+"/binding-options", nil, 200)
+	require.Equal(t, false, firstOptions["cached"])
+	require.Equal(t, created["ID"], firstOptions["channel_id"])
+	require.Equal(t, beforeOptions["Revision"], firstOptions["channel_revision"])
+	require.NotEmpty(t, firstOptions["observed_at"])
+	require.Empty(t, firstOptions["groups"])
+	firstKeys := firstOptions["keys"].([]any)
+	require.Len(t, firstKeys, 1)
+	firstKey := firstKeys[0].(map[string]any)
+	require.Equal(t, "r16-public", firstKey["name"])
+	require.Equal(t, "***1234", firstKey["masked_ref"])
+	require.EqualValues(t, 1, keyListHits.Load())
+	require.EqualValues(t, 1, upstream.loginHits.Load())
+	require.Zero(t, upstream.costsHits.Load())
+	afterOptions := call("GET", path, nil, 200)
+	for _, field := range []string{"Revision", "RefreshStatus", "LastCheckedAt", "LastSuccessAt"} {
+		require.Equal(t, beforeOptions[field], afterOptions[field], field)
+	}
+
 	for _, rate := range []float64{0.25, 0.75, 0.75} {
 		upstream.mu.Lock()
 		upstream.groupRate = rate
@@ -191,13 +231,57 @@ func TestGC320R16ChannelHTTP(t *testing.T) {
 	require.Equal(t, 1, count)
 	stored := call("GET", path+"/announcements?live=0", nil, 200)
 	require.EqualValues(t, 1, stored["total"])
+
+	options := call("POST", path+"/binding-options", nil, 200)
+	require.Equal(t, false, options["cached"])
+	require.Equal(t, beforeOptions["Revision"], options["channel_revision"])
+	require.EqualValues(t, 1, upstream.loginHits.Load())
+	optionGroups := options["groups"].([]any)
+	require.Len(t, optionGroups, 1)
+	optionGroup := optionGroups[0].(map[string]any)
+	require.Equal(t, "r16-group", optionGroup["name"])
+	require.Equal(t, "active", optionGroup["status"])
+	require.Equal(t, false, optionGroup["pinned"])
+	require.Equal(t, "0.75", optionGroup["effective_base_ratio"])
+	require.EqualValues(t, 0.75, optionGroup["account_rate_multiplier"])
+	optionKey := map[string]any{
+		"id": firstKey["id"], "channel_id": created["ID"], "name": "r16-public", "masked_ref": "***1234", "status": "active",
+		"group_id": optionGroup["group_id"], "group_key": "rid:77",
+	}
+	require.Equal(t, []any{optionKey}, options["keys"])
+
+	reads := keyListHits.Load()
+	const leaseOwner = "r16-binding-test"
+	generation, acquired, err := repo.AcquireRefreshLease(ctx, id, leaseOwner, time.Minute)
+	require.NoError(t, err)
+	require.True(t, acquired)
+	busy := call("POST", path+"/binding-options", nil, 200)
+	require.NoError(t, repo.ReleaseRefreshLease(ctx, id, leaseOwner, generation))
+	require.Equal(t, reads, keyListHits.Load())
+	require.Equal(t, true, busy["cached"])
+	require.Equal(t, "unavailable", busy["reason"])
+	require.Equal(t, options["keys"], busy["keys"])
+	require.Equal(t, options["observed_at"], busy["observed_at"])
+
+	// A complete empty list under the old revision would remove the existing Key.
+	reviseDuringKeyRead.Store(id)
+	stale := call("POST", path+"/binding-options", nil, 200)
+	require.Equal(t, reads+1, keyListHits.Load())
+	require.Equal(t, true, stale["cached"])
+	require.Equal(t, "unavailable", stale["reason"])
+	require.Equal(t, options["channel_revision"].(float64)+1, stale["channel_revision"])
+	require.Equal(t, options["keys"], stale["keys"])
+	require.Equal(t, options["observed_at"], stale["observed_at"])
+
 	call("POST", path+"/disable", nil, 200)
 	call("POST", path+"/refresh", nil, 400)
 	require.EqualValues(t, 1, upstream.loginHits.Load())
 	call("POST", path+"/enable", nil, 200)
 	keys := call("GET", path+"/remote-keys", nil, 200)["items"].([]any)
+	require.Equal(t, reads+1, keyListHits.Load())
 	require.Len(t, keys, 1)
 	item := keys[0].(map[string]any)
+	require.Equal(t, optionKey["id"], item["id"])
 	require.Equal(t, "r16-public", item["name"])
 	require.NotEmpty(t, item["masked_ref"])
 	var masked string
@@ -207,6 +291,8 @@ func TestGC320R16ChannelHTTP(t *testing.T) {
 	groups := call("GET", path+"/groups", nil, 200)["items"].([]any)
 	require.Len(t, groups, 1)
 	group := groups[0].(map[string]any)
+	require.Equal(t, optionGroup["group_id"], group["group_id"])
+	require.Equal(t, optionGroup["revision"], group["revision"])
 	pin := call("PATCH", fmt.Sprintf("/api/v1/admin/upstream-monitor/groups/%.0f", group["group_id"]), map[string]any{"revision": group["revision"], "pinned": true}, 200)
 	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, h.db)))
 	accounts := repository.NewAdminAccountRepository(client, h.db, nil)

@@ -1023,6 +1023,11 @@ func (rs *importRunState) importChannelWithFingerprint(ctx context.Context, repo
 	if err != nil {
 		return existing.ID, "", nil, err
 	}
+	if !equalDecimalPtr(existing.RechargeMultiplier, in.RechargeMultiplier) || existing.RechargeMultiplierMode != in.RechargeMultiplierMode {
+		if err := repo.syncChannelBindingRates(ctx, existing.ID); err != nil {
+			return existing.ID, "", nil, err
+		}
+	}
 	return existing.ID, "updated", diffs, nil
 }
 

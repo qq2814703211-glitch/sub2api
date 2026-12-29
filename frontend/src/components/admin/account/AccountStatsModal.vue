@@ -57,10 +57,10 @@
               </div>
             </div>
             <p class="text-2xl font-semibold text-gray-900 dark:text-white">
-              ${{ formatCost(stats.summary.total_cost) }}
+              {{ formatAccountCost(stats.summary.total_cost, summaryCostEstimated) }}
             </p>
             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('admin.accounts.stats.accumulatedCost') }}
+              {{ summaryCostSource || t('admin.accounts.stats.accumulatedCost') }}
               <span class="text-gray-500 dark:text-gray-400">
                 ({{ t('usage.userBilled') }}: ${{ formatCost(stats.summary.total_user_cost) }} ·
                 {{ t('admin.accounts.stats.standardCost') }}: ${{
@@ -107,12 +107,12 @@
               </div>
             </div>
             <p class="text-2xl font-semibold text-gray-900 dark:text-white">
-              ${{ formatCost(stats.summary.avg_daily_cost) }}
+              {{ formatAccountCost(stats.summary.avg_daily_cost, summaryCostEstimated) }}
             </p>
-             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
               {{
                 t('admin.accounts.stats.basedOnActualDays', {
-                  days: stats.summary.actual_days_used
+                  days: stats.summary.cost_days_used ?? stats.summary.actual_days_used
                 })
               }}
               <span class="text-gray-500 dark:text-gray-400">
@@ -169,9 +169,12 @@
             <div class="space-y-2">
               <div class="flex items-center justify-between">
                 <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('usage.accountBilled') }}</span>
-                <span class="text-sm font-semibold text-gray-900 dark:text-white"
-                  >${{ formatCost(stats.summary.today?.cost || 0) }}</span
+                <span
+                  class="text-sm font-semibold text-gray-900 dark:text-white"
+                  :title="costSourceLabel(stats.summary.today?.cost_source)"
                 >
+                  {{ formatDailyAccountCost(stats.summary.today) }}
+                </span>
               </div>
               <div class="flex items-center justify-between">
                 <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('usage.userBilled') }}</span>
@@ -237,9 +240,12 @@
               </div>
               <div class="flex items-center justify-between">
                 <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('usage.accountBilled') }}</span>
-                <span class="text-sm font-semibold text-orange-600 dark:text-orange-400"
-                  >${{ formatCost(stats.summary.highest_cost_day?.cost || 0) }}</span
+                <span
+                  class="text-sm font-semibold text-orange-600 dark:text-orange-400"
+                  :title="costSourceLabel(stats.summary.highest_cost_day?.cost_source)"
                 >
+                  {{ formatDailyAccountCost(stats.summary.highest_cost_day) }}
+                </span>
               </div>
               <div class="flex items-center justify-between">
                 <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('usage.userBilled') }}</span>
@@ -291,9 +297,12 @@
               </div>
               <div class="flex items-center justify-between">
                 <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('usage.accountBilled') }}</span>
-                <span class="text-sm font-semibold text-gray-900 dark:text-white"
-                  >${{ formatCost(stats.summary.highest_request_day?.cost || 0) }}</span
+                <span
+                  class="text-sm font-semibold text-gray-900 dark:text-white"
+                  :title="costSourceLabel(stats.summary.highest_request_day?.cost_source)"
                 >
+                  {{ formatDailyAccountCost(stats.summary.highest_request_day) }}
+                </span>
               </div>
               <div class="flex items-center justify-between">
                 <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('usage.userBilled') }}</span>
@@ -414,9 +423,12 @@
                 <span class="text-xs text-gray-500 dark:text-gray-400">{{
                   t('admin.accounts.stats.todayCost')
                 }}</span>
-                <span class="text-sm font-semibold text-gray-900 dark:text-white"
-                  >${{ formatCost(stats.summary.today?.cost || 0) }}</span
+                <span
+                  class="text-sm font-semibold text-gray-900 dark:text-white"
+                  :title="costSourceLabel(stats.summary.today?.cost_source)"
                 >
+                  {{ formatDailyAccountCost(stats.summary.today) }}
+                </span>
               </div>
             </div>
           </div>
@@ -439,6 +451,12 @@
         </div>
 
         <!-- Model Distribution -->
+        <p
+          v-if="summaryCostSource && stats.summary.cost_source !== 'request_snapshot'"
+          class="text-xs text-gray-500 dark:text-gray-400"
+        >
+          {{ t('admin.accounts.stats.requestDetailCost') }}
+        </p>
         <ModelDistributionChart :model-stats="stats.models" :loading="false" />
 
         <EndpointDistributionChart
@@ -490,7 +508,8 @@ import {
   Title,
   Tooltip,
   Legend,
-  Filler
+  Filler,
+  type TooltipItem
 } from 'chart.js'
 import { Line } from 'vue-chartjs'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -499,7 +518,8 @@ import ModelDistributionChart from '@/components/charts/ModelDistributionChart.v
 import EndpointDistributionChart from '@/components/charts/EndpointDistributionChart.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { adminAPI } from '@/api/admin'
-import type { Account, AccountUsageStatsResponse } from '@/types'
+import type { Account, AccountCostSource, AccountUsageStatsResponse, AccountUsageSummary } from '@/types'
+import { getAccountCostSourceKey } from '@/utils/accountCostSource'
 
 ChartJS.register(
   CategoryScale,
@@ -525,6 +545,25 @@ const emit = defineEmits<{
 
 const loading = ref(false)
 const stats = ref<AccountUsageStatsResponse | null>(null)
+
+const costSourceLabel = (source?: AccountUsageSummary['cost_source']) => {
+  const key = getAccountCostSourceKey(source)
+  return key ? t(key) : undefined
+}
+
+const summaryCostEstimated = computed(() => {
+  const summary = stats.value?.summary
+  return summary?.cost_source === 'upstream_key_estimated' ||
+    (summary?.cost_source === 'mixed' && summary.cost_estimated === true)
+})
+
+const summaryCostSource = computed(() => {
+  const source = stats.value?.summary.cost_source
+  if (source === 'mixed' && summaryCostEstimated.value) {
+    return t('admin.accounts.stats.costSources.mixedEstimated')
+  }
+  return costSourceLabel(source)
+})
 
 // Dark mode detection
 const isDarkMode = computed(() => {
@@ -616,13 +655,19 @@ const lineChartOptions = computed(() => ({
     },
     tooltip: {
       callbacks: {
-        label: (context: any) => {
+        label: (context: TooltipItem<'line'>) => {
           const label = context.dataset.label || ''
-          const value = context.raw
-          if (label.includes('USD')) {
-            return `${label}: $${formatCost(value)}`
+          const value = context.parsed.y ?? 0
+          if (context.datasetIndex === 0) {
+            const source = stats.value?.history[context.dataIndex]?.cost_source
+            const sourceLabel = costSourceLabel(source)
+            const amount = formatAccountCost(value, source === 'upstream_key_estimated')
+            return label + ': ' + amount + (sourceLabel ? ' · ' + sourceLabel : '')
           }
-          return `${label}: ${formatNumber(value)}`
+          if (context.dataset.yAxisID === 'y') {
+            return label + ': $' + formatCost(value)
+          }
+          return label + ': ' + formatNumber(value)
         }
       }
     }
@@ -731,6 +776,12 @@ const formatCost = (value: number): string => {
   }
   return value.toFixed(4)
 }
+
+const formatAccountCost = (cost: number, estimated: boolean) =>
+  '$' + formatCost(cost) + (estimated ? '*' : '')
+
+const formatDailyAccountCost = (day?: { cost: number; cost_source?: AccountCostSource } | null) =>
+  formatAccountCost(day?.cost ?? 0, day?.cost_source === 'upstream_key_estimated')
 
 const formatNumber = (value: number): string => {
   if (value >= 1_000_000) {

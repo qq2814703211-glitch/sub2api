@@ -77,7 +77,10 @@ func upmonBeginTx(ctx context.Context, db upmonDBTX) (*sql.Tx, error) {
 }
 
 type UpstreamMonitorRepository struct {
-	db upmonDBTX
+	db     upmonDBTX
+	syncer accountSchedulerSnapshotSyncer
+	// Only transaction-scoped repositories collect IDs. Publish after the outer commit.
+	changedAccountIDs []int64
 }
 
 func NewUpstreamMonitorRepository(db *sql.DB) *UpstreamMonitorRepository {
@@ -239,27 +242,29 @@ type UpmonGroupUpsert struct {
 }
 
 type UpmonRemoteKey struct {
-	ID          int64
-	ChannelID   int64
-	SourceKey   string
-	RemoteKeyID string
-	Name        string
-	MaskedRef   string
-	Status      string
-	FirstSeenAt *time.Time
-	LastSeenAt  *time.Time
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	ID             int64
+	ChannelID      int64
+	SourceKey      string
+	RemoteKeyID    string
+	GroupStableKey string
+	Name           string
+	MaskedRef      string
+	Status         string
+	FirstSeenAt    *time.Time
+	LastSeenAt     *time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 type UpmonRemoteKeyInput struct {
-	ChannelID   int64
-	SourceKey   string
-	RemoteKeyID string
-	Name        string
-	MaskedRef   string
-	Status      string
-	ObservedAt  *time.Time
+	ChannelID      int64
+	SourceKey      string
+	RemoteKeyID    string
+	GroupStableKey string
+	Name           string
+	MaskedRef      string
+	Status         string
+	ObservedAt     *time.Time
 }
 
 type UpmonBinding struct {
@@ -824,10 +829,26 @@ func (r *UpstreamMonitorRepository) channelTransaction(ctx context.Context, writ
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := write(r.withDB(tx)); err != nil {
+	scoped := r.withDB(tx)
+	if err := write(scoped); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	scoped.syncCommittedAccounts(ctx, r.syncer)
+	return nil
+}
+
+func (r *UpstreamMonitorRepository) syncCommittedAccounts(ctx context.Context, syncer accountSchedulerSnapshotSyncer) {
+	if syncer == nil || len(r.changedAccountIDs) == 0 {
+		return
+	}
+	// The request may have ended while the commit was in flight. The outbox
+	// remains the recovery path if the cache is unavailable.
+	propagationCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	syncer.syncSchedulerAccountSnapshots(propagationCtx, r.changedAccountIDs)
 }
 
 func (r *UpstreamMonitorRepository) UpdateChannel(ctx context.Context, id int64, expectedRevision int64, patch UpmonChannelPatch) (*UpmonChannel, error) {
@@ -927,6 +948,11 @@ func (r *UpstreamMonitorRepository) updateChannel(ctx context.Context, id, expec
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, ErrUpmonRevisionConflict
+	}
+	if patch.RechargeMultiplier != nil || patch.RechargeMultiplierMode != nil {
+		if err := r.syncChannelBindingRates(ctx, id); err != nil {
+			return nil, err
+		}
 	}
 	return r.GetChannel(ctx, id)
 }
@@ -1261,70 +1287,47 @@ func (r *UpstreamMonitorRepository) UpsertRemoteKey(ctx context.Context, in Upmo
 		t := time.Now().UTC()
 		observed = &t
 	}
-	var id int64
-	err := r.db.QueryRowContext(ctx, `INSERT INTO upmon_remote_keys
-		(channel_id, source_key, remote_key_id, name, masked_ref, status, first_seen_at, last_seen_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$7)
+	row := r.db.QueryRowContext(ctx, `INSERT INTO upmon_remote_keys
+		(channel_id, source_key, remote_key_id, name, masked_ref, status, first_seen_at, last_seen_at, group_stable_key)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8)
 		ON CONFLICT (channel_id, source_key) DO UPDATE SET
 			remote_key_id = EXCLUDED.remote_key_id, name = EXCLUDED.name, masked_ref = EXCLUDED.masked_ref,
+			group_stable_key = EXCLUDED.group_stable_key,
 			status = EXCLUDED.status, last_seen_at = GREATEST(upmon_remote_keys.last_seen_at, EXCLUDED.last_seen_at),
 			updated_at = NOW()
-		RETURNING id`,
-		in.ChannelID, in.SourceKey, in.RemoteKeyID, in.Name, in.MaskedRef, in.Status, observed).Scan(&id)
-	if err != nil {
-		return nil, err
-	}
-	return r.getRemoteKeyByID(ctx, id)
+		RETURNING `+upmonRemoteKeyColumns,
+		in.ChannelID, in.SourceKey, in.RemoteKeyID, in.Name, in.MaskedRef, in.Status, observed, in.GroupStableKey)
+	return scanUpmonRemoteKey(row)
 }
 
-func (r *UpstreamMonitorRepository) getRemoteKeyByID(ctx context.Context, id int64) (*UpmonRemoteKey, error) {
+const upmonRemoteKeyColumns = `id, channel_id, source_key, remote_key_id, name, masked_ref, status,
+	group_stable_key, first_seen_at, last_seen_at, created_at, updated_at`
+
+func scanUpmonRemoteKey(row interface{ Scan(...any) error }) (*UpmonRemoteKey, error) {
 	var k UpmonRemoteKey
-	var firstSeen, lastSeen sql.NullTime
-	err := r.db.QueryRowContext(ctx, `SELECT id, channel_id, source_key, remote_key_id, name, masked_ref, status,
-		first_seen_at, last_seen_at, created_at, updated_at FROM upmon_remote_keys WHERE id=$1`, id).Scan(
-		&k.ID, &k.ChannelID, &k.SourceKey, &k.RemoteKeyID, &k.Name, &k.MaskedRef, &k.Status,
-		&firstSeen, &lastSeen, &k.CreatedAt, &k.UpdatedAt)
+	err := row.Scan(&k.ID, &k.ChannelID, &k.SourceKey, &k.RemoteKeyID, &k.Name, &k.MaskedRef, &k.Status,
+		&k.GroupStableKey, &k.FirstSeenAt, &k.LastSeenAt, &k.CreatedAt, &k.UpdatedAt)
 	if err != nil {
 		return nil, upmonErrNoRows(err)
-	}
-	if firstSeen.Valid {
-		t := firstSeen.Time
-		k.FirstSeenAt = &t
-	}
-	if lastSeen.Valid {
-		t := lastSeen.Time
-		k.LastSeenAt = &t
 	}
 	return &k, nil
 }
 
 func (r *UpstreamMonitorRepository) ListRemoteKeysByChannel(ctx context.Context, channelID int64) ([]UpmonRemoteKey, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT id FROM upmon_remote_keys WHERE channel_id=$1 ORDER BY id ASC`, channelID)
+	rows, err := r.db.QueryContext(ctx, `SELECT `+upmonRemoteKeyColumns+` FROM upmon_remote_keys WHERE channel_id=$1 ORDER BY id`, channelID)
 	if err != nil {
 		return nil, err
 	}
-	var ids []int64
+	defer func() { _ = rows.Close() }()
+	var out []UpmonRemoteKey
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	_ = rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	out := make([]UpmonRemoteKey, 0, len(ids))
-	for _, id := range ids {
-		k, err := r.getRemoteKeyByID(ctx, id)
+		key, err := scanUpmonRemoteKey(rows)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, *k)
+		out = append(out, *key)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // ---------------------------------------------------------------------------
@@ -1351,7 +1354,7 @@ func scanUpmonBinding(sc interface{ Scan(dest ...any) error }) (*UpmonBinding, e
 	return &b, nil
 }
 
-// BindAccount binds an account to a pinned, active remote group. Only one
+// BindAccount binds an account to an active remote group. Only one
 // active binding per account is ever kept: the previous active interval is
 // closed at Now inside the same transaction, serialized per account with an
 // advisory lock, and backed by the partial unique index.
@@ -1379,14 +1382,16 @@ func (r *UpstreamMonitorRepository) BindAccount(ctx context.Context, in UpmonBin
 	if group.Status != UpmonGroupStatusActive {
 		return nil, fmt.Errorf("%w: group status is %s", ErrUpmonGroupNotBindable, group.Status)
 	}
-	if !group.Pinned {
-		return nil, fmt.Errorf("%w: group is not pinned", ErrUpmonGroupNotBindable)
-	}
 	if in.RemoteKeyID != nil {
 		var keyChannel int64
-		err := tx.QueryRowContext(ctx, `SELECT channel_id FROM upmon_remote_keys WHERE id=$1`, *in.RemoteKeyID).Scan(&keyChannel)
+		var keyGroup string
+		err := tx.QueryRowContext(ctx, `SELECT channel_id, group_stable_key FROM upmon_remote_keys
+			WHERE id=$1 AND status='active' FOR SHARE`, *in.RemoteKeyID).Scan(&keyChannel, &keyGroup)
 		if err != nil {
 			return nil, fmt.Errorf("%w: remote key %d", ErrUpmonRemoteKeyForeign, *in.RemoteKeyID)
+		}
+		if !upmonKeyMatchesGroup(keyGroup, group.StableKey) {
+			return nil, ErrUpmonGroupNotBindable
 		}
 		if keyChannel != group.ChannelID {
 			return nil, fmt.Errorf("%w: remote key %d belongs to channel %d, group channel is %d", ErrUpmonRemoteKeyForeign, *in.RemoteKeyID, keyChannel, group.ChannelID)

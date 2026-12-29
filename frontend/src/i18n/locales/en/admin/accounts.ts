@@ -1772,6 +1772,14 @@ export default {
       stats: {
         totalCost: '30-Day Total Cost',
         accumulatedCost: 'Accumulated cost',
+        costSources: {
+          upstreamKey: 'Actual charge on linked Key bill',
+          upstreamKeyEstimated: 'Estimate from linked Key bill',
+          requestSnapshot: 'Calculated from request history',
+          mixed: 'Daily totals from Key billing or request history',
+          mixedEstimated: 'Daily totals from Key billing or request history, including estimates'
+        },
+        requestDetailCost: 'Cost breakdowns by model and endpoint use request history.',
         standardCost: 'Standard',
         totalRequests: '30-Day Total Requests',
         totalCalls: 'Total API calls',

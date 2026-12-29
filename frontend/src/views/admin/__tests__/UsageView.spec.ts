@@ -202,6 +202,17 @@ describe('admin UsageView route filters', () => {
     vi.useRealTimers()
   })
 
+  it('passes the account cost and its source from the admin response to the cards', async () => {
+    getStats.mockResolvedValueOnce({ total_account_cost: 1.25, cost_source: 'upstream_key_estimated' })
+    const wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+
+    const cards = wrapper.getComponent({ name: 'UsageStatsCards' })
+    expect(cards.props('showAccountCost')).toBe(true)
+    expect(cards.props('stats')).toMatchObject({ total_account_cost: 1.25, cost_source: 'upstream_key_estimated' })
+    wrapper.unmount()
+  })
+
   it('marks the fast list total as a lower bound and clears it on the last page', async () => {
     list.mockResolvedValueOnce({ items: [], total: 21, pages: 2, total_is_lower_bound: true })
       .mockResolvedValueOnce({ items: [], total: 37, pages: 2 })

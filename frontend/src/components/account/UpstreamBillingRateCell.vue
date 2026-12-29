@@ -1,6 +1,10 @@
 <template>
   <div v-if="binding" class="flex max-w-52 flex-col gap-1 break-all text-sm" data-binding-rate>
-    <strong>{{ binding.group_name }} · {{ boundRate == null ? t('admin.upstreamMonitor.noData') : formatMultiplier(boundRate) + '×' }}</strong>
+    <strong>{{ binding.group_name }}</strong>
+    <span>{{ t('admin.accounts.billingRateMultiplier') }} · {{ boundRate == null ? t('admin.upstreamMonitor.noData') : formatMultiplier(boundRate) + '×' }}</span>
+    <span v-if="boundDeclaredRate != null && boundDeclaredRate !== boundRate">
+      {{ t('admin.accounts.columns.upstreamBillingRate') }} · {{ formatMultiplier(boundDeclaredRate) }}×
+    </span>
     <span>{{ t('admin.upstreamMonitor.source') }} · {{ binding.channel_name?.trim() || t('admin.upstreamMonitor.channelNameUnavailable') }}</span>
     <span>{{ t('admin.upstreamMonitor.last') }} · {{ binding.last_success_at ? new Date(binding.last_success_at).toLocaleString() : t('admin.upstreamMonitor.noData') }}</span>
     <span v-if="binding.anomaly" role="alert">{{ t('admin.upstreamMonitor.anomaly') }} · {{ t(`admin.upstreamMonitor.${binding.anomaly}`) }}</span>
@@ -142,6 +146,20 @@ const stale = computed(() => {
   if (!validTimestamps.value) return true
   return props.now > freshUntil.value
 })
+const hasFreshProbeData = computed(() =>
+  validTimestamps.value && !stale.value && ['ok', 'failed'].includes(snapshot.value?.status ?? '')
+)
+const resolvedBaseRate = computed(() => {
+  if (data.value?.billing_scope !== 'token') return null
+  const value = data.value.resolved_rate_multiplier
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+})
+const boundDeclaredRate = computed(() => {
+  const state = binding.value
+  if (!state) return null
+  if (state.rate_declared !== undefined) return state.rate_declared
+  return state.group_status === 'active' && !state.anomaly && hasFreshProbeData.value ? resolvedBaseRate.value : null
+})
 const parseMinute = (value?: string) => {
   if (typeof value !== 'string') return null
   const match = /^(\d{2}):(\d{2})$/.exec(value)
@@ -168,10 +186,8 @@ const minuteInTimeZone = (timestamp: number, timeZone?: string) => {
 }
 const currentEffectiveRate = computed(() => {
   const billing = data.value
-  if (!billing) return null
-  if (billing.billing_scope !== 'token') return null
-  const base = billing.resolved_rate_multiplier
-  if (typeof base !== 'number' || !Number.isFinite(base) || base < 0) return null
+  const base = resolvedBaseRate.value
+  if (!billing || base == null) return null
   if (typeof billing.peak_rate_enabled !== 'boolean') return null
   if (!billing.peak_rate_enabled) return base
   const start = parseMinute(billing.peak_start)
@@ -198,7 +214,7 @@ const elapsedSinceLastSuccess = computed(() => {
   return t('admin.accounts.upstreamBilling.daysAgo', { count: Math.floor(elapsedHours / 24) })
 })
 const effectiveRate = computed(() => {
-  if (!validTimestamps.value || stale.value || !['ok', 'failed'].includes(snapshot.value?.status ?? '')) return '-'
+  if (!hasFreshProbeData.value) return '-'
   const value = currentEffectiveRate.value
   return value == null ? '-' : `${formatMultiplier(value)}x`
 })

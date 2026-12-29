@@ -74,6 +74,32 @@ export interface RemoteKey {
   masked_ref: string
   status: string
 }
+export interface BindingChannel {
+  id: number
+  name: string
+}
+export interface BindingKey extends RemoteKey {
+  group_id?: number
+  group_key?: string
+}
+export interface BindingGroup {
+  group_id: number
+  name: string
+  status: string
+  revision: number
+  account_rate_multiplier: number | null
+  effective_base_ratio?: string
+  pinned: boolean
+}
+export interface BindingOptions {
+  channel_id: number
+  channel_revision: number
+  keys: BindingKey[]
+  groups: BindingGroup[]
+  cached: boolean
+  observed_at?: string
+  reason?: string
+}
 export interface HistoryPage<T> {
   items: T[]
   total: number
@@ -139,9 +165,10 @@ export interface Pinned {
   status: string
   revision: number
   effective_base_ratio?: string
+  account_rate_multiplier?: number | null
   pinned_at?: string
 }
-export interface ChannelGroup extends Omit<Pinned, 'channel_name'> {
+export interface ChannelGroup extends Omit<Pinned, 'channel_name' | 'account_rate_multiplier'> {
   stable_key: string
   pinned: boolean
   rate_source?: string
@@ -266,6 +293,8 @@ export interface Bindings {
     today_local_cost: string | null
     selected_local_cost: string | null
     total_local_cost: string | null
+    upstream_debit?: string | null
+    upstream_null_reason?: string
     upstream_today_debit: string | null
     upstream_selected_debit: string | null
     upstream_total_debit: string | null
@@ -373,6 +402,10 @@ export const monitor = {
     (await get<{ items: ChannelGroup[] }>(`${channels}/${id}/groups`)).items ?? [],
   keys: async (id: number) =>
     (await get<{ items: RemoteKey[] }>(`${channels}/${id}/remote-keys`)).items ?? [],
+  bindingChannels: async () =>
+    (await apiClient.get<{ items: BindingChannel[] }>(root + '/binding-channels')).data.items ?? [],
+  bindingOptions: async (id: number) =>
+    (await apiClient.post<BindingOptions>(channels + '/' + id + '/binding-options')).data,
   credential: (id: number) => get<Credential>(`${channels}/${id}/credential`),
   login: async (id: number) =>
     (await apiClient.post<{ ok: boolean; kind?: string }>(`${channels}/${id}/test-login`)).data,

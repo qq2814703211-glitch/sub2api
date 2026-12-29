@@ -60,6 +60,15 @@ func (f *keyProbeTestFixture) exec(t *testing.T, query string, args ...any) {
 	require.NoError(t, err)
 }
 
+func (f *keyProbeTestFixture) setRecharge(t *testing.T, multiplier *decimal.Decimal, mode string) {
+	t.Helper()
+	channel, err := f.upmon.UpdateChannel(f.ctx, f.ids.ChannelID, f.ids.ChannelRevision, UpmonChannelPatch{
+		RechargeMultiplier: &multiplier, RechargeMultiplierMode: &mode,
+	})
+	require.NoError(t, err)
+	f.ids.ChannelRevision = channel.Revision
+}
+
 func (f *keyProbeTestFixture) addKey(t *testing.T, source string) int64 {
 	t.Helper()
 	var keyID int64
@@ -155,11 +164,64 @@ func TestUpmonKeyProbeDueSelection(t *testing.T) {
 	require.Empty(t, targets)
 }
 
+func TestUpmonKeyProbeUsesBindingAccountRate(t *testing.T) {
+	const today = "2026-12-28"
+	for _, tc := range []struct {
+		name, declaration, multiplier, wantRate, wrongRate, wantCost string
+	}{
+		{"divide below a tie", "1.23449999999999999999", "10", "0.1234", "0.1235", "0.3"},
+		{"empty preset retains legacy rounding", "1.23444999999999999999", "", "1.2345", "1.2344", "3"},
+		{"NaN preset retains legacy rounding", "1.23444999999999999999", "NaN", "1.2345", "1.2344", "3"},
+		{"infinite preset retains legacy rounding", "1.23444999999999999999", "Infinity", "1.2345", "1.2344", "3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newKeyProbeTestFixture(t)
+			f.ids.Rate = decimal.RequireFromString(tc.declaration)
+			f.exec(t, `UPDATE upmon_groups SET effective_base_ratio=$2 WHERE id=$1`, f.ids.GroupID, f.ids.Rate)
+
+			correctAccount, correctBinding := f.bind(t, f.ids.KeyID, f.apiKey, f.site, "matching-rate")
+			alsoCorrect, _ := f.bind(t, f.ids.KeyID, f.apiKey, f.site, "matching-rate-duplicate")
+			if tc.multiplier == "10" {
+				f.setRecharge(t, decPtr(t, tc.multiplier), "divide")
+				require.Equal(t, 0.1234, upmonReadAccountRate(t, correctAccount))
+			} else {
+				f.exec(t, `UPDATE upmon_channels SET recharge_multiplier=nullif($2, '')::numeric WHERE id=$1`, f.ids.ChannelID, tc.multiplier)
+				f.exec(t, `UPDATE accounts SET rate_multiplier=$2 WHERE id IN ($1,$3)`, correctAccount, tc.wantRate, alsoCorrect)
+			}
+			f.exec(t, `UPDATE upmon_groups SET pinned=false WHERE id=$1`, f.ids.GroupID)
+			f.exec(t, `UPDATE accounts SET rate_multiplier=$2 WHERE id=$1`, f.ids.AccountID, tc.wrongRate)
+
+			targets, err := f.repo.ListDueUpMonKeyProbes(f.ctx, f.at, 1)
+			require.NoError(t, err)
+			require.Len(t, targets, 1)
+			require.Equal(t, correctAccount, targets[0].AccountID)
+			require.Equal(t, correctBinding, targets[0].BindingID)
+			require.Equal(t, f.ids.KeyID, targets[0].KeyID)
+			require.True(t, f.ids.Rate.Equal(targets[0].Rate), "billing proof must retain the exact remote declaration")
+
+			days := map[string]decimal.Decimal{today: decimal.NewFromInt(3)}
+			require.ErrorIs(t, f.repo.RecordUpMonKeyProbe(f.ctx, f.ids, f.at, days), errUpmonKeyProbeChanged)
+			adjusted := targets[0]
+			adjusted.Rate = decimal.RequireFromString(tc.wantRate)
+			require.ErrorIs(t, f.repo.RecordUpMonKeyProbe(f.ctx, adjusted, f.at, days), errUpmonKeyProbeChanged)
+			f.exec(t, `UPDATE accounts SET rate_multiplier=$2 WHERE id=$1`, correctAccount, tc.wrongRate)
+			require.ErrorIs(t, f.repo.RecordUpMonKeyProbe(f.ctx, targets[0], f.at, days), errUpmonKeyProbeChanged)
+			f.exec(t, `UPDATE accounts SET rate_multiplier=$2 WHERE id=$1`, correctAccount, tc.wantRate)
+			require.NoError(t, f.repo.RecordUpMonKeyProbe(f.ctx, targets[0], f.at, days))
+			rows, err := f.upmon.ListDailyByChannel(f.ctx, f.ids.ChannelID, today, today, f.ids.Timezone)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			require.Equal(t, tc.wantCost, rows[0].LatestValue.String())
+		})
+	}
+}
+
 func TestUpmonKeyProbeRecordDaily(t *testing.T) {
 	f := newKeyProbeTestFixture(t)
 	const yesterday, today = "2026-12-27", "2026-12-28"
 	days := map[string]decimal.Decimal{yesterday: decimal.Zero, today: decimal.RequireFromString("0.62525")}
-	f.exec(t, `UPDATE upmon_channels SET recharge_multiplier=2 WHERE id=$1`, f.ids.ChannelID)
+	f.setRecharge(t, decPtr(t, "2"), "divide")
+	require.Equal(t, 0.2161, upmonReadAccountRate(t, f.ids.AccountID))
 	f.exec(t, `INSERT INTO upmon_daily (channel_id,scope,business_day,timezone,latest_value,source)
 		VALUES ($1,'channel',$2::date,$3,42,'upstream_refresh')`, f.ids.ChannelID, today, f.ids.Timezone)
 
@@ -190,7 +252,8 @@ func TestUpmonKeyProbeRecordDaily(t *testing.T) {
 
 	f.exec(t, `UPDATE upmon_daily SET completeness='complete',final_value=7,source='upstream_refresh_normalized'
 		WHERE remote_key_id=$1 AND business_day=$2::date`, f.ids.KeyID, yesterday)
-	f.exec(t, `UPDATE upmon_channels SET recharge_multiplier=NULL WHERE id=$1`, f.ids.ChannelID)
+	f.setRecharge(t, nil, "divide")
+	require.Equal(t, 0.4321, upmonReadAccountRate(t, f.ids.AccountID))
 	require.NoError(t, f.repo.RecordUpMonKeyProbe(f.ctx, f.ids, f.at.Add(time.Minute), days))
 	rows, err = f.upmon.ListDailyByChannel(f.ctx, f.ids.ChannelID, yesterday, today, f.ids.Timezone)
 	require.NoError(t, err)
@@ -218,15 +281,14 @@ func TestUpmonKeyProbeHistoricalRateSource(t *testing.T) {
 		estimated                           bool
 	}{
 		{"divide", "2", "divide", "3", "1.5", true},
+		{"wallet credits", "10", "divide", "6.5", "0.65", true},
 		{"multiply", "2", "multiply", "3", "6", true},
 		{"unit multiplier", "1.00", "divide", "3", "3", false},
 		{"rounded to zero", "2", "divide", "0.00000000000000001", "0", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newKeyProbeTestFixture(t)
-			f.exec(t,
-				`UPDATE upmon_channels SET recharge_multiplier=$2,recharge_multiplier_mode=$3 WHERE id=$1`,
-				f.ids.ChannelID, decimal.RequireFromString(tc.multiplier), tc.mode)
+			f.setRecharge(t, decPtr(t, tc.multiplier), tc.mode)
 			debit := decimal.RequireFromString(tc.debit)
 			days := map[string]decimal.Decimal{yesterday: debit, today: debit}
 			require.NoError(t, f.repo.RecordUpMonKeyProbe(f.ctx, f.ids, f.at, days))
@@ -236,6 +298,7 @@ func TestUpmonKeyProbeHistoricalRateSource(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, targets, 1)
 			require.Equal(t, f.ids.KeyID, targets[0].KeyID)
+			require.True(t, f.ids.Rate.Equal(targets[0].Rate), "verify the original group rate against the upstream")
 			require.NoError(t, f.repo.RecordUpMonKeyProbe(f.ctx, targets[0], nextAt, days))
 
 			rows, err := f.upmon.ListDailyByChannel(f.ctx, f.ids.ChannelID, yesterday, today, f.ids.Timezone)

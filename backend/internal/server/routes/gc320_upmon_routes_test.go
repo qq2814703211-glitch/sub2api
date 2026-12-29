@@ -48,6 +48,8 @@ func TestGC320M01RouteTableRegistration(t *testing.T) {
 		"DELETE /api/v1/admin/upstream-monitor/channels/:id",
 		"POST /api/v1/admin/upstream-monitor/channels/:id/refresh",
 		"POST /api/v1/admin/upstream-monitor/refresh",
+		"GET /api/v1/admin/upstream-monitor/binding-channels",
+		"POST /api/v1/admin/upstream-monitor/channels/:id/binding-options",
 		"GET /api/v1/admin/upstream-monitor/pinned-groups",
 		"PATCH /api/v1/admin/upstream-monitor/groups/:id",
 		"GET /api/v1/admin/upstream-monitor/channels/:id/groups",

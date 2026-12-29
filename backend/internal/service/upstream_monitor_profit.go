@@ -63,17 +63,19 @@ type UpMonProfitMetric struct {
 	SiteSpend    *decimal.Decimal `json:"site_spend"`
 	UpstreamCost *decimal.Decimal `json:"upstream_cost"`
 	Profit       *decimal.Decimal `json:"profit"`
-	AccountSpend *decimal.Decimal `json:"account_spend,omitempty"`
 	Reason       string           `json:"reason,omitempty"`
 	// Partial describes time or key coverage. Direct debits can have partial coverage.
-	Partial         bool   `json:"partial,omitempty"`
-	CostSource      string `json:"cost_source,omitempty"`
-	CostEstimated   bool   `json:"cost_estimated,omitempty"`
-	MissingCosts    bool   `json:"missing_costs,omitempty"`
-	Inferred        bool   `json:"inferred,omitempty"`
-	AccountInferred bool   `json:"account_inferred,omitempty"`
-	Shared          bool   `json:"shared,omitempty"`
-	KeyOnly         bool   `json:"key_only,omitempty"`
+	Partial       bool   `json:"partial,omitempty"`
+	CostSource    string `json:"cost_source,omitempty"`
+	CostEstimated bool   `json:"cost_estimated,omitempty"`
+	MissingCosts  bool   `json:"missing_costs,omitempty"`
+	Inferred      bool   `json:"inferred,omitempty"`
+	KeyOnly       bool   `json:"key_only,omitempty"`
+	// Binding rows retain the account fields as aliases for API compatibility.
+	AccountSpend    *decimal.Decimal `json:"account_spend,omitempty"`
+	AccountInferred bool             `json:"account_inferred,omitempty"`
+	// Retained for consumers of older snapshots.
+	Shared bool `json:"shared,omitempty"`
 }
 
 type UpMonBillingSeriesPoint struct {
@@ -188,13 +190,22 @@ func parseBillingHistoryDate(day string) (time.Time, error) {
 	return date, nil
 }
 
-// Sum all intervals of an account on the same group and key for the selected day.
-type upMonProfitAccount struct {
-	account, group, key int64
+// Match closed intervals to an active binding with the same attribution.
+type upMonProfitAccountGroup struct {
+	account, channel, group, key int64
 }
 
-func (b UpMonProfitBinding) accountKey() upMonProfitAccount {
-	return upMonProfitAccount{b.AccountID, b.GroupID, b.KeyID}
+func (b UpMonProfitBinding) accountGroup() upMonProfitAccountGroup {
+	return upMonProfitAccountGroup{b.AccountID, b.ChannelID, b.GroupID, b.KeyID}
+}
+
+// A local key ID uniquely identifies a key within the ledger.
+type upMonProfitAccountKey struct {
+	account, key int64
+}
+
+func (b UpMonProfitBinding) accountKey() upMonProfitAccountKey {
+	return upMonProfitAccountKey{b.AccountID, b.KeyID}
 }
 
 type upMonProfitBucket struct {
@@ -263,7 +274,7 @@ func (b *upMonProfitBucket) setCost(row UpMonProfitCost, kind string) {
 			b.costSource = "newapi_key"
 		}
 		b.keyOnly = b.costSource == "api_key"
-		b.partial = row.Partial || imported || b.keyOnly
+		b.partial = row.Partial || imported
 	}
 }
 
@@ -319,8 +330,8 @@ func (b *upMonProfitBucket) metric(historyUnavailable bool) UpMonProfitMetric {
 
 type upMonProfitKey struct {
 	upMonProfitBucket
-	channelID, groupID int64
-	shared             bool
+	channelID int64
+	groups    map[int64]struct{}
 }
 
 type upMonProfitChannel struct {
@@ -333,24 +344,26 @@ type upMonProfitChannel struct {
 // A key belongs to one channel. It may pay for several accounts, or move
 // between groups during a day, while upstream exposes only one daily debit.
 type upMonProfitLedger struct {
-	channels     map[int64]*upMonProfitChannel
-	groups       map[int64]*upMonProfitBucket
-	keys         map[int64]*upMonProfitKey
-	bindings     map[int64]UpMonProfitBinding
-	accounts     map[upMonProfitAccount]*upMonProfitBucket
-	intervals    map[int64]*upMonProfitBucket
-	total        upMonProfitBucket
-	unattributed decimal.Decimal
+	channels       map[int64]*upMonProfitChannel
+	groups         map[int64]*upMonProfitBucket
+	keys           map[int64]*upMonProfitKey
+	bindings       map[int64]UpMonProfitBinding
+	activeSpends   map[upMonProfitAccountGroup]*upMonProfitBucket
+	intervalSpends map[int64]*upMonProfitBucket
+	debitBindings  map[upMonProfitAccountKey]UpMonProfitBinding
+	total          upMonProfitBucket
+	unattributed   decimal.Decimal
 }
 
 func (d *UpMonDailyProfitData) ledger() *upMonProfitLedger {
 	l := &upMonProfitLedger{
-		channels:  make(map[int64]*upMonProfitChannel, len(d.Channels)),
-		groups:    make(map[int64]*upMonProfitBucket, len(d.Groups)),
-		keys:      make(map[int64]*upMonProfitKey),
-		bindings:  make(map[int64]UpMonProfitBinding, len(d.Bindings)),
-		accounts:  make(map[upMonProfitAccount]*upMonProfitBucket),
-		intervals: make(map[int64]*upMonProfitBucket),
+		channels:       make(map[int64]*upMonProfitChannel, len(d.Channels)),
+		groups:         make(map[int64]*upMonProfitBucket, len(d.Groups)),
+		keys:           make(map[int64]*upMonProfitKey),
+		bindings:       make(map[int64]UpMonProfitBinding, len(d.Bindings)),
+		activeSpends:   make(map[upMonProfitAccountGroup]*upMonProfitBucket),
+		intervalSpends: make(map[int64]*upMonProfitBucket),
+		debitBindings:  make(map[upMonProfitAccountKey]UpMonProfitBinding),
 	}
 	for _, row := range d.Channels {
 		l.channels[row.ID] = &upMonProfitChannel{kind: row.Kind, upMonProfitBucket: upMonProfitBucket{reason: "no_binding"}}
@@ -371,16 +384,11 @@ func (d *UpMonDailyProfitData) ledger() *upMonProfitLedger {
 		}
 		if row.KeyID == 0 {
 			channel.setCost(row, channel.kind)
-		} else if key := l.keys[row.KeyID]; key != nil {
-			if key.channelID == row.ChannelID {
-				key.setCost(row, channel.kind)
-			}
-		} else {
-			// A recorded key debit survives rebinding or removal of the last binding.
-			// It belongs to the channel, with no group or account attribution.
-			var debit upMonProfitBucket
-			debit.setCost(row, channel.kind)
-			channel.keyDebits.addCost(&debit)
+			continue
+		}
+		key := l.key(row.KeyID, row.ChannelID)
+		if key.channelID == row.ChannelID {
+			key.setCost(row, channel.kind)
 		}
 	}
 	return l
@@ -396,9 +404,10 @@ func (l *upMonProfitLedger) bind(b UpMonProfitBinding) {
 		group.reason = ""
 	}
 	l.bindings[b.ID] = b
-	l.accounts[b.accountKey()] = &upMonProfitBucket{}
-	if !b.Active {
-		l.intervals[b.ID] = &upMonProfitBucket{}
+	if b.Active {
+		l.activeSpends[b.accountGroup()] = &upMonProfitBucket{}
+	} else {
+		l.intervalSpends[b.ID] = &upMonProfitBucket{}
 	}
 	if b.KeyID == 0 {
 		if group.reason == "" {
@@ -409,16 +418,27 @@ func (l *upMonProfitLedger) bind(b UpMonProfitBinding) {
 		channel.keyDebits.missingCosts = true
 		return
 	}
-	key := l.keys[b.KeyID]
+	key := l.key(b.KeyID, b.ChannelID)
+	if key.groups == nil {
+		key.groups = make(map[int64]struct{})
+	}
+	key.groups[b.GroupID] = struct{}{}
+	// Attach the account's day-long debit to one row even after rebinding.
+	// Prefer the active binding, then the latest binding ID in history.
+	accountKey := b.accountKey()
+	owner, exists := l.debitBindings[accountKey]
+	if !exists || (b.Active && !owner.Active) || (b.Active == owner.Active && b.ID > owner.ID) {
+		l.debitBindings[accountKey] = b
+	}
+}
+
+func (l *upMonProfitLedger) key(id, channelID int64) *upMonProfitKey {
+	key := l.keys[id]
 	if key == nil {
-		l.keys[b.KeyID] = &upMonProfitKey{channelID: b.ChannelID, groupID: b.GroupID}
-		return
+		key = &upMonProfitKey{channelID: channelID}
+		l.keys[id] = key
 	}
-	// One daily debit can cover multiple binding intervals of the same account.
-	key.shared = true
-	if key.groupID != b.GroupID {
-		l.groups[key.groupID].reason, group.reason = "shared_group", "shared_group"
-	}
+	return key
 }
 
 func (l *upMonProfitLedger) addSpend(row UpMonProfitSpend) {
@@ -429,9 +449,11 @@ func (l *upMonProfitLedger) addSpend(row UpMonProfitSpend) {
 		l.unattributed = l.unattributed.Add(row.Amount)
 		return
 	}
-	l.accounts[b.accountKey()].addSpend(row)
-	if !b.Active && !row.Inferred {
-		l.intervals[b.ID].addSpend(row)
+	if account := l.activeSpends[b.accountGroup()]; account != nil {
+		account.addSpend(row)
+	}
+	if interval := l.intervalSpends[b.ID]; interval != nil && !row.Inferred {
+		interval.addSpend(row)
 	}
 	l.channels[b.ChannelID].addSpend(row)
 	l.groups[b.GroupID].addSpend(row)
@@ -440,8 +462,8 @@ func (l *upMonProfitLedger) addSpend(row UpMonProfitSpend) {
 	}
 }
 
-// BuildReport counts each key once per group. Always prefer the full channel bill to
-// partial coverage from the subset of upstream keys used by this site.
+// BuildReport aggregates independent of the account rows. A full channel bill
+// takes precedence over the sum of observed key debits in that channel.
 func (d *UpMonDailyProfitData) BuildReport() *UpMonDailyProfit {
 	l := d.ledger()
 	report := &UpMonDailyProfit{
@@ -456,23 +478,38 @@ func (d *UpMonDailyProfitData) BuildReport() *UpMonDailyProfit {
 		report.Groups[id] = group.metric(d.HistoryUnavailable)
 	}
 	for id, b := range l.bindings {
-		own := l.accounts[b.accountKey()]
-		if !b.Active {
-			own = l.intervals[id]
-		}
-		m := report.Keys[b.KeyID]
-		if b.KeyID == 0 {
-			own.reason = "no_key"
-			m = own.metric(d.HistoryUnavailable)
-		}
-		if !d.HistoryUnavailable {
-			m.AccountSpend = &own.spend
-			m.AccountInferred = own.inferred
-		}
-		report.Bindings[id] = m
+		report.Bindings[id] = l.bindingMetric(b, d.HistoryUnavailable)
 	}
 	report.UpMonBillingSeriesPoint = l.billingPoint(d, report.Channels)
 	return report
+}
+
+func (l *upMonProfitLedger) bindingMetric(b UpMonProfitBinding, historyUnavailable bool) UpMonProfitMetric {
+	own := l.intervalSpends[b.ID]
+	if b.Active {
+		own = l.activeSpends[b.accountGroup()]
+	}
+	var metric UpMonProfitMetric
+	switch {
+	case b.KeyID == 0:
+		row := *own
+		row.reason = "no_key"
+		metric = row.metric(historyUnavailable)
+	case l.debitBindings[b.accountKey()].ID == b.ID:
+		row := l.keys[b.KeyID].upMonProfitBucket
+		row.spend, row.inferred = own.spend, own.inferred
+		row.keyOnly = false
+		metric = row.metric(historyUnavailable)
+	default:
+		// A different row shows this account's debit for the key.
+		if historyUnavailable {
+			metric.Reason = "history_unavailable"
+		} else {
+			metric.SiteSpend, metric.Inferred = &own.spend, own.inferred
+		}
+	}
+	metric.AccountSpend, metric.AccountInferred = metric.SiteSpend, metric.Inferred
+	return metric
 }
 
 func (l *upMonProfitLedger) addKeyDebits(data *UpMonDailyProfitData, keys map[int64]UpMonProfitMetric) {
@@ -485,16 +522,17 @@ func (l *upMonProfitLedger) addKeyDebits(data *UpMonDailyProfitData, keys map[in
 		if key.cost != nil {
 			channel.coveredKeySpend = channel.coveredKeySpend.Add(key.spend)
 		}
-		if keys == nil {
-			continue
+		debit := &key.upMonProfitBucket
+		if len(key.groups) > 1 && key.cost != nil && !key.cost.IsZero() {
+			// One debit covers several groups. Only the channel can use it in full.
+			debit = &upMonProfitBucket{}
 		}
-		group := l.groups[key.groupID]
-		if group.reason != "shared_group" {
-			group.addCost(&key.upMonProfitBucket)
+		for groupID := range key.groups {
+			l.groups[groupID].addCost(debit)
 		}
-		metric := key.metric(data.HistoryUnavailable)
-		metric.Shared = key.shared
-		keys[id] = metric
+		if len(key.groups) != 0 {
+			keys[id] = key.metric(data.HistoryUnavailable)
+		}
 	}
 }
 

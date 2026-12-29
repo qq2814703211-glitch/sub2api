@@ -18,10 +18,13 @@ const upmonProbeSitePattern = `'^[Hh][Tt][Tt][Pp][Ss]://([A-Za-z0-9.-]+(?::[0-9]
 
 const upmonProbeTargetColumns = `
 	a.id AS account_id, b.id AS binding_id, c.id AS channel_id, g.id AS group_id, k.id AS key_id,
-	c.site_url, k.source_key, g.name AS group_name, c.timezone, g.effective_base_ratio, c.revision AS channel_revision`
+	c.site_url, k.source_key, g.name AS group_name, c.timezone, g.effective_base_ratio, c.revision AS channel_revision,
+	c.recharge_multiplier, c.recharge_multiplier_mode, a.rate_multiplier`
 
 // The group name on the local key comes from the API-key billing response.
 // Matching the fingerprint verifies the account credential against that key.
+// Return the upstream rate for /billing verification, but compare the account
+// against the recharge-adjusted rate from service.UpMonBindingAccountRate.
 const upmonProbeTargetJoin = `
 	FROM upmon_bindings b
 	JOIN upmon_channels c ON c.id = b.channel_id
@@ -30,10 +33,11 @@ const upmonProbeTargetJoin = `
 	JOIN accounts a ON a.id = b.account_id
 	WHERE b.ended_at IS NULL AND b.started_at <= $2
 		AND c.type = 'sub2api' AND c.monitor_enabled
-		AND g.status = 'active' AND g.pinned AND g.remote_group_id IS NULL
+		AND g.status = 'active' AND g.remote_group_id IS NULL
 		AND btrim(g.name) <> '' AND g.stable_key = 'name:' || g.name
 		AND g.rate_source = $1 AND b.base_rate_source = $1
-		AND a.rate_multiplier > 0 AND a.rate_multiplier = round(g.effective_base_ratio, 4)
+		AND g.effective_base_ratio > 0 AND g.effective_base_ratio < 'Infinity'::numeric
+		AND a.rate_multiplier > 0 AND a.rate_multiplier <= 100
 		AND k.status = 'active' AND k.remote_key_id = '' AND k.name = g.name
 		AND a.status = 'active' AND a.deleted_at IS NULL AND a.type = 'apikey'
 		AND a.extra @> '{"upstream_billing_probe_enabled": true}'::jsonb
@@ -54,11 +58,30 @@ var (
 	errUpmonKeyProbeDays    = errors.New("upmon: key probe requires a valid USD amount for today and accepts a confirmed amount for yesterday")
 )
 
-func upmonProbeTargetScanFields(target *service.UpMonProbeTarget) []any {
+type upmonProbeRateCheck struct {
+	declared, multiplier sql.NullString
+	mode                 string
+	accountRate          float64
+}
+
+func (r *upmonProbeRateCheck) scanFields(target *service.UpMonProbeTarget) []any {
 	return []any{
 		&target.AccountID, &target.BindingID, &target.ChannelID, &target.GroupID, &target.KeyID,
-		&target.SiteURL, &target.KeySource, &target.GroupName, &target.Timezone, &target.Rate, &target.ChannelRevision,
+		&target.SiteURL, &target.KeySource, &target.GroupName, &target.Timezone, &r.declared, &target.ChannelRevision,
+		&r.multiplier, &r.mode, &r.accountRate,
 	}
+}
+
+func (r upmonProbeRateCheck) verify(target *service.UpMonProbeTarget) bool {
+	rate := upmonBindingGroupRate(r.declared, service.UpMonProbeSource, r.multiplier, r.mode)
+	if rate.anomaly != "" || rate.applied != r.accountRate {
+		return false
+	}
+
+	// /billing verifies the exact upstream declaration.
+	var err error
+	target.Rate, err = decimal.NewFromString(r.declared.String)
+	return err == nil
 }
 
 func (r *accountRepository) ListDueUpMonKeyProbes(ctx context.Context, now time.Time, limit int) ([]service.UpMonProbeTarget, error) {
@@ -69,37 +92,44 @@ func (r *accountRepository) ListDueUpMonKeyProbes(ctx context.Context, now time.
 		return nil, errors.New("upmon: account repository SQL executor not configured")
 	}
 
-	// Rotate a contiguous page of due keys each leader tick. An upstream
-	// failure leaves last_seen_at intact and cannot pin that key at the front.
+	// The name-keyed group is unique for a key. Accounts with the same key
+	// and local rate pass or fail the same conversion, so read one per pair.
 	rows, err := r.sql.QueryContext(ctx, `
-		WITH due_keys AS (
-			SELECT DISTINCT ON (k.id) `+upmonProbeTargetColumns+upmonProbeTargetJoin+`
-				AND (k.last_seen_at IS NULL OR k.last_seen_at +
-					COALESCE(NULLIF(GREATEST(c.refresh_interval_seconds, 0), 0), `+upmonRefreshIntervalSQL+`) * INTERVAL '1 second' <= $2)
-			ORDER BY k.id, a.id
-		), ranked AS (
-			SELECT *, row_number() OVER (ORDER BY key_id) - 1 AS position, count(*) OVER () AS total
-			FROM due_keys
-		)
-		SELECT account_id, binding_id, channel_id, group_id, key_id, site_url, source_key,
-			group_name, timezone, effective_base_ratio, channel_revision
-		FROM ranked
-		ORDER BY (position + total - (floor(extract(epoch FROM $2::timestamptz) / 60)::bigint * $3::bigint) % total) % total
-		LIMIT $3`, service.UpMonProbeSource, now.UTC(), limit)
+		SELECT DISTINCT ON (k.id, a.rate_multiplier) `+upmonProbeTargetColumns+upmonProbeTargetJoin+`
+			AND (k.last_seen_at IS NULL OR k.last_seen_at +
+				COALESCE(NULLIF(GREATEST(c.refresh_interval_seconds, 0), 0), `+upmonRefreshIntervalSQL+`) * INTERVAL '1 second' <= $2)
+		ORDER BY k.id, a.rate_multiplier, a.id`, service.UpMonProbeSource, now.UTC())
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 
-	var targets []service.UpMonProbeTarget
+	var due []service.UpMonProbeTarget
 	for rows.Next() {
 		var target service.UpMonProbeTarget
-		if err := rows.Scan(upmonProbeTargetScanFields(&target)...); err != nil {
+		var rate upmonProbeRateCheck
+		if err := rows.Scan(rate.scanFields(&target)...); err != nil {
 			return nil, err
 		}
-		targets = append(targets, target)
+		if rate.verify(&target) {
+			due = append(due, target)
+		}
 	}
-	return targets, rows.Err()
+	if err := rows.Err(); err != nil || len(due) == 0 {
+		return nil, err
+	}
+
+	// Rotate a contiguous page of eligible keys each leader tick. An upstream
+	// failure leaves last_seen_at intact and cannot pin that key at the front.
+	tick := now.Truncate(time.Minute).Unix() / 60
+	total := int64(len(due))
+	start := int((tick%total*(int64(limit)%total) + total) % total)
+	pageSize := min(limit, len(due))
+	targets := make([]service.UpMonProbeTarget, 0, pageSize)
+	for i := range pageSize {
+		targets = append(targets, due[(start+i)%len(due)])
+	}
+	return targets, nil
 }
 
 func (r *accountRepository) RecordUpMonKeyProbe(ctx context.Context, target service.UpMonProbeTarget, at time.Time, days map[string]decimal.Decimal) error {
@@ -133,17 +163,16 @@ func (r *accountRepository) RecordUpMonKeyProbe(ctx context.Context, target serv
 	observedAt := at.UTC().Truncate(time.Microsecond)
 	return (&UpstreamMonitorRepository{db: db}).channelTransaction(ctx, func(repo *UpstreamMonitorRepository) error {
 		var current service.UpMonProbeTarget
-		var multiplier decimal.NullDecimal
-		var mode string
+		var rate upmonProbeRateCheck
 		var lastSeen sql.NullTime
 		var account service.Account
 		var credentials, extra []byte
-		fields := append(upmonProbeTargetScanFields(&current), &multiplier, &mode, &lastSeen,
+		fields := append(rate.scanFields(&current), &lastSeen,
 			&account.Platform, &account.Type, &account.Status, &credentials, &extra)
 		// Account edits and panel refreshes lock these rows in different
 		// orders. Retry on a later tick if either writer already holds a lock.
 		err := repo.db.QueryRowContext(ctx, `SELECT `+upmonProbeTargetColumns+`,
-			c.recharge_multiplier, c.recharge_multiplier_mode, k.last_seen_at, a.platform, a.type, a.status, a.credentials, a.extra `+upmonProbeTargetJoin+`
+			k.last_seen_at, a.platform, a.type, a.status, a.credentials, a.extra `+upmonProbeTargetJoin+`
 			AND a.id = $3 AND b.id = $4 AND c.id = $5 AND g.id = $6 AND k.id = $7 AND c.revision = $8
 			FOR NO KEY UPDATE OF k NOWAIT
 			FOR SHARE OF a, b, c, g NOWAIT`, service.UpMonProbeSource, observedAt,
@@ -154,7 +183,7 @@ func (r *accountRepository) RecordUpMonKeyProbe(ctx context.Context, target serv
 		if err != nil {
 			return err
 		}
-		if current.SiteURL != target.SiteURL || current.KeySource != target.KeySource || current.Timezone != target.Timezone ||
+		if !rate.verify(&current) || current.SiteURL != target.SiteURL || current.KeySource != target.KeySource || current.Timezone != target.Timezone ||
 			current.GroupName != target.GroupName || !current.Rate.Equal(target.Rate) ||
 			json.Unmarshal(credentials, &account.Credentials) != nil || json.Unmarshal(extra, &account.Extra) != nil ||
 			!service.UpMonProbeAccountMatches(&account, current.SiteURL, current.KeySource) {
@@ -165,13 +194,13 @@ func (r *accountRepository) RecordUpMonKeyProbe(ctx context.Context, target serv
 		}
 
 		var configuredMultiplier *decimal.Decimal
-		if multiplier.Valid && multiplier.Decimal.IsPositive() {
-			configuredMultiplier = &multiplier.Decimal
+		if multiplier, err := decimal.NewFromString(rate.multiplier.String); rate.multiplier.Valid && err == nil && multiplier.IsPositive() {
+			configuredMultiplier = &multiplier
 		}
 		appliesMultiplier := configuredMultiplier != nil && !configuredMultiplier.Equal(decimal.NewFromInt(1))
 		for _, day := range businessDays {
 			amount := days[day]
-			normalized := service.UpMonNormalizeSub2Cost(&amount, configuredMultiplier, mode)
+			normalized := service.UpMonNormalizeSub2Cost(&amount, configuredMultiplier, rate.mode)
 			source := service.UpMonProbeSource
 			// The channel configuration gives us the observation's multiplier only.
 			if day == yesterdayDay && appliesMultiplier && !normalized.IsZero() {

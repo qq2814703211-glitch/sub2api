@@ -33,9 +33,9 @@
         </dd>
       </div>
     </dl>
-    <p v-if="metric && (metric.key_only || metric.reason || (!overview && metric.missing_costs))" class="mt-1 flex flex-wrap gap-x-2 text-xs text-gray-600 dark:text-gray-300">
+    <p v-if="metric && ((!binding && metric.key_only) || metric.reason || (!overview && metric.missing_costs))" class="mt-1 flex flex-wrap gap-x-2 text-xs text-gray-600 dark:text-gray-300">
       <span v-if="!overview && metric.missing_costs" data-profit-missing-keys>{{ label('profit.missingKeys') }}</span>
-      <span v-else-if="metric.key_only" data-profit-key-only>{{ label('profit.keyOnly') }}</span>
+      <span v-else-if="!binding && metric.key_only" data-profit-key-only>{{ label('profit.keyOnly') }}</span>
       <span v-if="metric.reason" :data-profit-reason="metric.reason">{{ label('profit.reasons.' + metric.reason) }}</span>
     </p>
   </div>
@@ -54,6 +54,7 @@ const props = defineProps<{
   overview?: boolean
   billing?: boolean
   binding?: boolean
+  hideCost?: boolean
   inline?: boolean
 }>()
 const { label, costDescription } = useMonitorText()
@@ -62,31 +63,27 @@ const layout = computed(() => {
   if (props.billing) return 'grid grid-cols-3 gap-x-2 sm:gap-x-4'
   if (props.overview) return 'grid gap-y-2 sm:grid-cols-3 sm:divide-x sm:divide-gray-200 dark:sm:divide-dark-700'
   if (!props.inline) return 'space-y-1'
-  return props.binding && props.metric?.shared
-    ? 'grid gap-x-3 gap-y-1 sm:grid-cols-2 lg:grid-cols-4'
+  return props.hideCost
+    ? 'grid gap-x-3 gap-y-1 sm:grid-cols-2'
     : 'grid gap-x-3 gap-y-1 sm:grid-cols-3'
 })
 
 const fields = computed(() => {
   const metric = props.metric
-  const shared = props.binding && metric?.shared
   const inferred = metric?.inferred ? label('profit.inferred') : ''
   const cost = costDescription(metric)
   const totalLabel = metric?.missing_costs ? 'profit.knownProfit' : 'profit.totalProfit'
+  const spendLabel = props.billing ? 'billViewSales' : props.overview ? 'profit.allowance' : props.binding ? 'profit.accountSpend' : 'profit.siteSpend'
 
   return [
     {
-      key: 'site_spend', label: props.billing ? 'billViewSales' : props.overview ? 'profit.allowance' : 'profit.siteSpend',
+      key: 'site_spend', label: spendLabel,
       estimated: metric?.inferred, description: inferred
     },
-    ...(shared ? [{
-      key: 'account_spend', label: 'profit.accountSpend', estimated: metric?.account_inferred,
-      description: metric?.account_inferred ? label('profit.inferred') : ''
-    } as const] : []),
-    {
-      key: 'upstream_cost', label: 'profit.upstreamCost',
+    ...(props.hideCost ? [] : [{
+      key: 'upstream_cost', label: props.binding ? 'bindingKeyCost' : 'profit.upstreamCost',
       estimated: metric?.cost_estimated, description: cost
-    },
+    } as const]),
     {
       key: 'profit', label: props.overview || props.billing ? totalLabel : 'profit.difference',
       estimated: metric?.inferred || metric?.cost_estimated, description: [cost, inferred].filter(Boolean).join(' ')

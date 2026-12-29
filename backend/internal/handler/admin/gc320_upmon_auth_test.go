@@ -67,6 +67,8 @@ func TestGC320M01AuthAnonymousIsUnauthorized(t *testing.T) {
 		{http.MethodGet, fmt.Sprintf("/api/v1/admin/upstream-monitor/channels/%d", channelID), nil},
 		{http.MethodPatch, fmt.Sprintf("/api/v1/admin/upstream-monitor/channels/%d", channelID), map[string]any{"notes": "x"}},
 		{http.MethodDelete, fmt.Sprintf("/api/v1/admin/upstream-monitor/channels/%d", channelID), nil},
+		{http.MethodGet, "/api/v1/admin/upstream-monitor/binding-channels", nil},
+		{http.MethodPost, fmt.Sprintf("/api/v1/admin/upstream-monitor/channels/%d/binding-options", channelID), nil},
 		{http.MethodGet, "/api/v1/admin/upstream-monitor/pinned-groups", nil},
 		{http.MethodPatch, "/api/v1/admin/upstream-monitor/groups/1", map[string]any{"pinned": true}},
 		{http.MethodGet, fmt.Sprintf("/api/v1/admin/upstream-monitor/channels/%d/bindings?day=2026-03-21&timezone=UTC", channelID), nil},

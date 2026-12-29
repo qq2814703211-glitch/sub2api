@@ -555,12 +555,8 @@ func (r *accountRepository) updateLockedAccount(
 	// and the ETag all read the same source of truth. A bound rate that could
 	// not be applied leaves the last recorded declaration untouched, and an
 	// unbind removes the binding's declaration instead of leaving it behind.
-	if settings.Binding != nil {
-		if settings.Binding.Unbind {
-			delete(extra, service.UpstreamBillingProbeExtraKey)
-		} else if bindingRate != nil && bindingState != nil {
-			extra[service.UpstreamBillingProbeExtraKey] = bindingDeclarationSnapshot(*bindingRate, bindingState.GroupName, time.Now().UTC())
-		}
+	if settings.Binding != nil && settings.Binding.Unbind {
+		delete(extra, service.UpstreamBillingProbeExtraKey)
 	}
 	// Single-writer guard for the manual paths: an edit that sets the rate
 	// without asking to unbind must be refused while a binding is in force, so

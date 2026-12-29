@@ -45,6 +45,135 @@ func TestBatchImagePublicService_SelectAccountPriority(t *testing.T) {
 	}
 }
 
+func TestBatchImagePublicService_BoundAccountPricing(t *testing.T) {
+	ctx := context.Background()
+	for _, tt := range []struct {
+		name                 string
+		accountRate          float64
+		binding              *UpstreamMonitorBindingState
+		snapshotRate         *float64
+		snapshotDeclaredRate *float64
+		snapshotPriceRate    any
+		priceRate            float64
+	}{
+		{
+			name: "recharge changes account cost only", accountRate: 0.04,
+			binding:      &UpstreamMonitorBindingState{RateDeclared: new(0.40004), RateApplied: new(0.04)},
+			snapshotRate: new(0.04), priceRate: 0.4,
+		},
+		{
+			name: "recent observation cannot reprice a previous write", accountRate: 0.04,
+			binding:      &UpstreamMonitorBindingState{RateDeclared: new(0.6), RateApplied: new(0.04)},
+			snapshotRate: new(0.04), priceRate: 0.4,
+		},
+		{
+			name: "anomaly retains last written declaration", accountRate: 0.04,
+			binding:      &UpstreamMonitorBindingState{RateApplied: new(0.04), Anomaly: UpMonBindingAnomalyRateMissing},
+			snapshotRate: new(0.04), priceRate: 0.4,
+		},
+		{
+			name: "missing declaration keeps account price", accountRate: 1.25,
+			binding: &UpstreamMonitorBindingState{RateApplied: new(1.25), Anomaly: UpMonBindingAnomalyRateMissing}, priceRate: 1.25,
+		},
+		{
+			name: "stale snapshot cannot override account price", accountRate: 1.25,
+			binding:      &UpstreamMonitorBindingState{RateDeclared: new(0.40004), RateApplied: new(1.25)},
+			snapshotRate: new(0.04), priceRate: 1.25,
+		},
+		{
+			name: "unbound manual price takes precedence over snapshot", accountRate: 1.25,
+			snapshotRate: new(1.25), priceRate: 1.25,
+		},
+		{
+			name: "equal rounded rates without recharge keep price", accountRate: 0.4,
+			binding:      &UpstreamMonitorBindingState{RateDeclared: new(0.40004), RateApplied: new(0.4)},
+			snapshotRate: new(0.4), priceRate: 0.4,
+		},
+		{
+			name: "declaration below sync floor preserves zero manual price", accountRate: 0.0004,
+			binding:      &UpstreamMonitorBindingState{RateDeclared: new(0.00004), RateApplied: new(0.0004)},
+			snapshotRate: new(0.0004), snapshotDeclaredRate: new(0.00004), snapshotPriceRate: 0.0, priceRate: 0,
+		},
+		{
+			name: "declaration above sync ceiling preserves manual price over 100", accountRate: 12.05,
+			binding:      &UpstreamMonitorBindingState{RateDeclared: new(120.50004), RateApplied: new(12.05)},
+			snapshotRate: new(12.05), snapshotDeclaredRate: new(120.50004), snapshotPriceRate: 125.25, priceRate: 125.25,
+		},
+		{
+			name: "transformed rate out of range keeps cost and updates price", accountRate: 125.25,
+			binding:      &UpstreamMonitorBindingState{RateDeclared: new(0.40004), Anomaly: UpMonBindingAnomalyRateOutOfRange},
+			snapshotRate: new(125.25), snapshotPriceRate: 0.4, priceRate: 0.4,
+		},
+		{
+			name: "stale snapshot cannot override manual price with saved price", accountRate: 1.25,
+			binding:      &UpstreamMonitorBindingState{RateDeclared: new(0.40004), RateApplied: new(1.25)},
+			snapshotRate: new(0.04), snapshotPriceRate: 0.4, priceRate: 1.25,
+		},
+		{
+			name: "negative snapshot price falls back to declaration", accountRate: 0.04,
+			binding:      &UpstreamMonitorBindingState{RateDeclared: new(0.40004), RateApplied: new(0.04)},
+			snapshotRate: new(0.04), snapshotPriceRate: -1.0, priceRate: 0.4,
+		},
+		{
+			name: "nonfinite snapshot price falls back to declaration", accountRate: 0.04,
+			binding:      &UpstreamMonitorBindingState{RateDeclared: new(0.40004), RateApplied: new(0.04)},
+			snapshotRate: new(0.04), snapshotPriceRate: "+Inf", priceRate: 0.4,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			svc, repo, _, _, _ := newTestBatchImagePublicService(true)
+			account := &svc.AccountRepo.(*publicBatchImageAccountRepo).accounts[0]
+			account.RateMultiplier = &tt.accountRate
+			account.UpstreamMonitorBinding = tt.binding
+			if tt.snapshotRate != nil {
+				data := map[string]any{"resolved_rate_multiplier": 0.40004}
+				if tt.snapshotDeclaredRate != nil {
+					data["resolved_rate_multiplier"] = *tt.snapshotDeclaredRate
+				}
+				if tt.snapshotPriceRate != nil {
+					data["batch_image_price_multiplier"] = tt.snapshotPriceRate
+				}
+				account.Extra = map[string]any{UpstreamBillingProbeExtraKey: map[string]any{
+					"source":                 UpMonBindingRateSourceBinding,
+					"status":                 UpstreamBillingProbeStatusOK,
+					"synced_rate_multiplier": *tt.snapshotRate,
+					"data":                   data,
+				}}
+			}
+			got, err := svc.Submit(ctx, testBatchImageOwner(), validBatchImageSubmitRequest(), "")
+			require.NoError(t, err)
+			job := repo.jobs[got.ID]
+			billing := svc.BillingRepo.(*fakeBatchImageBillingRepo)
+			wantUnitPrice := 0.25 * tt.priceRate * 0.5
+			wantHold := 0.25 * tt.priceRate * 0.6 * 2
+			require.InDelta(t, wantUnitPrice*2, got.EstimatedCost, 1e-12)
+			require.InDelta(t, tt.accountRate, job.AccountRateMultiplier, 1e-12)
+			if wantHold == 0 {
+				require.Empty(t, billing.reserves)
+			} else {
+				require.Len(t, billing.reserves, 1)
+				require.InDelta(t, wantHold, billing.reserves[0].HoldAmount, 1e-12)
+			}
+
+			account.RateMultiplier = new(2.0)
+			account.UpstreamMonitorBinding = nil
+			job.Status = BatchImageJobStatusSettling
+			job.SuccessCount, job.FailCount = 1, 1
+			logs := &openAIRecordUsageLogRepoStub{}
+			settlement := &BatchImageSettlementService{
+				Repo: repo, BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.5}, UsageLogRepo: logs,
+			}
+			result, err := settlement.Settle(ctx, got.ID)
+			require.NoError(t, err)
+			require.InDelta(t, wantUnitPrice, result.ActualCost, 1e-12)
+			require.Len(t, billing.captures, 1)
+			require.InDelta(t, wantUnitPrice, billing.captures[0].ActualAmount, 1e-12)
+			require.NotNil(t, logs.lastLog.AccountRateMultiplier)
+			require.InDelta(t, tt.accountRate, *logs.lastLog.AccountRateMultiplier, 1e-12)
+		})
+	}
+}
+
 func TestBatchImagePublicService_Submit(t *testing.T) {
 	ctx := context.Background()
 
