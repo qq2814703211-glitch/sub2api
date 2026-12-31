@@ -68,11 +68,15 @@ func RejectConflictingRequestFields() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		MarkIngressRejected(c, IngressRejectConflictingRequestFields)
-		// 字段名来自客户端请求体，回显时加引号并限制在 64 个字符以内。
-		writeGatewayInvalidRequest(c, http.StatusBadRequest, fmt.Sprintf("Request body declares field %.64q more than once", field))
-		c.Abort()
+		rejectConflictingField(c, field)
 	}
+}
+
+func rejectConflictingField(c *gin.Context, field string) {
+	MarkIngressRejected(c, IngressRejectConflictingRequestFields)
+	// 字段名来自客户端请求体，回显时加引号并限制在 64 个字符以内。
+	writeGatewayInvalidRequest(c, http.StatusBadRequest, fmt.Sprintf("Request body declares field %.64q more than once", field))
+	c.Abort()
 }
 
 // writeGatewayInvalidRequest 按入口协议输出 invalid_request_error：

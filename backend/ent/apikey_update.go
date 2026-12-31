@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/predicate"
 	"github.com/Wei-Shaw/sub2api/ent/usagelog"
 	"github.com/Wei-Shaw/sub2api/ent/user"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 )
 
 // APIKeyUpdate is the builder for updating APIKey entities.
@@ -187,6 +188,24 @@ func (_u *APIKeyUpdate) AppendIPBlacklist(v []string) *APIKeyUpdate {
 // ClearIPBlacklist clears the value of the "ip_blacklist" field.
 func (_u *APIKeyUpdate) ClearIPBlacklist() *APIKeyUpdate {
 	_u.mutation.ClearIPBlacklist()
+	return _u
+}
+
+// SetModelAliases sets the "model_aliases" field.
+func (_u *APIKeyUpdate) SetModelAliases(v []domain.APIKeyModelAlias) *APIKeyUpdate {
+	_u.mutation.SetModelAliases(v)
+	return _u
+}
+
+// AppendModelAliases appends value to the "model_aliases" field.
+func (_u *APIKeyUpdate) AppendModelAliases(v []domain.APIKeyModelAlias) *APIKeyUpdate {
+	_u.mutation.AppendModelAliases(v)
+	return _u
+}
+
+// ClearModelAliases clears the value of the "model_aliases" field.
+func (_u *APIKeyUpdate) ClearModelAliases() *APIKeyUpdate {
+	_u.mutation.ClearModelAliases()
 	return _u
 }
 
@@ -650,6 +669,17 @@ func (_u *APIKeyUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if _u.mutation.IPBlacklistCleared() {
 		_spec.ClearField(apikey.FieldIPBlacklist, field.TypeJSON)
 	}
+	if value, ok := _u.mutation.ModelAliases(); ok {
+		_spec.SetField(apikey.FieldModelAliases, field.TypeJSON, value)
+	}
+	if value, ok := _u.mutation.AppendedModelAliases(); ok {
+		_spec.AddModifier(func(u *sql.UpdateBuilder) {
+			sqljson.Append(u, apikey.FieldModelAliases, value)
+		})
+	}
+	if _u.mutation.ModelAliasesCleared() {
+		_spec.ClearField(apikey.FieldModelAliases, field.TypeJSON)
+	}
 	if value, ok := _u.mutation.ConcurrencyLimit(); ok {
 		_spec.SetField(apikey.FieldConcurrencyLimit, field.TypeInt, value)
 	}
@@ -1006,6 +1036,24 @@ func (_u *APIKeyUpdateOne) AppendIPBlacklist(v []string) *APIKeyUpdateOne {
 // ClearIPBlacklist clears the value of the "ip_blacklist" field.
 func (_u *APIKeyUpdateOne) ClearIPBlacklist() *APIKeyUpdateOne {
 	_u.mutation.ClearIPBlacklist()
+	return _u
+}
+
+// SetModelAliases sets the "model_aliases" field.
+func (_u *APIKeyUpdateOne) SetModelAliases(v []domain.APIKeyModelAlias) *APIKeyUpdateOne {
+	_u.mutation.SetModelAliases(v)
+	return _u
+}
+
+// AppendModelAliases appends value to the "model_aliases" field.
+func (_u *APIKeyUpdateOne) AppendModelAliases(v []domain.APIKeyModelAlias) *APIKeyUpdateOne {
+	_u.mutation.AppendModelAliases(v)
+	return _u
+}
+
+// ClearModelAliases clears the value of the "model_aliases" field.
+func (_u *APIKeyUpdateOne) ClearModelAliases() *APIKeyUpdateOne {
+	_u.mutation.ClearModelAliases()
 	return _u
 }
 
@@ -1498,6 +1546,17 @@ func (_u *APIKeyUpdateOne) sqlSave(ctx context.Context) (_node *APIKey, err erro
 	}
 	if _u.mutation.IPBlacklistCleared() {
 		_spec.ClearField(apikey.FieldIPBlacklist, field.TypeJSON)
+	}
+	if value, ok := _u.mutation.ModelAliases(); ok {
+		_spec.SetField(apikey.FieldModelAliases, field.TypeJSON, value)
+	}
+	if value, ok := _u.mutation.AppendedModelAliases(); ok {
+		_spec.AddModifier(func(u *sql.UpdateBuilder) {
+			sqljson.Append(u, apikey.FieldModelAliases, value)
+		})
+	}
+	if _u.mutation.ModelAliasesCleared() {
+		_spec.ClearField(apikey.FieldModelAliases, field.TypeJSON)
 	}
 	if value, ok := _u.mutation.ConcurrencyLimit(); ok {
 		_spec.SetField(apikey.FieldConcurrencyLimit, field.TypeInt, value)

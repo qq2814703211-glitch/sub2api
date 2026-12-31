@@ -609,6 +609,34 @@ describe('user KeysView row actions', () => {
     wrapper.unmount()
   })
 
+  it('saves and clears private model aliases through the edit dialog', async () => {
+    const key = createApiKey()
+    const aliases = [{ original_model: 'grok-4.7-build-fast', alias: 'forge-fast' }]
+    listKeys.mockResolvedValueOnce({ items: [key], total: 1, page: 1, page_size: 20, pages: 1 })
+    updateKey.mockResolvedValueOnce({ ...key, model_aliases: aliases })
+    updateKey.mockResolvedValueOnce({ ...key, model_aliases: null })
+    const wrapper = await mountView()
+
+    await wrapper.get('[data-test="edit-key-1"]').trigger('click')
+    await wrapper.get('[data-test="add-key-alias"]').trigger('click')
+    await wrapper.get('[data-test="key-model-original"]').setValue(aliases[0].original_model)
+    await wrapper.get('[data-test="key-model-alias"]').setValue(aliases[0].alias)
+    await wrapper.get('#key-form').trigger('submit')
+    await flushPromises()
+    expect(updateKey).toHaveBeenLastCalledWith(key.id, expect.objectContaining({ model_aliases: aliases }), expect.anything())
+
+    await wrapper.get('[data-test="edit-key-1"]').trigger('click')
+    expect((wrapper.get('[data-test="key-model-alias"]').element as HTMLInputElement).value).toBe('forge-fast')
+    await wrapper.get('[data-test="remove-key-alias"]').trigger('click')
+    await wrapper.get('#key-form').trigger('submit')
+    await flushPromises()
+    expect(updateKey).toHaveBeenLastCalledWith(key.id, expect.objectContaining({ model_aliases: [] }), expect.anything())
+
+    await wrapper.get('[data-test="edit-key-1"]').trigger('click')
+    expect(wrapper.find('[data-test="key-model-alias"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('inserts a created key on the first page from the server response', async () => {
     const key = createApiKey()
     listKeys.mockResolvedValueOnce({

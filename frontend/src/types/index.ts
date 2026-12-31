@@ -814,7 +814,13 @@ export interface CompositeRouteDecision {
   reason?: string
 }
 
+export interface ApiKeyModelAlias {
+  original_model: string
+  alias: string
+}
+
 export interface ApiKey {
+  model_aliases?: ApiKeyModelAlias[] | null
   group_ids?: number[]
   concurrency_limit?: number
   waiting_count?: number | null
@@ -866,6 +872,7 @@ export interface CreateApiKeyRequest {
 }
 
 export interface UpdateApiKeyRequest {
+  model_aliases?: ApiKeyModelAlias[]
   group_ids?: number[]
   concurrency_limit?: number
   name?: string

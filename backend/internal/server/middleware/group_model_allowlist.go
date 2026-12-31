@@ -15,7 +15,7 @@ import (
 // GroupModelAllowlist 是分组级模型白名单准入中间件。
 //
 // 挂载位置：每条网关链的 apiKeyAuth 之后、compositeTarget 之前——
-// 保证校验发生在合成路由改写与调度之前，且只看客户端书写的公开模型名。
+// 保证校验发生在合成路由改写与调度之前。私有别名以其指向的公开模型名校验。
 //
 // 行为：
 //   - 快速路径：未绑定分组或白名单未开启时直接放行，不读请求体。
@@ -52,6 +52,9 @@ func GroupModelAllowlist() gin.HandlerFunc {
 		// 单值；请求体候选集含重复键与大小写变体），逐一校验，任一未命中即拒绝。
 		var models []string
 		if model := groupModelAllowlistModelFromParams(c); model != "" {
+			if c.FullPath() == "/v1/models/:model" || c.FullPath() == "/models/:model" {
+				model, _ = apiKey.ModelAliasTarget(model)
+			}
 			models = []string{model}
 		} else {
 			switch c.Request.Method {

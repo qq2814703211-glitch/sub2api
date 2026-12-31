@@ -3,6 +3,7 @@ package service
 import (
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 )
 
@@ -34,6 +35,7 @@ type APIKey struct {
 	Name             string
 	GroupID          *int64
 	RouteGroupIDs    []int64
+	ModelAliases     []domain.APIKeyModelAlias
 	RouteDecision    *CompositeRouteDecision `json:"-"`
 	monitorV3Binding *channelMonitorV3KeyBinding
 	Status           string

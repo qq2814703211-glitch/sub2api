@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
@@ -79,6 +80,7 @@ type APIKeyUpdateFields struct {
 	Quota            bool
 	GroupID          bool
 	RouteGroupIDs    bool
+	ModelAliases     bool
 	ExpiresAt        bool
 	ConcurrencyLimit bool
 	// QuotaUsed 仅供"重置配额用量"路径声明；常规计费走 IncrementQuotaUsed。
@@ -246,13 +248,14 @@ type CreateAPIKeyRequest struct {
 
 // UpdateAPIKeyRequest 更新API Key请求
 type UpdateAPIKeyRequest struct {
-	Name             *string   `json:"name"`
-	GroupID          *int64    `json:"group_id"`
-	GroupIDs         *[]int64  `json:"group_ids"`
-	Status           *string   `json:"status"`
-	IPWhitelist      *[]string `json:"ip_whitelist"` // IP 白名单（nil 不修改，空数组清空）
-	IPBlacklist      *[]string `json:"ip_blacklist"` // IP 黑名单（nil 不修改，空数组清空）
-	ConcurrencyLimit *int      `json:"concurrency_limit"`
+	Name             *string                    `json:"name"`
+	GroupID          *int64                     `json:"group_id"`
+	GroupIDs         *[]int64                   `json:"group_ids"`
+	ModelAliases     *[]domain.APIKeyModelAlias `json:"model_aliases"`
+	Status           *string                    `json:"status"`
+	IPWhitelist      *[]string                  `json:"ip_whitelist"` // IP 白名单（nil 不修改，空数组清空）
+	IPBlacklist      *[]string                  `json:"ip_blacklist"` // IP 黑名单（nil 不修改，空数组清空）
+	ConcurrencyLimit *int                       `json:"concurrency_limit"`
 
 	// Quota fields
 	Quota           *float64   `json:"quota"`       // Quota limit in USD (nil = no change, 0 = unlimited)
@@ -992,6 +995,15 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 		apiKey.Window1dStart = nil
 		apiKey.Window7dStart = nil
 		fields.RateLimitUsage = true
+	}
+
+	if req.ModelAliases != nil {
+		aliases, err := normalizeAPIKeyModelAliases(*req.ModelAliases)
+		if err != nil {
+			return nil, err
+		}
+		apiKey.ModelAliases = aliases
+		fields.ModelAliases = true
 	}
 
 	// 上面的自动复活分支可能改了 status，这里统一登记。

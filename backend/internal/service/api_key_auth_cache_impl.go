@@ -8,16 +8,18 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/dgraph-io/ristretto"
 )
 
-// v33: v32 + team key admission context (TeamID/Team/TeamMember, gc320 B1).
+// v34 adds API key model aliases.
+// v33 added team key admission context (TeamID/Team/TeamMember, gc320 B1).
 // 版本号必须随团队字段一起提升：v32 及更早的快照没有团队上下文，
 // 命中后会让团队 Key 退化成"看不到团队"，闸门静默失效。
-const apiKeyAuthSnapshotVersion = 33
+const apiKeyAuthSnapshotVersion = 34
 
 type apiKeyAuthCacheConfig struct {
 	l1Size        int
@@ -348,6 +350,7 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 		UserID:           apiKey.UserID,
 		GroupID:          apiKey.GroupID,
 		RouteGroupIDs:    append([]int64(nil), apiKey.RouteGroupIDs...),
+		ModelAliases:     slices.Clone(apiKey.ModelAliases),
 		Name:             apiKey.Name,
 		Status:           apiKey.Status,
 		IPWhitelist:      apiKey.IPWhitelist,
@@ -475,6 +478,7 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 		UserID:           snapshot.UserID,
 		GroupID:          snapshot.GroupID,
 		RouteGroupIDs:    append([]int64(nil), snapshot.RouteGroupIDs...),
+		ModelAliases:     slices.Clone(snapshot.ModelAliases),
 		Key:              key,
 		Name:             snapshot.Name,
 		Status:           snapshot.Status,

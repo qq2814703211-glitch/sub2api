@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
@@ -50,16 +51,17 @@ type CreateAPIKeyRequest struct {
 
 // UpdateAPIKeyRequest represents the update API key request payload
 type UpdateAPIKeyRequest struct {
-	Name             string    `json:"name"`
-	GroupID          *int64    `json:"group_id"`
-	GroupIDs         *[]int64  `json:"group_ids"`
-	Status           string    `json:"status" binding:"omitempty,oneof=active inactive"`
-	IPWhitelist      *[]string `json:"ip_whitelist"` // IP 白名单（nil 不修改，空数组清空）
-	IPBlacklist      *[]string `json:"ip_blacklist"` // IP 黑名单（nil 不修改，空数组清空）
-	Quota            *float64  `json:"quota"`        // 配额限制 (USD), 0=无限制
-	ExpiresAt        *string   `json:"expires_at"`   // 过期时间 (ISO 8601)
-	ResetQuota       *bool     `json:"reset_quota"`  // 重置已用配额
-	ConcurrencyLimit *int      `json:"concurrency_limit" binding:"omitempty,gte=0,lte=2147483647"`
+	Name             string                     `json:"name"`
+	GroupID          *int64                     `json:"group_id"`
+	GroupIDs         *[]int64                   `json:"group_ids"`
+	ModelAliases     *[]domain.APIKeyModelAlias `json:"model_aliases"`
+	Status           string                     `json:"status" binding:"omitempty,oneof=active inactive"`
+	IPWhitelist      *[]string                  `json:"ip_whitelist"` // IP 白名单（nil 不修改，空数组清空）
+	IPBlacklist      *[]string                  `json:"ip_blacklist"` // IP 黑名单（nil 不修改，空数组清空）
+	Quota            *float64                   `json:"quota"`        // 配额限制 (USD), 0=无限制
+	ExpiresAt        *string                    `json:"expires_at"`   // 过期时间 (ISO 8601)
+	ResetQuota       *bool                      `json:"reset_quota"`  // 重置已用配额
+	ConcurrencyLimit *int                       `json:"concurrency_limit" binding:"omitempty,gte=0,lte=2147483647"`
 
 	// Rate limit fields (nil = no change, 0 = unlimited)
 	RateLimit5h         *float64 `json:"rate_limit_5h"`
@@ -273,6 +275,7 @@ func (h *APIKeyHandler) Update(c *gin.Context) {
 	}
 	svcReq.GroupID = req.GroupID
 	svcReq.GroupIDs = req.GroupIDs
+	svcReq.ModelAliases = req.ModelAliases
 	if req.Status != "" {
 		svcReq.Status = &req.Status
 	}

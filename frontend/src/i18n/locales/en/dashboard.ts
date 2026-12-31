@@ -105,6 +105,15 @@ export default {
     columnSettings: 'Column Settings',
     columnAlwaysVisible: 'This column is always visible',
     createKey: 'Create API Key',
+    modelAliases: {
+      title: 'Private model aliases',
+      hint: 'Use the alias in your client with this key. The original model must be available to the key. Supports HTTP Chat Completions, Responses, and Messages.',
+      original: 'Original model ID',
+      alias: 'Model alias',
+      add: 'Add model alias',
+      remove: 'Remove model alias',
+      invalid: 'Enter valid model IDs. Each alias must be unique and different from every original model ID.'
+    },
     editKey: 'Edit API Key',
     bulkEdit: {
       title: 'Bulk Edit',

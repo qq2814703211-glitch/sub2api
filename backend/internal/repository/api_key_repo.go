@@ -138,6 +138,7 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 			apikey.FieldName,
 			apikey.FieldStatus,
 			apikey.FieldIPWhitelist,
+			apikey.FieldModelAliases,
 			apikey.FieldIPBlacklist,
 			apikey.FieldConcurrencyLimit,
 			apikey.FieldQuota,
@@ -281,6 +282,13 @@ func (r *apiKeyRepository) update(ctx context.Context, key *service.APIKey, fiel
 		SetUpdatedAt(now)
 	if fields.Name {
 		builder.SetName(key.Name)
+	}
+	if fields.ModelAliases {
+		if len(key.ModelAliases) == 0 {
+			builder.ClearModelAliases()
+		} else {
+			builder.SetModelAliases(key.ModelAliases)
+		}
 	}
 	if fields.Status {
 		builder.SetStatus(key.Status)
@@ -985,6 +993,7 @@ func apiKeyEntityToService(m *dbent.APIKey) *service.APIKey {
 		Name:             m.Name,
 		Status:           m.Status,
 		IPWhitelist:      m.IPWhitelist,
+		ModelAliases:     m.ModelAliases,
 		IPBlacklist:      m.IPBlacklist,
 		LastUsedAt:       m.LastUsedAt,
 		CreatedAt:        m.CreatedAt,

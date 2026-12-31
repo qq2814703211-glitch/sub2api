@@ -58,6 +58,9 @@ func (APIKey) Fields() []ent.Field {
 			Optional().
 			Comment("Blocked IPs/CIDRs"),
 
+		field.JSON("model_aliases", []domain.APIKeyModelAlias{}).Optional().
+			Comment("Private model aliases for this API key"),
+
 		field.Int("concurrency_limit").Default(0).NonNegative().Comment("Additional key concurrency limit (0 = unlimited)"),
 
 		// ========== Quota fields ==========

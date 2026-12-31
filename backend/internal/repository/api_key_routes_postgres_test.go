@@ -9,9 +9,12 @@ import (
 	"fmt"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/migrations"
+	"github.com/alicebob/miniredis/v2"
 	_ "github.com/lib/pq"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"os"
 	"testing"
@@ -139,4 +142,78 @@ func TestAPIKeyRoutesPostgres(t *testing.T) {
 	_, err = db.ExecContext(ctx, "UPDATE api_key_group_routes SET position=0 WHERE api_key_id=$1", key.ID)
 	require.Error(t, err)
 	require.False(t, errors.Is(err, context.Canceled))
+}
+
+// Use a fresh, dedicated test database for an upgrade from the release schema.
+func TestAPIKeyModelAliasesPostgres(t *testing.T) {
+	dsn := os.Getenv("KEY_ALIASES_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("KEY_ALIASES_TEST_POSTGRES_DSN not configured")
+	}
+	ctx := context.Background()
+	db, err := sql.Open("postgres", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	baseline := fstest.MapFS{}
+	entries, err := migrations.FS.ReadDir(".")
+	require.NoError(t, err)
+	for _, e := range entries {
+		if e.Name() == "954_api_key_model_aliases.sql" {
+			continue
+		}
+		data, err := migrations.FS.ReadFile(e.Name())
+		require.NoError(t, err)
+		baseline[e.Name()] = &fstest.MapFile{Data: data}
+	}
+	require.NoError(t, applyMigrationsFS(ctx, db, baseline))
+	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	users := NewUserRepository(client, db)
+	repo := newAPIKeyRepositoryWithSQL(client, db)
+	owner := &service.User{Email: "model-alias-test@example.test", PasswordHash: "synthetic", Status: service.StatusActive}
+	require.NoError(t, users.Create(ctx, owner))
+	first := &service.APIKey{UserID: owner.ID, Name: "first", Key: "synthetic-model-alias-first", Status: service.StatusActive}
+	second := &service.APIKey{UserID: owner.ID, Name: "second", Key: "synthetic-model-alias-second", Status: service.StatusActive}
+	require.NoError(t, repo.Create(ctx, first))
+	require.NoError(t, repo.Create(ctx, second))
+	require.NoError(t, ApplyMigrations(ctx, db))
+	require.NoError(t, ApplyMigrations(ctx, db))
+
+	redisServer := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	cfg := &config.Config{APIKeyAuth: config.APIKeyAuthCacheConfig{L2TTLSeconds: 60}}
+	writer := service.NewAPIKeyService(repo, users, nil, nil, nil, NewAPIKeyCache(rdb), cfg)
+	reader := service.NewAPIKeyService(repo, users, nil, nil, nil, NewAPIKeyCache(rdb), cfg)
+	read, err := reader.GetByKey(ctx, first.Key)
+	require.NoError(t, err)
+	require.Empty(t, read.ModelAliases)
+
+	aliases := []domain.APIKeyModelAlias{{Alias: "forge-fast", OriginalModel: "grok-4.7-build-fast"}}
+	_, err = writer.Update(ctx, first.ID, owner.ID+1, service.UpdateAPIKeyRequest{ModelAliases: &aliases})
+	require.ErrorIs(t, err, service.ErrInsufficientPerms)
+	invalid := []domain.APIKeyModelAlias{aliases[0], {Alias: "FORGE-FAST", OriginalModel: "another-model"}}
+	_, err = writer.Update(ctx, first.ID, owner.ID, service.UpdateAPIKeyRequest{ModelAliases: &invalid})
+	require.Error(t, err)
+	updated, err := writer.Update(ctx, first.ID, owner.ID, service.UpdateAPIKeyRequest{ModelAliases: &aliases})
+	require.NoError(t, err)
+	require.Equal(t, aliases, updated.ModelAliases)
+	for range 2 {
+		read, err = reader.GetByKey(ctx, first.Key)
+		require.NoError(t, err)
+		require.Equal(t, aliases, read.ModelAliases)
+	}
+	read, err = reader.GetByKey(ctx, second.Key)
+	require.NoError(t, err)
+	require.Empty(t, read.ModelAliases)
+	name := "renamed"
+	updated, err = writer.Update(ctx, first.ID, owner.ID, service.UpdateAPIKeyRequest{Name: &name})
+	require.NoError(t, err)
+	require.Equal(t, aliases, updated.ModelAliases)
+	cleared := []domain.APIKeyModelAlias{}
+	_, err = writer.Update(ctx, first.ID, owner.ID, service.UpdateAPIKeyRequest{ModelAliases: &cleared})
+	require.NoError(t, err)
+	read, err = reader.GetByKey(ctx, first.Key)
+	require.NoError(t, err)
+	require.Empty(t, read.ModelAliases)
 }

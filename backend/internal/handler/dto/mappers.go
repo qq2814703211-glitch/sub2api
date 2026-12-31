@@ -90,6 +90,7 @@ func APIKeyFromService(k *service.APIKey) *APIKey {
 		Name:                k.Name,
 		GroupID:             k.GroupID,
 		GroupIDs:            k.CandidateGroupIDs(),
+		ModelAliases:        k.ModelAliases,
 		Status:              k.Status,
 		IPWhitelist:         k.IPWhitelist,
 		IPBlacklist:         k.IPBlacklist,

@@ -675,6 +675,27 @@
           </div>
         </div>
 
+        <fieldset v-if="showEditModal" class="space-y-2" :disabled="submitting">
+          <legend class="input-label">{{ t('keys.modelAliases.title') }}</legend>
+          <p class="input-hint">{{ t('keys.modelAliases.hint') }}</p>
+          <div v-for="(entry, index) in modelAliases" :key="index" class="grid grid-cols-[1fr_auto] items-end gap-2 sm:grid-cols-[1fr_1fr_auto]">
+            <label class="col-span-2 min-w-0 sm:col-span-1">
+              <span class="input-label">{{ t('keys.modelAliases.original') }}</span>
+              <input v-model.trim="entry.original_model" type="text" class="input font-mono" maxlength="256" required spellcheck="false" autocomplete="off" placeholder="grok-4.7-build-fast" data-test="key-model-original" />
+            </label>
+            <label class="min-w-0">
+              <span class="input-label">{{ t('keys.modelAliases.alias') }}</span>
+              <input v-model.trim="entry.alias" type="text" class="input font-mono" maxlength="128" required spellcheck="false" autocomplete="off" placeholder="forge-fast" data-test="key-model-alias" />
+            </label>
+            <button type="button" class="btn btn-secondary" :aria-label="t('keys.modelAliases.remove')" data-test="remove-key-alias" @click="modelAliases.splice(index, 1)">
+              <Icon name="x" size="sm" />
+            </button>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" :disabled="modelAliases.length >= 50" data-test="add-key-alias" @click="modelAliases.push({ original_model: '', alias: '' })">
+            {{ t('keys.modelAliases.add') }}
+          </button>
+        </fieldset>
+
         <div v-if="showEditModal">
           <label class="input-label">{{ t('keys.statusLabel') }}</label>
           <Select
@@ -1304,7 +1325,7 @@ import OrderedGroupRoutesEditor from '@/components/keys/OrderedGroupRoutesEditor
 	import GroupOptionItem from '@/components/common/GroupOptionItem.vue'
 	import GroupRateSignals from '@/components/common/GroupRateSignals.vue'
 	import type { GroupSignalSource } from '@/utils/groupRateSignals'
-	import type { ApiKey, Group, PublicSettings, SubscriptionType, GroupPlatform, UpdateApiKeyRequest } from '@/types'
+	import type { ApiKey, ApiKeyModelAlias, Group, PublicSettings, SubscriptionType, GroupPlatform, UpdateApiKeyRequest } from '@/types'
 import type { Column } from '@/components/common/types'
 import type { BatchApiKeyUsageStats } from '@/api/usage'
 import { formatDateTime } from '@/utils/format'
@@ -1524,6 +1545,7 @@ const ccsClientOptions = computed(() => {
   ] as const
 })
 const selectedKey = ref<ApiKey | null>(null)
+const modelAliases = ref<ApiKeyModelAlias[]>([])
 const copiedKeyId = ref<number | null>(null)
 const groupSelectorKeyId = ref<number | null>(null)
 const publicSettings = ref<PublicSettings | null>(null)
@@ -1946,6 +1968,7 @@ const editKey = (key: ApiKey) => {
   saveController?.abort()
   submitting.value = false
   selectedKey.value = key
+  modelAliases.value = (key.model_aliases ?? []).map(entry => ({ ...entry }))
   const hasIPRestriction = (key.ip_whitelist?.length > 0) || (key.ip_blacklist?.length > 0)
   const hasExpiration = !!key.expires_at
   formData.value = {
@@ -2136,6 +2159,18 @@ const handleSubmit = async () => {
         rate_limit_5h: rateLimitData.rate_limit_5h,
         rate_limit_1d: rateLimitData.rate_limit_1d,
         rate_limit_7d: rateLimitData.rate_limit_7d,
+      }
+      if (JSON.stringify(modelAliases.value) !== JSON.stringify(selectedKey.value.model_aliases ?? [])) {
+        const aliasIDs = new Set(modelAliases.value.map(entry => entry.alias.toLowerCase()))
+        if (aliasIDs.size !== modelAliases.value.length || modelAliases.value.some(entry =>
+          !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(entry.alias) ||
+          !/^[A-Za-z0-9@][A-Za-z0-9._/:@+-]{0,255}$/.test(entry.original_model) ||
+          aliasIDs.has(entry.original_model.toLowerCase())
+        )) {
+          appStore.showError(t('keys.modelAliases.invalid'))
+          return
+        }
+        updates.model_aliases = modelAliases.value.map(entry => ({ ...entry }))
       }
       if (shouldSubmitEditStatus(selectedKey.value, formData.value.status)) {
         updates.status = formData.value.status

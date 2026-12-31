@@ -610,6 +610,16 @@ func IPBlacklistNotNil() predicate.APIKey {
 	return predicate.APIKey(sql.FieldNotNull(FieldIPBlacklist))
 }
 
+// ModelAliasesIsNil applies the IsNil predicate on the "model_aliases" field.
+func ModelAliasesIsNil() predicate.APIKey {
+	return predicate.APIKey(sql.FieldIsNull(FieldModelAliases))
+}
+
+// ModelAliasesNotNil applies the NotNil predicate on the "model_aliases" field.
+func ModelAliasesNotNil() predicate.APIKey {
+	return predicate.APIKey(sql.FieldNotNull(FieldModelAliases))
+}
+
 // ConcurrencyLimitEQ applies the EQ predicate on the "concurrency_limit" field.
 func ConcurrencyLimitEQ(v int) predicate.APIKey {
 	return predicate.APIKey(sql.FieldEQ(FieldConcurrencyLimit, v))

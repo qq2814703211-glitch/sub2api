@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -211,6 +213,50 @@ func TestPinnedModelsMappingFollowsUpstreamDiscoveryForBothRepresentations(t *te
 			} else {
 				require.Equal(t, []string{"custom-concrete", "public-alias"}, ordinaryPinnedModelIDs(t, recorder))
 				require.Contains(t, recorder.Body.String(), `"owned_by":"provider"`)
+			}
+		})
+	}
+}
+
+func TestOrdinaryModelsExposeOnlyTheAuthenticatedKeysAliases(t *testing.T) {
+	const target = "grok-4.7-build-fast"
+	const alias = "forge-fast"
+	key := &service.APIKey{ModelAliases: []domain.APIKeyModelAlias{
+		{Alias: alias, OriginalModel: target},
+		{Alias: "unavailable", OriginalModel: "missing-model"},
+	}}
+	for _, tc := range []struct {
+		name   string
+		key    *service.APIKey
+		path   string
+		status int
+		ids    []string
+	}{
+		{"configured key", key, "/v1/models", http.StatusOK, []string{target, alias}},
+		{"other key", &service.APIKey{}, "/v1/models", http.StatusOK, []string{target}},
+		{"lookup alias", key, "/v1/models/" + alias, http.StatusOK, nil},
+		{"lookup missing target", key, "/v1/models/unavailable", http.StatusNotFound, nil},
+		{"lookup with another key", &service.APIKey{}, "/v1/models/" + alias, http.StatusNotFound, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := gin.New()
+			handler := func(c *gin.Context) {
+				c.Set(string(middleware2.ContextKeyAPIKey), tc.key)
+				writeModelsList(c, service.PlatformGrok, []string{target})
+			}
+			router.GET("/v1/models", handler)
+			router.GET("/v1/models/:model", handler)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			require.Equal(t, tc.status, w.Code, w.Body.String())
+			if tc.ids != nil {
+				require.Equal(t, tc.ids, ordinaryPinnedModelIDs(t, w))
+			}
+			if tc.status == http.StatusOK && strings.HasSuffix(tc.path, "/"+alias) {
+				var entry struct{ ID string }
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &entry))
+				require.Equal(t, alias, entry.ID)
+				require.Equal(t, "private, no-store", w.Header().Get("Cache-Control"))
 			}
 		})
 	}

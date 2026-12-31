@@ -38,6 +38,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	servermiddleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -386,16 +387,18 @@ func TestCompositeAmbiguousModelChatCompletionsForwardedViaOpenAIGatewayUpstream
 
 	groupID := compositeDispatchGroupID
 	group := &service.Group{
-		ID:       groupID,
-		Platform: service.PlatformComposite,
-		Status:   service.StatusActive,
+		ID:             groupID,
+		Platform:       service.PlatformComposite,
+		Status:         service.StatusActive,
+		ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{compositeDispatchPublicModel}},
 	}
 	user := &service.User{ID: 4103, Status: service.StatusActive}
 	apiKey := &service.APIKey{
-		ID:      4102,
-		GroupID: &groupID,
-		User:    user,
-		Group:   group,
+		ID:           4102,
+		GroupID:      &groupID,
+		User:         user,
+		Group:        group,
+		ModelAliases: []domain.APIKeyModelAlias{{Alias: "forge-fast", OriginalModel: compositeDispatchPublicModel}},
 	}
 
 	repo := &compositeDispatchAccountRepo{
@@ -487,16 +490,17 @@ func TestCompositeAmbiguousModelChatCompletionsForwardedViaOpenAIGatewayUpstream
 		nil, // This fixture does not use inflight tracking.
 	)
 
-	requestBody := `{"model":"` + compositeDispatchPublicModel + `","messages":[{"role":"user","content":"hi"}],"stream":false}`
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(requestBody))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-
-	router.ServeHTTP(w, req)
+	for _, model := range []string{compositeDispatchPublicModel, "forge-fast"} {
+		requestBody := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"stream":false}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(requestBody))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code, "model=%s body=%s", model, w.Body.String())
+	}
 
 	captured := upstream.snapshot()
-	require.NotEmpty(t, captured,
-		"composite CC request must be forwarded to an upstream, got status=%d body=%s", w.Code, w.Body.String())
+	require.Len(t, captured, 2, "Both names must forward to an upstream")
 
 	expectedModelByHost := map[string]string{
 		"deepseek-composite-fake.test": "deepseek-chat",
@@ -515,5 +519,4 @@ func TestCompositeAmbiguousModelChatCompletionsForwardedViaOpenAIGatewayUpstream
 		require.Equalf(t, expectedModel, request.model,
 			"outbound body.model must be the selected account's model_mapping target (account=%d url=%s)", request.accountID, request.url)
 	}
-	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 }

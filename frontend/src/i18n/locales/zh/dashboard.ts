@@ -105,6 +105,15 @@ export default {
     columnSettings: '列设置',
     columnAlwaysVisible: '该列固定显示，不可隐藏',
     createKey: '创建密钥',
+    modelAliases: {
+      title: '私有模型映射',
+      hint: '在客户端用这把密钥调用别名。原始模型需可由此密钥访问。支持 HTTP Chat Completions、Responses 和 Messages 接口。',
+      original: '原始模型名',
+      alias: '映射模型名（别名）',
+      add: '添加模型映射',
+      remove: '移除模型映射',
+      invalid: '请填写有效的模型名。别名不能重复，也不能与任何原始模型名相同。'
+    },
     editKey: '编辑密钥',
     bulkEdit: {
       title: '批量编辑',

@@ -8,10 +8,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 )
 
 // newRequestFieldConflictTestRouter 按网关链的顺序挂载：白名单准入在前，
@@ -26,6 +28,7 @@ func newRequestFieldConflictTestRouter(apiKey *service.APIKey) (*gin.Engine, *[]
 		}
 		c.Next()
 	})
+	router.Use(APIKeyModelAliases())
 	router.Use(GroupModelAllowlist())
 	router.Use(RejectConflictingRequestFields())
 	handler := func(c *gin.Context) {
@@ -278,5 +281,40 @@ func TestRejectConflictingRequestFieldsMarksIngressReject(t *testing.T) {
 	w := doJSON(t, router, http.MethodPost, "/v1/responses", `{"model":"a","model":"b"}`)
 	if w.Code != http.StatusBadRequest || reason != IngressRejectConflictingRequestFields {
 		t.Fatalf("expected 400 with ingress reason %q, got %d reason=%v", IngressRejectConflictingRequestFields, w.Code, reason)
+	}
+}
+
+func TestAPIKeyModelAliasesApplyBeforeGroupAdmission(t *testing.T) {
+	const alias = "forge-fast"
+	const target = "grok-4.7-build-fast"
+	valid := domain.APIKeyModelAlias{Alias: alias, OriginalModel: target}
+	aliasBody := `{"model":"forge-fast","messages":[{"role":"user","content":"forge-fast"}]}`
+	for _, tc := range []struct {
+		name       string
+		path       string
+		body       string
+		allowlist  []string
+		aliases    []domain.APIKeyModelAlias
+		wantStatus int
+		wantBody   string
+	}{
+		{"chat", "/v1/chat/completions", aliasBody, []string{target}, []domain.APIKeyModelAlias{valid}, http.StatusOK, `{"model":"grok-4.7-build-fast","messages":[{"role":"user","content":"forge-fast"}]}`},
+		{"responses", "/v1/responses", `{"model":"forge-fast","input":"hi"}`, []string{target}, []domain.APIKeyModelAlias{valid}, http.StatusOK, `{"model":"grok-4.7-build-fast","input":"hi"}`},
+		{"other key", "/v1/chat/completions", aliasBody, []string{target}, nil, http.StatusNotFound, ""},
+		{"target denied", "/v1/chat/completions", aliasBody, []string{alias}, []domain.APIKeyModelAlias{valid}, http.StatusNotFound, ""},
+		{"duplicate model", "/v1/chat/completions", `{"model":"forge-fast","Model":"grok-4.7-build-fast"}`, []string{target}, []domain.APIKeyModelAlias{valid}, http.StatusBadRequest, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := allowlistAPIKey(true, tc.allowlist...)
+			key.ModelAliases = tc.aliases
+			router, bodies := newRequestFieldConflictTestRouter(key)
+			w := doJSON(t, router, http.MethodPost, tc.path, tc.body)
+			require.Equal(t, tc.wantStatus, w.Code, w.Body.String())
+			if tc.wantBody != "" {
+				require.Equal(t, []string{tc.wantBody}, *bodies)
+			} else {
+				require.Empty(t, *bodies)
+			}
+		})
 	}
 }
