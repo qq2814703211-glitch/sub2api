@@ -1160,6 +1160,9 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	// 尾部 (request id: …) 从 message 剥离并写入 X-Upstream-Request-Id；ops 侧
 	// 已在上面记录了未清洗的 upstreamMsg，这里只影响返回给客户端的文案。
 	clientCode := qwenCode
+	if clientCode == "" && isAnthropicCompatErrorWriter(writeError) && resp.StatusCode == http.StatusBadRequest && !safeguardHit && !openAISafetyHit {
+		clientCode = publicCompatBadRequestCode(body)
+	}
 	clientView := normalizeOpenAIUpstreamErrorClientMessage(upstreamMsg)
 	applyOpenAIUpstreamRequestIDHeaderFromResponse(c, resp.Header, clientView.RequestID)
 	clientMsg := clientView.Message
@@ -1211,4 +1214,21 @@ func anthropicCompatErrorWriterUsesSSE(c *gin.Context) bool {
 		return false
 	}
 	return c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")
+}
+
+// Only expose known error categories. A message prefix or an arbitrary
+// provider-specific string is not a structured client error code.
+func publicCompatBadRequestCode(body []byte) string {
+	if !gjson.ValidBytes(body) {
+		return ""
+	}
+	field := gjson.GetBytes(body, "error.code")
+	if field.Type != gjson.String {
+		return ""
+	}
+	code := strings.TrimSpace(field.Str)
+	if code == "upstream_error" || code == "invalid_function_parameters" || isOpenAIStreamDeterministicClientErrorCode(code) {
+		return code
+	}
+	return ""
 }

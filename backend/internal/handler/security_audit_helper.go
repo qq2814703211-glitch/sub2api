@@ -155,7 +155,11 @@ func logSecurityAuditDone(reqLog *zap.Logger, request securityaudit.Request, dec
 	if reqLog == nil {
 		return
 	}
-	reqLog.Debug("security_audit.gateway_check_done",
+	level := zap.InfoLevel
+	if decision.Kind == securityaudit.DecisionAllow {
+		level = zap.DebugLevel
+	}
+	reqLog.Log(level, "security_audit.gateway_check_done",
 		zap.String("request_id", request.RequestID), zap.String("decision", string(decision.Kind)),
 		zap.String("error_code", decision.ErrorCode), zap.Bool("allow_next_stage", decision.AllowNextStage),
 		zap.String("stage", request.Stage), zap.Bool("cached", cached))
