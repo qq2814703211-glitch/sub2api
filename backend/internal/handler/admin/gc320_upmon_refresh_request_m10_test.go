@@ -375,7 +375,7 @@ func TestGC320M10RefreshReachesNextGatewayRequest(t *testing.T) {
 	require.Equal(t, int64(1), up.loginHits.Load(), "the real connector must POST /api/v1/auth/login once")
 	require.Equal(t, int64(1), up.meHits.Load(), "the real connector must GET /api/v1/auth/me")
 	require.Equal(t, int64(1), up.costsHits.Load(), "the real connector must GET /api/v1/usage/dashboard/stats")
-	require.GreaterOrEqual(t, up.checkoutHits.Load(), int64(1), "the real connector must GET /api/v1/payment/checkout-info")
+	require.Zero(t, up.checkoutHits.Load(), "the real connector should rely on reported costs")
 	require.Equal(t, int64(1), up.availableHits.Load(), "the real connector must GET /api/v1/groups/available")
 	require.Equal(t, int64(1), up.ratesHits.Load(), "the real connector must GET /api/v1/groups/rates")
 	require.Equal(t, int64(1), up.announcementHits.Load(), "the real connector must GET /api/v1/announcements")

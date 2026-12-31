@@ -53,9 +53,8 @@ func TestUpmonBindingCatalogValidatesKeyGroupAndKeepsLastTrustedRate(t *testing.
 		})
 	}
 	require.ErrorIs(t, bind(other, catalog.ChannelRevision), service.ErrUpstreamMonitorRevisionConflict)
-	two := decPtr(t, "2")
 	channel, err = upmon.UpdateChannel(ctx, channel.ID, channel.Revision, UpmonChannelPatch{
-		MonitorEnabled: new(true), RechargeMultiplier: &two, RechargeMultiplierMode: new("divide"),
+		MonitorEnabled: new(true),
 	})
 	require.NoError(t, err)
 	require.ErrorIs(t, bind(group, catalog.ChannelRevision), service.ErrUpstreamMonitorRevisionConflict)
@@ -78,7 +77,7 @@ func TestUpmonBindingCatalogValidatesKeyGroupAndKeepsLastTrustedRate(t *testing.
 		require.Equal(t, &wantRate, state.RateApplied)
 		require.Equal(t, wantRate, upmonReadAccountRate(t, account.ID))
 	}
-	assertBinding(0.4, "")
+	assertBinding(0.8, "")
 
 	refresh := func(groupRate float64, keys []service.UpMonKeyReference) {
 		t.Helper()
@@ -99,15 +98,15 @@ func TestUpmonBindingCatalogValidatesKeyGroupAndKeepsLastTrustedRate(t *testing.
 	pinned, err := upmon.SetGroupPinned(ctx, group.ID, true, nil)
 	require.NoError(t, err)
 	require.True(t, pinned.Pinned)
-	assertBinding(0.4, "")
+	assertBinding(0.8, "")
 	refresh(1, nil)
-	assertBinding(0.5, "")
+	assertBinding(1, "")
 	unpinned, err := upmon.SetGroupPinned(ctx, group.ID, false, nil)
 	require.NoError(t, err)
 	require.False(t, unpinned.Pinned)
-	assertBinding(0.5, "")
+	assertBinding(1, "")
 	refresh(1.2, nil)
-	assertBinding(0.6, "")
+	assertBinding(1.2, "")
 	lastTrusted, err := upmon.GetActiveBinding(ctx, account.ID)
 	require.NoError(t, err)
 	lastTrustedExtra := upmonReadAccountExtra(t, account.ID)
@@ -115,12 +114,12 @@ func TestUpmonBindingCatalogValidatesKeyGroupAndKeepsLastTrustedRate(t *testing.
 	// The scheduler sees the key move and the old group's new rate in one refresh.
 	keyRef.GroupKey = other.StableKey
 	refresh(1.6, []service.UpMonKeyReference{keyRef})
-	assertBinding(0.6, service.UpMonBindingAnomalyKeyGroupMismatch)
+	assertBinding(1.2, service.UpMonBindingAnomalyKeyGroupMismatch)
 	refresh(2, nil)
 	updatedGroup, err := upmon.GetGroup(ctx, group.ID)
 	require.NoError(t, err)
 	require.Equal(t, "2", updatedGroup.EffectiveBaseRatio.String())
-	assertBinding(0.6, service.UpMonBindingAnomalyKeyGroupMismatch)
+	assertBinding(1.2, service.UpMonBindingAnomalyKeyGroupMismatch)
 	unchanged, err := upmon.GetActiveBinding(ctx, account.ID)
 	require.NoError(t, err)
 	require.Equal(t, lastTrusted, unchanged)
@@ -144,9 +143,8 @@ func TestUpmonBindingCatalogPersistsCompleteKeysUnderLease(t *testing.T) {
 	group := upmonBindingTestGroup(t, upmon, channel.ID, "standard", "6.5", false)
 	other := upmonBindingTestGroup(t, upmon, channel.ID, "priority", "8", false)
 	initialRevision := channel.Revision
-	ten := decPtr(t, "10")
 	channel, err := upmon.UpdateChannel(ctx, channel.ID, initialRevision, UpmonChannelPatch{
-		RechargeMultiplier: &ten, RechargeMultiplierMode: new("divide"), OnlyCreatedKeyGroupsEnable: new(true),
+		OnlyCreatedKeyGroupsEnable: new(true),
 	})
 	require.NoError(t, err)
 	at := time.Now().UTC().Truncate(time.Second)
@@ -189,7 +187,7 @@ func TestUpmonBindingCatalogPersistsCompleteKeysUnderLease(t *testing.T) {
 	require.False(t, standard.Pinned)
 	require.Equal(t, group.Revision, standard.Revision)
 	require.Equal(t, "6.5", standard.EffectiveBaseRatio.String())
-	require.Equal(t, new(0.65), standard.AccountRateMultiplier)
+	require.Equal(t, new(6.5), standard.AccountRateMultiplier)
 	keys := make(map[string]service.UpMonBindingKey, len(first.Keys))
 	for _, key := range first.Keys {
 		keys[key.Name] = key

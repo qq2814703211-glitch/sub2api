@@ -268,18 +268,12 @@ func (s *UpMonRefreshStore) LoadRefreshChannelAt(ctx context.Context, channelID 
 
 func (s *UpMonRefreshStore) channelConfig(ctx context.Context, ch *UpmonChannel) (*service.UpMonChannelConfig, string, error) {
 	cfg := &service.UpMonChannelConfig{
-		ID:                     uint(ch.ID),
-		Type:                   service.UpMonChannelType(ch.Type),
-		SiteURL:                ch.SiteURL,
-		Username:               ch.Username,
-		CredentialMode:         ch.CredentialMode,
-		Timezone:               ch.Timezone,
-		RechargeMultiplierMode: ch.RechargeMultiplierMode,
-	}
-	if ch.RechargeMultiplier != nil {
-		v, _ := ch.RechargeMultiplier.Float64()
-		cfg.RechargeMultiplier = &v
-		cfg.RechargeMultiplierDecimal = ch.RechargeMultiplier
+		ID:             uint(ch.ID),
+		Type:           service.UpMonChannelType(ch.Type),
+		SiteURL:        ch.SiteURL,
+		Username:       ch.Username,
+		CredentialMode: ch.CredentialMode,
+		Timezone:       ch.Timezone,
 	}
 	if strings.TrimSpace(ch.LoginExtraParams) != "" {
 		extra := map[string]any{}

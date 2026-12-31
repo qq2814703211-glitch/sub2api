@@ -14,7 +14,7 @@ WITH requested AS MATERIALIZED (
            (SELECT retained_from FROM usage_key_daily_state WHERE id = 1) AS retained,
            (SELECT md5(COALESCE(string_agg((id, account_id, extract(epoch FROM started_at),
                     extract(epoch FROM ended_at))::text, ',' ORDER BY id), '')) FROM upmon_bindings) AS assignments,
-           concat('2:',
+           concat('3:',
              (SELECT md5(string_agg((id, channel_id, group_id, remote_key_id)::text, ',' ORDER BY id)) FROM upmon_bindings), ':',
              (SELECT md5(string_agg((id, type, timezone)::text, ',' ORDER BY id)) FROM upmon_channels), ':',
              (SELECT md5(string_agg((id, channel_id)::text, ',' ORDER BY id)) FROM upmon_groups)

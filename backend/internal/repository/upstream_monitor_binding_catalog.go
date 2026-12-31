@@ -51,7 +51,7 @@ func (a *UpMonAdminRepositoryAdapter) ReadBindingCatalog(ctx context.Context, ch
 			GroupID: group.ID, Name: group.Name, Status: group.Status, Pinned: group.Pinned,
 			Revision: group.Revision, EffectiveBaseRatio: group.EffectiveBaseRatio,
 		}
-		rate, anomaly := service.UpMonBindingAccountRate(group.EffectiveBaseRatio, group.RateSource, channel.RechargeMultiplier, channel.RechargeMultiplierMode)
+		rate, anomaly := service.UpMonBindingAccountRate(group.EffectiveBaseRatio, group.RateSource)
 		if anomaly == "" {
 			view.AccountRateMultiplier = &rate
 		}

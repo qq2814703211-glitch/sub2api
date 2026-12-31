@@ -177,8 +177,6 @@ type UpmonChannelPatch struct {
 	Timezone                   *string
 	Currency                   *string
 	BalanceThreshold           **decimal.Decimal
-	RechargeMultiplier         **decimal.Decimal
-	RechargeMultiplierMode     *string
 	Tags                       *[]string
 	SubscriptionEnabled        *bool
 	OnlyCreatedKeyGroupsEnable *bool
@@ -912,12 +910,6 @@ func (r *UpstreamMonitorRepository) updateChannel(ctx context.Context, id, expec
 	if patch.BalanceThreshold != nil {
 		cur.BalanceThreshold = *patch.BalanceThreshold
 	}
-	if patch.RechargeMultiplier != nil {
-		cur.RechargeMultiplier = *patch.RechargeMultiplier
-	}
-	if patch.RechargeMultiplierMode != nil {
-		cur.RechargeMultiplierMode = *patch.RechargeMultiplierMode
-	}
 	if patch.Tags != nil {
 		cur.Tags = normalizeUpmonTags(*patch.Tags)
 	}
@@ -948,11 +940,6 @@ func (r *UpstreamMonitorRepository) updateChannel(ctx context.Context, id, expec
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, ErrUpmonRevisionConflict
-	}
-	if patch.RechargeMultiplier != nil || patch.RechargeMultiplierMode != nil {
-		if err := r.syncChannelBindingRates(ctx, id); err != nil {
-			return nil, err
-		}
 	}
 	return r.GetChannel(ctx, id)
 }

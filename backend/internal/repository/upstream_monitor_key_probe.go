@@ -19,12 +19,11 @@ const upmonProbeSitePattern = `'^[Hh][Tt][Tt][Pp][Ss]://([A-Za-z0-9.-]+(?::[0-9]
 const upmonProbeTargetColumns = `
 	a.id AS account_id, b.id AS binding_id, c.id AS channel_id, g.id AS group_id, k.id AS key_id,
 	c.site_url, k.source_key, g.name AS group_name, c.timezone, g.effective_base_ratio, c.revision AS channel_revision,
-	c.recharge_multiplier, c.recharge_multiplier_mode, a.rate_multiplier`
+	a.rate_multiplier`
 
 // The group name on the local key comes from the API-key billing response.
 // Matching the fingerprint verifies the account credential against that key.
-// Return the upstream rate for /billing verification, but compare the account
-// against the recharge-adjusted rate from service.UpMonBindingAccountRate.
+// Return the upstream rate for /billing verification, and compare the local account against that declaration.
 const upmonProbeTargetJoin = `
 	FROM upmon_bindings b
 	JOIN upmon_channels c ON c.id = b.channel_id
@@ -59,21 +58,20 @@ var (
 )
 
 type upmonProbeRateCheck struct {
-	declared, multiplier sql.NullString
-	mode                 string
-	accountRate          float64
+	declared    sql.NullString
+	accountRate float64
 }
 
 func (r *upmonProbeRateCheck) scanFields(target *service.UpMonProbeTarget) []any {
 	return []any{
 		&target.AccountID, &target.BindingID, &target.ChannelID, &target.GroupID, &target.KeyID,
 		&target.SiteURL, &target.KeySource, &target.GroupName, &target.Timezone, &r.declared, &target.ChannelRevision,
-		&r.multiplier, &r.mode, &r.accountRate,
+		&r.accountRate,
 	}
 }
 
 func (r upmonProbeRateCheck) verify(target *service.UpMonProbeTarget) bool {
-	rate := upmonBindingGroupRate(r.declared, service.UpMonProbeSource, r.multiplier, r.mode)
+	rate := upmonBindingGroupRate(r.declared, service.UpMonProbeSource)
 	if rate.anomaly != "" || rate.applied != r.accountRate {
 		return false
 	}
@@ -93,7 +91,7 @@ func (r *accountRepository) ListDueUpMonKeyProbes(ctx context.Context, now time.
 	}
 
 	// The name-keyed group is unique for a key. Accounts with the same key
-	// and local rate pass or fail the same conversion, so read one per pair.
+	// and local rate pass or fail the same rate check, so read one per pair.
 	rows, err := r.sql.QueryContext(ctx, `
 		SELECT DISTINCT ON (k.id, a.rate_multiplier) `+upmonProbeTargetColumns+upmonProbeTargetJoin+`
 			AND (k.last_seen_at IS NULL OR k.last_seen_at +
@@ -193,20 +191,8 @@ func (r *accountRepository) RecordUpMonKeyProbe(ctx context.Context, target serv
 			return errUpmonKeyProbeStale
 		}
 
-		var configuredMultiplier *decimal.Decimal
-		if multiplier, err := decimal.NewFromString(rate.multiplier.String); rate.multiplier.Valid && err == nil && multiplier.IsPositive() {
-			configuredMultiplier = &multiplier
-		}
-		appliesMultiplier := configuredMultiplier != nil && !configuredMultiplier.Equal(decimal.NewFromInt(1))
 		for _, day := range businessDays {
-			amount := days[day]
-			normalized := service.UpMonNormalizeSub2Cost(&amount, configuredMultiplier, rate.mode)
-			source := service.UpMonProbeSource
-			// The channel configuration gives us the observation's multiplier only.
-			if day == yesterdayDay && appliesMultiplier && !normalized.IsZero() {
-				source = service.UpMonProbeHistoricalRate
-			}
-			if err := repo.recordKeyProbeDay(ctx, current, day, observedAt, *normalized, source); err != nil {
+			if err := repo.recordKeyProbeDay(ctx, current, day, observedAt, days[day]); err != nil {
 				return err
 			}
 		}
@@ -215,7 +201,7 @@ func (r *accountRepository) RecordUpMonKeyProbe(ctx context.Context, target serv
 	})
 }
 
-func (r *UpstreamMonitorRepository) recordKeyProbeDay(ctx context.Context, target service.UpMonProbeTarget, day string, at time.Time, amount decimal.Decimal, source string) error {
+func (r *UpstreamMonitorRepository) recordKeyProbeDay(ctx context.Context, target service.UpMonProbeTarget, day string, at time.Time, amount decimal.Decimal) error {
 	var protected bool
 	var observed sql.NullTime
 	err := r.db.QueryRowContext(ctx, `
@@ -236,7 +222,7 @@ func (r *UpstreamMonitorRepository) recordKeyProbeDay(ctx context.Context, targe
 	_, err = r.recordDaily(ctx, UpmonDailyInput{
 		ChannelID: target.ChannelID, RemoteKeyID: &target.KeyID, BusinessDay: day, Timezone: target.Timezone,
 		Currency: "USD", LatestValue: &amount, Completeness: UpmonDailyCompletenessPartial,
-		ObservedThrough: &at, Source: source,
+		ObservedThrough: &at, Source: service.UpMonProbeSource,
 	})
 	return err
 }

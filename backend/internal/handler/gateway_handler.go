@@ -2047,31 +2047,40 @@ func (h *GatewayHandler) Usage(c *gin.Context) {
 		return
 	}
 
-	// Best-effort: 获取用量统计（按当前 API Key 过滤），失败不影响基础响应
-	usageData := h.buildUsageData(ctx, apiKey.ID)
-	dailyUsage := h.buildAPIKeyDailyUsage(c, subject.UserID, apiKey.ID, days)
-
-	// Best-effort: 获取模型统计
-	//
-	// 请求时区要一路传到仓储：日桶按桶时区存自然日，异时区请求读桶会拿到错的
-	// 分日与错的来源。这里用与 buildAPIKeyDailyUsage 完全相同的一次解析结果，
-	// 避免两个字段各自 LoadLocation 造成口径漂移。
-	var modelStats any
-	if h.usageService != nil {
-		if stats, err := h.usageService.GetAPIKeyModelStats(ctx, apiKey.ID, startTime, endTime, timezone.ResolveUserLocationName(c.Query("timezone"))); err == nil && len(stats) > 0 {
-			modelStats = stats
+	// Wallet balance is required. A slow optional aggregate must not consume
+	// its database deadline or turn an otherwise usable response into a 500.
+	isQuotaLimited := apiKey.Quota > 0 || apiKey.HasRateLimits()
+	var balance float64
+	if !isQuotaLimited && (apiKey.Group == nil || !apiKey.Group.IsSubscriptionType()) {
+		var err error
+		balance, err = h.userService.GetWalletBalance(ctx, subject.UserID)
+		if err != nil {
+			if ctx.Err() == nil {
+				logger.L().Warn("gateway.usage_wallet_read_failed", zap.Error(err))
+				h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to get user info")
+			}
+			return
 		}
 	}
 
-	// 判断模式: key 有总额度或速率限制 → quota_limited，否则 → unrestricted
-	isQuotaLimited := apiKey.Quota > 0 || apiKey.HasRateLimits()
-
+	// Historical aggregates share a deadline below typical client timeouts.
+	// Each completed field remains usable if a later optional query times out.
+	statsCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	usageData := h.buildUsageData(statsCtx, apiKey.ID)
+	userTZ := c.Query("timezone")
+	dailyUsage := h.buildAPIKeyDailyUsage(statsCtx, userTZ, subject.UserID, apiKey.ID, days)
+	var modelStats any
+	if h.usageService != nil && statsCtx.Err() == nil {
+		if stats, err := h.usageService.GetAPIKeyModelStats(statsCtx, apiKey.ID, startTime, endTime, timezone.ResolveUserLocationName(userTZ)); err == nil && len(stats) > 0 {
+			modelStats = stats
+		}
+	}
 	if isQuotaLimited {
 		h.usageQuotaLimited(c, ctx, apiKey, usageData, dailyUsage, modelStats)
 		return
 	}
-
-	h.usageUnrestricted(c, ctx, apiKey, subject, usageData, dailyUsage, modelStats)
+	h.usageUnrestricted(c, apiKey, balance, usageData, dailyUsage, modelStats)
 }
 
 // parseUsageDateRange 解析 start_date / end_date query params，默认返回近 30 天范围
@@ -2129,16 +2138,16 @@ func (h *GatewayHandler) buildUsageData(ctx context.Context, apiKeyID int64) gin
 	}
 }
 
-func (h *GatewayHandler) buildAPIKeyDailyUsage(c *gin.Context, userID, apiKeyID int64, days int) any {
-	if h.usageService == nil {
+func (h *GatewayHandler) buildAPIKeyDailyUsage(ctx context.Context, userTZ string, userID, apiKeyID int64, days int) any {
+	if h.usageService == nil || ctx.Err() != nil {
 		return nil
 	}
-	startTime, endTime := apiKeyDailyUsageRange(days, c.Query("timezone"))
+	startTime, endTime := apiKeyDailyUsageRange(days, userTZ)
 	// 分日口径用「实际解析出的 location 名」而不是原始参数字符串：空串或非法
 	// 时区都会回退到服务端配置时区，此时名字必须与桶时区逐字相同，快路径才不会被
 	// 误判成异时区而整体回落 raw。
-	tzName := timezone.ResolveUserLocationName(c.Query("timezone"))
-	stats, err := h.usageService.GetAPIKeyDailyUsage(c.Request.Context(), userID, apiKeyID, startTime, endTime, tzName)
+	tzName := timezone.ResolveUserLocationName(userTZ)
+	stats, err := h.usageService.GetAPIKeyDailyUsage(ctx, userID, apiKeyID, startTime, endTime, tzName)
 	if err != nil {
 		return nil
 	}
@@ -2239,7 +2248,7 @@ func (h *GatewayHandler) usageQuotaLimited(c *gin.Context, ctx context.Context, 
 }
 
 // usageUnrestricted 处理 unrestricted 模式的响应（向后兼容）
-func (h *GatewayHandler) usageUnrestricted(c *gin.Context, ctx context.Context, apiKey *service.APIKey, subject middleware2.AuthSubject, usageData gin.H, dailyUsage any, modelStats any) {
+func (h *GatewayHandler) usageUnrestricted(c *gin.Context, apiKey *service.APIKey, balance float64, usageData gin.H, dailyUsage any, modelStats any) {
 	// 订阅模式
 	if apiKey.Group != nil && apiKey.Group.IsSubscriptionType() {
 		resp := gin.H{
@@ -2279,20 +2288,13 @@ func (h *GatewayHandler) usageUnrestricted(c *gin.Context, ctx context.Context, 
 		return
 	}
 
-	// 余额模式
-	latestUser, err := h.userService.GetByID(ctx, subject.UserID)
-	if err != nil {
-		h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to get user info")
-		return
-	}
-
 	resp := gin.H{
 		"mode":      "unrestricted",
 		"isValid":   true,
 		"planName":  "钱包余额",
-		"remaining": latestUser.Balance,
+		"remaining": balance,
 		"unit":      "USD",
-		"balance":   latestUser.Balance,
+		"balance":   balance,
 	}
 	if usageData != nil {
 		resp["usage"] = usageData

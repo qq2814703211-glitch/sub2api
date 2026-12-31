@@ -51,8 +51,6 @@ type upMonChannelCreateRequest struct {
 	Notes                      string               `json:"notes" binding:"max=2000"`
 	Tags                       []string             `json:"tags"`
 	BalanceThreshold           upMonOptionalDecimal `json:"balance_threshold"`
-	RechargeMultiplier         upMonOptionalDecimal `json:"recharge_multiplier"`
-	RechargeMultiplierMode     string               `json:"recharge_multiplier_mode"`
 	IgnoreAnnouncements        bool                 `json:"ignore_announcements"`
 	OnlyCreatedKeyGroupsEnable bool                 `json:"only_created_key_groups_enabled"`
 	SubscriptionEnabled        bool                 `json:"subscription_enabled"`
@@ -72,8 +70,6 @@ type upMonChannelUpdateRequest struct {
 	Timezone                   *string              `json:"timezone"`
 	Currency                   *string              `json:"currency"`
 	BalanceThreshold           upMonOptionalDecimal `json:"balance_threshold"`
-	RechargeMultiplier         upMonOptionalDecimal `json:"recharge_multiplier"`
-	RechargeMultiplierMode     *string              `json:"recharge_multiplier_mode"`
 	Tags                       *[]string            `json:"tags"`
 	SubscriptionEnabled        *bool                `json:"subscription_enabled"`
 	OnlyCreatedKeyGroupsEnable *bool                `json:"only_created_key_groups_enabled"`
@@ -278,8 +274,6 @@ func (h *UpstreamMonitorHandler) CreateChannel(c *gin.Context) {
 		Notes:                      req.Notes,
 		Tags:                       req.Tags,
 		BalanceThreshold:           req.BalanceThreshold.Value,
-		RechargeMultiplier:         req.RechargeMultiplier.Value,
-		RechargeMultiplierMode:     req.RechargeMultiplierMode,
 		IgnoreAnnouncements:        req.IgnoreAnnouncements,
 		OnlyCreatedKeyGroupsEnable: req.OnlyCreatedKeyGroupsEnable,
 		SubscriptionEnabled:        req.SubscriptionEnabled,
@@ -320,10 +314,6 @@ func (h *UpstreamMonitorHandler) UpdateChannel(c *gin.Context) {
 	if req.BalanceThreshold.Set {
 		balanceThreshold = &req.BalanceThreshold.Value
 	}
-	var rechargeMultiplier **decimal.Decimal
-	if req.RechargeMultiplier.Set {
-		rechargeMultiplier = &req.RechargeMultiplier.Value
-	}
 	updated, err := h.service.UpdateChannelWithCredential(c.Request.Context(), channelID, req.Revision, req.input(), service.UpMonAdminChannelPatch{
 		Name:                       req.Name,
 		SiteURL:                    req.SiteURL,
@@ -335,8 +325,6 @@ func (h *UpstreamMonitorHandler) UpdateChannel(c *gin.Context) {
 		Timezone:                   req.Timezone,
 		Currency:                   req.Currency,
 		BalanceThreshold:           balanceThreshold,
-		RechargeMultiplier:         rechargeMultiplier,
-		RechargeMultiplierMode:     req.RechargeMultiplierMode,
 		Tags:                       req.Tags,
 		SubscriptionEnabled:        req.SubscriptionEnabled,
 		OnlyCreatedKeyGroupsEnable: req.OnlyCreatedKeyGroupsEnable,

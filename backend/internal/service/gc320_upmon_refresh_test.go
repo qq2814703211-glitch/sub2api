@@ -450,7 +450,7 @@ func TestGC320K01PersonalOverrideFailureWithoutPriorIsUnknown(t *testing.T) {
 	require.Equal(t, 2.0, *res.Groups[0].BaseRate)
 }
 
-// K02：余额 / 消费真实 HTTP 读取，充值换算乘数与 0/缺失区分。
+// K02：余额 / 消费真实 HTTP 读取，上游返回金额与 0/缺失区分。
 func TestGC320K02BalanceAndCostsRealRoundTrip(t *testing.T) {
 	state := &gc320KSub2Server{
 		meAnswer:        true,
@@ -463,8 +463,6 @@ func TestGC320K02BalanceAndCostsRealRoundTrip(t *testing.T) {
 	conn, err := UpMonConnectorFor(UpMonTypeSub2API)
 	require.NoError(t, err)
 	cfg := gc320KMakeCfg(srv, "")
-	cfg.RechargeMultiplier = upMonFloat(2)
-	cfg.RechargeMultiplierMode = "divide"
 	ctx := context.Background()
 
 	loginSession, err := conn.Login(ctx, cfg)
@@ -473,16 +471,16 @@ func TestGC320K02BalanceAndCostsRealRoundTrip(t *testing.T) {
 	bal, err := conn.GetBalance(ctx, cfg, loginSession)
 	require.NoError(t, err)
 	require.NotNil(t, bal.Balance)
-	require.Equal(t, 50.0, *bal.Balance, "100 / 2 = 50")
+	require.Equal(t, 100.0, *bal.Balance)
 	require.Equal(t, "USD", bal.Currency)
 	require.Equal(t, "Bearer at-1", state.lastAuthHeader)
 
 	costs, err := conn.GetCosts(ctx, cfg, loginSession)
 	require.NoError(t, err)
 	require.NotNil(t, costs.TodayCost)
-	require.Equal(t, 1.605, *costs.TodayCost)
+	require.Equal(t, 3.21, *costs.TodayCost)
 	require.NotNil(t, costs.TotalCost)
-	require.Equal(t, 44.44, *costs.TotalCost)
+	require.Equal(t, 88.88, *costs.TotalCost)
 
 	// 真实 0 余额与 0 消费必须是非 nil 的 0
 	state.mu.Lock()
@@ -512,7 +510,7 @@ func TestGC320K02BalanceAndCostsRealRoundTrip(t *testing.T) {
 	require.Nil(t, costsMissing.TodayCost)
 	require.Equal(t, UpMonErrMissingField, costsMissing.TodayKind)
 	require.NotNil(t, costsMissing.TotalCost)
-	require.Equal(t, 2.5, *costsMissing.TotalCost)
+	require.Equal(t, 5.0, *costsMissing.TotalCost)
 
 	// 登录 2FA → 明确 two_factor_required（不是普通登录失败）
 	state.mu.Lock()

@@ -19,8 +19,6 @@ type upMonSub2APIConnector struct{}
 
 func (c *upMonSub2APIConnector) Type() UpMonChannelType { return UpMonTypeSub2API }
 
-const upMonSub2CheckoutInfoPath = "/api/v1/payment/checkout-info"
-
 // upMonSub2Envelope 是 Sub2API 统一响应壳 {code, message, reason, metadata, data}，code 0 = 成功。
 type upMonSub2Envelope struct {
 	Code    *int            `json:"code"`
@@ -69,9 +67,6 @@ func upMonSub2Get(ctx context.Context, httpClient *http.Client, site, path strin
 	switch path {
 	case "/api/v1/auth/me":
 		return upMonSharedRead(ctx, httpClient, target, session, false, fetch)
-	case upMonSub2CheckoutInfoPath:
-		// A failed multiplier lookup must yield the same fallback for every amount in this refresh.
-		return upMonSharedRead(ctx, httpClient, target, session, true, fetch)
 	default:
 		return fetch()
 	}
@@ -204,44 +199,6 @@ func (c *upMonSub2APIConnector) fetchMe(ctx context.Context, cfg *UpMonChannelCo
 	return &me, nil
 }
 
-func upMonSub2RechargeMultiplier(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) *float64 {
-	if multiplier := upMonSub2CostMultiplier(ctx, cfg, session); multiplier != nil {
-		value, _ := multiplier.Float64()
-		if upMonValidAmount(&value) && value > 0 {
-			return &value
-		}
-	}
-	return nil
-}
-
-func upMonSub2CostMultiplier(ctx context.Context, cfg *UpMonChannelConfig, session *UpMonSession) *decimal.Decimal {
-	if multiplier := cfg.configuredCostMultiplier(); multiplier != nil {
-		return multiplier
-	}
-	data, err := upMonSub2Get(ctx, upMonHTTPClient(cfg), cfg.siteURL(), upMonSub2CheckoutInfoPath, session)
-	if err != nil {
-		return nil
-	}
-	fields, err := upMonReadAmounts(data)
-	if err != nil {
-		return nil
-	}
-	multiplier, err := upMonReadDecimalAmount(fields["balance_recharge_multiplier"], "balance_recharge_multiplier")
-	if err != nil || !multiplier.IsPositive() {
-		return nil
-	}
-	return multiplier
-}
-
-// UpMonNormalizeSub2Cost converts a wallet amount with a verified positive multiplier.
-// Without one, it returns the raw observation for callers to label as unverified.
-func UpMonNormalizeSub2Cost(amount, multiplier *decimal.Decimal, mode string) *decimal.Decimal {
-	if multiplier == nil {
-		return amount
-	}
-	return (&UpMonCostConversion{Multiplier: *multiplier, Mode: mode}).Normalize(amount)
-}
-
 func upMonSub2CostFloat(amount *decimal.Decimal, err *UpMonError) (*float64, *UpMonError) {
 	if amount == nil {
 		return nil, err
@@ -256,11 +213,7 @@ func (c *upMonSub2APIConnector) GetBalance(ctx context.Context, cfg *UpMonChanne
 		return nil, err
 	}
 	result := &UpMonBalanceResult{Currency: "USD"}
-	balance, err := upMonReadAmount(me.Balance, "balance")
-	if err == nil {
-		multiplier := upMonSub2RechargeMultiplier(ctx, cfg, session)
-		result.Balance, err = upMonFiniteAmount(UpMonApplyRechargeMultiplier(*balance, multiplier, cfg.RechargeMultiplierMode))
-	}
+	result.Balance, err = upMonReadAmount(me.Balance, "balance")
 	if err != nil {
 		result.Kind = err.Kind
 		result.Reason = err.Error()
@@ -283,7 +236,7 @@ func (c *upMonSub2APIConnector) GetCosts(ctx context.Context, cfg *UpMonChannelC
 			return nil, dashboardErr
 		}
 	}
-	res := &UpMonCostResult{Currency: "USD"}
+	res := &UpMonCostResult{Currency: "USD", Conversion: upMonDirectCostConversion()}
 	if dashboardErr == nil {
 		res.TotalRaw, dashboardErr = upMonReadDecimalAmount(dashboard["total_actual_cost"], "total_actual_cost")
 	}
@@ -297,17 +250,7 @@ func (c *upMonSub2APIConnector) GetCosts(ctx context.Context, cfg *UpMonChannelC
 			return nil, dayErr
 		}
 	}
-	if res.TodayRaw != nil || res.TotalRaw != nil {
-		multiplier := upMonSub2CostMultiplier(ctx, cfg, session)
-		res.Unverified = multiplier == nil
-		if res.Unverified {
-			res.Currency = "quota"
-		} else {
-			res.Conversion = &UpMonCostConversion{Multiplier: *multiplier, Mode: upMonNormalizeRechargeMultiplierMode(cfg.RechargeMultiplierMode)}
-		}
-	}
-	res.TodayCostDecimal = res.Conversion.Normalize(res.TodayRaw)
-	res.TotalCostDecimal = res.Conversion.Normalize(res.TotalRaw)
+	res.TodayCostDecimal, res.TotalCostDecimal = res.TodayRaw, res.TotalRaw
 	res.setToday(upMonSub2CostFloat(res.TodayCostDecimal, dayErr))
 	res.setTotal(upMonSub2CostFloat(res.TotalCostDecimal, dashboardErr))
 	return res, nil
@@ -713,6 +656,7 @@ func (c *upMonSub2APIConnector) GetKeyDebit(ctx context.Context, cfg *UpMonChann
 		return out, nil
 	}
 	out.RawAmount, out.AmountDecimal = raw, raw
+	out.Conversion = upMonDirectCostConversion()
 	out.Amount, err = upMonSub2CostFloat(raw, nil)
 	if err != nil {
 		out.Reason = err.Error()

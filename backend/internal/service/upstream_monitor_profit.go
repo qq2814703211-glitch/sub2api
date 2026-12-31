@@ -363,6 +363,7 @@ type upMonProfitChannel struct {
 	kind            string
 	keyDebits       upMonProfitBucket
 	coveredKeySpend decimal.Decimal
+	boundKeyDebits  upMonProfitBucket
 }
 
 // A key belongs to one channel. It may pay for several accounts, or move
@@ -440,6 +441,7 @@ func (l *upMonProfitLedger) bind(b UpMonProfitBinding) {
 		group.partial = true
 		group.missingCosts = true
 		channel.keyDebits.missingCosts = true
+		channel.boundKeyDebits.missingCosts = true
 		return
 	}
 	key := l.key(b.KeyID, b.ChannelID)
@@ -486,8 +488,8 @@ func (l *upMonProfitLedger) addSpend(row UpMonProfitSpend) {
 	}
 }
 
-// BuildReport aggregates independent of the account rows. A full channel bill
-// takes precedence over the sum of observed key debits in that channel.
+// BuildReport prefers verified debits for all bound keys. An account bill
+// covers channels whose bound-key debits are missing or estimated.
 func (d *UpMonDailyProfitData) BuildReport() *UpMonDailyProfit {
 	l := d.ledger()
 	report := &UpMonDailyProfit{
@@ -543,6 +545,10 @@ func (l *upMonProfitLedger) addKeyDebits(data *UpMonDailyProfitData, keys map[in
 		}
 		channel := l.channels[key.channelID]
 		channel.keyDebits.addCost(&key.upMonProfitBucket)
+		if len(key.groups) == 0 {
+			continue
+		}
+		channel.boundKeyDebits.addCost(&key.upMonProfitBucket)
 		if key.cost != nil {
 			channel.coveredKeySpend = channel.coveredKeySpend.Add(key.spend)
 		}
@@ -554,9 +560,7 @@ func (l *upMonProfitLedger) addKeyDebits(data *UpMonDailyProfitData, keys map[in
 		for groupID := range key.groups {
 			l.groups[groupID].addCost(debit)
 		}
-		if len(key.groups) != 0 {
-			keys[id] = key.metric(data.HistoryUnavailable)
-		}
+		keys[id] = key.metric(data.HistoryUnavailable)
 	}
 }
 
@@ -571,11 +575,22 @@ func (l *upMonProfitLedger) billingPoint(data *UpMonDailyProfitData, channels ma
 	for id, channel := range l.channels {
 		if data.MismatchedChannels[id] && channel.reason != "no_binding" {
 			channel.reason = "timezone_mismatch"
-		} else if channel.cost == nil && channel.keyDebits.cost != nil {
-			channel.addCost(&channel.keyDebits)
-			channel.partial, channel.keyOnly = true, true
-			point.KeyOnlyChannels++
-			unresolved = unresolved.Add(channel.spend.Sub(channel.coveredKeySpend))
+		} else {
+			debits := channel.boundKeyDebits
+			if channel.cost == nil && debits.cost == nil {
+				debits = channel.keyDebits
+			} else if channel.cost != nil && (debits.costEstimated || debits.missingCosts) {
+				// Prefer a complete key total. Use the account bill if key
+				// coverage is incomplete or only available as an estimate.
+				debits = upMonProfitBucket{}
+			}
+			if debits.cost != nil {
+				channel.cost, channel.costSource = debits.cost, debits.costSource
+				channel.costEstimated, channel.missingCosts = debits.costEstimated, debits.missingCosts
+				channel.partial, channel.keyOnly = true, true
+				point.KeyOnlyChannels++
+				unresolved = unresolved.Add(channel.spend.Sub(channel.coveredKeySpend))
+			}
 		}
 		if channel.cost != nil {
 			point.ObservedChannels++

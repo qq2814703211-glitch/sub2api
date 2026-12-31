@@ -1080,6 +1080,15 @@ func (s *UserService) GetByID(ctx context.Context, id int64) (*User, error) {
 	return user, nil
 }
 
+// GetWalletBalance reads the balance without loading profile data.
+func (s *UserService) GetWalletBalance(ctx context.Context, id int64) (float64, error) {
+	user, err := s.userRepo.GetByID(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	return user.Balance, nil
+}
+
 func normalizeLoadedUserTokenVersion(user *User) {
 	if user == nil || user.TokenVersionResolved {
 		return

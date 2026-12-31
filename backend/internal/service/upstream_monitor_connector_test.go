@@ -255,8 +255,7 @@ func TestUpMonRefreshReadsAreSharedOnlyWithTheSameCredentials(t *testing.T) {
 		_, _ = io.WriteString(w, `{"code":0,"data":{"id":5,"balance":2}}`)
 	}))
 	defer server.Close()
-	multiplier := 1.0
-	cfg := &UpMonChannelConfig{Type: UpMonTypeSub2API, SiteURL: server.URL, RechargeMultiplier: &multiplier}
+	cfg := &UpMonChannelConfig{Type: UpMonTypeSub2API, SiteURL: server.URL}
 	conn := &upMonSub2APIConnector{}
 	first := &UpMonSession{AccessToken: "fake-old"}
 	ctx := withUpMonReads(context.Background())
@@ -432,10 +431,10 @@ func TestUpMonBalanceSeparatesMissingMalformedZeroAndQuota(t *testing.T) {
 		{"Sub2 balance null", UpMonTypeSub2API, "null", "", "USD", 0, UpMonErrMissingField},
 		{"Sub2 balance wrong type", UpMonTypeSub2API, `"1.25"`, "", "USD", 0, UpMonErrInvalidResponse},
 		{"Sub2 balance zero", UpMonTypeSub2API, "0", "", "USD", 0, ""},
-		{"Sub2 balance below zero", UpMonTypeSub2API, "-10", "", "USD", -5, ""},
+		{"Sub2 balance below zero", UpMonTypeSub2API, "-10", "", "USD", -10, ""},
 		{"NewAPI quota zero", UpMonTypeNewAPI, "0", `{"quota_per_unit":500000,"price":0.5}`, "USD", 0, ""},
 		{"NewAPI quota missing", UpMonTypeNewAPI, "", `{"quota_per_unit":500000,"price":0.5}`, "USD", 0, UpMonErrMissingField},
-		{"NewAPI configured conversion", UpMonTypeNewAPI, "2500000", `{"quota_per_unit":500000,"price":0.2}`, "USD", 2.5, ""},
+		{"NewAPI upstream unit", UpMonTypeNewAPI, "2500000", `{"quota_per_unit":500000,"price":0.2}`, "USD", 5, ""},
 		{"NewAPI raw quota stays raw", UpMonTypeNewAPI, "2500000", `{"price":0.5}`, "quota", 2500000, ""},
 		{"NewAPI invalid divisor stays raw", UpMonTypeNewAPI, "2500000", `{"quota_per_unit":"unknown","price":0.5}`, "quota", 2500000, ""},
 		{"NewAPI overflowing conversion", UpMonTypeNewAPI, "2500000", `{"quota_per_unit":1e-310}`, "USD", 0, UpMonErrInvalidResponse},
@@ -462,8 +461,7 @@ func TestUpMonBalanceSeparatesMissingMalformedZeroAndQuota(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "code": 0, "data": account})
 			}))
 			defer server.Close()
-			multiplier := 2.0
-			cfg := &UpMonChannelConfig{Type: tt.typ, SiteURL: server.URL, RechargeMultiplier: &multiplier}
+			cfg := &UpMonChannelConfig{Type: tt.typ, SiteURL: server.URL}
 			conn, err := UpMonConnectorFor(tt.typ)
 			require.NoError(t, err)
 			balance, err := conn.GetBalance(context.Background(), cfg, &UpMonSession{AccessToken: "fake-access"})
@@ -506,130 +504,82 @@ func TestUpMonSub2KeepsCostWhenTheOtherEndpointIsMissing(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			amount := 2.0
-			cfg := &UpMonChannelConfig{SiteURL: server.URL, BusinessDay: "2026-12-28", Timezone: "Asia/Shanghai", RechargeMultiplier: &amount}
+			cfg := &UpMonChannelConfig{SiteURL: server.URL, BusinessDay: "2026-12-28", Timezone: "Asia/Shanghai"}
 			res, err := (&upMonSub2APIConnector{}).GetCosts(context.Background(), cfg, &UpMonSession{})
 			require.NoError(t, err)
 			if missing == dashboard {
 				require.NotNil(t, res.TodayCost)
-				require.Equal(t, 2.0, *res.TodayCost)
+				require.Equal(t, 4.0, *res.TodayCost)
 				require.Nil(t, res.TotalCost)
 				require.Equal(t, UpMonErrNotFound, res.TotalKind)
 			} else {
 				require.Nil(t, res.TodayCost)
 				require.Equal(t, UpMonErrNotFound, res.TodayKind)
 				require.NotNil(t, res.TotalCost)
-				require.Equal(t, 10.0, *res.TotalCost)
+				require.Equal(t, 20.0, *res.TotalCost)
 			}
 		})
 	}
 }
 
-func TestUpMonSub2RefreshNormalizesKeyDebitsOnChannelCostBasis(t *testing.T) {
+func TestUpMonSub2RefreshRecordsExactUpstreamDebits(t *testing.T) {
 	const day = "2026-12-28"
-	for _, tt := range []struct {
-		name       string
-		configured *float64
-		mode       string
-		checkout   string
-		raw        string
-		want       string
-		balance    float64
-		unverified bool
-		lookups    int32
-	}{
-		{name: "configured divide", configured: upMonFloat(10), raw: "4.2", want: "0.42", balance: 0.42},
-		{name: "configured small amount", configured: upMonFloat(2), raw: "0.00008", want: "0.00004", balance: 2.1002},
-		{name: "configured multiply", configured: upMonFloat(2), mode: "multiply", raw: "4.200341234567", want: "8.400682469134", balance: 8.4007},
-		{name: "configured identity", configured: upMonFloat(1), raw: "4.200341234567890123", want: "4.200341234567890123", balance: 4.2003},
-		{name: "automatic divide", raw: "4.200341234567", want: "0.4200341234567", balance: 0.42, lookups: 1},
-		{name: "automatic absent", checkout: "404", raw: "4.200341234567", want: "4.200341234567", balance: 4.20034, unverified: true, lookups: 1},
-		{name: "automatic field missing", checkout: "missing", raw: "4.200341234567", want: "4.200341234567", balance: 4.20034, unverified: true, lookups: 1},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			var lookups atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var data string
-				switch r.URL.Path {
-				case "/api/v1/auth/me":
-					data = `{"id":7,"balance":4.20034}`
-				case upMonSub2CheckoutInfoPath:
-					data = `{"balance_recharge_multiplier":10}`
-					if lookups.Add(1) == 1 {
-						switch tt.checkout {
-						case "404":
-							w.WriteHeader(http.StatusNotFound)
-							return
-						case "missing":
-							data = "{}"
-						}
-					}
-				case "/api/v1/keys":
-					data = `{"total":2,"items":[{"id":101},{"id":102}]}`
-				case "/api/v1/usage/dashboard/stats":
-					data = `{"total_actual_cost":` + tt.raw + "}"
-				case "/api/v1/usage/stats":
-					q := r.URL.Query()
-					if q.Get("start_date") != day || q.Get("end_date") != day || q.Get("timezone") != "UTC" {
-						w.WriteHeader(http.StatusBadRequest)
-						return
-					}
-					data = `{"total_actual_cost":` + tt.raw + "}"
-					if q.Get("api_key_id") == "102" {
-						data = `{"total_actual_cost":0}`
-					}
-				default:
-					w.WriteHeader(http.StatusNotFound)
-					return
-				}
-				_, _ = io.WriteString(w, `{"code":0,"data":`+data+"}")
-			}))
-			defer server.Close()
-			cfg := UpMonChannelConfig{
-				Type: UpMonTypeSub2API, SiteURL: server.URL, Timezone: "UTC", Password: "test-token", CredentialMode: "token",
-				RechargeMultiplier: tt.configured, RechargeMultiplierMode: tt.mode,
+	const raw = "4.200341234567890123"
+	var lookups atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var data string
+		switch r.URL.Path {
+		case "/api/v1/auth/me":
+			data = `{"id":7,"balance":4.20034}`
+		case "/api/v1/payment/checkout-info":
+			lookups.Add(1)
+			data = `{"balance_recharge_multiplier":10}`
+		case "/api/v1/keys":
+			data = `{"total":2,"items":[{"id":101},{"id":102}]}`
+		case "/api/v1/usage/dashboard/stats":
+			data = `{"total_actual_cost":` + raw + "}"
+		case "/api/v1/usage/stats":
+			q := r.URL.Query()
+			if q.Get("start_date") != day || q.Get("end_date") != day || q.Get("timezone") != "UTC" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
-			ctx := context.Background()
-			refresh := UpMonRefreshService{Now: func() time.Time { return time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC) }}
-			if tt.unverified {
-				// Sequential components expose any undesired retry after the failure.
-				refresh.ComponentConcurrency = 1
+			data = `{"total_actual_cost":` + raw + "}"
+			if q.Get("api_key_id") == "102" {
+				data = `{"total_actual_cost":0}`
 			}
-			channel := &UpMonRefreshChannel{Config: cfg, BoundRemoteIDs: []int64{101, 102}, IgnoreAnnouncements: true}
-			result := refresh.collect(ctx, channel, "")
-			require.Empty(t, result.CostsError)
-			require.NotNil(t, result.Balance)
-			require.NotNil(t, result.Costs)
-			require.Equal(t, upMonFloat(tt.balance), result.Balance.Balance)
-			require.NotNil(t, result.Costs.TodayCostDecimal)
-			require.NotNil(t, result.Costs.TotalCostDecimal)
-			require.Equal(t, tt.want, result.Costs.TodayCostDecimal.String())
-			require.Equal(t, tt.want, result.Costs.TotalCostDecimal.String())
-			require.Equal(t, tt.unverified, result.Costs.Unverified)
-			require.Len(t, result.KeyDebits, 2)
-			currency := "USD"
-			if tt.unverified {
-				currency = "quota"
-			}
-			require.Equal(t, currency, result.Costs.Currency)
-			require.Equal(t, currency, result.KeyDebits[0].Currency)
-			require.Equal(t, tt.want, result.KeyDebits[0].AmountDecimal.String())
-			require.Equal(t, tt.unverified, result.KeyDebits[0].Unverified)
-			require.Equal(t, upMonFloat(0), result.KeyDebits[1].Amount)
-			require.Equal(t, tt.lookups, lookups.Load())
-			if tt.unverified {
-				next := refresh.collect(ctx, channel, "")
-				require.NotNil(t, next.Costs)
-				require.Equal(t, "0.4200341234567", next.Costs.TodayCostDecimal.String())
-				require.Len(t, next.KeyDebits, 2)
-				require.Equal(t, "0.4200341234567", next.KeyDebits[0].AmountDecimal.String())
-				require.Equal(t, int32(2), lookups.Load())
-			}
-
-			debit, err := (&upMonSub2APIConnector{}).GetKeyDebit(ctx, &cfg, &UpMonSession{}, 101, day, day, "UTC")
-			require.NoError(t, err)
-			require.Equal(t, tt.raw, debit.AmountDecimal.String())
-			require.False(t, debit.Unverified)
-		})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = io.WriteString(w, `{"code":0,"data":`+data+"}")
+	}))
+	defer server.Close()
+	cfg := UpMonChannelConfig{
+		Type: UpMonTypeSub2API, SiteURL: server.URL, Timezone: "UTC", Password: "test-token", CredentialMode: "token",
 	}
+	ctx := context.Background()
+	refresh := UpMonRefreshService{Now: func() time.Time { return time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC) }}
+	channel := &UpMonRefreshChannel{Config: cfg, BoundRemoteIDs: []int64{101, 102}, IgnoreAnnouncements: true}
+	result := refresh.collect(ctx, channel, "")
+	require.Empty(t, result.CostsError)
+	require.NotNil(t, result.Balance)
+	require.NotNil(t, result.Costs)
+	require.Equal(t, upMonFloat(4.20034), result.Balance.Balance)
+	require.NotNil(t, result.Costs.TodayCostDecimal)
+	require.NotNil(t, result.Costs.TotalCostDecimal)
+	require.Equal(t, raw, result.Costs.TodayCostDecimal.String())
+	require.Equal(t, raw, result.Costs.TotalCostDecimal.String())
+	require.False(t, result.Costs.Unverified)
+	require.Len(t, result.KeyDebits, 2)
+	require.Equal(t, "USD", result.Costs.Currency)
+	require.Equal(t, "USD", result.KeyDebits[0].Currency)
+	require.Equal(t, raw, result.KeyDebits[0].AmountDecimal.String())
+	require.False(t, result.KeyDebits[0].Unverified)
+	require.Equal(t, upMonFloat(0), result.KeyDebits[1].Amount)
+	require.Zero(t, lookups.Load())
+	debit, err := (&upMonSub2APIConnector{}).GetKeyDebit(ctx, &cfg, &UpMonSession{}, 101, day, day, "UTC")
+	require.NoError(t, err)
+	require.Equal(t, raw, debit.AmountDecimal.String())
+	require.False(t, debit.Unverified)
 }

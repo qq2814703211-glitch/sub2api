@@ -35,17 +35,15 @@ const (
 // UpMonChannelConfig 是已解密的渠道连接配置。调用方负责保护凭据引用，
 // 本包不记录 Password / TurnstileToken / 会话明文。
 type UpMonChannelConfig struct {
-	ID                        uint
-	Type                      UpMonChannelType
-	SiteURL                   string
-	Username                  string
-	Password                  string
-	CredentialMode            string
-	LoginExtraParams          map[string]any
-	TurnstileToken            string
-	RechargeMultiplier        *float64
-	RechargeMultiplierDecimal *decimal.Decimal // Exact configured value for cost normalization.
-	RechargeMultiplierMode    string
+	ID               uint
+	Type             UpMonChannelType
+	SiteURL          string
+	Username         string
+	Password         string
+	CredentialMode   string
+	LoginExtraParams map[string]any
+	TurnstileToken   string
+
 	// Timezone 是渠道声明的业务时区名（IANA）；为空表示按上游默认/站点时区。
 	Timezone    string
 	BusinessDay string // A refresh pins the same natural day for channel and key reads.
@@ -387,22 +385,6 @@ func upMonNormalizeRechargeMultiplierMode(mode string) string {
 	return upMonRechargeMultiplierModeDivide
 }
 
-func upMonRound4(v float64) float64 {
-	return math.Round(v*10000) / 10000
-}
-
-// UpMonApplyRechargeMultiplier 与 upstream-ops connector.ApplyRechargeMultiplier 同口径：
-// 乘数 <= 0 或缺省视为不换算；默认 divide。
-func UpMonApplyRechargeMultiplier(value float64, multiplier *float64, mode string) float64 {
-	if multiplier == nil || *multiplier <= 0 {
-		return value
-	}
-	if upMonNormalizeRechargeMultiplierMode(mode) == upMonRechargeMultiplierModeMultiply {
-		return upMonRound4(value * *multiplier)
-	}
-	return upMonRound4(value / *multiplier)
-}
-
 // UpMonSession 是一次登录会话的明文凭据（落库加密由调用方负责）。
 type UpMonSession struct {
 	UserID       string
@@ -723,11 +705,15 @@ type UpMonCostResult struct {
 	Unverified       bool                 `json:"-"` // Sub2API cost in wallet units without a verified multiplier.
 }
 
-// UpMonCostConversion captures the observed basis for converting raw upstream costs.
+// UpMonCostConversion stores the upstream unit and can read legacy debit receipts.
 type UpMonCostConversion struct {
 	Multiplier   decimal.Decimal  `json:"multiplier"`
 	Mode         string           `json:"mode"`
 	QuotaPerUnit *decimal.Decimal `json:"quota_per_unit,omitempty"`
+}
+
+func upMonDirectCostConversion() *UpMonCostConversion {
+	return &UpMonCostConversion{Multiplier: decimal.NewFromInt(1), Mode: upMonRechargeMultiplierModeDivide}
 }
 
 // Normalize applies the recorded basis. A nil conversion preserves the upstream units.
@@ -754,17 +740,6 @@ func (c *UpMonCostConversion) Normalize(raw *decimal.Decimal) *decimal.Decimal {
 	// Combine both factors before division to round only once.
 	normalized := raw.DivRound(denominator, 16)
 	return &normalized
-}
-
-func (c *UpMonChannelConfig) configuredCostMultiplier() *decimal.Decimal {
-	if c.RechargeMultiplierDecimal != nil && c.RechargeMultiplierDecimal.IsPositive() {
-		return c.RechargeMultiplierDecimal
-	}
-	if upMonValidAmount(c.RechargeMultiplier) && *c.RechargeMultiplier > 0 {
-		multiplier := decimal.NewFromFloat(*c.RechargeMultiplier)
-		return &multiplier
-	}
-	return nil
 }
 
 func upMonReadAmount(raw json.RawMessage, field string) (*float64, *UpMonError) {

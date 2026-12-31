@@ -294,11 +294,6 @@ func TestUpmonDayCloseScheduledRefresh(t *testing.T) {
 			data = `{"access_token":"fixture-access","expires_in":14400}`
 		case "/api/v1/auth/me":
 			data = `{"id":1,"balance":60}`
-		case "/api/v1/payment/checkout-info":
-			data = `{"balance_recharge_multiplier":2}`
-			if nextDay.Load() {
-				data = `{"balance_recharge_multiplier":4}`
-			}
 		case "/api/v1/usage/dashboard/stats":
 			data = `{"total_actual_cost":80}`
 		case "/api/v1/keys":
@@ -396,16 +391,16 @@ func TestUpmonDayCloseScheduledRefresh(t *testing.T) {
 	require.Len(t, rows, 3)
 	for _, row := range rows {
 		if row.BusinessDay == today {
-			require.Equal(t, "2", row.LatestValue.String())
+			require.Equal(t, "8", row.LatestValue.String())
 			require.Equal(t, UpmonDailyCompletenessPartial, row.Completeness)
 			continue
 		}
 		require.Equal(t, midnight, row.ObservedThrough.UTC())
 		require.Equal(t, UpmonDailyCompletenessComplete, row.Completeness)
 		if row.Scope == "channel" {
-			require.Equal(t, "7", row.FinalValue.String())
+			require.Equal(t, "14", row.FinalValue.String())
 		} else {
-			require.Equal(t, "4", row.FinalValue.String())
+			require.Equal(t, "8", row.FinalValue.String())
 		}
 	}
 }

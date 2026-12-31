@@ -217,14 +217,14 @@ func TestGC320K03NewAPIQuotaUnits(t *testing.T) {
 	require.Equal(t, UpMonRateSourceRatioInvalid, auto.RateSource)
 	require.Contains(t, auto.Reason, "not numeric")
 
-	// 非 1 充值折算：price=0.5 → 1/price = 2，divide → 余额减半
+	// 上游充值价格不改变 quota_per_unit。
 	state.mu.Lock()
 	state.price = 0.5
 	state.mu.Unlock()
 	balScaled, err := conn.GetBalance(ctx, cfg, sess)
 	require.NoError(t, err)
 	require.NotNil(t, balScaled.Balance)
-	require.Equal(t, 2.5, *balScaled.Balance, "5 / (1/0.5=2) = 2.5")
+	require.Equal(t, 5.0, *balScaled.Balance)
 
 	// 缺 quota_per_unit → 标原单位 quota，不猜美元
 	state.mu.Lock()
@@ -256,18 +256,14 @@ func TestGC320K03NewAPIRefreshPreservesSmallQuotaCosts(t *testing.T) {
 	defer srv.Close()
 
 	for _, tt := range []struct {
-		name       string
-		unit       float64
-		price      float64
-		multiplier *float64
-		mode       string
-		currency   string
-		want       string
+		name     string
+		unit     float64
+		price    float64
+		currency string
+		want     string
 	}{
 		{name: "one quota", unit: 500000, price: 1, currency: "USD", want: "0.000002"},
-		{name: "price divide", unit: 500000, price: 0.5, currency: "USD", want: "0.000001"},
-		{name: "price multiply", unit: 500000, price: 0.5, mode: "multiply", currency: "USD", want: "0.000004"},
-		{name: "configured override", unit: 500000, price: 0.5, multiplier: upMonFloat(4), currency: "USD", want: "0.0000005"},
+		{name: "different top-up price", unit: 500000, price: 0.5, currency: "USD", want: "0.000002"},
 		{name: "no price", unit: 500000, currency: "USD", want: "0.000002"},
 		{name: "no divisor", price: 0.5, currency: "quota", want: "1"},
 	} {
@@ -277,7 +273,6 @@ func TestGC320K03NewAPIRefreshPreservesSmallQuotaCosts(t *testing.T) {
 			state.mu.Unlock()
 
 			cfg := gc320KNewAPICfg(srv)
-			cfg.RechargeMultiplier, cfg.RechargeMultiplierMode = tt.multiplier, tt.mode
 			refresh := UpMonRefreshService{Now: func() time.Time { return time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC) }}
 			result := refresh.collect(context.Background(), &UpMonRefreshChannel{
 				Config: *cfg, BoundRemoteIDs: []int64{501}, IgnoreAnnouncements: true,
@@ -293,7 +288,7 @@ func TestGC320K03NewAPIRefreshPreservesSmallQuotaCosts(t *testing.T) {
 			require.NotNil(t, result.KeyDebits[0].AmountDecimal)
 			require.Equal(t, tt.want, result.KeyDebits[0].AmountDecimal.String())
 			if tt.name == "one quota" {
-				require.Equal(t, upMonFloat(0), result.Balance.Balance)
+				require.Equal(t, upMonFloat(0.000002), result.Balance.Balance)
 			}
 		})
 	}

@@ -17,25 +17,17 @@ import (
 )
 
 func TestUpMonNewAPICostConversion(t *testing.T) {
-	manual := decimal.NewFromInt(5)
 	for _, tt := range []struct {
-		name, status, mode string
-		configured         *decimal.Decimal
-		want, effective    string
-		multiplier         string
+		name, status, want, currency string
 	}{
-		{"automatic divide", `"quota_per_unit":3,"price":2`, "divide", nil, "0.6666666666666667", "multiply", "2"},
-		{"automatic multiply", `"quota_per_unit":3,"price":2`, "multiply", nil, "0.1666666666666667", "divide", "2"},
-		{"manual divide takes priority", `"quota_per_unit":3,"price":2`, "divide", &manual, "0.0666666666666667", "divide", "5"},
-		{"manual multiply takes priority", `"quota_per_unit":3,"price":2`, "multiply", &manual, "1.6666666666666667", "multiply", "5"},
-		{"no price or configured multiplier", `"quota_per_unit":3`, "", nil, "0.3333333333333333", "divide", "1"},
-		{"no quota per unit", `"price":2`, "divide", nil, "1", "", ""},
+		{"upstream quota unit", `"quota_per_unit":3,"price":2`, "0.3333333333333333", "USD"},
+		{"no price", `"quota_per_unit":3`, "0.3333333333333333", "USD"},
+		{"no quota per unit", `"price":2`, "1", "quota"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			statusReads := 0
 			cfg := &UpMonChannelConfig{
 				SiteURL: "https://newapi.test", Timezone: "UTC",
-				RechargeMultiplierDecimal: tt.configured, RechargeMultiplierMode: tt.mode,
 				HTTPClient: &http.Client{Transport: upMonTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 					var data string
 					switch r.URL.Path {
@@ -60,13 +52,13 @@ func TestUpMonNewAPICostConversion(t *testing.T) {
 			require.Equal(t, "1", out.TodayRaw.String())
 			require.Equal(t, "3", out.TotalRaw.String())
 			require.Equal(t, tt.want, out.TodayCostDecimal.String())
-			if tt.effective == "" {
+			if tt.currency == "quota" {
 				require.Equal(t, "quota", out.Currency)
 				require.Nil(t, out.Conversion)
 			} else {
 				require.Equal(t, "USD", out.Currency)
-				require.Equal(t, tt.effective, out.Conversion.Mode)
-				require.Equal(t, tt.multiplier, out.Conversion.Multiplier.String())
+				require.Equal(t, "divide", out.Conversion.Mode)
+				require.Equal(t, "1", out.Conversion.Multiplier.String())
 				require.Equal(t, "3", out.Conversion.QuotaPerUnit.String())
 			}
 			require.Equal(t, out.TotalCostDecimal.String(), out.Conversion.Normalize(out.TotalRaw).String())
@@ -172,11 +164,7 @@ func TestUpMonSub2RawCostsAndKeyDebits(t *testing.T) {
 				require.Equal(t, q.Get("start_date"), q.Get("end_date"))
 				require.Equal(t, "Asia/Shanghai", q.Get("timezone"))
 			}
-			status := http.StatusOK
-			if r.URL.Path == upMonSub2CheckoutInfoPath {
-				status = http.StatusNotFound
-			}
-			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(`{"code":0,"data":{` + data + "}}"))}, nil
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"code":0,"data":{` + data + "}}"))}, nil
 		}),
 	}}
 	c := &upMonSub2APIConnector{}
@@ -189,14 +177,8 @@ func TestUpMonSub2RawCostsAndKeyDebits(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, raw, read.TodayRaw.String())
 	require.Equal(t, raw, read.TotalRaw.String())
-	require.True(t, read.Unverified)
-	require.Nil(t, read.Conversion)
-	multiplier := decimal.NewFromInt(3)
-	cfg.RechargeMultiplierDecimal = &multiplier
-	read, err = c.GetCosts(ctx, cfg, session)
-	require.NoError(t, err)
-	require.NotNil(t, read.Conversion)
-	require.Equal(t, "0.0411522630041152", read.TodayCostDecimal.String())
+	require.False(t, read.Unverified)
+	require.Equal(t, raw, read.TodayCostDecimal.String())
 	require.Equal(t, read.TodayCostDecimal.String(), read.Conversion.Normalize(amount).String())
 	key, err := c.GetKeyDebit(ctx, cfg, session, 12, yesterday, yesterday, cfg.Timezone)
 	require.NoError(t, err)
@@ -375,8 +357,8 @@ func TestUpMonNewAPIRefreshSharesKeyInventoryAndPinsUsageWindow(t *testing.T) {
 	require.Equal(t, []string{todayWindow, todayWindow, todayWindow, yesterdayWindow}, windows)
 	require.Len(t, result.KeyDebits, 2)
 	require.Equal(t, day, result.KeyDebits[0].EndDate)
-	require.Equal(t, "6", result.KeyDebits[0].AmountDecimal.String())
-	require.Equal(t, "6", result.Costs.TodayCostDecimal.String())
+	require.Equal(t, "3", result.KeyDebits[0].AmountDecimal.String())
+	require.Equal(t, "3", result.Costs.TodayCostDecimal.String())
 	require.Len(t, result.ClosedDebits, 1)
 	require.Equal(t, "0.6", result.ClosedDebits[0].Amount.String())
 }

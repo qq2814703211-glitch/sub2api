@@ -527,7 +527,7 @@ func TestGC320R13ChannelGroupsAndRemoteKeys(t *testing.T) {
 
 // TestGC320R13ChannelSettingsPatch pins the channel settings the email/notification
 // and detail UI need to persist through PATCH /channels/:id:
-// balance_threshold, recharge_multiplier(+mode), tags, subscription_enabled,
+// balance_threshold, tags, subscription_enabled,
 // only_created_key_groups_enabled, ignore_announcements. Omitted fields must keep
 // their stored value and an explicit null must clear the nullable numeric ones.
 func TestGC320R13ChannelSettingsPatch(t *testing.T) {
@@ -561,9 +561,7 @@ func TestGC320R13ChannelSettingsPatch(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, ch.BalanceThreshold)
 	require.Equal(t, "12.5", ch.BalanceThreshold.String())
-	require.NotNil(t, ch.RechargeMultiplier)
-	require.Equal(t, "0.85", ch.RechargeMultiplier.String())
-	require.Equal(t, "multiply", ch.RechargeMultiplierMode)
+	require.Nil(t, ch.RechargeMultiplier, "legacy request fields do not change channel settings")
 	require.Equal(t, []string{"prod", "vip"}, ch.Tags, "tags must be trimmed and de-duplicated")
 	require.True(t, ch.SubscriptionEnabled)
 	require.True(t, ch.OnlyCreatedKeyGroupsEnable)
@@ -580,7 +578,6 @@ func TestGC320R13ChannelSettingsPatch(t *testing.T) {
 	ch, err = upmon.GetChannel(context.Background(), channelID)
 	require.NoError(t, err)
 	require.Nil(t, ch.BalanceThreshold, "explicit null must clear balance_threshold")
-	require.NotNil(t, ch.RechargeMultiplier, "omitted recharge_multiplier must be kept")
 	require.Equal(t, []string{"prod", "vip"}, ch.Tags, "omitted tags must be kept")
 }
 

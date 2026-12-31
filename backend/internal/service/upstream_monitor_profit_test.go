@@ -132,12 +132,12 @@ func TestUpMonBillingHistoryMatchesSiteDailyProfit(t *testing.T) {
 	require.Nil(t, unknown.Total.Profit)
 	require.Equal(t, "0.05", unknown.Total.UpstreamCost.String())
 	require.Equal(t, "2.000000000002", point.Total.SiteSpend.String())
-	require.Equal(t, "2.420000000007", point.Total.UpstreamCost.String())
-	require.Equal(t, "-0.420000000005", point.Total.Profit.String())
+	require.Equal(t, "2.420000000004", point.Total.UpstreamCost.String())
+	require.Equal(t, "-0.420000000002", point.Total.Profit.String())
 	require.Equal(t, "0.700000000001", point.UnattributedSpend.String())
 	require.Equal(t, "0", point.UnresolvedSpend.String())
 	require.True(t, point.PartialCosts)
-	require.True(t, point.Total.CostEstimated)
+	require.False(t, point.Total.CostEstimated)
 	require.Equal(t, 2, point.KeyOnlyChannels)
 	require.Equal(t, 3, point.TotalChannels)
 	require.Equal(t, 3, point.ObservedChannels)
@@ -145,7 +145,7 @@ func TestUpMonBillingHistoryMatchesSiteDailyProfit(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, `{
 		"day":"2026-09-06",
-		"total":{"site_spend":"2.000000000002","upstream_cost":"2.420000000007","profit":"-0.420000000005","partial":true,"cost_source":"mixed","cost_estimated":true},
+		"total":{"site_spend":"2.000000000002","upstream_cost":"2.420000000004","profit":"-0.420000000002","partial":true,"cost_source":"mixed"},
 		"observed_channels":3,"total_channels":3,"key_only_channels":2,"unattributed_spend":"0.700000000001",
 		"unresolved_spend":"0","partial_costs":true
 	}`, string(encoded))
@@ -289,9 +289,9 @@ func TestUpMonDailyProfitKeyDebitsCoverOnlySalesOnObservedKeys(t *testing.T) {
 	require.Equal(t, "1.5900000001", report.Total.SiteSpend.String())
 	require.Equal(t, "0.05", report.UnattributedSpend.String())
 	require.Equal(t, "1.24", report.UnresolvedSpend.String())
-	require.Equal(t, "0.42", report.Total.UpstreamCost.String())
+	require.Equal(t, "0.02", report.Total.UpstreamCost.String())
 	covered := report.Total.SiteSpend.Sub(*report.UnattributedSpend).Sub(*report.UnresolvedSpend)
-	require.Equal(t, "-0.1199999999", covered.Sub(*report.Total.UpstreamCost).String())
+	require.Equal(t, "0.2800000001", covered.Sub(*report.Total.UpstreamCost).String())
 
 	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 1, Amount: d("2.5"), Currency: "USD", Source: "upstream_refresh_normalized"})
 	report = data.BuildReport()
@@ -328,14 +328,14 @@ func TestUpMonDailyProfitSharedKeysAndRebinding(t *testing.T) {
 	r := data.BuildReport()
 	require.Equal(t, "7.3250400001", r.Total.SiteSpend.String())
 	require.Equal(t, "0.125", r.UnattributedSpend.String())
-	require.Equal(t, "3.6200400005", r.Total.UpstreamCost.String())
-	require.Equal(t, "3.7049999996", r.Total.Profit.String())
+	require.Equal(t, "2.9200400005", r.Total.UpstreamCost.String())
+	require.Equal(t, "4.4049999996", r.Total.Profit.String())
 	require.True(t, r.Total.Partial)
 	require.False(t, r.Total.Inferred)
 	require.False(t, r.Total.CostEstimated)
 	require.Equal(t, "mixed", r.Total.CostSource)
 	require.Equal(t, 2, r.ObservedChannels)
-	require.Equal(t, 1, r.KeyOnlyChannels)
+	require.Equal(t, 2, r.KeyOnlyChannels)
 	require.True(t, r.Channels[1].KeyOnly)
 	require.True(t, r.Channels[1].Inferred)
 	require.Equal(t, "api_key", r.Channels[1].CostSource)
@@ -344,7 +344,7 @@ func TestUpMonDailyProfitSharedKeysAndRebinding(t *testing.T) {
 	require.True(t, r.Groups[10].Inferred)
 	require.Equal(t, "4.7799999996", r.Groups[10].Profit.String())
 	require.Equal(t, "-0.5", r.Groups[20].Profit.String())
-	require.Equal(t, "-1.2", r.Channels[2].Profit.String())
+	require.Equal(t, "-0.5", r.Channels[2].Profit.String())
 	require.Len(t, r.Keys, 3)
 	require.Equal(t, "5.2000000001", r.Keys[101].SiteSpend.String())
 	require.Equal(t, "0.4200000005", r.Keys[101].UpstreamCost.String())
@@ -380,15 +380,15 @@ func TestUpMonDailyProfitSharedKeysAndRebinding(t *testing.T) {
 		require.Equal(t, m.Inferred, m.AccountInferred)
 		require.False(t, m.Shared)
 	}
-	// A panel bill, including a real zero, always takes precedence.
+	// Complete bound-key coverage takes precedence over the panel total.
 	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 1, Amount: decimal.Zero, Currency: "USD", Source: "upstream_refresh_normalized"})
 	r = data.BuildReport()
-	require.Zero(t, r.KeyOnlyChannels)
-	require.Equal(t, "3.2", r.Total.UpstreamCost.String())
-	require.False(t, r.Channels[1].KeyOnly)
-	require.Equal(t, "account", r.Channels[1].CostSource)
-	require.Equal(t, "account", r.Total.CostSource)
-	require.Equal(t, "0", r.Channels[1].UpstreamCost.String())
+	require.Equal(t, 2, r.KeyOnlyChannels)
+	require.Equal(t, "2.9200400005", r.Total.UpstreamCost.String())
+	require.True(t, r.Channels[1].KeyOnly)
+	require.Equal(t, "api_key", r.Channels[1].CostSource)
+	require.Equal(t, "mixed", r.Total.CostSource)
+	require.Equal(t, "0.4200400005", r.Channels[1].UpstreamCost.String())
 	require.Equal(t, "0.4200000005", r.Bindings[2].UpstreamCost.String())
 }
 
@@ -439,8 +439,8 @@ func TestUpMonDailyProfitCostSources(t *testing.T) {
 		source, kind, account, key string
 		estimated                  bool
 	}{
-		{"upstream_refresh_normalized", "sub2api", "account", "account_key", false},
-		{"upstream_refresh", "newapi", "account", "newapi_key", false},
+		{"upstream_refresh_normalized", "sub2api", "account_key", "account_key", false},
+		{"upstream_refresh", "newapi", "newapi_key", "newapi_key", false},
 		{"sub2api_closed_day_estimate", "sub2api", "historical_rate", "historical_rate", true},
 		{"newapi_closed_day_estimate", "newapi", "historical_rate", "historical_rate", true},
 	} {
@@ -464,7 +464,11 @@ func TestUpMonDailyProfitCostSources(t *testing.T) {
 			}
 			require.Equal(t, tc.account, r.Total.CostSource)
 			require.Equal(t, tc.key, r.Groups[10].CostSource)
-			require.Equal(t, "-3", r.Channels[1].Profit.String())
+			wantProfit := "-2"
+			if tc.estimated {
+				wantProfit = "-3"
+			}
+			require.Equal(t, wantProfit, r.Channels[1].Profit.String())
 			require.Equal(t, "-2", r.Bindings[1].Profit.String())
 			data.Costs[0].Amount = decimal.Zero
 			data.Costs[1].Amount = decimal.Zero

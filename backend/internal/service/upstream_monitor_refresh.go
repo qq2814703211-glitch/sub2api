@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/shopspring/decimal"
 )
 
 // UpMonRefreshChannel 是刷新器从存储层读取一个渠道所需的最小状态。
@@ -542,13 +541,10 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 				return
 			}
 			day := cfg.BusinessDay
-			var multiplier *decimal.Decimal
 			if len(target.BoundRemoteIDs) == 0 {
 				return
 			}
-			if cfg.Type == UpMonTypeSub2API {
-				multiplier = upMonSub2CostMultiplier(ctx, &cfg, session)
-			} else if _, ok := conn.(*upMonNewAPIConnector); ok {
+			if _, ok := conn.(*upMonNewAPIConnector); ok {
 				// Key debits cannot be persisted when the shared status read fails.
 				if _, err := upMonNewAPIFetchStatus(ctx, upMonHTTPClient(&cfg), cfg.siteURL()); err != nil {
 					keyKind = err.Kind
@@ -566,27 +562,6 @@ func (s *UpMonRefreshService) collect(ctx context.Context, target *UpMonRefreshC
 				}
 				if err != nil || !debit.matchesDay(remoteID, day, cfg.Timezone) {
 					continue
-				}
-				if cfg.Type == UpMonTypeSub2API {
-					amount := debit.AmountDecimal
-					if amount == nil {
-						value := decimal.NewFromFloat(*debit.Amount)
-						amount = &value
-					}
-					normalized := *debit
-					normalized.Unverified = multiplier == nil
-					if normalized.Unverified {
-						normalized.Currency = "quota"
-					} else {
-						normalized.Conversion = &UpMonCostConversion{Multiplier: *multiplier, Mode: upMonNormalizeRechargeMultiplierMode(cfg.RechargeMultiplierMode)}
-					}
-					normalized.AmountDecimal = normalized.Conversion.Normalize(amount)
-					var conversionErr *UpMonError
-					normalized.Amount, conversionErr = upMonSub2CostFloat(normalized.AmountDecimal, nil)
-					if conversionErr != nil {
-						continue
-					}
-					debit = &normalized
 				}
 				result.KeyDebits = append(result.KeyDebits, debit)
 			}

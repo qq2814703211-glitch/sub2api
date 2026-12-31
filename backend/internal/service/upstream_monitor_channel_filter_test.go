@@ -136,12 +136,11 @@ func TestUpMonChannelPageReadsCompanionAmountAndGroupsAfterSort(t *testing.T) {
 
 func TestUpMonListPinnedGroupsBatchesVisibleGroups(t *testing.T) {
 	ratio := decimal.RequireFromString("6.5")
-	multiplier := decimal.NewFromInt(10)
-	applied := 0.65
+	applied := 6.5
 	repo := &upMonChannelFilterRepo{
 		channels: []UpMonAdminChannel{
 			{ID: 4, Name: "Four"},
-			{ID: 2, Name: "Two", RechargeMultiplier: &multiplier, RechargeMultiplierMode: "divide"},
+			{ID: 2, Name: "Two"},
 			{ID: 1, Name: "One"},
 		},
 		groups: map[int64][]UpMonAdminGroup{
