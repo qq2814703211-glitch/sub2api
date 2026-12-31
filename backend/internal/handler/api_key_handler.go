@@ -301,7 +301,12 @@ func (h *APIKeyHandler) Update(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, dto.APIKeyFromService(key).Localized(c.GetHeader("Accept-Language")))
+	out := dto.APIKeyFromService(key).Localized(c.GetHeader("Accept-Language"))
+	if req.ModelAliases != nil {
+		// An explicit clear must reach clients that merge this response into a cached row.
+		out.ModelAliases = &key.ModelAliases
+	}
+	response.Success(c, out)
 }
 
 // Delete handles deleting an API key

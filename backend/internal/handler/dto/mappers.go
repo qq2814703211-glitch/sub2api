@@ -90,7 +90,6 @@ func APIKeyFromService(k *service.APIKey) *APIKey {
 		Name:                k.Name,
 		GroupID:             k.GroupID,
 		GroupIDs:            k.CandidateGroupIDs(),
-		ModelAliases:        k.ModelAliases,
 		Status:              k.Status,
 		IPWhitelist:         k.IPWhitelist,
 		IPBlacklist:         k.IPBlacklist,
@@ -116,6 +115,9 @@ func APIKeyFromService(k *service.APIKey) *APIKey {
 		ConcurrencyLimit:    k.ConcurrencyLimit,
 		WaitingCount:        k.WaitingCount,
 		QueueStatsAvailable: k.QueueStatsAvailable,
+	}
+	if len(k.ModelAliases) > 0 {
+		out.ModelAliases = &k.ModelAliases
 	}
 	if k.Window5hStart != nil && !service.IsWindowExpired(k.Window5hStart, service.RateLimitWindow5h) {
 		t := k.Window5hStart.Add(service.RateLimitWindow5h)
