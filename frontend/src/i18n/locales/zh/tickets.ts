@@ -117,6 +117,7 @@ export default {
     created: '工单已提交',
     failed: '操作失败，请稍后重试',
     support: '客服',
+    customer: '用户',
     you: '我',
     newMessages: '有新消息',
     events: {

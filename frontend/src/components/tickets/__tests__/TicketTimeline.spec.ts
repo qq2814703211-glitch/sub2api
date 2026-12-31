@@ -45,6 +45,28 @@ describe('TicketTimeline', () => {
     expect(wrapper.findAll('article')).toHaveLength(2)
   })
 
+  it.each([
+    { admin: false, label: 'You', customerSide: 'justify-end', supportSide: 'justify-start' },
+    { admin: true, label: 'Customer', customerSide: 'justify-start', supportSide: 'justify-end' }
+  ])('uses the viewer side and labels unnamed customers (admin=$admin)', ({ admin, label, customerSide, supportSide }) => {
+    const wrapper = mount(TicketTimeline, {
+      props: {
+        messages: [
+          message({ id: 1, author_name: '' }),
+          message({ id: 2, author_role: 'admin', author_name: '', content: 'Support reply' })
+        ],
+        admin,
+        hasMore: false,
+        loadingOlder: false
+      }
+    })
+    const [customer, support] = wrapper.findAll('article')
+    expect(customer.get('span').text()).toBe(label)
+    expect(customer.classes()).toContain(customerSide)
+    expect(support.get('span').text()).toBe('Support')
+    expect(support.classes()).toContain(supportSide)
+  })
+
   it('renders assignment events and escapes plain-text bodies', () => {
     const wrapper = mount(TicketTimeline, {
       props: {

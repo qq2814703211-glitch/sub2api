@@ -18,19 +18,19 @@
           {{ eventText(message) }}
         </span>
       </div>
-      <article v-else class="mb-4 flex" :class="message.author_role === 'admin' ? 'justify-start' : 'justify-end'">
+      <article v-else class="mb-4 flex" :class="isOutgoing(message) ? 'justify-end' : 'justify-start'">
         <div class="max-w-[85%] sm:max-w-[75%]">
-          <div class="mb-1 flex items-center gap-2 text-xs text-gray-500 dark:text-dark-400" :class="message.author_role === 'admin' ? '' : 'justify-end'">
+          <div class="mb-1 flex items-center gap-2 text-xs text-gray-500 dark:text-dark-400" :class="isOutgoing(message) ? 'justify-end' : ''">
             <span class="font-medium text-gray-700 dark:text-gray-300">
-              {{ message.author_role === 'admin' ? t('tickets.support') : (message.author_name || t('tickets.you')) }}
+              {{ message.author_role === 'admin' ? t('tickets.support') : (message.author_name?.trim() || t(admin ? 'tickets.customer' : 'tickets.you')) }}
             </span>
             <time :datetime="message.created_at">{{ formatDate(message.created_at) }}</time>
           </div>
           <div
             class="whitespace-pre-wrap break-words rounded-2xl px-4 py-3 text-sm leading-relaxed"
-            :class="message.author_role === 'admin'
-              ? 'rounded-tl-sm border border-gray-200 bg-gray-50 text-gray-800 dark:border-dark-800 dark:bg-dark-800 dark:text-gray-100'
-              : 'rounded-tr-sm bg-primary-700 text-white dark:bg-primary-700'"
+            :class="isOutgoing(message)
+              ? 'rounded-tr-sm bg-primary-700 text-white dark:bg-primary-700'
+              : 'rounded-tl-sm border border-gray-200 bg-gray-50 text-gray-800 dark:border-dark-800 dark:bg-dark-800 dark:text-gray-100'"
           >{{ message.content }}</div>
         </div>
       </article>
@@ -43,12 +43,14 @@ import { nextTick, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { TicketMessage } from '@/api/tickets'
 
-defineProps<{
+const props = defineProps<{
   messages: TicketMessage[]
   admin: boolean
   hasMore: boolean
   loadingOlder: boolean
 }>()
+const isOutgoing = (message: TicketMessage) => message.author_role === (props.admin ? 'admin' : 'user')
+
 const emit = defineEmits<{ older: []; bottom: [value: boolean] }>()
 const { t, locale } = useI18n()
 const root = ref<HTMLElement | null>(null)

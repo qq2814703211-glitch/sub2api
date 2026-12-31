@@ -117,6 +117,7 @@ export default {
     created: 'Ticket submitted',
     failed: 'Something went wrong. Please try again.',
     support: 'Support',
+    customer: 'Customer',
     you: 'You',
     newMessages: 'New messages',
     events: {
