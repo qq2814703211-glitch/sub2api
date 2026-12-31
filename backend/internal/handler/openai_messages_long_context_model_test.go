@@ -30,7 +30,6 @@ func TestOpenAIMessagesStripsLongContextModelSuffix(t *testing.T) {
 		{"duplicated suffix", preContentAccounts(1), "", "gpt-5.4[1M][1m]", "gpt-5.4", "gpt-5.4"},
 		{"model mapping", mapped, "", "glm-5.3[1m]", "glm-5.3-upstream", "glm-5.3"},
 		{"suffix in the middle", preContentAccounts(1), "", "gpt-5.4[1m]-preview", "gpt-5.4[1m]-preview", "gpt-5.4[1m]-preview"},
-		{"only a space before the suffix", preContentAccounts(1), "", " [1m]", "[1m]", " [1m]"},
 		{"composite group", preContentAccounts(1), service.PlatformOpenAI, "gpt-5.4[1m]", "gpt-5.4[1m]", "gpt-5.4[1m]"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -50,4 +49,18 @@ func TestOpenAIMessagesStripsLongContextModelSuffix(t *testing.T) {
 			require.Equal(t, tt.wantResponse, gjson.Get(start, "message.model").String())
 		})
 	}
+}
+
+func TestOpenAIMessagesRejectsUnpricedLongContextSelector(t *testing.T) {
+	rec, upstream := serveMessagesScenario(t, preContentFailoverScenario{
+		accounts:    preContentAccounts(1),
+		requestBody: `{"model":" [1m]","max_tokens":32,"messages":[{"role":"user","content":"hello"}]}`,
+		respond: func(int) (*http.Response, error) {
+			t.Fatal("an unpriced selector must not be forwarded")
+			return nil, nil
+		},
+	})
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	require.Equal(t, "model_price_unavailable", gjson.Get(rec.Body.String(), "error.code").String())
+	require.Empty(t, upstream.lastBody)
 }
