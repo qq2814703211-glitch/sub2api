@@ -1160,7 +1160,8 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	// 尾部 (request id: …) 从 message 剥离并写入 X-Upstream-Request-Id；ops 侧
 	// 已在上面记录了未清洗的 upstreamMsg，这里只影响返回给客户端的文案。
 	clientCode := qwenCode
-	if clientCode == "" && isAnthropicCompatErrorWriter(writeError) && resp.StatusCode == http.StatusBadRequest && !safeguardHit && !openAISafetyHit {
+	if clientCode == "" && resp.StatusCode == http.StatusBadRequest && !safeguardHit && !openAISafetyHit &&
+		isAnthropicCompatErrorWriter(writeError) && !anthropicCompatErrorWriterUsesSSE(c) {
 		clientCode = publicCompatBadRequestCode(body)
 	}
 	clientView := normalizeOpenAIUpstreamErrorClientMessage(upstreamMsg)
