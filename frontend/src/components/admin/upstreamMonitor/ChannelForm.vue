@@ -144,6 +144,23 @@
             pattern="[0-9]+([.][0-9]+)?"
           />
         </label>
+        <label>
+          {{ label('rechargeMultiplier') }}
+          <input
+            v-model.trim="form.multiplier"
+            class="input"
+            inputmode="decimal"
+            pattern="[0-9]+([.][0-9]+)?"
+          />
+        </label>
+        <label>
+          {{ label('conversion') }}
+          <select v-model="form.recharge_multiplier_mode" class="input">
+            <option value="divide">{{ label('divide') }}</option>
+            <option value="multiply">{{ label('multiply') }}</option>
+          </select>
+        </label>
+        <p class="self-center text-xs leading-5 text-gray-500 dark:text-dark-400">{{ label('rechargeMultiplierHint') }}</p>
       </fieldset>
       <div class="flex flex-wrap justify-end gap-2">
         <button class="btn btn-secondary" type="button" :disabled="busy" @click="close">
@@ -185,6 +202,8 @@ const empty = () => ({
   credential_mode: 'password' as 'token' | 'password',
   tags: '',
   threshold: '',
+  multiplier: '',
+  recharge_multiplier_mode: 'divide' as Detail['RechargeMultiplierMode'],
   subscription_enabled: false,
   only_created_key_groups_enabled: false,
   ignore_announcements: false,
@@ -249,6 +268,8 @@ async function init() {
         credential_mode: originalMode.value,
         tags: (d.Tags || []).join(', '),
         threshold: d.BalanceThreshold ?? '',
+        multiplier: d.RechargeMultiplier ?? '',
+        recharge_multiplier_mode: d.RechargeMultiplierMode ?? 'divide',
         subscription_enabled: d.SubscriptionEnabled,
         only_created_key_groups_enabled: d.OnlyCreatedKeyGroupsEnable,
         ignore_announcements: d.IgnoreAnnouncements,
@@ -304,6 +325,8 @@ async function save(event: SubmitEvent) {
       )
     ]
     body.balance_threshold = f.threshold || null
+    body.recharge_multiplier = f.multiplier || null
+    body.recharge_multiplier_mode = f.recharge_multiplier_mode
     body.subscription_enabled = f.type === 'sub2api' && f.subscription_enabled
     body.only_created_key_groups_enabled = f.only_created_key_groups_enabled
     body.ignore_announcements = f.ignore_announcements

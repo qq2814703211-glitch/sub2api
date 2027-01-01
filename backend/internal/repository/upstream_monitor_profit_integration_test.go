@@ -25,7 +25,7 @@ func checkUpmonProfitInputs(t *testing.T, adapter *UpMonAdminRepositoryAdapter, 
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	day := upmonProfitDay{label: start.Format(upmonDayLayout), start: start, end: end}
-	data := &service.UpMonDailyProfitData{MismatchedChannels: make(map[int64]bool)}
+	data := &service.UpMonDailyProfitData{Closed: true, MismatchedChannels: make(map[int64]bool)}
 	require.NoError(t, tx.QueryRowContext(ctx, `SELECT retained_from > $1 OR COALESCE((SELECT min(created_at) FROM usage_logs) >= $2,false) FROM usage_key_daily_state WHERE id=1`, start, end).Scan(&data.HistoryUnavailable))
 	days := []upmonProfitDay{day}
 	require.NoError(t, readUpmonProfitInputs(ctx, tx, days, map[string]*service.UpMonDailyProfitData{day.label: data}, days))
@@ -246,6 +246,13 @@ func TestUpmonReadDailyProfit(t *testing.T) {
 			require.NoError(t, err)
 		})
 		setRetention(start)
+		// For the snapshot checks, use exact attribution and a settled key bill.
+		_, err = integrationDB.ExecContext(ctx, "UPDATE upmon_bindings SET started_at=$1 WHERE id=$2", at(1), first)
+		require.NoError(t, err)
+		_, err = integrationDB.ExecContext(ctx, "UPDATE upmon_bindings SET remote_key_id=NULL WHERE id=$1", overlap)
+		require.NoError(t, err)
+		_, err = integrationDB.ExecContext(ctx, "UPDATE upmon_daily SET source='upstream_refresh_normalized', completeness='complete' WHERE remote_key_id=$1", remoteKey.ID)
+		require.NoError(t, err)
 		closeDay := func() {
 			t.Helper()
 			_, err := integrationDB.ExecContext(ctx, "UPDATE usage_key_daily_state SET closed_before=$1::date, timezone_name=$2, enabled=true WHERE id=1", tomorrow, loc.String())
@@ -269,22 +276,22 @@ func TestUpmonReadDailyProfit(t *testing.T) {
 			return stamp
 		}
 		closeDay()
-		require.Equal(t, "5.05", read().Bindings[first].AccountSpend.String())
+		require.Equal(t, "6.06", read().Bindings[first].AccountSpend.String())
 		// A single write spans a pre-retention log and this day. The key
 		// rollup checks only the oldest timestamp, the profit snapshot must
 		// catch every affected business day independently.
 		_, err = integrationDB.ExecContext(ctx, `UPDATE usage_logs SET actual_cost=actual_cost+0.5 WHERE user_id=$1 AND created_at IN ($2,$3)`, user.ID, at(-1), at(2))
 		require.NoError(t, err)
-		require.Equal(t, "5.55", read().Bindings[first].AccountSpend.String())
+		require.Equal(t, "6.56", read().Bindings[first].AccountSpend.String())
 		_, err = integrationDB.ExecContext(ctx, `UPDATE usage_logs SET actual_cost=actual_cost-0.5 WHERE user_id=$1 AND created_at IN ($2,$3)`, user.ID, at(-1), at(2))
 		require.NoError(t, err)
 		setRetention(prehistory)
 		warm := read()
 		stamp := usageAt()
-		require.Equal(t, "5.05", warm.Bindings[first].AccountSpend.String())
+		require.Equal(t, "6.06", warm.Bindings[first].AccountSpend.String())
 		require.Equal(t, warm.SnapshotAt, read().SnapshotAt)
 		// The async closing path can change only the upstream daily data.
-		_, err = integrationDB.ExecContext(ctx, `UPDATE upmon_daily SET final_value=55.5 WHERE business_day=$1::date AND timezone=$2 AND channel_id=$3 AND scope='channel'`, day, loc.String(), channel.ID)
+		_, err = integrationDB.ExecContext(ctx, `UPDATE upmon_daily SET final_value=55.5 WHERE business_day=$1::date AND timezone=$2 AND remote_key_id=$3`, day, loc.String(), remoteKey.ID)
 		require.NoError(t, err)
 		corrected := read()
 		require.Equal(t, "55.5", corrected.Channels[channel.ID].UpstreamCost.String())
@@ -292,13 +299,13 @@ func TestUpmonReadDailyProfit(t *testing.T) {
 		require.Equal(t, stamp, usageAt(), "upstream corrections should not force a usage scan")
 		_, err = integrationDB.ExecContext(ctx, `UPDATE upmon_bindings SET ended_at=$1 WHERE id=$2`, at(3), first)
 		require.NoError(t, err)
-		require.Equal(t, "2.02", read().Bindings[first].AccountSpend.String())
+		require.Equal(t, "3.03", read().Bindings[first].AccountSpend.String())
 		require.True(t, usageAt().After(stamp))
 		logUsage(account.ID, "7.77", at(2).Add(30*time.Minute), nil)
-		require.Equal(t, "9.79", read().Bindings[first].AccountSpend.String())
+		require.Equal(t, "10.8", read().Bindings[first].AccountSpend.String())
 		_, err = integrationDB.ExecContext(ctx, `DELETE FROM usage_logs WHERE user_id=$1 AND request_id=$2`, user.ID, suffix+"-7.77")
 		require.NoError(t, err)
-		require.Equal(t, "2.02", read().Bindings[first].AccountSpend.String())
+		require.Equal(t, "3.03", read().Bindings[first].AccountSpend.String())
 		var closed string
 		require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT closed_before::text FROM usage_key_daily_state WHERE id=1").Scan(&closed))
 		require.Equal(t, day, closed)
@@ -434,8 +441,18 @@ func TestUpmonProfitSnapshotLiveCycle(t *testing.T) {
 		require.NoError(t, err)
 	})
 	require.NoError(t, writer.SetDefaultRefreshInterval(ctx, 60))
+	account := upmonBindingTestAccount(t, testEntClient(t), channel.Name, 1, nil)
+	group := upmonBindingTestGroup(t, repo, channel.ID, "cycle", "1", true)
+	key, err := repo.UpsertRemoteKey(ctx, UpmonRemoteKeyInput{
+		ChannelID: channel.ID, SourceKey: "remote:91", RemoteKeyID: "91", Name: "cycle-key",
+	})
+	require.NoError(t, err)
+	_, err = integrationDB.ExecContext(ctx, "INSERT INTO upmon_bindings(account_id, channel_id, group_id, remote_key_id, started_at) VALUES ($1,$2,$3,$4,$5)",
+		account.ID, channel.ID, group.ID, key.ID, start)
+	require.NoError(t, err)
 	debit := decimal.NewFromInt(42)
-	_, err = repo.RecordDaily(ctx, UpmonDailyInput{ChannelID: channel.ID, BusinessDay: label, Timezone: loc.String(), Currency: "USD", LatestValue: &debit, Completeness: "complete"})
+	_, err = repo.RecordDaily(ctx, UpmonDailyInput{ChannelID: channel.ID, RemoteKeyID: &key.ID, BusinessDay: label,
+		Timezone: loc.String(), Currency: "USD", LatestValue: &debit, Completeness: "complete", Source: "upstream_refresh_normalized"})
 	require.NoError(t, err)
 	read := func() *service.UpMonDailyProfit {
 		t.Helper()

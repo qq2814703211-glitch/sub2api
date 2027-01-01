@@ -41,6 +41,8 @@ type upmonBindingTarget struct {
 	BaseRatio          sql.NullString
 	RateSource         string
 	RawRateMatchesBase bool
+	RechargeMultiplier sql.NullString
+	RechargeMode       string
 }
 
 type upmonBindingKey struct {
@@ -123,11 +125,11 @@ func lockUpmonBindingGroup(ctx context.Context, client *dbent.Client, groupID in
 	// and group first, so waiting on either here can deadlock with that refresh.
 	err := upmonQuerySingleRow(ctx, client, `
 		SELECT g.id, g.channel_id, g.name, g.stable_key, c.revision, g.status, g.revision, g.effective_base_ratio::text, g.rate_source,
-		       COALESCE(g.raw_ratio = g.effective_base_ratio, false)
+		       COALESCE(g.raw_ratio = g.effective_base_ratio, false), c.recharge_multiplier::text, c.recharge_multiplier_mode
 		FROM upmon_groups g JOIN upmon_channels c ON c.id = g.channel_id WHERE g.id = $1
 		FOR UPDATE OF g NOWAIT FOR SHARE OF c NOWAIT
 	`, groupID).Scan(&out.GroupID, &out.ChannelID, &out.Name, &out.StableKey, &out.ChannelRevision, &out.Status,
-		&out.Revision, &out.BaseRatio, &out.RateSource, &out.RawRateMatchesBase)
+		&out.Revision, &out.BaseRatio, &out.RateSource, &out.RawRateMatchesBase, &out.RechargeMultiplier, &out.RechargeMode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: group %d does not exist", service.ErrUpstreamMonitorGroupNotBindable, groupID)
 	}
@@ -464,7 +466,7 @@ func (r *accountRepository) bindUpstreamMonitorGroup(
 	if remoteKey != nil && !upmonKeyMatchesGroup(remoteKey.GroupKey, group.StableKey) {
 		return nil, nil, service.ErrUpstreamMonitorRevisionConflict
 	}
-	groupRate := upmonBindingGroupRate(group.BaseRatio, group.RateSource)
+	groupRate := upmonBindingGroupRate(group.BaseRatio, group.RateSource, group.RechargeMultiplier, group.RechargeMode)
 	rate, anomaly := groupRate.applied, groupRate.anomaly
 	if err := validateUpmonProbeBinding(ctx, client, account, group, remoteKey, anomaly); err != nil {
 		return nil, nil, err
@@ -670,7 +672,8 @@ func listActiveUpmonBindingStates(ctx context.Context, queryer sqlQueryer, accou
 		       c.display_name, c.name,
 		       g.name, g.status, COALESCE(k.group_stable_key NOT IN ('', 'name:auto', g.stable_key), false), b.base_rate_source, b.prior_rate_multiplier::text,
 		       COALESCE(g.rate_observed_at, b.started_at), COALESCE(a.rate_multiplier::text, ''),
-		       g.effective_base_ratio::text, g.rate_source, COALESCE(k.status = 'active', false)
+		       g.effective_base_ratio::text, g.rate_source, COALESCE(k.status = 'active', false),
+		       c.recharge_multiplier::text, c.recharge_multiplier_mode
 		FROM upmon_bindings b
 		JOIN upmon_channels c ON c.id = b.channel_id
 		JOIN upmon_groups g ON g.id = b.group_id AND g.channel_id = b.channel_id
@@ -713,10 +716,12 @@ func scanActiveBindingState(sc interface{ Scan(dest ...any) error }) (int64, ser
 		baseRatio   sql.NullString
 		rateSource  string
 		keyActive   bool
+		multiplier  sql.NullString
+		mode        string
 	)
 	if err := sc.Scan(&accountID, &state.BindingID, &state.GroupID, &state.ChannelID, &state.RemoteKeyID,
 		&state.RemoteKeyMasked, &displayName, &channelName, &state.GroupName, &state.GroupStatus, &keyMoved, &baseSource, &priorText,
-		&observedAt, &appliedTxt, &baseRatio, &rateSource, &keyActive); err != nil {
+		&observedAt, &appliedTxt, &baseRatio, &rateSource, &keyActive, &multiplier, &mode); err != nil {
 		return 0, state, err
 	}
 	state.ChannelName = strings.TrimSpace(displayName)
@@ -743,7 +748,7 @@ func scanActiveBindingState(sc interface{ Scan(dest ...any) error }) (int64, ser
 	case keyMoved:
 		state.Anomaly = service.UpMonBindingAnomalyKeyGroupMismatch
 	default:
-		groupRate := upmonBindingGroupRate(baseRatio, rateSource)
+		groupRate := upmonBindingGroupRate(baseRatio, rateSource, multiplier, mode)
 		state.Anomaly = groupRate.anomaly
 		if state.Anomaly == "" && state.RemoteKeyID != nil && !keyActive {
 			state.Anomaly = service.UpMonBindingAnomalyRemoteKeyMissing
@@ -764,7 +769,7 @@ func (r *accountRepository) loadUpstreamMonitorBindingStates(ctx context.Context
 }
 
 // Channel edits and refreshes lock the channel before the group. A share
-// lock keeps the channel stable through a binding write-back.
+// lock keeps the recharge settings stable through a binding write-back.
 func (r *UpstreamMonitorRepository) lockGroupChannel(ctx context.Context, groupID int64) error {
 	var channelID int64
 	err := r.db.QueryRowContext(ctx, `
@@ -774,12 +779,36 @@ func (r *UpstreamMonitorRepository) lockGroupChannel(ctx context.Context, groupI
 	return upmonErrNoRows(err)
 }
 
-// Remove legacy top-up adjustments before the server loads account snapshots.
+// The caller holds the updated channel row in this transaction. Include
+// local key-probe groups even when automatic channel refresh is paused.
+func (r *UpstreamMonitorRepository) syncChannelBindingRates(ctx context.Context, channelID int64) error {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT g.id FROM upmon_groups g
+		WHERE g.channel_id = $1 AND g.status = 'active'
+		  AND EXISTS (SELECT 1 FROM upmon_bindings b WHERE b.group_id = g.id AND b.ended_at IS NULL)
+		ORDER BY g.id
+	`, channelID)
+	if err != nil {
+		return err
+	}
+	groups, err := scanIDs(rows)
+	if err != nil {
+		return err
+	}
+	for _, groupID := range groups {
+		if _, err := r.syncBoundGroupRates(ctx, groupID, false); err != nil {
+			return fmt.Errorf("upmon: sync bound group %d: %w", groupID, err)
+		}
+	}
+	return nil
+}
+
+// Repair pre-upgrade bindings before the server loads account snapshots.
 // Each group commits separately. A retry skips accounts already in sync.
-func (r *UpstreamMonitorRepository) restoreLegacyBindingRates(ctx context.Context) error {
+func (r *UpstreamMonitorRepository) reconcileRechargeRates(ctx context.Context) error {
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT g.id FROM upmon_groups g JOIN upmon_channels c ON c.id = g.channel_id
-		WHERE c.recharge_multiplier > 0 AND c.recharge_multiplier <> 1 AND g.status = 'active'
+		WHERE c.recharge_multiplier > 0 AND g.status = 'active'
 		  AND EXISTS (SELECT 1 FROM upmon_bindings b WHERE b.group_id = g.id AND b.ended_at IS NULL)
 		ORDER BY g.channel_id, g.id
 	`)
@@ -834,12 +863,15 @@ func (r *UpstreamMonitorRepository) syncBoundGroupRates(ctx context.Context, gro
 		groupName    string
 		groupState   string
 		stableKey    string
+		multiplier   sql.NullString
+		mode         string
 	)
 	if err := tx.QueryRowContext(ctx, `
-		SELECT g.channel_id, g.effective_base_ratio::text, g.rate_source, g.name, g.status, g.stable_key
+		SELECT g.channel_id, g.effective_base_ratio::text, g.rate_source, g.name, g.status, g.stable_key,
+		       c.recharge_multiplier::text, c.recharge_multiplier_mode
 		FROM upmon_groups g JOIN upmon_channels c ON c.id = g.channel_id WHERE g.id = $1
 		FOR UPDATE OF g
-	`, groupID).Scan(&groupChannel, &baseText, &rateSource, &groupName, &groupState, &stableKey); err != nil {
+	`, groupID).Scan(&groupChannel, &baseText, &rateSource, &groupName, &groupState, &stableKey, &multiplier, &mode); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrUpmonNotFound
 		}
@@ -850,7 +882,7 @@ func (r *UpstreamMonitorRepository) syncBoundGroupRates(ctx context.Context, gro
 		// last trusted value; the relation is flagged by the read path.
 		return []int64{}, nil
 	}
-	groupRate := upmonBindingGroupRate(baseText, rateSource)
+	groupRate := upmonBindingGroupRate(baseText, rateSource, multiplier, mode)
 	var price *float64
 	if updatePrice {
 		price = groupRate.batchPrice()
@@ -858,8 +890,8 @@ func (r *UpstreamMonitorRepository) syncBoundGroupRates(ctx context.Context, gro
 	if groupRate.anomaly != "" && price == nil {
 		return []int64{}, nil
 	}
-	// Only a live rate observation changes the customer quote. During an
-	// upgrade, keep the prior quote from each locked account row.
+	// Only a live rate observation changes the customer quote. On a recharge
+	// edit or upgrade, keep the prior quote from each locked account row.
 	var applied *float64
 	if groupRate.anomaly == "" {
 		applied = &groupRate.applied

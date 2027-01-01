@@ -268,12 +268,14 @@ func (s *UpMonRefreshStore) LoadRefreshChannelAt(ctx context.Context, channelID 
 
 func (s *UpMonRefreshStore) channelConfig(ctx context.Context, ch *UpmonChannel) (*service.UpMonChannelConfig, string, error) {
 	cfg := &service.UpMonChannelConfig{
-		ID:             uint(ch.ID),
-		Type:           service.UpMonChannelType(ch.Type),
-		SiteURL:        ch.SiteURL,
-		Username:       ch.Username,
-		CredentialMode: ch.CredentialMode,
-		Timezone:       ch.Timezone,
+		ID:                     uint(ch.ID),
+		RechargeMultiplier:     ch.RechargeMultiplier,
+		RechargeMultiplierMode: ch.RechargeMultiplierMode,
+		Type:                   service.UpMonChannelType(ch.Type),
+		SiteURL:                ch.SiteURL,
+		Username:               ch.Username,
+		CredentialMode:         ch.CredentialMode,
+		Timezone:               ch.Timezone,
 	}
 	if strings.TrimSpace(ch.LoginExtraParams) != "" {
 		extra := map[string]any{}
@@ -1059,9 +1061,18 @@ func recordRefreshObservationTx(ctx context.Context, tx *sql.Tx, channelID, gene
 		totalCost = upmonRefreshCostAmount(result.Costs.TotalCost, result.Costs.TotalCostDecimal)
 		dailySource = upmonRefreshCostSource(result.ChannelType, result.Costs.Unverified)
 		dailyUnverified = result.Costs.Unverified
-		var todayRaw, totalRaw *decimal.Decimal
+		todayRaw, totalRaw := result.Costs.TodayRaw, result.Costs.TotalRaw
 		todayNormalized, totalNormalized := todayCost, totalCost
-		normalizedCurrency, rawUnit := costCurrency, ""
+		normalizedCurrency, rawUnit := costCurrency, "wallet"
+		if result.ChannelType == string(service.UpMonTypeNewAPI) {
+			rawUnit = "quota"
+		}
+		conversion := result.Costs.Conversion
+		var multiplier *decimal.Decimal
+		mode := "divide"
+		if conversion != nil {
+			multiplier, mode = &conversion.Multiplier, conversion.Mode
+		}
 		if dailyUnverified {
 			todayRaw, totalRaw = todayCost, totalCost
 			todayNormalized, totalNormalized = nil, nil
@@ -1069,12 +1080,13 @@ func recordRefreshObservationTx(ctx context.Context, tx *sql.Tx, channelID, gene
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO upmon_samples
 			(channel_id, sample_key, kind, sampled_at, today_cost_raw, total_cost_raw, today_cost_raw_unit,
-			 today_cost_normalized, total_cost_normalized, normalized_currency, refresh_generation, source_table)
-			VALUES ($1,$2,'cost',$3,$4,$5,$6,$7,$8,$9,$10,$11)
+			 today_cost_normalized, total_cost_normalized, normalized_currency, refresh_generation, source_table,
+			recharge_multiplier, recharge_multiplier_mode)
+			VALUES ($1,$2,'cost',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
 			ON CONFLICT (sample_key) DO NOTHING`,
 			channelID, fmt.Sprintf("upstream_refresh:cost:%d:%d", channelID, generation), attempted,
 			nullableDecimal(todayRaw), nullableDecimal(totalRaw), rawUnit,
-			nullableDecimal(todayNormalized), nullableDecimal(totalNormalized), normalizedCurrency, generation, dailySource); err != nil {
+			nullableDecimal(todayNormalized), nullableDecimal(totalNormalized), normalizedCurrency, generation, dailySource, nullableDecimal(multiplier), mode); err != nil {
 			return err
 		}
 	}

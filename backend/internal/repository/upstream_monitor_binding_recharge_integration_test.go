@@ -8,11 +8,19 @@ import (
 	"testing"
 	"time"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
 
-func TestUpmonBindingUsesGroupRateDespiteLegacyChannelSettings(t *testing.T) {
+type bindingSnapshotRecorder struct{ ids []int64 }
+
+func (r *bindingSnapshotRecorder) syncSchedulerAccountSnapshots(_ context.Context, ids []int64) {
+	r.ids = append(r.ids, ids...)
+}
+
+func TestUpmonBindingAppliesChannelRechargeRate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	client := testEntClient(t)
@@ -21,11 +29,10 @@ func TestUpmonBindingUsesGroupRateDespiteLegacyChannelSettings(t *testing.T) {
 	store := NewUpMonRefreshStore(upmon, accounts, nil)
 	suffix := fmt.Sprint(time.Now().UnixNano())
 	channel := upmonBindingTestChannel(t, upmon, suffix)
+	ten := decPtr(t, "10")
 	channel, err := upmon.UpdateChannel(ctx, channel.ID, channel.Revision, UpmonChannelPatch{
-		MonitorEnabled: new(true),
+		MonitorEnabled: new(true), RechargeMultiplier: &ten,
 	})
-	require.NoError(t, err)
-	_, err = integrationDB.ExecContext(ctx, `UPDATE upmon_channels SET recharge_multiplier=10 WHERE id=$1`, channel.ID)
 	require.NoError(t, err)
 	group := upmonBindingTestGroup(t, upmon, channel.ID, "primary", "0.4", true)
 	bound := upmonBindingTestAccount(t, client, "bound-"+suffix, 1.2, nil)
@@ -60,7 +67,7 @@ func TestUpmonBindingUsesGroupRateDespiteLegacyChannelSettings(t *testing.T) {
 		}
 		return count
 	}
-	assertRate(0.4, 0.4, UpmonRateSourceImportSnapshot)
+	assertRate(0.4, 0.04, UpmonRateSourceImportSnapshot)
 	require.Equal(t, 1, outboxCount(true))
 
 	// A competing channel write holds the lock that protects the recharge basis.
@@ -92,7 +99,7 @@ func TestUpmonBindingUsesGroupRateDespiteLegacyChannelSettings(t *testing.T) {
 		gen = next
 	}
 	refresh()
-	assertRate(0.6, 0.6, service.UpMonRateSourcePersonalOverride)
+	assertRate(0.6, 0.06, service.UpMonRateSourcePersonalOverride)
 	require.Equal(t, 1, outboxCount(true))
 	observed, err := upmon.GetGroup(ctx, group.ID)
 	require.NoError(t, err)
@@ -108,9 +115,61 @@ func TestUpmonBindingUsesGroupRateDespiteLegacyChannelSettings(t *testing.T) {
 	require.Equal(t, 0, outboxCount(false))
 	require.NoError(t, lease.Release(ctx, uint(channel.ID), owner))
 
-	require.NoError(t, accounts.UpdateWithAccountBillingSettings(ctx, upmonLoadAccountForEdit(t, accounts, bound.ID),
-		service.AccountBillingSettingsUpdate{Binding: &service.UpstreamMonitorBindingUpdate{Unbind: true}}))
-	require.Equal(t, 1.2, upmonReadAccountRate(t, bound.ID))
+	// A nested update must never publish an uncommitted rate to the scheduler.
+	recorder := &bindingSnapshotRecorder{}
+	upmon.syncer = recorder
+	err = upmon.channelTransaction(ctx, func(scoped *UpstreamMonitorRepository) error {
+		_, err := scoped.UpdateChannel(ctx, channel.ID, channel.Revision, UpmonChannelPatch{RechargeMultiplierMode: new("multiply")})
+		require.NoError(t, err)
+		require.Empty(t, recorder.ids)
+		return context.Canceled
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, recorder.ids)
+	assertRate(0.6, 0.06, service.UpMonRateSourcePersonalOverride)
+
+	// Change the mode only, then clear the multiplier. Neither edit needs a refresh.
+	channel, err = upmon.UpdateChannel(ctx, channel.ID, channel.Revision, UpmonChannelPatch{RechargeMultiplierMode: new("multiply")})
+	require.NoError(t, err)
+	require.Equal(t, []int64{bound.ID}, recorder.ids)
+	assertRate(0.6, 6, service.UpMonRateSourcePersonalOverride)
+	require.Equal(t, 1, outboxCount(true))
+	var clear *decimal.Decimal
+	channel, err = upmon.UpdateChannel(ctx, channel.ID, channel.Revision, UpmonChannelPatch{RechargeMultiplier: &clear})
+	require.NoError(t, err)
+	assertRate(0.6, 0.6, service.UpMonRateSourcePersonalOverride)
+	require.Equal(t, 1, outboxCount(true))
+
+	// A channel edit queued behind an account lock must yield to unbind, then
+	// recheck the interval before applying the new multiplier.
+	loaded := upmonLoadAccountForEdit(t, accounts, bound.ID)
+	unbindTx := testEntTx(t)
+	var unbindPID int
+	require.NoError(t, scanSingleRow(ctx, unbindTx, "SELECT pg_backend_pid()", nil, &unbindPID))
+	_, err = unbindTx.ExecContext(ctx, "SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE", bound.ID)
+	require.NoError(t, err)
+	edited := make(chan error, 1)
+	go func() {
+		_, err := upmon.UpdateChannel(ctx, channel.ID, channel.Revision, UpmonChannelPatch{RechargeMultiplier: &ten})
+		edited <- err
+	}()
+	require.Eventually(t, func() bool {
+		var waiting bool
+		err := integrationDB.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
+		)`, unbindPID).Scan(&waiting)
+		return err == nil && waiting
+	}, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, accounts.UpdateWithAccountBillingSettings(dbent.NewTxContext(ctx, unbindTx), loaded, service.AccountBillingSettingsUpdate{
+		Binding: &service.UpstreamMonitorBindingUpdate{Unbind: true},
+	}))
+	require.NoError(t, unbindTx.Commit())
+	require.NoError(t, <-edited)
+	loaded = upmonLoadAccountForEdit(t, accounts, bound.ID)
+	require.Nil(t, loaded.UpstreamMonitorBinding)
+	require.NotContains(t, loaded.Extra, service.UpstreamBillingProbeExtraKey)
+	require.Equal(t, 1.2, loaded.BillingRateMultiplier())
+	require.Equal(t, 1, outboxCount(false))
 }
 
 func TestUpmonExistingRechargeBindings(t *testing.T) {
@@ -132,18 +191,16 @@ func TestUpmonExistingRechargeBindings(t *testing.T) {
 	// refresh disabled. Both processes see the same existing interval.
 	_, err = integrationDB.ExecContext(ctx, `UPDATE upmon_channels SET recharge_multiplier=10, monitor_enabled=false WHERE id=$1`, channel.ID)
 	require.NoError(t, err)
-	_, err = integrationDB.ExecContext(ctx, `UPDATE accounts SET rate_multiplier=0.65 WHERE id=$1`, acct.ID)
-	require.NoError(t, err)
-	require.Equal(t, 0.65, upmonReadAccountRate(t, acct.ID))
+	require.Equal(t, 6.5, upmonReadAccountRate(t, acct.ID))
 	finished := make(chan error, 2)
 	for range 2 {
-		go func() { finished <- repo.restoreLegacyBindingRates(ctx) }()
+		go func() { finished <- repo.reconcileRechargeRates(ctx) }()
 	}
 	for range 2 {
 		require.NoError(t, <-finished)
 	}
 	loaded := upmonLoadAccountForEdit(t, accounts, acct.ID)
-	require.Equal(t, 6.5, loaded.BillingRateMultiplier())
+	require.Equal(t, 0.65, loaded.BillingRateMultiplier())
 	require.Equal(t, 6.5, *loaded.UpstreamMonitorBinding.RateDeclared)
 	require.Equal(t, 1.1, *loaded.UpstreamMonitorBinding.PriorRate)
 	after, err := repo.GetActiveBinding(ctx, acct.ID)
@@ -153,9 +210,13 @@ func TestUpmonExistingRechargeBindings(t *testing.T) {
 
 	_, err = repo.SetGroupPinned(ctx, group.ID, false, nil)
 	require.NoError(t, err)
+	five := decPtr(t, "5")
+	_, err = repo.UpdateChannel(ctx, channel.ID, channel.Revision, UpmonChannelPatch{RechargeMultiplier: &five})
+	require.NoError(t, err)
+	require.Equal(t, 1.3, upmonReadAccountRate(t, acct.ID), "unpinning must not suspend the binding")
 	_, err = repo.SetGroupPinned(ctx, group.ID, true, nil)
 	require.NoError(t, err)
-	require.Equal(t, 6.5, upmonReadAccountRate(t, acct.ID))
+	require.Equal(t, 1.3, upmonReadAccountRate(t, acct.ID))
 }
 
 func TestUpmonImportRechargeRateOnBoundChannel(t *testing.T) {
@@ -174,9 +235,9 @@ func TestUpmonImportRechargeRateOnBoundChannel(t *testing.T) {
 	require.NoError(t, accounts.UpdateWithAccountBillingSettings(ctx, upmonLoadAccountForEdit(t, accounts, acct.ID), service.AccountBillingSettingsUpdate{
 		Binding: &service.UpstreamMonitorBindingUpdate{Target: &service.UpstreamMonitorBindingTarget{GroupID: group.ID, Revision: group.Revision}},
 	}))
-	require.Equal(t, 0.6, upmonReadAccountRate(t, acct.ID))
+	require.Equal(t, 0.5, upmonReadAccountRate(t, acct.ID))
 	f.exec(t, `UPDATE channels SET recharge_multiplier=10 WHERE id=1`)
 	_, err = repo.ImportUpstreamOps(ctx, upmonImportOptions(t, f, true))
 	require.NoError(t, err)
-	require.Equal(t, 0.6, upmonReadAccountRate(t, acct.ID))
+	require.Equal(t, 0.06, upmonReadAccountRate(t, acct.ID))
 }

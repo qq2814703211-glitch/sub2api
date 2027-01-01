@@ -133,27 +133,22 @@ function billingAmounts(point: BillingSeriesPoint) {
   const sale = units(siteSpend)
   const cost = units(upstreamCost)
   const unknown = units(unattributed)
-  const attributed = sale === null || unknown === null || unknown < 0n || sale < unknown ? null : sale - unknown
-  // Older responses lack the split. When attribution is known but cost coverage
-  // is incomplete, leave those sales pending until the split is available.
-  const pending = units(unresolvedSpend) ?? (unresolvedSpend === undefined && !hasPartialCosts(point) ? 0n : null)
-  const covered = attributed === null || pending === null || pending < 0n || attributed < pending ? null : attributed - pending
-  const difference = covered === null || cost === null ? null : covered - cost
-  const deficit = difference === null ? null : difference < 0n ? difference : 0n
-  const unresolved = difference === null ? attributed ?? sale : pending
+  const pending = units(unresolvedSpend)
+  const difference = sale === null || cost === null ? null : sale - cost
+  const deficit = difference !== null && difference < 0n ? difference : null
   const chartValue = (value: bigint | null) => value === null ? null : Number(decimal(value))
 
   return {
-    profit: decimal(sale === null || cost === null ? null : sale - cost),
-    unresolved: unresolved !== null && unresolved > 0n ? decimal(unresolved) : null,
+    profit: point.total.profit,
+    unresolved: pending !== 0n ? decimal(pending) : null,
     deficit: decimal(deficit),
     saleZero: sale === 0n,
     costOnly: sale === null && cost !== null,
     chart: {
-      cost: chartValue(difference === null ? null : difference < 0n ? covered : cost),
-      profit: chartValue(difference === null ? null : difference > 0n ? difference : 0n),
-      unresolved: unresolved === 0n ? null : chartValue(unresolved),
-      unattributed: chartValue(attributed === null ? null : unknown),
+      cost: chartValue(difference === null ? null : difference < 0n ? sale : cost),
+      profit: chartValue(difference !== null && difference > 0n ? difference : null),
+      unresolved: pending === 0n ? null : chartValue(pending),
+      unattributed: unknown === 0n ? null : chartValue(unknown),
       deficit: chartValue(deficit)
     }
   }
@@ -162,7 +157,8 @@ function billingAmounts(point: BillingSeriesPoint) {
 const entries = computed(() => new Map(props.billingSeries.map((point) => [point.day, { point, amounts: billingAmounts(point) }])))
 const chartDays = computed(() => props.days.map(day => entries.value.get(day)))
 const hasData = computed(() => chartDays.value.some((entry) => entry &&
-  (entry.point.total.site_spend !== null || entry.point.total.upstream_cost !== null)))
+  (entry.point.total.site_spend !== null || entry.point.total.upstream_cost !== null ||
+    entry.amounts.chart.unresolved !== null || entry.amounts.chart.unattributed !== null)))
 const hasCostOnly = computed(() => chartDays.value.some((entry) => entry?.amounts.costOnly))
 const legend = computed(() => segments.filter(item => item !== 'unresolved' ||
   chartDays.value.some(entry => (entry?.amounts.chart.unresolved ?? 0) > 0))
@@ -223,6 +219,7 @@ const data = computed<ChartData<'bar', (number | null)[], string>>(() => ({
   labels: props.days,
   datasets: segments.map((segment) => ({
     label: segment,
+    stack: segment === 'unresolved' || segment === 'unattributed' ? 'pending' : 'confirmed',
     data: chartDays.value.map((entry) => entry?.amounts.chart[segment] ?? null),
     backgroundColor: colors.value[segment],
     hoverBackgroundColor: colors.value[segment],
@@ -328,7 +325,8 @@ const dayMarks: Plugin<'bar'> = {
     chartDays.value.forEach((entry, index) => {
       const amounts = entry?.amounts
       if (!amounts?.saleZero && !amounts?.costOnly) return
-      const center = x.getPixelForValue(index)
+      const confirmed = chart.getDatasetMeta(0).data[index]
+      const center = confirmed?.x ?? x.getPixelForValue(index)
       if (amounts.costOnly) {
         ctx.fillStyle = colors.value.cost
         ctx.beginPath()

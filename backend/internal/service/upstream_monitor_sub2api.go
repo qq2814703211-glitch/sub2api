@@ -213,7 +213,8 @@ func (c *upMonSub2APIConnector) GetBalance(ctx context.Context, cfg *UpMonChanne
 		return nil, err
 	}
 	result := &UpMonBalanceResult{Currency: "USD"}
-	result.Balance, err = upMonReadAmount(me.Balance, "balance")
+	balance, err := upMonReadDecimalAmount(me.Balance, "balance")
+	result.Balance, err = upMonSub2CostFloat(cfg.rechargeCostConversion().Normalize(balance), err)
 	if err != nil {
 		result.Kind = err.Kind
 		result.Reason = err.Error()
@@ -236,7 +237,7 @@ func (c *upMonSub2APIConnector) GetCosts(ctx context.Context, cfg *UpMonChannelC
 			return nil, dashboardErr
 		}
 	}
-	res := &UpMonCostResult{Currency: "USD", Conversion: upMonDirectCostConversion()}
+	res := &UpMonCostResult{Currency: "USD", Conversion: cfg.rechargeCostConversion()}
 	if dashboardErr == nil {
 		res.TotalRaw, dashboardErr = upMonReadDecimalAmount(dashboard["total_actual_cost"], "total_actual_cost")
 	}
@@ -250,7 +251,8 @@ func (c *upMonSub2APIConnector) GetCosts(ctx context.Context, cfg *UpMonChannelC
 			return nil, dayErr
 		}
 	}
-	res.TodayCostDecimal, res.TotalCostDecimal = res.TodayRaw, res.TotalRaw
+	res.TodayCostDecimal = res.Conversion.Normalize(res.TodayRaw)
+	res.TotalCostDecimal = res.Conversion.Normalize(res.TotalRaw)
 	res.setToday(upMonSub2CostFloat(res.TodayCostDecimal, dayErr))
 	res.setTotal(upMonSub2CostFloat(res.TotalCostDecimal, dashboardErr))
 	return res, nil
@@ -655,9 +657,10 @@ func (c *upMonSub2APIConnector) GetKeyDebit(ctx context.Context, cfg *UpMonChann
 		}
 		return out, nil
 	}
-	out.RawAmount, out.AmountDecimal = raw, raw
-	out.Conversion = upMonDirectCostConversion()
-	out.Amount, err = upMonSub2CostFloat(raw, nil)
+	out.RawAmount = raw
+	out.Conversion = cfg.rechargeCostConversion()
+	out.AmountDecimal = out.Conversion.Normalize(raw)
+	out.Amount, err = upMonSub2CostFloat(out.AmountDecimal, nil)
 	if err != nil {
 		out.Reason = err.Error()
 		return out, nil

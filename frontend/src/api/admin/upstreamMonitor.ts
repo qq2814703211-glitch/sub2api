@@ -58,6 +58,8 @@ export interface Detail {
   IgnoreAnnouncements: boolean
   Tags: string[]
   BalanceThreshold: string | null
+  RechargeMultiplier: string | null
+  RechargeMultiplierMode: 'multiply' | 'divide'
 }
 type CredentialMode = 'password' | 'token'
 export interface Credential {
@@ -149,6 +151,8 @@ export interface ChannelEdit {
   credential?: string
   tags?: string[]
   balance_threshold?: string | null
+  recharge_multiplier?: string | null
+  recharge_multiplier_mode?: Detail['RechargeMultiplierMode']
   subscription_enabled?: boolean
   ignore_announcements?: boolean
   only_created_key_groups_enabled?: boolean

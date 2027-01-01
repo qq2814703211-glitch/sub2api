@@ -130,30 +130,30 @@ func TestUpMonBillingHistoryMatchesSiteDailyProfit(t *testing.T) {
 	require.Nil(t, unknown.UnresolvedSpend)
 	require.Nil(t, unknown.Total.SiteSpend)
 	require.Nil(t, unknown.Total.Profit)
-	require.Equal(t, "0.05", unknown.Total.UpstreamCost.String())
-	require.Equal(t, "2.000000000002", point.Total.SiteSpend.String())
-	require.Equal(t, "2.420000000004", point.Total.UpstreamCost.String())
-	require.Equal(t, "-0.420000000002", point.Total.Profit.String())
+	require.Nil(t, unknown.Total.UpstreamCost)
+	require.Equal(t, "1.300000000001", point.Total.SiteSpend.String())
+	require.Equal(t, "1.420000000002", point.Total.UpstreamCost.String())
+	require.Equal(t, "-0.120000000001", point.Total.Profit.String())
 	require.Equal(t, "0.700000000001", point.UnattributedSpend.String())
 	require.Equal(t, "0", point.UnresolvedSpend.String())
 	require.True(t, point.PartialCosts)
 	require.False(t, point.Total.CostEstimated)
-	require.Equal(t, 2, point.KeyOnlyChannels)
+	require.Equal(t, 1, point.KeyOnlyChannels)
 	require.Equal(t, 3, point.TotalChannels)
-	require.Equal(t, 3, point.ObservedChannels)
+	require.Equal(t, 1, point.ObservedChannels)
 	encoded, err := json.Marshal(point)
 	require.NoError(t, err)
 	require.JSONEq(t, `{
 		"day":"2026-09-06",
-		"total":{"site_spend":"2.000000000002","upstream_cost":"2.420000000004","profit":"-0.420000000002","partial":true,"cost_source":"mixed"},
-		"observed_channels":3,"total_channels":3,"key_only_channels":2,"unattributed_spend":"0.700000000001",
+		"total":{"site_spend":"1.300000000001","upstream_cost":"1.420000000002","profit":"-0.120000000001","partial":true,"cost_source":"api_key"},
+		"observed_channels":1,"total_channels":3,"key_only_channels":1,"unattributed_spend":"0.700000000001",
 		"unresolved_spend":"0","partial_costs":true
 	}`, string(encoded))
 	report, err := svc.DailyProfit(ctx, today)
 	require.NoError(t, err)
 	require.Equal(t, "1.420000000002", report.Groups[10].UpstreamCost.String())
-	require.Equal(t, "0", report.Channels[2].SiteSpend.String())
-	require.Equal(t, "-1.000000000002", report.Channels[2].Profit.String())
+	require.Nil(t, report.Channels[2].SiteSpend)
+	require.Nil(t, report.Channels[2].Profit)
 	require.False(t, report.Channels[3].CostEstimated)
 	require.NotContains(t, report.Keys, int64(102))
 }
@@ -188,81 +188,58 @@ func TestUpMonBillingHistoryBounds(t *testing.T) {
 	require.NotContains(t, string(encoded), `"billing_series"`)
 }
 
-func TestUpMonDailyProfitSeparatesMissingUpstreamCosts(t *testing.T) {
+func TestUpMonDailyProfitSeparatesUncertainSales(t *testing.T) {
 	d := decimal.RequireFromString
 	data := UpMonDailyProfitData{
-		Channels: []UpMonProfitChannel{{ID: 1, Kind: "sub2api"}, {ID: 2, Kind: "sub2api"}},
-		Groups:   []UpMonProfitGroup{{ID: 10, ChannelID: 1}, {ID: 20, ChannelID: 2}},
-		Bindings: []UpMonProfitBinding{
-			{ID: 1, ChannelID: 1, GroupID: 10, KeyID: 101, Active: true},
-			{ID: 2, ChannelID: 2, GroupID: 20, KeyID: 201, Active: true},
-		},
-		Spends: []UpMonProfitSpend{{BindingID: 1, Amount: d("10")}, {BindingID: 2, Amount: d("100")}},
-		Costs:  []UpMonProfitCost{{ChannelID: 1, Amount: d("12"), Currency: "USD", Source: "upstream_refresh_normalized"}},
-	}
-	report := data.BuildReport()
-	require.Equal(t, "110", report.Total.SiteSpend.String())
-	require.Equal(t, "12", report.Total.UpstreamCost.String())
-	require.Equal(t, "98", report.Total.Profit.String())
-	require.Equal(t, "0", report.UnattributedSpend.String())
-	require.Equal(t, "100", report.UnresolvedSpend.String())
-	coveredSales := report.Total.SiteSpend.Sub(*report.UnresolvedSpend).Sub(*report.UnattributedSpend)
-	require.Equal(t, "10", coveredSales.String())
-	require.Equal(t, "-2", coveredSales.Sub(*report.Total.UpstreamCost).String())
-	require.True(t, report.PartialCosts)
-	require.False(t, report.Total.CostEstimated)
-
-	data.Spends = append(data.Spends, UpMonProfitSpend{Amount: d("3.25")})
-	report = data.BuildReport()
-	require.Equal(t, "3.25", report.UnattributedSpend.String())
-	require.Equal(t, "100", report.UnresolvedSpend.String())
-	require.True(t, report.PartialCosts)
-
-	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 2, KeyID: 201, Amount: d("0"), Currency: "USD", Source: UpMonProbeSource})
-	report = data.BuildReport()
-	require.Equal(t, "0", report.UnresolvedSpend.String())
-	require.True(t, report.PartialCosts)
-	require.False(t, report.Total.CostEstimated)
-
-	data.Costs[1].KeyID, data.Costs[1].Source = 0, "upstream_refresh_normalized"
-	report = data.BuildReport()
-	require.True(t, report.Total.Partial)
-	require.False(t, report.PartialCosts)
-	require.Equal(t, "0", report.UnresolvedSpend.String())
-
-	data.Costs[0].Source = "upstream_ops_snapshots"
-	report = data.BuildReport()
-	require.True(t, report.PartialCosts)
-	require.True(t, report.Total.CostEstimated)
-	require.Equal(t, "0", report.UnresolvedSpend.String())
-}
-
-func TestUpMonDailyProfitStandaloneKeyDebitWithoutSiteSales(t *testing.T) {
-	d := decimal.RequireFromString
-	data := UpMonDailyProfitData{
+		Closed:   true,
 		Channels: []UpMonProfitChannel{{ID: 1, Kind: "sub2api"}},
+		Groups:   []UpMonProfitGroup{{ID: 10, ChannelID: 1}},
+		Bindings: []UpMonProfitBinding{
+			{ID: 1, AccountID: 1, ChannelID: 1, GroupID: 10, KeyID: 101},
+			{ID: 2, AccountID: 2, ChannelID: 1, GroupID: 10, KeyID: 101},
+			{ID: 3, AccountID: 3, ChannelID: 1, GroupID: 10, KeyID: 102},
+			{ID: 4, AccountID: 4, ChannelID: 1, GroupID: 10, KeyID: 103, NonKeyAccount: true},
+			{ID: 5, AccountID: 5, ChannelID: 1, GroupID: 10, KeyID: 104},
+			{ID: 6, AccountID: 6, ChannelID: 1, GroupID: 10, KeyID: 105},
+		},
+		Spends: []UpMonProfitSpend{
+			{BindingID: 1, Amount: d("4")}, {BindingID: 2, Amount: d("6")},
+			{BindingID: 3, Amount: d("40")}, {BindingID: 4, Amount: d("20")},
+			{BindingID: 5, Amount: d("10"), Inferred: true}, {BindingID: 6, Amount: d("30")},
+			{Amount: d("3.25")},
+		},
 		Costs: []UpMonProfitCost{
-			{ChannelID: 1, KeyID: 101, Amount: d("0.125"), Currency: "USD", Source: UpMonProbeSource},
-			{ChannelID: 1, KeyID: 101, Amount: d("0.125"), Currency: "USD", Source: UpMonProbeSource},
-			{ChannelID: 1, KeyID: 102, Amount: d("50"), Currency: "USD", Source: "upstream_refresh_unverified"},
-			{ChannelID: 1, KeyID: 103, Amount: d("40"), Currency: "USD", Source: "upstream_refresh"},
-			{ChannelID: 1, KeyID: 104, Amount: d("30"), Currency: "CNY", Source: UpMonProbeSource},
+			{ChannelID: 1, KeyID: 101, Amount: d("12"), Currency: "USD", Source: "upstream_refresh_normalized"},
+			{ChannelID: 1, KeyID: 102, Amount: d("4"), Currency: "USD", Source: UpMonProbeHistoricalRate},
+			{ChannelID: 1, KeyID: 103, Amount: d("2"), Currency: "USD", Source: UpMonProbeSource},
+			{ChannelID: 1, KeyID: 104, Amount: d("1"), Currency: "USD", Source: UpMonProbeSource},
+			{ChannelID: 1, KeyID: 105, Amount: d("3"), Currency: "USD", Source: "upstream_refresh_normalized", Partial: true},
+			{ChannelID: 1, KeyID: 106, Amount: d("6"), Currency: "USD", Source: UpMonProbeSource},
+			{ChannelID: 1, Amount: d("1000"), Currency: "USD", Source: "upstream_refresh_normalized"},
 		},
 	}
-	report := data.BuildReport()
-	require.Equal(t, "0", report.Total.SiteSpend.String())
-	require.Equal(t, "0.125", report.Total.UpstreamCost.String())
-	require.Equal(t, "-0.125", report.Total.Profit.String())
-	require.True(t, report.Total.MissingCosts)
-	require.False(t, report.Total.CostEstimated)
-	require.Equal(t, 1, report.ObservedChannels)
-	require.Equal(t, 1, report.KeyOnlyChannels)
-	require.Empty(t, report.Keys)
-	data.Costs = data.Costs[2:]
-	report = data.BuildReport()
-	require.Nil(t, report.Total.UpstreamCost)
-	require.Nil(t, report.Total.Profit)
-	require.Zero(t, report.ObservedChannels)
+	r := data.BuildReport()
+	for _, m := range []UpMonProfitMetric{r.Total, r.Channels[1], r.Groups[10], r.Keys[101]} {
+		require.Equal(t, "10", m.SiteSpend.String())
+		require.Equal(t, "12", m.UpstreamCost.String())
+		require.Equal(t, "-2", m.Profit.String())
+	}
+	require.Equal(t, "100", r.UnresolvedSpend.String())
+	require.Equal(t, "3.25", r.UnattributedSpend.String())
+	require.True(t, r.PartialCosts)
+	for _, id := range []int64{1, 2, 3, 4, 5, 6} {
+		require.Nil(t, r.Bindings[id].Profit)
+	}
+	require.Equal(t, "shared_key", r.Bindings[1].Reason)
+	require.Equal(t, "incomplete_cost", r.Bindings[6].Reason)
+	require.NotContains(t, r.Keys, int64(106))
+
+	data.Closed = false
+	r = data.BuildReport()
+	require.Equal(t, "40", r.Total.SiteSpend.String())
+	require.Equal(t, "15", r.Total.UpstreamCost.String())
+	require.Equal(t, "25", r.Total.Profit.String())
+	require.Equal(t, "70", r.UnresolvedSpend.String())
 }
 
 func TestUpMonDailyProfitKeyDebitsCoverOnlySalesOnObservedKeys(t *testing.T) {
@@ -286,264 +263,43 @@ func TestUpMonDailyProfitKeyDebitsCoverOnlySalesOnObservedKeys(t *testing.T) {
 		},
 	}
 	report := data.BuildReport()
-	require.Equal(t, "1.5900000001", report.Total.SiteSpend.String())
+	require.Equal(t, "0.3000000001", report.Total.SiteSpend.String())
 	require.Equal(t, "0.05", report.UnattributedSpend.String())
 	require.Equal(t, "1.24", report.UnresolvedSpend.String())
 	require.Equal(t, "0.02", report.Total.UpstreamCost.String())
-	covered := report.Total.SiteSpend.Sub(*report.UnattributedSpend).Sub(*report.UnresolvedSpend)
-	require.Equal(t, "0.2800000001", covered.Sub(*report.Total.UpstreamCost).String())
+	require.Equal(t, "0.2800000001", report.Total.Profit.String())
 
 	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 1, Amount: d("2.5"), Currency: "USD", Source: "upstream_refresh_normalized"})
 	report = data.BuildReport()
-	require.Equal(t, "0", report.UnresolvedSpend.String())
-	require.Equal(t, "2.5", report.Total.UpstreamCost.String())
-	require.Equal(t, "-0.9099999999", report.Total.Profit.String())
+	require.Equal(t, "1.24", report.UnresolvedSpend.String())
+	require.Equal(t, "0.02", report.Total.UpstreamCost.String())
+	require.Equal(t, "0.2800000001", report.Total.Profit.String())
 }
 
-func TestUpMonDailyProfitSharedKeysAndRebinding(t *testing.T) {
+func TestUpMonDailyProfitRebindingKeepsOneDailyKeyDebit(t *testing.T) {
 	d := decimal.RequireFromString
-	data := UpMonDailyProfitData{
-		Channels: []UpMonProfitChannel{{ID: 1, Kind: "sub2api"}, {ID: 2, Kind: "newapi"}},
-		Groups:   []UpMonProfitGroup{{ID: 10, ChannelID: 1}, {ID: 20, ChannelID: 2}},
-		Bindings: []UpMonProfitBinding{
-			{ID: 1, AccountID: 71, GroupID: 10, ChannelID: 1, KeyID: 101},
-			{ID: 2, AccountID: 71, GroupID: 10, ChannelID: 1, KeyID: 101, Active: true},
-			{ID: 3, AccountID: 72, GroupID: 10, ChannelID: 1, KeyID: 101, Active: true},
-			{ID: 4, AccountID: 73, GroupID: 10, ChannelID: 1, KeyID: 102, Active: true},
-			{ID: 5, AccountID: 74, GroupID: 20, ChannelID: 2, KeyID: 103, Active: true},
-		},
-		Spends: []UpMonProfitSpend{
-			{BindingID: 1, Amount: d("0.1"), Inferred: true},
-			{BindingID: 1, Amount: d("2")}, {BindingID: 2, Amount: d("3")},
-			{BindingID: 3, Amount: d("0.1000000001")}, {BindingID: 4, Amount: d("0.00004")},
-			{BindingID: 5, Amount: d("2")}, {Amount: d("0.125")},
-		},
-		Costs: []UpMonProfitCost{
-			{ChannelID: 1, KeyID: 101, Amount: d("0.4200000005"), Currency: "USD", Source: UpMonProbeSource, Partial: true},
-			{ChannelID: 1, KeyID: 102, Amount: d("0.00004"), Currency: "USD", Source: UpMonProbeSource},
-			{ChannelID: 2, KeyID: 103, Amount: d("2.5"), Currency: "USD", Source: "upstream_refresh"},
-			{ChannelID: 2, Amount: d("3.2"), Currency: "USD", Source: "upstream_refresh"},
-		},
-	}
-	r := data.BuildReport()
-	require.Equal(t, "7.3250400001", r.Total.SiteSpend.String())
-	require.Equal(t, "0.125", r.UnattributedSpend.String())
-	require.Equal(t, "2.9200400005", r.Total.UpstreamCost.String())
-	require.Equal(t, "4.4049999996", r.Total.Profit.String())
-	require.True(t, r.Total.Partial)
-	require.False(t, r.Total.Inferred)
-	require.False(t, r.Total.CostEstimated)
-	require.Equal(t, "mixed", r.Total.CostSource)
-	require.Equal(t, 2, r.ObservedChannels)
-	require.Equal(t, 2, r.KeyOnlyChannels)
-	require.True(t, r.Channels[1].KeyOnly)
-	require.True(t, r.Channels[1].Inferred)
-	require.Equal(t, "api_key", r.Channels[1].CostSource)
-	require.False(t, r.Channels[1].CostEstimated)
-	require.True(t, r.Groups[10].KeyOnly)
-	require.True(t, r.Groups[10].Inferred)
-	require.Equal(t, "4.7799999996", r.Groups[10].Profit.String())
-	require.Equal(t, "-0.5", r.Groups[20].Profit.String())
-	require.Equal(t, "-0.5", r.Channels[2].Profit.String())
-	require.Len(t, r.Keys, 3)
-	require.Equal(t, "5.2000000001", r.Keys[101].SiteSpend.String())
-	require.Equal(t, "0.4200000005", r.Keys[101].UpstreamCost.String())
-	require.Equal(t, "4.7799999996", r.Keys[101].Profit.String())
-	require.True(t, r.Keys[101].Inferred)
-	closed := r.Bindings[1]
-	require.Equal(t, "2", closed.SiteSpend.String())
-	require.Nil(t, closed.UpstreamCost)
-	require.Nil(t, closed.Profit)
-	require.Empty(t, closed.Reason)
-	require.False(t, closed.Inferred)
-	for _, tc := range []struct {
-		id                  int64
-		spend, cost, profit string
-		inferred, partial   bool
-	}{
-		{2, "5.1", "0.4200000005", "4.6799999995", true, true},
-		{3, "0.1000000001", "0.4200000005", "-0.3200000004", false, true},
-		{4, "0.00004", "0.00004", "0", false, false},
-	} {
-		m := r.Bindings[tc.id]
-		require.Equal(t, tc.spend, m.SiteSpend.String())
-		require.Equal(t, tc.cost, m.UpstreamCost.String())
-		require.Equal(t, tc.profit, m.Profit.String())
-		require.Equal(t, "api_key", m.CostSource)
-		require.Equal(t, tc.inferred, m.Inferred)
-		require.Equal(t, tc.partial, m.Partial)
-		require.False(t, m.CostEstimated)
-		require.False(t, m.KeyOnly)
-	}
-	for _, m := range r.Bindings {
-		require.Equal(t, m.SiteSpend, m.AccountSpend)
-		require.Equal(t, m.Inferred, m.AccountInferred)
-		require.False(t, m.Shared)
-	}
-	// Complete bound-key coverage takes precedence over the panel total.
-	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 1, Amount: decimal.Zero, Currency: "USD", Source: "upstream_refresh_normalized"})
-	r = data.BuildReport()
-	require.Equal(t, 2, r.KeyOnlyChannels)
-	require.Equal(t, "2.9200400005", r.Total.UpstreamCost.String())
-	require.True(t, r.Channels[1].KeyOnly)
-	require.Equal(t, "api_key", r.Channels[1].CostSource)
-	require.Equal(t, "mixed", r.Total.CostSource)
-	require.Equal(t, "0.4200400005", r.Channels[1].UpstreamCost.String())
-	require.Equal(t, "0.4200000005", r.Bindings[2].UpstreamCost.String())
-}
-
-func TestUpMonDailyProfitKeepsCostForHistoricalKeyWithoutActiveBinding(t *testing.T) {
-	d := decimal.RequireFromString
-	data := UpMonDailyProfitData{
-		Channels: []UpMonProfitChannel{{ID: 1, Kind: "newapi"}},
-		Groups:   []UpMonProfitGroup{{ID: 10, ChannelID: 1}},
-		Bindings: []UpMonProfitBinding{
-			{ID: 2, AccountID: 71, GroupID: 10, ChannelID: 1, KeyID: 101},
-			{ID: 1, AccountID: 71, GroupID: 10, ChannelID: 1, KeyID: 101},
-			{ID: 3, AccountID: 71, GroupID: 10, ChannelID: 1, KeyID: 102, Active: true},
-		},
-		Spends: []UpMonProfitSpend{
-			{BindingID: 1, Amount: d("0.75"), Inferred: true},
-			{BindingID: 1, Amount: d("1")},
-			{BindingID: 2, Amount: d("2")},
-			{BindingID: 3, Amount: d("3")},
-		},
-		Costs: []UpMonProfitCost{
-			{ChannelID: 1, KeyID: 101, Amount: d("7"), Currency: "USD", Source: "upstream_refresh"},
-			{ChannelID: 1, KeyID: 102, Amount: decimal.Zero, Currency: "USD", Source: "upstream_refresh"},
-		},
-	}
-	r := data.BuildReport()
-	require.Equal(t, "1", r.Bindings[1].SiteSpend.String())
-	require.False(t, r.Bindings[1].Inferred)
-	require.Nil(t, r.Bindings[1].UpstreamCost)
-	require.Nil(t, r.Bindings[1].Profit)
-	require.Equal(t, "2", r.Bindings[2].SiteSpend.String())
-	require.Equal(t, "7", r.Bindings[2].UpstreamCost.String())
-	require.Equal(t, "newapi_key", r.Bindings[2].CostSource)
-	require.Equal(t, "-5", r.Bindings[2].Profit.String())
-	require.Equal(t, "3", r.Bindings[3].SiteSpend.String())
-	require.Equal(t, "0", r.Bindings[3].UpstreamCost.String())
-	require.Equal(t, "3", r.Bindings[3].Profit.String())
-	require.Equal(t, "3.75", r.Keys[101].SiteSpend.String())
-	require.True(t, r.Keys[101].Inferred)
-	for _, m := range []UpMonProfitMetric{r.Channels[1], r.Groups[10], r.Total} {
-		require.Equal(t, "6.75", m.SiteSpend.String())
-		require.Equal(t, "7", m.UpstreamCost.String())
-		require.Equal(t, "-0.25", m.Profit.String())
-	}
-}
-
-func TestUpMonDailyProfitCostSources(t *testing.T) {
-	for _, tc := range []struct {
-		source, kind, account, key string
-		estimated                  bool
-	}{
-		{"upstream_refresh_normalized", "sub2api", "account_key", "account_key", false},
-		{"upstream_refresh", "newapi", "newapi_key", "newapi_key", false},
-		{"sub2api_closed_day_estimate", "sub2api", "historical_rate", "historical_rate", true},
-		{"newapi_closed_day_estimate", "newapi", "historical_rate", "historical_rate", true},
-	} {
-		t.Run(tc.source, func(t *testing.T) {
-			data := UpMonDailyProfitData{
-				Channels: []UpMonProfitChannel{{ID: 1, Kind: tc.kind}},
-				Groups:   []UpMonProfitGroup{{ID: 10, ChannelID: 1}},
-				Bindings: []UpMonProfitBinding{{ID: 1, AccountID: 71, GroupID: 10, ChannelID: 1, KeyID: 101, Active: true}},
-				Spends:   []UpMonProfitSpend{{BindingID: 1, Inferred: true, Amount: decimal.Zero}},
-				Costs: []UpMonProfitCost{
-					{ChannelID: 1, KeyID: 101, Amount: decimal.NewFromInt(2), Currency: "USD", Source: tc.source, Partial: true},
-					{ChannelID: 1, Amount: decimal.NewFromInt(3), Currency: "USD", Source: tc.source, Partial: true},
-				},
-			}
-			r := data.BuildReport()
-			for _, m := range []UpMonProfitMetric{r.Total, r.Channels[1], r.Groups[10], r.Keys[101], r.Bindings[1]} {
-				require.True(t, m.Partial)
-				require.False(t, m.Inferred)
-				require.False(t, m.AccountInferred)
-				require.Equal(t, tc.estimated, m.CostEstimated)
-			}
-			require.Equal(t, tc.account, r.Total.CostSource)
-			require.Equal(t, tc.key, r.Groups[10].CostSource)
-			wantProfit := "-2"
-			if tc.estimated {
-				wantProfit = "-3"
-			}
-			require.Equal(t, wantProfit, r.Channels[1].Profit.String())
-			require.Equal(t, "-2", r.Bindings[1].Profit.String())
-			data.Costs[0].Amount = decimal.Zero
-			data.Costs[1].Amount = decimal.Zero
-			r = data.BuildReport()
-			require.False(t, r.Total.CostEstimated)
-			require.False(t, r.Bindings[1].CostEstimated)
-		})
-	}
-}
-
-func TestUpMonDailyProfitEstimateFollowsSelectedBill(t *testing.T) {
-	data := UpMonDailyProfitData{
-		Channels: []UpMonProfitChannel{{ID: 1, Kind: "sub2api"}, {ID: 2, Kind: "newapi"}},
-		Groups:   []UpMonProfitGroup{{ID: 10, ChannelID: 1}},
-		Bindings: []UpMonProfitBinding{
-			{ID: 1, AccountID: 71, GroupID: 10, ChannelID: 1, KeyID: 101, Active: true},
-			{ID: 2, AccountID: 72, GroupID: 10, ChannelID: 1, KeyID: 102, Active: true},
-		},
-		Costs: []UpMonProfitCost{
-			{ChannelID: 1, KeyID: 101, Amount: decimal.NewFromInt(2), Currency: "USD", Source: UpMonProbeSource},
-			{ChannelID: 1, KeyID: 102, Amount: decimal.NewFromInt(1), Currency: "USD", Source: "sub2api_closed_day_estimate"},
-		},
-	}
-	r := data.BuildReport()
-	require.False(t, r.Keys[101].CostEstimated)
-	require.True(t, r.Bindings[2].CostEstimated)
-	for _, m := range []UpMonProfitMetric{r.Total, r.Channels[1], r.Groups[10]} {
-		require.Equal(t, "mixed", m.CostSource)
-		require.Equal(t, "3", m.UpstreamCost.String())
-		require.True(t, m.CostEstimated)
-	}
-	// A direct account bill displaces the estimate at channel and site level.
-	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 1, Amount: decimal.NewFromInt(4), Currency: "USD", Source: "upstream_refresh_normalized"})
-	r = data.BuildReport()
-	require.True(t, r.Total.Partial) // No bill from channel 2.
-	require.False(t, r.Total.CostEstimated)
-	require.False(t, r.Channels[1].CostEstimated)
-	require.True(t, r.Groups[10].CostEstimated)
-	require.Equal(t, "4", r.Total.UpstreamCost.String())
-	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 2, Amount: decimal.NewFromInt(5), Source: "upstream_ops_snapshots"})
-	r = data.BuildReport()
-	require.True(t, r.Total.CostEstimated)
-	require.Equal(t, "snapshot", r.Channels[2].CostSource)
-	require.Equal(t, "-5", r.Channels[2].Profit.String())
-	require.Equal(t, "9", r.Total.UpstreamCost.String())
-}
-
-func TestUpMonDailyProfitMissingKeyIsCoverageOnly(t *testing.T) {
 	data := UpMonDailyProfitData{
 		Channels: []UpMonProfitChannel{{ID: 1, Kind: "sub2api"}},
-		Groups:   []UpMonProfitGroup{{ID: 10, ChannelID: 1}},
+		Groups:   []UpMonProfitGroup{{ID: 10, ChannelID: 1}, {ID: 11, ChannelID: 1}},
 		Bindings: []UpMonProfitBinding{
 			{ID: 1, AccountID: 71, GroupID: 10, ChannelID: 1, KeyID: 101},
-			{ID: 2, AccountID: 71, GroupID: 10, ChannelID: 1, KeyID: 101, Active: true},
-			{ID: 3, AccountID: 72, GroupID: 10, ChannelID: 1, KeyID: 102, Active: true},
+			{ID: 2, AccountID: 71, GroupID: 11, ChannelID: 1, KeyID: 101, Active: true},
 		},
-		Spends: []UpMonProfitSpend{{BindingID: 2, Amount: decimal.NewFromInt(7)}},
-		Costs:  []UpMonProfitCost{{ChannelID: 1, KeyID: 101, Amount: decimal.NewFromInt(2), Currency: "USD", Source: UpMonProbeSource}},
+		Spends: []UpMonProfitSpend{{BindingID: 1, Amount: d("4.8000000001")}, {BindingID: 2, Amount: d("2")}},
+		Costs:  []UpMonProfitCost{{ChannelID: 1, KeyID: 101, Amount: d("2.3"), Currency: "USD", Source: UpMonProbeSource}},
 	}
 	r := data.BuildReport()
-	require.Equal(t, "2", r.Groups[10].UpstreamCost.String())
-	require.False(t, r.Bindings[2].MissingCosts)
-	require.Nil(t, r.Keys[102].Profit)
-	for _, m := range []UpMonProfitMetric{r.Total, r.Channels[1], r.Groups[10]} {
-		require.True(t, m.MissingCosts)
-		require.False(t, m.CostEstimated)
-		require.Equal(t, "5", m.Profit.String())
+	require.Equal(t, "6.8000000001", r.Total.SiteSpend.String())
+	require.Equal(t, "4.5000000001", r.Total.Profit.String())
+	require.Equal(t, "2.3", r.Keys[101].UpstreamCost.String())
+	require.Equal(t, "4.8000000001", r.Bindings[1].AccountSpend.String())
+	require.Equal(t, "2", r.Bindings[2].AccountSpend.String())
+	for _, id := range []int64{1, 2} {
+		require.Nil(t, r.Bindings[id].Profit)
 	}
-	data.Costs = append(data.Costs, UpMonProfitCost{ChannelID: 1, KeyID: 102, Amount: decimal.NewFromInt(1), Currency: "USD", Source: UpMonProbeHistoricalRate})
-	r = data.BuildReport()
-	require.False(t, r.Bindings[2].CostEstimated)
-	for _, m := range []UpMonProfitMetric{r.Total, r.Channels[1], r.Groups[10], r.Bindings[3]} {
-		require.False(t, m.MissingCosts)
-		require.True(t, m.CostEstimated)
-		require.Equal(t, "api_key", m.CostSource)
+	for _, id := range []int64{10, 11} {
+		require.Equal(t, "shared_group", r.Groups[id].Reason)
+		require.Nil(t, r.Groups[id].Profit)
 	}
 }
 
@@ -559,15 +315,15 @@ func TestUpMonDailyProfitIncompleteLedgers(t *testing.T) {
 	}
 	r := data.BuildReport()
 	for _, id := range []int64{10, 11} {
-		require.Equal(t, "missing_cost", r.Groups[id].Reason)
+		require.Equal(t, "shared_group", r.Groups[id].Reason)
 		require.True(t, r.Groups[id].Partial)
 		require.Nil(t, r.Groups[id].UpstreamCost)
 		require.Nil(t, r.Groups[id].Profit)
 	}
 	require.Len(t, r.Keys, 1)
 	require.Equal(t, "4", r.Keys[101].UpstreamCost.String())
-	require.Equal(t, "-4", r.Bindings[1].Profit.String())
-	require.Equal(t, "-4", r.Bindings[2].Profit.String())
+	require.Nil(t, r.Bindings[1].Profit)
+	require.Nil(t, r.Bindings[2].Profit)
 	require.Equal(t, "-4", r.Total.Profit.String())
 	require.Equal(t, "no_binding", r.Channels[2].Reason)
 	require.Nil(t, r.Groups[20].SiteSpend)
@@ -617,5 +373,5 @@ func TestUpMonDailyProfitIncompleteLedgers(t *testing.T) {
 	require.Equal(t, "no_key", r.Groups[10].Reason)
 	encoded, err := json.Marshal(r.Bindings[1])
 	require.NoError(t, err)
-	require.JSONEq(t, `{"site_spend":"0","account_spend":"0","upstream_cost":null,"profit":null,"reason":"no_key"}`, string(encoded))
+	require.JSONEq(t, `{"site_spend":null,"upstream_cost":null,"profit":null,"reason":"no_key"}`, string(encoded))
 }

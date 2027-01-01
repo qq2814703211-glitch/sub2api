@@ -9,8 +9,7 @@ vi.mock('@/api/admin/upstreamMonitor', () => ({ monitor, timezone: () => 'UTC' }
 
 const detail = {
   ID: 8, Revision: 3, Name: 'North', Type: 'sub2api', SiteURL: 'https://example.invalid',
-  Currency: 'USD', Timezone: 'UTC', MonitorEnabled: true, RefreshIntervalSeconds: 75, Notes: '',
-  RechargeMultiplier: '2', RechargeMultiplierMode: 'multiply'
+  Currency: 'USD', Timezone: 'UTC', MonitorEnabled: true, RefreshIntervalSeconds: 75, Notes: ''
 }
 
 enableAutoUnmount(afterEach)
@@ -44,9 +43,6 @@ it('defaults a channel with no credential row to password sign-in and allows sav
   await flushPromises()
   expect(monitor.patch).toHaveBeenCalledTimes(1)
   const update = monitor.patch.mock.calls[0][2]
-  expect(wrapper.text()).not.toMatch(/Top-up conversion rate|Conversion|Multiply by|Divide by/)
-  expect(update).not.toHaveProperty('recharge_multiplier')
-  expect(update).not.toHaveProperty('recharge_multiplier_mode')
   expect(update).not.toHaveProperty('credential')
   expect(update).not.toHaveProperty('refresh_interval_seconds')
 })

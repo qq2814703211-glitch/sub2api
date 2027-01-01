@@ -231,7 +231,7 @@ func ProvideEnt(cfg *config.Config) (*ent.Client, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := NewUpstreamMonitorRepository(db).restoreLegacyBindingRates(ctx); err != nil {
+	if err := NewUpstreamMonitorRepository(db).reconcileRechargeRates(ctx); err != nil {
 		_ = client.Close()
 		return nil, err
 	}

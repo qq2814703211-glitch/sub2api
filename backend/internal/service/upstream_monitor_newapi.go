@@ -293,12 +293,12 @@ func (s *upMonNewAPIStatus) currency() string {
 	return "USD"
 }
 
-// costConversion decodes the unit reported by NewAPI's usage API.
-func (s *upMonNewAPIStatus) costConversion() *UpMonCostConversion {
+// costConversion converts quota to the channel's recharge cost.
+func (s *upMonNewAPIStatus) costConversion(cfg *UpMonChannelConfig) *UpMonCostConversion {
 	if s.currency() == "quota" {
 		return nil
 	}
-	conversion := upMonDirectCostConversion()
+	conversion := cfg.rechargeCostConversion()
 	conversion.QuotaPerUnit = s.quotaPerUnitExact
 	return conversion
 }
@@ -315,7 +315,7 @@ func (c *upMonNewAPIConnector) GetBalance(ctx context.Context, cfg *UpMonChannel
 		return nil, selfErr
 	}
 	res := &UpMonBalanceResult{Currency: status.currency()}
-	res.Balance, err = status.readAmount(data, "quota")
+	res.Balance, err = status.readAmount(data, "quota", cfg)
 	if err != nil {
 		res.Kind = err.Kind
 		res.Reason = err.Error()
@@ -338,7 +338,7 @@ func (c *upMonNewAPIConnector) GetCosts(ctx context.Context, cfg *UpMonChannelCo
 	end := now.Unix()
 
 	quotaToday, statErr := c.selfStatQuota(ctx, httpClient, site, session, 0, start, end, "")
-	res := &UpMonCostResult{Currency: status.currency(), TodayRaw: quotaToday, Conversion: status.costConversion()}
+	res := &UpMonCostResult{Currency: status.currency(), TodayRaw: quotaToday, Conversion: status.costConversion(cfg)}
 	res.TodayCostDecimal = res.Conversion.Normalize(res.TodayRaw)
 	res.setToday(upMonSub2CostFloat(res.TodayCostDecimal, statErr))
 
@@ -388,7 +388,7 @@ func upMonNewAPIDayBounds(day, timezone string) (int64, int64, *UpMonError) {
 	return start.Unix(), next.Unix() - 1, nil
 }
 
-func (s *upMonNewAPIStatus) readAmount(data []byte, field string) (*float64, *UpMonError) {
+func (s *upMonNewAPIStatus) readAmount(data []byte, field string, cfg *UpMonChannelConfig) (*float64, *UpMonError) {
 	fields, err := upMonReadAmounts(data)
 	if err != nil {
 		return nil, err
@@ -397,7 +397,7 @@ func (s *upMonNewAPIStatus) readAmount(data []byte, field string) (*float64, *Up
 	if err != nil {
 		return nil, err
 	}
-	return upMonSub2CostFloat(s.costConversion().Normalize(amount), nil)
+	return upMonSub2CostFloat(s.costConversion(cfg).Normalize(amount), nil)
 }
 
 // selfStatQuota 调 GET /api/log/self/stat?type=&token_name=&start_timestamp=&end_timestamp=&group=
@@ -692,7 +692,7 @@ func (c *upMonNewAPIConnector) GetKeyDebit(ctx context.Context, cfg *UpMonChanne
 		return out, nil
 	}
 	out.Currency = status.currency()
-	out.Conversion = status.costConversion()
+	out.Conversion = status.costConversion(cfg)
 	converted := out.Conversion.Normalize(quota)
 	amount, amountErr := upMonSub2CostFloat(converted, nil)
 	if amountErr != nil {

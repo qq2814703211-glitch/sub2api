@@ -62,7 +62,11 @@ func (f *keyProbeTestFixture) exec(t *testing.T, query string, args ...any) {
 
 func (f *keyProbeTestFixture) setRecharge(t *testing.T, multiplier *decimal.Decimal, mode string) {
 	t.Helper()
-	f.exec(t, `UPDATE upmon_channels SET recharge_multiplier=$2,recharge_multiplier_mode=$3 WHERE id=$1`, f.ids.ChannelID, multiplier, mode)
+	channel, err := f.upmon.UpdateChannel(f.ctx, f.ids.ChannelID, f.ids.ChannelRevision, UpmonChannelPatch{
+		RechargeMultiplier: &multiplier, RechargeMultiplierMode: &mode,
+	})
+	require.NoError(t, err)
+	f.ids.ChannelRevision = channel.Revision
 }
 
 func (f *keyProbeTestFixture) addKey(t *testing.T, source string) int64 {
@@ -165,7 +169,7 @@ func TestUpmonKeyProbeUsesBindingAccountRate(t *testing.T) {
 	for _, tc := range []struct {
 		name, declaration, multiplier, wantRate, wrongRate, wantCost string
 	}{
-		{"legacy multiplier is ignored", "1.23449999999999999999", "10", "1.2345", "0.1234", "3"},
+		{"divide below a tie", "1.23449999999999999999", "10", "0.1234", "0.1235", "0.3"},
 		{"empty preset retains legacy rounding", "1.23444999999999999999", "", "1.2345", "1.2344", "3"},
 		{"NaN preset retains legacy rounding", "1.23444999999999999999", "NaN", "1.2345", "1.2344", "3"},
 		{"infinite preset retains legacy rounding", "1.23444999999999999999", "Infinity", "1.2345", "1.2344", "3"},
@@ -177,8 +181,13 @@ func TestUpmonKeyProbeUsesBindingAccountRate(t *testing.T) {
 
 			correctAccount, correctBinding := f.bind(t, f.ids.KeyID, f.apiKey, f.site, "matching-rate")
 			alsoCorrect, _ := f.bind(t, f.ids.KeyID, f.apiKey, f.site, "matching-rate-duplicate")
-			f.exec(t, `UPDATE upmon_channels SET recharge_multiplier=nullif($2, '')::numeric WHERE id=$1`, f.ids.ChannelID, tc.multiplier)
-			f.exec(t, `UPDATE accounts SET rate_multiplier=$2 WHERE id IN ($1,$3)`, correctAccount, tc.wantRate, alsoCorrect)
+			if tc.multiplier == "10" {
+				f.setRecharge(t, decPtr(t, tc.multiplier), "divide")
+				require.Equal(t, 0.1234, upmonReadAccountRate(t, correctAccount))
+			} else {
+				f.exec(t, `UPDATE upmon_channels SET recharge_multiplier=nullif($2, '')::numeric WHERE id=$1`, f.ids.ChannelID, tc.multiplier)
+				f.exec(t, `UPDATE accounts SET rate_multiplier=$2 WHERE id IN ($1,$3)`, correctAccount, tc.wantRate, alsoCorrect)
+			}
 			f.exec(t, `UPDATE upmon_groups SET pinned=false WHERE id=$1`, f.ids.GroupID)
 			f.exec(t, `UPDATE accounts SET rate_multiplier=$2 WHERE id=$1`, f.ids.AccountID, tc.wrongRate)
 
@@ -212,7 +221,7 @@ func TestUpmonKeyProbeRecordDaily(t *testing.T) {
 	const yesterday, today = "2026-12-27", "2026-12-28"
 	days := map[string]decimal.Decimal{yesterday: decimal.Zero, today: decimal.RequireFromString("0.62525")}
 	f.setRecharge(t, decPtr(t, "2"), "divide")
-	require.Equal(t, 0.4321, upmonReadAccountRate(t, f.ids.AccountID))
+	require.Equal(t, 0.2161, upmonReadAccountRate(t, f.ids.AccountID))
 	f.exec(t, `INSERT INTO upmon_daily (channel_id,scope,business_day,timezone,latest_value,source)
 		VALUES ($1,'channel',$2::date,$3,42,'upstream_refresh')`, f.ids.ChannelID, today, f.ids.Timezone)
 
@@ -234,7 +243,7 @@ func TestUpmonKeyProbeRecordDaily(t *testing.T) {
 		require.Equal(t, service.UpMonProbeSource, row.Source)
 		require.True(t, f.at.Equal(*row.ObservedThrough))
 		require.Nil(t, row.FinalValue)
-		want := map[string]string{yesterday: "0", today: "0.62525"}
+		want := map[string]string{yesterday: "0", today: "0.312625"}
 		require.Equal(t, want[row.BusinessDay], row.LatestValue.String())
 	}
 	var lastSeen time.Time
@@ -265,16 +274,17 @@ func TestUpmonKeyProbeRecordDaily(t *testing.T) {
 	require.Equal(t, "0", rows[0].LatestValue.String())
 }
 
-func TestUpmonKeyProbeRecordsExactHistoricalDebits(t *testing.T) {
+func TestUpmonKeyProbeHistoricalRateSource(t *testing.T) {
 	const yesterday, today = "2026-12-27", "2026-12-28"
 	for _, tc := range []struct {
-		name, multiplier, mode, debit string
+		name, multiplier, mode, debit, want string
+		estimated                           bool
 	}{
-		{"divide", "2", "divide", "3"},
-		{"wallet credits", "10", "divide", "6.5"},
-		{"multiply", "2", "multiply", "3"},
-		{"unit multiplier", "1.00", "divide", "3"},
-		{"rounded to zero", "2", "divide", "0.00000000000000001"},
+		{"divide", "2", "divide", "3", "1.5", true},
+		{"wallet credits", "10", "divide", "6.5", "0.65", true},
+		{"multiply", "2", "multiply", "3", "6", true},
+		{"unit multiplier", "1.00", "divide", "3", "3", false},
+		{"rounded to zero", "2", "divide", "0.00000000000000001", "0", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newKeyProbeTestFixture(t)
@@ -295,12 +305,17 @@ func TestUpmonKeyProbeRecordsExactHistoricalDebits(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, rows, 2)
 			for _, row := range rows {
-				require.Equal(t, tc.debit, row.LatestValue.String())
+				require.Equal(t, tc.want, row.LatestValue.String())
 				require.True(t, nextAt.Equal(*row.ObservedThrough))
-				require.Equal(t, service.UpMonProbeSource, row.Source)
+				estimated := row.BusinessDay == yesterday && tc.estimated
+				wantSource := service.UpMonProbeSource
+				if estimated {
+					wantSource = service.UpMonProbeHistoricalRate
+				}
+				require.Equal(t, wantSource, row.Source)
 				basis, isEstimate := (service.UpMonProfitCost{Amount: *row.LatestValue, Source: row.Source}).CostBasis()
 				require.Equal(t, "api_key", basis)
-				require.False(t, isEstimate)
+				require.Equal(t, estimated, isEstimate)
 			}
 		})
 	}

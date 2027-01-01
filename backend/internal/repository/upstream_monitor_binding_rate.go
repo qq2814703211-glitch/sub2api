@@ -16,9 +16,9 @@ type upmonBindingRate struct {
 }
 
 // Group observations and imports store the upstream ratio including any personal
-// override. Validate that declaration at write-back.
-func upmonBindingGroupRate(base sql.NullString, source string) upmonBindingRate {
-	var baseValue *decimal.Decimal
+// override. Convert that declaration to the account cost basis at write-back.
+func upmonBindingGroupRate(base sql.NullString, source string, multiplier sql.NullString, mode string) upmonBindingRate {
+	var baseValue, configured *decimal.Decimal
 	var declared float64
 	// A failed observation can leave an earlier declaration in storage.
 	if base.Valid && source != service.UpMonRateSourceBaseOverrideUnknown && source != service.UpMonRateSourceRatioInvalid {
@@ -32,11 +32,19 @@ func upmonBindingGroupRate(base sql.NullString, source string) upmonBindingRate 
 		}
 		baseValue = &parsed
 	}
-	rate, anomaly := service.UpMonBindingAccountRate(baseValue, source)
+	if multiplier.Valid {
+		// Legacy non-finite settings use the same unconfigured fallback as a
+		// nonpositive multiplier. A non-finite group declaration is unusable.
+		if parsed, err := decimal.NewFromString(multiplier.String); err == nil {
+			configured = &parsed
+		}
+	}
+	rate, anomaly := service.UpMonBindingAccountRate(baseValue, source, configured, mode)
 	return upmonBindingRate{declared: declared, applied: rate, anomaly: anomaly}
 }
 
-// Batch-image quotes have their own snapshot and preserve the group declaration.
+// Batch-image quotes historically used the group price before any recharge
+// conversion. Preserve its independent range and rounding at both boundaries.
 func (r upmonBindingRate) batchPrice() *float64 {
 	raw := decimal.NewFromFloat(r.declared)
 	price, anomaly := service.UpstreamMonitorBindingBaseRate(&raw)

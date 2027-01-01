@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -582,4 +583,44 @@ func TestUpMonSub2RefreshRecordsExactUpstreamDebits(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, raw, debit.AmountDecimal.String())
 	require.False(t, debit.Unverified)
+}
+
+func TestUpMonChannelRechargeCostIsAppliedOnce(t *testing.T) {
+	const day = "2027-01-01"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/auth/me":
+			_, _ = io.WriteString(w, "{\"code\":0,\"data\":{\"id\":7,\"balance\":250}}")
+		case "/api/v1/usage/dashboard/stats", "/api/v1/usage/stats":
+			_, _ = io.WriteString(w, "{\"code\":0,\"data\":{\"total_actual_cost\":161.97630215}}")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	ctx := context.Background()
+	conn := &upMonSub2APIConnector{}
+	cfg := UpMonChannelConfig{
+		Type: UpMonTypeSub2API, SiteURL: server.URL, Timezone: "UTC", BusinessDay: day,
+		RechargeMultiplier: new(decimal.NewFromInt(10)), RechargeMultiplierMode: "divide",
+	}
+	session := &UpMonSession{}
+	balance, err := conn.GetBalance(ctx, &cfg, session)
+	require.NoError(t, err)
+	require.Equal(t, upMonFloat(25), balance.Balance)
+	cost, err := conn.GetCosts(ctx, &cfg, session)
+	require.NoError(t, err)
+	debit, err := conn.GetKeyDebit(ctx, &cfg, session, 101, day, day, "UTC")
+	require.NoError(t, err)
+	require.Equal(t, "161.97630215", debit.RawAmount.String())
+	require.Equal(t, "16.197630215", debit.AmountDecimal.String())
+	require.Equal(t, debit.AmountDecimal, cost.TodayCostDecimal)
+	require.Equal(t, debit.AmountDecimal, cost.TotalCostDecimal)
+	require.Equal(t, debit.AmountDecimal, debit.Conversion.Normalize(debit.RawAmount))
+
+	status := &upMonNewAPIStatus{QuotaPerUnit: 500_000, quotaPerUnitExact: new(decimal.NewFromInt(500_000))}
+	quota := decimal.NewFromInt(5_000_000)
+	require.Equal(t, "1", status.costConversion(&cfg).Normalize(&quota).String())
+	cfg.RechargeMultiplierMode = "multiply"
+	require.Equal(t, "100", status.costConversion(&cfg).Normalize(&quota).String())
 }

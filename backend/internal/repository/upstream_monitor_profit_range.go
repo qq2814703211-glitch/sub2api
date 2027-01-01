@@ -55,7 +55,7 @@ func upmonProfitDays(start, end time.Time) ([]upmonProfitDay, error) {
 func readUpmonProfitInputs(ctx context.Context, tx *sql.Tx, days []upmonProfitDay, out map[string]*service.UpMonDailyProfitData, missing []upmonProfitDay) error {
 	var bindings []upmonProfitBindingRow
 	if err := readUpmonProfitRows(ctx, tx, &bindings, "bindings", upmonDailyProfitBindingsSQL, func(rows *sql.Rows, row *upmonProfitBindingRow) error {
-		if err := rows.Scan(&row.ID, &row.AccountID, &row.ChannelID, &row.GroupID, &row.KeyID, &row.Active, &row.start, &row.end); err != nil {
+		if err := rows.Scan(&row.ID, &row.AccountID, &row.ChannelID, &row.GroupID, &row.KeyID, &row.Active, &row.start, &row.end, &row.NonKeyAccount); err != nil {
 			return err
 		}
 		row.start, row.end.Time = row.start.UTC(), row.end.Time.UTC()
@@ -189,7 +189,7 @@ func readUpmonProfitCosts(ctx context.Context, tx *sql.Tx, days []upmonProfitDay
 	for rows.Next() {
 		var day string
 		var row service.UpMonProfitCost
-		if err := rows.Scan(&day, &row.ChannelID, &row.KeyID, &row.Amount, &row.Currency, &row.Source, &row.Partial); err != nil {
+		if err := rows.Scan(&day, &row.ChannelID, &row.KeyID, &row.Amount, &row.Currency, &row.Source, &row.Partial, &row.Unverified); err != nil {
 			return fmt.Errorf("upmon daily profit: scan upstream cost: %w", err)
 		}
 		data := out[day]

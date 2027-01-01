@@ -13,6 +13,7 @@ import (
 // and in the response are local monitor IDs, including the remote key row ID.
 type UpMonDailyProfitData struct {
 	HistoryUnavailable bool
+	Closed             bool
 	MismatchedChannels map[int64]bool
 	Channels           []UpMonProfitChannel
 	Groups             []UpMonProfitGroup
@@ -32,14 +33,14 @@ type UpMonProfitGroup struct {
 
 type UpMonProfitBinding struct {
 	ID, AccountID, ChannelID, GroupID, KeyID int64
-	Active                                   bool
+	Active, NonKeyAccount                    bool
 }
 
 type UpMonProfitCost struct {
-	ChannelID, KeyID int64
-	Amount           decimal.Decimal
-	Currency, Source string
-	Partial          bool
+	ChannelID, KeyID    int64
+	Amount              decimal.Decimal
+	Currency, Source    string
+	Partial, Unverified bool
 }
 
 type UpMonProfitSpend struct {
@@ -233,20 +234,17 @@ func (b UpMonProfitBinding) accountKey() upMonProfitAccountKey {
 }
 
 type upMonProfitBucket struct {
-	spend                      decimal.Decimal
-	cost                       *decimal.Decimal
-	costSource                 string
-	costEstimated              bool
-	missingCosts               bool
-	inferred, partial, keyOnly bool
-	reason                     string
+	spend            decimal.Decimal
+	cost             *decimal.Decimal
+	costSource       string
+	costEstimated    bool
+	missingCosts     bool
+	partial, keyOnly bool
+	reason           string
 }
 
 func (b *upMonProfitBucket) addSpend(spend UpMonProfitSpend) {
 	b.spend = b.spend.Add(spend.Amount)
-	if spend.Inferred && !spend.Amount.IsZero() {
-		b.inferred = true
-	}
 }
 
 // UpMonProbeHistoricalRate marks a prior day's debit converted using a later rate.
@@ -284,7 +282,7 @@ func (b *upMonProfitBucket) setCost(row UpMonProfitCost, kind string) {
 	switch {
 	case row.Source == "upstream_refresh_unverified":
 		b.reason = "unverified_rate"
-	case row.Amount.IsNegative():
+	case row.Unverified || row.Amount.IsNegative():
 		b.reason = "unverified_cost"
 	case !strings.EqualFold(row.Currency, "USD") && (row.Currency != "" || !imported):
 		b.reason = "currency_mismatch"
@@ -337,12 +335,8 @@ func (b *upMonProfitBucket) metric(historyUnavailable bool) UpMonProfitMetric {
 		m.Reason = "history_unavailable"
 		return m
 	}
-	if b.reason == "no_binding" && b.cost == nil {
-		return m
-	}
-	m.SiteSpend = &b.spend
-	m.Inferred = b.inferred
 	if m.UpstreamCost != nil {
+		m.SiteSpend = &b.spend
 		profit := b.spend.Sub(*m.UpstreamCost)
 		m.Profit = &profit
 		m.Reason = ""
@@ -356,14 +350,12 @@ type upMonProfitKey struct {
 	upMonProfitBucket
 	channelID int64
 	groups    map[int64]struct{}
+	accounts  map[int64]struct{}
 }
 
 type upMonProfitChannel struct {
 	upMonProfitBucket
-	kind            string
-	keyDebits       upMonProfitBucket
-	coveredKeySpend decimal.Decimal
-	boundKeyDebits  upMonProfitBucket
+	kind string
 }
 
 // A key belongs to one channel. It may pay for several accounts, or move
@@ -378,6 +370,7 @@ type upMonProfitLedger struct {
 	debitBindings  map[upMonProfitAccountKey]UpMonProfitBinding
 	total          upMonProfitBucket
 	unattributed   decimal.Decimal
+	unresolved     decimal.Decimal
 }
 
 func (d *UpMonDailyProfitData) ledger() *upMonProfitLedger {
@@ -399,22 +392,34 @@ func (d *UpMonDailyProfitData) ledger() *upMonProfitLedger {
 	for _, b := range d.Bindings {
 		l.bind(b)
 	}
-	for _, row := range d.Spends {
-		l.addSpend(row)
-	}
 	for _, row := range d.Costs {
 		channel := l.channels[row.ChannelID]
 		if channel == nil || d.MismatchedChannels[row.ChannelID] {
 			continue
 		}
-		if row.KeyID == 0 {
-			channel.setCost(row, channel.kind)
+		key := l.keys[row.KeyID]
+		if key == nil || key.channelID != row.ChannelID {
 			continue
 		}
-		key := l.key(row.KeyID, row.ChannelID)
-		if key.channelID == row.ChannelID {
-			key.setCost(row, channel.kind)
+		key.setCost(row, channel.kind)
+		switch {
+		case key.cost == nil:
+		case key.costEstimated || key.costSource == "":
+			key.cost, key.reason = nil, "unverified_cost"
+		case d.Closed && key.partial:
+			key.cost, key.reason = nil, "incomplete_cost"
 		}
+	}
+	for _, row := range d.Spends {
+		binding, ok := l.bindings[row.BindingID]
+		if ok && (row.Inferred || binding.NonKeyAccount) && !row.Amount.IsZero() {
+			if key := l.keys[binding.KeyID]; key != nil {
+				key.cost, key.reason = nil, "unverified_attribution"
+			}
+		}
+	}
+	for _, row := range d.Spends {
+		l.addSpend(row)
 	}
 	return l
 }
@@ -434,21 +439,21 @@ func (l *upMonProfitLedger) bind(b UpMonProfitBinding) {
 	} else {
 		l.intervalSpends[b.ID] = &upMonProfitBucket{}
 	}
-	if b.KeyID == 0 {
+	if b.KeyID == 0 || b.NonKeyAccount {
 		if group.reason == "" {
 			group.reason = "no_key"
 		}
-		group.partial = true
-		group.missingCosts = true
-		channel.keyDebits.missingCosts = true
-		channel.boundKeyDebits.missingCosts = true
+		group.partial, group.missingCosts = true, true
+		channel.partial, channel.missingCosts = true, true
 		return
 	}
-	key := l.key(b.KeyID, b.ChannelID)
-	if key.groups == nil {
-		key.groups = make(map[int64]struct{})
+	key := l.keys[b.KeyID]
+	if key == nil {
+		key = &upMonProfitKey{channelID: b.ChannelID, groups: make(map[int64]struct{}), accounts: make(map[int64]struct{})}
+		l.keys[b.KeyID] = key
 	}
 	key.groups[b.GroupID] = struct{}{}
+	key.accounts[b.AccountID] = struct{}{}
 	// Attach the account's day-long debit to one row even after rebinding.
 	// Prefer the active binding, then the latest binding ID in history.
 	accountKey := b.accountKey()
@@ -458,38 +463,31 @@ func (l *upMonProfitLedger) bind(b UpMonProfitBinding) {
 	}
 }
 
-func (l *upMonProfitLedger) key(id, channelID int64) *upMonProfitKey {
-	key := l.keys[id]
-	if key == nil {
-		key = &upMonProfitKey{channelID: channelID}
-		l.keys[id] = key
-	}
-	return key
-}
-
 func (l *upMonProfitLedger) addSpend(row UpMonProfitSpend) {
-	// Reconstructing which channel a debit belongs to never changes site revenue.
-	l.total.spend = l.total.spend.Add(row.Amount)
 	b, ok := l.bindings[row.BindingID]
 	if !ok {
 		l.unattributed = l.unattributed.Add(row.Amount)
 		return
 	}
+	key := l.keys[b.KeyID]
+	if b.NonKeyAccount || row.Inferred || key == nil || key.cost == nil {
+		l.unresolved = l.unresolved.Add(row.Amount)
+		return
+	}
 	if account := l.activeSpends[b.accountGroup()]; account != nil {
 		account.addSpend(row)
 	}
-	if interval := l.intervalSpends[b.ID]; interval != nil && !row.Inferred {
+	if interval := l.intervalSpends[b.ID]; interval != nil {
 		interval.addSpend(row)
 	}
+	key.addSpend(row)
 	l.channels[b.ChannelID].addSpend(row)
-	l.groups[b.GroupID].addSpend(row)
-	if key := l.keys[b.KeyID]; key != nil {
-		key.addSpend(row)
+	if len(key.groups) == 1 || key.cost.IsZero() {
+		l.groups[b.GroupID].addSpend(row)
 	}
 }
 
-// BuildReport prefers verified debits for all bound keys. An account bill
-// covers channels whose bound-key debits are missing or estimated.
+// BuildReport uses attributed sales and verified daily debits from the same bound keys.
 func (d *UpMonDailyProfitData) BuildReport() *UpMonDailyProfit {
 	l := d.ledger()
 	report := &UpMonDailyProfit{
@@ -511,30 +509,33 @@ func (d *UpMonDailyProfitData) BuildReport() *UpMonDailyProfit {
 }
 
 func (l *upMonProfitLedger) bindingMetric(b UpMonProfitBinding, historyUnavailable bool) UpMonProfitMetric {
+	if historyUnavailable {
+		return UpMonProfitMetric{Reason: "history_unavailable"}
+	}
+	if b.KeyID == 0 || b.NonKeyAccount {
+		return UpMonProfitMetric{Reason: "no_key"}
+	}
+	key := l.keys[b.KeyID]
+	if key.cost == nil {
+		return key.metric(false)
+	}
 	own := l.intervalSpends[b.ID]
 	if b.Active {
 		own = l.activeSpends[b.accountGroup()]
 	}
-	var metric UpMonProfitMetric
-	switch {
-	case b.KeyID == 0:
-		row := *own
-		row.reason = "no_key"
-		metric = row.metric(historyUnavailable)
-	case l.debitBindings[b.accountKey()].ID == b.ID:
-		row := l.keys[b.KeyID].upMonProfitBucket
-		row.spend, row.inferred = own.spend, own.inferred
-		row.keyOnly = false
-		metric = row.metric(historyUnavailable)
-	default:
-		// A different row shows this account's debit for the key.
-		if historyUnavailable {
-			metric.Reason = "history_unavailable"
-		} else {
-			metric.SiteSpend, metric.Inferred = &own.spend, own.inferred
-		}
+	if len(key.accounts) > 1 || len(key.groups) > 1 {
+		return UpMonProfitMetric{SiteSpend: &own.spend, AccountSpend: &own.spend, Reason: "shared_key"}
 	}
-	metric.AccountSpend, metric.AccountInferred = metric.SiteSpend, metric.Inferred
+	if l.debitBindings[b.accountKey()].ID != b.ID {
+		return UpMonProfitMetric{SiteSpend: &own.spend, AccountSpend: &own.spend}
+	}
+	if !own.spend.Equal(key.spend) {
+		return UpMonProfitMetric{SiteSpend: &own.spend, AccountSpend: &own.spend, Reason: "shared_key"}
+	}
+	row := key.upMonProfitBucket
+	row.keyOnly = false
+	metric := row.metric(false)
+	metric.AccountSpend = metric.SiteSpend
 	return metric
 }
 
@@ -543,19 +544,10 @@ func (l *upMonProfitLedger) addKeyDebits(data *UpMonDailyProfitData, keys map[in
 		if data.MismatchedChannels[key.channelID] {
 			key.reason = "timezone_mismatch"
 		}
-		channel := l.channels[key.channelID]
-		channel.keyDebits.addCost(&key.upMonProfitBucket)
-		if len(key.groups) == 0 {
-			continue
-		}
-		channel.boundKeyDebits.addCost(&key.upMonProfitBucket)
-		if key.cost != nil {
-			channel.coveredKeySpend = channel.coveredKeySpend.Add(key.spend)
-		}
+		l.channels[key.channelID].addCost(&key.upMonProfitBucket)
 		debit := &key.upMonProfitBucket
 		if len(key.groups) > 1 && key.cost != nil && !key.cost.IsZero() {
-			// One debit covers several groups. Only the channel can use it in full.
-			debit = &upMonProfitBucket{}
+			debit = &upMonProfitBucket{reason: "shared_group"}
 		}
 		for groupID := range key.groups {
 			l.groups[groupID].addCost(debit)
@@ -566,45 +558,26 @@ func (l *upMonProfitLedger) addKeyDebits(data *UpMonDailyProfitData, keys map[in
 
 func (l *upMonProfitLedger) billingPoint(data *UpMonDailyProfitData, channels map[int64]UpMonProfitMetric) UpMonBillingSeriesPoint {
 	point := UpMonBillingSeriesPoint{TotalChannels: len(data.Channels)}
-	unresolved := decimal.Zero
 	if !data.HistoryUnavailable {
 		point.UnattributedSpend = &l.unattributed
-		point.UnresolvedSpend = &unresolved
+		point.UnresolvedSpend = &l.unresolved
 	}
-	l.total.partial = !l.unattributed.IsZero()
+	point.PartialCosts = !l.unattributed.IsZero() || !l.unresolved.IsZero()
 	for id, channel := range l.channels {
-		if data.MismatchedChannels[id] && channel.reason != "no_binding" {
-			channel.reason = "timezone_mismatch"
-		} else {
-			debits := channel.boundKeyDebits
-			if channel.cost == nil && debits.cost == nil {
-				debits = channel.keyDebits
-			} else if channel.cost != nil && (debits.costEstimated || debits.missingCosts) {
-				// Prefer a complete key total. Use the account bill if key
-				// coverage is incomplete or only available as an estimate.
-				debits = upMonProfitBucket{}
-			}
-			if debits.cost != nil {
-				channel.cost, channel.costSource = debits.cost, debits.costSource
-				channel.costEstimated, channel.missingCosts = debits.costEstimated, debits.missingCosts
-				channel.partial, channel.keyOnly = true, true
-				point.KeyOnlyChannels++
-				unresolved = unresolved.Add(channel.spend.Sub(channel.coveredKeySpend))
-			}
-		}
 		if channel.cost != nil {
 			point.ObservedChannels++
-		} else {
-			unresolved = unresolved.Add(channel.spend)
+			point.KeyOnlyChannels++
+			channel.keyOnly = true
+			l.total.spend = l.total.spend.Add(channel.spend)
+			l.total.addCost(&channel.upMonProfitBucket)
+		} else if channel.reason != "no_binding" {
+			l.total.addCost(&channel.upMonProfitBucket)
 		}
-		point.PartialCosts = point.PartialCosts || channel.cost == nil || channel.partial
-		l.total.addCost(&channel.upMonProfitBucket)
-		if channels != nil {
-			channels[id] = channel.metric(data.HistoryUnavailable)
-		}
+		point.PartialCosts = point.PartialCosts || channel.partial
+		channels[id] = channel.metric(data.HistoryUnavailable)
 	}
-	// Coverage counts describe the mixture of full bills and key debits.
 	l.total.reason, l.total.keyOnly = "", false
+	l.total.partial = point.PartialCosts
 	point.Total = l.total.metric(data.HistoryUnavailable)
 	return point
 }

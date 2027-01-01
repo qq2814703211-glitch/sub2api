@@ -35,14 +35,16 @@ const (
 // UpMonChannelConfig 是已解密的渠道连接配置。调用方负责保护凭据引用，
 // 本包不记录 Password / TurnstileToken / 会话明文。
 type UpMonChannelConfig struct {
-	ID               uint
-	Type             UpMonChannelType
-	SiteURL          string
-	Username         string
-	Password         string
-	CredentialMode   string
-	LoginExtraParams map[string]any
-	TurnstileToken   string
+	ID                     uint
+	RechargeMultiplier     *decimal.Decimal
+	RechargeMultiplierMode string
+	Type                   UpMonChannelType
+	SiteURL                string
+	Username               string
+	Password               string
+	CredentialMode         string
+	LoginExtraParams       map[string]any
+	TurnstileToken         string
 
 	// Timezone 是渠道声明的业务时区名（IANA）；为空表示按上游默认/站点时区。
 	Timezone    string
@@ -712,8 +714,17 @@ type UpMonCostConversion struct {
 	QuotaPerUnit *decimal.Decimal `json:"quota_per_unit,omitempty"`
 }
 
-func upMonDirectCostConversion() *UpMonCostConversion {
-	return &UpMonCostConversion{Multiplier: decimal.NewFromInt(1), Mode: upMonRechargeMultiplierModeDivide}
+// UpMonRechargeCostConversion captures the configured channel recharge rate.
+func UpMonRechargeCostConversion(multiplier *decimal.Decimal, mode string) *UpMonCostConversion {
+	factor := decimal.NewFromInt(1)
+	if multiplier != nil && multiplier.IsPositive() {
+		factor = *multiplier
+	}
+	return &UpMonCostConversion{Multiplier: factor, Mode: upMonNormalizeRechargeMultiplierMode(mode)}
+}
+
+func (c *UpMonChannelConfig) rechargeCostConversion() *UpMonCostConversion {
+	return UpMonRechargeCostConversion(c.RechargeMultiplier, c.RechargeMultiplierMode)
 }
 
 // Normalize applies the recorded basis. A nil conversion preserves the upstream units.

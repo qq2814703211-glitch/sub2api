@@ -49,17 +49,19 @@ GROUP BY 1, 2, 3
 `
 
 const upmonDailyProfitBindingsSQL = `
-SELECT id, account_id, channel_id, group_id, COALESCE(remote_key_id, 0), ended_at IS NULL, started_at, ended_at
-FROM upmon_bindings ORDER BY id
+SELECT b.id, b.account_id, b.channel_id, b.group_id, COALESCE(b.remote_key_id, 0), b.ended_at IS NULL,
+       b.started_at, b.ended_at, COALESCE(a.type NOT IN ('apikey', 'upstream'), TRUE)
+FROM upmon_bindings b LEFT JOIN accounts a ON a.id = b.account_id ORDER BY b.id
 `
 
 const upmonDailyProfitCostSQL = `
 SELECT business_day::text, channel_id, COALESCE(remote_key_id, 0), amount, currency, source,
-       completeness <> 'complete' OR NULLIF(btrim(null_reason), '') IS NOT NULL OR amount < 0
+       completeness <> 'complete', NULLIF(btrim(null_reason), '') IS NOT NULL OR invalid_key_basis
 FROM (
     SELECT DISTINCT ON (d.business_day, d.channel_id, d.remote_key_id)
            d.business_day, d.channel_id, d.remote_key_id, COALESCE(d.final_value, d.latest_value) AS amount,
-           d.currency, d.source, d.completeness, d.null_reason
+           d.currency, d.source, d.completeness, d.null_reason,
+           d.debit_basis->'token_name_changed' IS NOT DISTINCT FROM 'true'::jsonb AS invalid_key_basis
     FROM upmon_daily d
     JOIN unnest($3::date[], $4::bigint[], $5::text[], $6::text[], $7::text[])
         AS eligible(business_day, channel_id, current_timezone, legacy_channel_timezone, legacy_key_timezone)

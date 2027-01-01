@@ -65,29 +65,31 @@ type UpMonAdminChannel struct {
 	OnlyCreatedKeyGroupsEnable      bool
 	SubscriptionEnabled             bool
 	BalanceThreshold                *decimal.Decimal
-
-	Tags                []string
-	IgnoreAnnouncements bool
-	Notes               string
+	RechargeMultiplier              *decimal.Decimal
+	RechargeMultiplierMode          string
+	Tags                            []string
+	IgnoreAnnouncements             bool
+	Notes                           string
 }
 
 // UpMonAdminChannelInput is the create payload for a channel.
 type UpMonAdminChannelInput struct {
-	Name                   string
-	DisplayName            string
-	Type                   string
-	SiteURL                string
-	Username               string
-	Timezone               string
-	Currency               string
-	MonitorEnabled         bool
-	RefreshIntervalSeconds *int
-	SortOrder              int
-	Notes                  string
-	CredentialMode         string
-	Tags                   []string
-	BalanceThreshold       *decimal.Decimal
-
+	Name                       string
+	DisplayName                string
+	Type                       string
+	SiteURL                    string
+	Username                   string
+	Timezone                   string
+	Currency                   string
+	MonitorEnabled             bool
+	RefreshIntervalSeconds     *int
+	SortOrder                  int
+	Notes                      string
+	CredentialMode             string
+	Tags                       []string
+	BalanceThreshold           *decimal.Decimal
+	RechargeMultiplier         *decimal.Decimal
+	RechargeMultiplierMode     string
 	IgnoreAnnouncements        bool
 	OnlyCreatedKeyGroupsEnable bool
 	SubscriptionEnabled        bool
@@ -96,17 +98,18 @@ type UpMonAdminChannelInput struct {
 // UpMonAdminChannelPatch is a partial channel update: a nil field keeps the
 // stored value. The double pointers allow clearing a nullable setting.
 type UpMonAdminChannelPatch struct {
-	Name                   *string
-	SiteURL                *string
-	Username               *string
-	Notes                  *string
-	SortOrder              *int
-	MonitorEnabled         *bool
-	RefreshIntervalSeconds **int
-	Timezone               *string
-	Currency               *string
-	BalanceThreshold       **decimal.Decimal
-
+	Name                       *string
+	SiteURL                    *string
+	Username                   *string
+	Notes                      *string
+	SortOrder                  *int
+	MonitorEnabled             *bool
+	RefreshIntervalSeconds     **int
+	Timezone                   *string
+	Currency                   *string
+	BalanceThreshold           **decimal.Decimal
+	RechargeMultiplier         **decimal.Decimal
+	RechargeMultiplierMode     *string
 	Tags                       *[]string
 	SubscriptionEnabled        *bool
 	OnlyCreatedKeyGroupsEnable *bool
@@ -1173,7 +1176,7 @@ func (s *UpMonAdminService) ListPinnedGroups(ctx context.Context) ([]UpMonPinned
 				copied := *group.EffectiveBaseRatio
 				view.EffectiveBaseRatio = &copied
 			}
-			rate, anomaly := UpMonBindingAccountRate(group.EffectiveBaseRatio, group.RateSource)
+			rate, anomaly := UpMonBindingAccountRate(group.EffectiveBaseRatio, group.RateSource, ch.RechargeMultiplier, ch.RechargeMultiplierMode)
 			if group.Status == "active" && anomaly == "" {
 				view.AccountRateMultiplier = &rate
 			}
@@ -1314,6 +1317,9 @@ func (s *UpMonAdminService) CreateChannel(ctx context.Context, in UpMonAdminChan
 	if in.RefreshIntervalSeconds != nil && !validUpMonRefreshInterval(*in.RefreshIntervalSeconds) {
 		return nil, UpMonAdminError(UpMonAdminErrInvalid, "invalid refresh interval")
 	}
+	if err := validateUpMonRecharge(in.RechargeMultiplier, in.RechargeMultiplierMode); err != nil {
+		return nil, err
+	}
 	in.Timezone = strings.TrimSpace(in.Timezone)
 	if in.Timezone != "" {
 		if _, err := loadUpMonTimezone(in.Timezone); err != nil {
@@ -1332,6 +1338,20 @@ func (s *UpMonAdminService) UpdateChannel(ctx context.Context, id int64, expecte
 	if patch.RefreshIntervalSeconds != nil && *patch.RefreshIntervalSeconds != nil && !validUpMonRefreshInterval(**patch.RefreshIntervalSeconds) {
 		return nil, UpMonAdminError(UpMonAdminErrInvalid, "invalid refresh interval")
 	}
+	var multiplier *decimal.Decimal
+	if patch.RechargeMultiplier != nil {
+		multiplier = *patch.RechargeMultiplier
+	}
+	mode := upMonRechargeMultiplierModeDivide
+	if patch.RechargeMultiplierMode != nil {
+		mode = *patch.RechargeMultiplierMode
+		if mode == "" {
+			return nil, UpMonAdminError(UpMonAdminErrInvalid, "invalid recharge multiplier mode")
+		}
+	}
+	if err := validateUpMonRecharge(multiplier, mode); err != nil {
+		return nil, err
+	}
 	if patch.Timezone != nil {
 		tz := strings.TrimSpace(*patch.Timezone)
 		if tz != "" {
@@ -1342,6 +1362,16 @@ func (s *UpMonAdminService) UpdateChannel(ctx context.Context, id int64, expecte
 		patch.Timezone = &tz
 	}
 	return s.Repo.UpdateChannel(ctx, id, expectedRevision, patch)
+}
+
+func validateUpMonRecharge(multiplier *decimal.Decimal, mode string) error {
+	if mode != "" && mode != upMonRechargeMultiplierModeDivide && mode != upMonRechargeMultiplierModeMultiply {
+		return UpMonAdminError(UpMonAdminErrInvalid, "invalid recharge multiplier mode")
+	}
+	if multiplier != nil && !multiplier.IsPositive() {
+		return UpMonAdminError(UpMonAdminErrInvalid, "recharge multiplier must be positive")
+	}
+	return nil
 }
 
 // DeleteChannel removes a channel.

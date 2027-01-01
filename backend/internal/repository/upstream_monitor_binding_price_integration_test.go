@@ -21,8 +21,9 @@ func TestUpmonBindingPersistsAccountRateAndBatchImagePriceIndependently(t *testi
 	store := NewUpMonRefreshStore(upmon, accounts, nil)
 	suffix := fmt.Sprint(time.Now().UnixNano())
 	channel := upmonBindingTestChannel(t, upmon, suffix)
+	ten := decPtr(t, "10")
 	channel, err := upmon.UpdateChannel(ctx, channel.ID, channel.Revision, UpmonChannelPatch{
-		MonitorEnabled: new(true),
+		MonitorEnabled: new(true), RechargeMultiplier: &ten,
 	})
 	require.NoError(t, err)
 	group := upmonBindingTestGroup(t, upmon, channel.ID, "primary", "6.5", true)
@@ -68,7 +69,7 @@ func TestUpmonBindingPersistsAccountRateAndBatchImagePriceIndependently(t *testi
 	}
 
 	bind(bound.ID, group)
-	assertRates(bound.ID, 6.5, 6.5, false)
+	assertRates(bound.ID, 0.65, 6.5, false)
 	require.Equal(t, 1, drainOutbox())
 	initialBinding := readBinding()
 
@@ -104,21 +105,42 @@ func TestUpmonBindingPersistsAccountRateAndBatchImagePriceIndependently(t *testi
 	}
 
 	refresh(150)
-	assertRates(bound.ID, 6.5, 6.5, true)
+	assertRates(bound.ID, 15, 6.5, true)
 	updatedBinding := readBinding()
 	require.Equal(t, initialBinding.ID, updatedBinding.ID)
-	require.Equal(t, initialBinding.Revision, updatedBinding.Revision)
-	require.Zero(t, drainOutbox())
+	require.Equal(t, initialBinding.Revision+1, updatedBinding.Revision)
+	require.Equal(t, 1, drainOutbox())
 	assertRepeat(150)
-	assertRates(bound.ID, 6.5, 6.5, true)
+	assertRates(bound.ID, 15, 6.5, true)
 
+	// With no previous quote, the first binding uses the manual rate for the quote.
+	newAccount := upmonBindingTestAccount(t, client, "binding-price-first-"+suffix, 1.2, nil)
+	currentGroup, err := upmon.GetGroup(ctx, group.ID)
+	require.NoError(t, err)
+	require.Equal(t, "150", currentGroup.EffectiveBaseRatio.String())
+	bind(newAccount.ID, currentGroup)
+	assertRates(newAccount.ID, 15, 1.2, true)
+	require.NoError(t, accounts.UpdateWithAccountBillingSettings(ctx, upmonLoadAccountForEdit(t, accounts, newAccount.ID), service.AccountBillingSettingsUpdate{
+		Binding: &service.UpstreamMonitorBindingUpdate{Unbind: true},
+	}))
+	require.Equal(t, 1.2, upmonReadAccountRate(t, newAccount.ID))
+	require.NotContains(t, upmonReadAccountExtra(t, newAccount.ID), service.UpstreamBillingProbeExtraKey)
+	require.Nil(t, upmonLoadAccountForEdit(t, accounts, newAccount.ID).UpstreamMonitorBinding)
+
+	two := decPtr(t, "2")
+	channel, err = upmon.UpdateChannel(ctx, channel.ID, channel.Revision, UpmonChannelPatch{
+		RechargeMultiplier: &two, RechargeMultiplierMode: new("multiply"),
+	})
+	require.NoError(t, err)
+	assertRates(bound.ID, 15, 6.5, true)
+	drainOutbox()
 	before := readBinding()
 	refresh(60)
-	assertRates(bound.ID, 60, 60, true)
+	assertRates(bound.ID, 15, 60, true)
 	after := readBinding()
 	require.Equal(t, before.ID, after.ID)
 	require.Equal(t, before.Revision+1, after.Revision)
 	require.Equal(t, 1, drainOutbox())
 	assertRepeat(60)
-	assertRates(bound.ID, 60, 60, true)
+	assertRates(bound.ID, 15, 60, true)
 }

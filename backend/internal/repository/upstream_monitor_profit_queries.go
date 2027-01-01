@@ -14,15 +14,16 @@ WITH requested AS MATERIALIZED (
            (SELECT retained_from FROM usage_key_daily_state WHERE id = 1) AS retained,
            (SELECT md5(COALESCE(string_agg((id, account_id, extract(epoch FROM started_at),
                     extract(epoch FROM ended_at))::text, ',' ORDER BY id), '')) FROM upmon_bindings) AS assignments,
-           concat('3:',
-             (SELECT md5(string_agg((id, channel_id, group_id, remote_key_id)::text, ',' ORDER BY id)) FROM upmon_bindings), ':',
-             (SELECT md5(string_agg((id, type, timezone)::text, ',' ORDER BY id)) FROM upmon_channels), ':',
+           concat('4:',
+             (SELECT md5(string_agg((b.id, b.channel_id, b.group_id, b.remote_key_id, a.type)::text, ',' ORDER BY b.id))
+                FROM upmon_bindings b LEFT JOIN accounts a ON a.id = b.account_id), ':',
+             (SELECT md5(string_agg((id, type, timezone, recharge_multiplier, recharge_multiplier_mode)::text, ',' ORDER BY id)) FROM upmon_channels), ':',
              (SELECT md5(string_agg((id, channel_id)::text, ',' ORDER BY id)) FROM upmon_groups)
            ) AS dimensions
 ), bills AS (
     SELECT d.business_day,
            md5(string_agg((d.channel_id, d.remote_key_id, d.timezone, COALESCE(d.final_value, d.latest_value),
-                           d.currency, d.source, d.completeness, d.null_reason, extract(epoch FROM d.observed_through))::text, ','
+                           d.currency, d.source, d.completeness, d.null_reason, d.debit_basis->'token_name_changed', extract(epoch FROM d.observed_through))::text, ','
                           ORDER BY d.channel_id, d.remote_key_id, d.observed_through DESC NULLS LAST, d.id)) AS costs
     FROM upmon_daily d JOIN requested r USING (business_day) CROSS JOIN site
     WHERE r.day_end <= site.checked_at

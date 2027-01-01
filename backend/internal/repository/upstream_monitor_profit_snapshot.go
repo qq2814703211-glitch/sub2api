@@ -273,7 +273,7 @@ func buildUpmonProfit(ctx context.Context, db upmonBeginner, days []upmonProfitD
 		if s.closed && !s.wasClosed && s.day.end.After(fencedThrough) {
 			return nil, errUpmonMidnight
 		}
-		item := &service.UpMonDailyProfitData{HistoryUnavailable: s.unavailable, MismatchedChannels: make(map[int64]bool)}
+		item := &service.UpMonDailyProfitData{HistoryUnavailable: s.unavailable, Closed: s.closed, MismatchedChannels: make(map[int64]bool)}
 		if len(s.spends) > 0 {
 			if err := json.Unmarshal(s.spends, &item.Spends); err != nil {
 				return nil, fmt.Errorf("decode attributed spends: %w", err)

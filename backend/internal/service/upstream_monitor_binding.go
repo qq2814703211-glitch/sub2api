@@ -88,16 +88,28 @@ func UpstreamMonitorBindingBaseRate(raw *decimal.Decimal) (float64, string) {
 	return upstreamMonitorBindingRate(raw)
 }
 
-// UpMonBindingAccountRate validates the upstream group rate for local cost estimates.
-func UpMonBindingAccountRate(base *decimal.Decimal, source string) (float64, string) {
+// UpMonBindingAccountRate converts an upstream declaration to the local cost
+// basis using the channel's configured recharge multiplier.
+func UpMonBindingAccountRate(base *decimal.Decimal, source string, multiplier *decimal.Decimal, mode string) (float64, string) {
 	switch source {
 	case UpMonRateSourceRatioInvalid:
 		return 0, UpMonBindingAnomalyRateOutOfRange
 	case UpMonRateSourceBaseOverrideUnknown:
 		return 0, UpMonBindingAnomalyRateMissing
 	}
-
-	return UpstreamMonitorBindingBaseRate(base)
+	if base == nil {
+		return 0, UpMonBindingAnomalyRateMissing
+	}
+	if multiplier == nil || !multiplier.IsPositive() {
+		return UpstreamMonitorBindingBaseRate(base)
+	}
+	var applied decimal.Decimal
+	if upMonNormalizeRechargeMultiplierMode(mode) == upMonRechargeMultiplierModeMultiply {
+		applied = base.Mul(*multiplier).Round(4)
+	} else {
+		applied = base.DivRound(*multiplier, 4)
+	}
+	return UpstreamMonitorBindingBaseRate(&applied)
 }
 
 // UpstreamMonitorBindingRate mirrors the automatic write-back range: the
